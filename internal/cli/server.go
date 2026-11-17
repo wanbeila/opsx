@@ -20,6 +20,7 @@ package cli
 
 import (
 	"bufio"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,10 +37,15 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
+	"github.com/suaniao-tech/opsx/internal/backup"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
+	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/enroll"
+	"github.com/suaniao-tech/opsx/internal/fsutil"
 	"github.com/suaniao-tech/opsx/internal/install"
+	"github.com/suaniao-tech/opsx/internal/keyfile"
 	"github.com/suaniao-tech/opsx/internal/server"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
@@ -61,8 +67,9 @@ const (
 	settingCACertPEM = "ca_cert_pem"
 )
 
-// NewServerCommand builds the opsx root command with the server, token,
-// node and version subcommands.
+// NewServerCommand builds the opsx root command with the server,
+// install/uninstall, backup/restore, key custody, token, node and version
+// subcommands.
 func NewServerCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:          "opsx",
@@ -73,6 +80,10 @@ func NewServerCommand() *cobra.Command {
 		newServerRunCommand(),
 		newServerInstallCommand(),
 		newServerUninstallCommand(),
+		newBackupCommand(),
+		newRestoreCommand(),
+		newKeyExportCommand(),
+		newKeyImportCommand(),
 		newTokenCommand(),
 		newInitTokenCommand(),
 		newNodeCommand(),
@@ -188,6 +199,181 @@ func requireLinux() error {
 		return fmt.Errorf("install 仅支持 Linux（systemd），当前平台 %s 不支持", runtime.GOOS)
 	}
 	return nil
+}
+
+// newBackupCommand builds "opsx backup": it snapshots the control-plane
+// data directory into a tar.gz archive and prints the archive path.
+func newBackupCommand() *cobra.Command {
+	var (
+		dataDir   string
+		outputDir string
+	)
+	cmd := &cobra.Command{
+		Use:   "backup",
+		Short: "备份控制面数据（SQLite 快照与 TSDB，不含主密钥）",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			path, err := backup.Create(backup.BackupOptions{
+				DataDir:   dataDir,
+				OutputDir: outputDir,
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), path)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	cmd.Flags().StringVar(&outputDir, "output-dir", "", "备份输出目录")
+	_ = cmd.MarkFlagRequired("output-dir")
+	return cmd
+}
+
+// newRestoreCommand builds "opsx restore": it replaces the control-plane
+// data with a verified backup archive. The running service must be
+// stopped first; the CLI only warns and never touches systemd itself.
+func newRestoreCommand() *cobra.Command {
+	var (
+		backupFile string
+		dataDir    string
+	)
+	cmd := &cobra.Command{
+		Use:   "restore",
+		Short: "从备份恢复控制面数据（需先停止运行中的服务）",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			fmt.Fprintln(cmd.ErrOrStderr(),
+				"警告: 恢复将覆盖现有数据，请先停止运行中的 opsx 服务（systemctl stop opsx），恢复完成后再启动")
+			if err := backup.Restore(backup.RestoreOptions{
+				BackupFile: backupFile,
+				DataDir:    dataDir,
+			}); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "已从 %s 恢复到 %s\n", backupFile, dataDir)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&backupFile, "backup-file", "", "备份文件路径（opsx-backup-*.tar.gz）")
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	_ = cmd.MarkFlagRequired("backup-file")
+	return cmd
+}
+
+// newKeyExportCommand builds "opsx key-export": it encrypts the master
+// key under a custody passphrase and writes the backup file.
+func newKeyExportCommand() *cobra.Command {
+	var (
+		masterKeyFile string
+		output        string
+	)
+	cmd := &cobra.Command{
+		Use:   "key-export",
+		Short: "导出主密钥为口令加密的托管备份文件",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			key, err := seal.LoadOrCreateKey(masterKeyFile, false)
+			if err != nil {
+				if errors.Is(err, seal.ErrNoMasterKey) {
+					return fmt.Errorf("主密钥文件 %s 不存在，无法导出", masterKeyFile)
+				}
+				return err
+			}
+			passphrase, err := readKeyPassphrase(cmd)
+			if err != nil {
+				return err
+			}
+			data, err := keyfile.Export(key, passphrase)
+			if err != nil {
+				return err
+			}
+			if err := fsutil.WriteFileAtomic(output, data, 0600); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "主密钥已导出到 %s（请妥善保管托管口令，丢失将无法恢复）\n", output)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&masterKeyFile, "master-key-file", defaultMasterKeyFile, "主密钥文件路径")
+	cmd.Flags().StringVar(&output, "output", "", "托管备份输出路径")
+	_ = cmd.MarkFlagRequired("output")
+	return cmd
+}
+
+// newKeyImportCommand builds "opsx key-import": it decrypts a custody
+// backup and atomically writes the master key file with 0600 permissions.
+// An existing target is only overwritten with --force.
+func newKeyImportCommand() *cobra.Command {
+	var (
+		input         string
+		masterKeyFile string
+		force         bool
+	)
+	cmd := &cobra.Command{
+		Use:   "key-import",
+		Short: "从托管备份文件恢复主密钥",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if _, err := os.Stat(masterKeyFile); err == nil {
+				if !force {
+					return fmt.Errorf("主密钥文件 %s 已存在，如确认覆盖请使用 --force", masterKeyFile)
+				}
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+			data, err := os.ReadFile(input)
+			if err != nil {
+				return err
+			}
+			passphrase, err := readKeyPassphrase(cmd)
+			if err != nil {
+				return err
+			}
+			key, err := keyfile.Import(data, passphrase)
+			if err != nil {
+				if errors.Is(err, keyfile.ErrWrongPassphrase) {
+					return errors.New("托管口令错误或备份文件已损坏，主密钥未写入")
+				}
+				return err
+			}
+			encoded := base64.StdEncoding.EncodeToString(key[:])
+			if err := fsutil.WriteFileAtomic(masterKeyFile, []byte(encoded), 0600); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "主密钥已导入 %s\n", masterKeyFile)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&input, "input", "", "托管备份文件路径")
+	cmd.Flags().StringVar(&masterKeyFile, "master-key-file", defaultMasterKeyFile, "主密钥文件路径")
+	cmd.Flags().BoolVar(&force, "force", false, "覆盖已存在的主密钥文件")
+	_ = cmd.MarkFlagRequired("input")
+	return cmd
+}
+
+// keyPassphraseEnv lets scripts and tests supply the custody passphrase
+// when no interactive terminal is available.
+const keyPassphraseEnv = "OPSX_KEY_PASSPHRASE"
+
+// readKeyPassphrase reads the custody passphrase without echo from the
+// terminal when stdin is a TTY; otherwise it falls back to the
+// OPSX_KEY_PASSPHRASE environment variable. An empty passphrase is
+// rejected in both modes.
+func readKeyPassphrase(cmd *cobra.Command) (string, error) {
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprint(cmd.OutOrStdout(), "请输入托管口令: ")
+		pw, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(cmd.OutOrStdout())
+		if err != nil {
+			return "", fmt.Errorf("读取托管口令: %w", err)
+		}
+		if len(pw) == 0 {
+			return "", errors.New("托管口令不能为空")
+		}
+		return string(pw), nil
+	}
+	pw := os.Getenv(keyPassphraseEnv)
+	if pw == "" {
+		return "", fmt.Errorf("非交互终端请通过环境变量 %s 提供托管口令", keyPassphraseEnv)
+	}
+	return pw, nil
 }
 
 // newServerRunCommand builds the "opsx server" subcommand. SIGINT/SIGTERM
