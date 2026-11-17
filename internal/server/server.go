@@ -23,20 +23,24 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/suaniao-tech/opsx/internal/api"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
+	"github.com/suaniao-tech/opsx/internal/ui"
 	"github.com/suaniao-tech/opsx/internal/version"
 	"github.com/suaniao-tech/opsx/internal/wire"
 )
@@ -59,6 +63,12 @@ type Options struct {
 	OOOWindow            time.Duration // out-of-order write window, default 24h
 	SeriesLimitPerTarget int           // active-series ceiling per scrape target, default 10000
 	SeriesLimitPerNode   int           // active-series ceiling per node, default 50000
+
+	// UIEnabled serves the embedded management interface (internal/ui) on
+	// the same HTTPS port as the API. It defaults to true (nil); set it to
+	// a false pointer for a headless control plane. The REST API is always
+	// mounted regardless of this setting.
+	UIEnabled *bool
 }
 
 // withDefaults fills zero-valued options.
@@ -103,6 +113,10 @@ func (o Options) withDefaults() Options {
 	}
 	if o.SeriesLimitPerNode <= 0 {
 		o.SeriesLimitPerNode = tsdb.DefaultSeriesLimitPerNode
+	}
+	if o.UIEnabled == nil {
+		enabled := true
+		o.UIEnabled = &enabled
 	}
 	return o
 }
@@ -219,9 +233,61 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	mux.Handle("/api/v1/agent/ca", enrollHandler)
 	mux.Handle("/api/v1/agent/join", enrollHandler)
 	mux.HandleFunc(wire.WSPath, s.handleConnect)
+
+	// Management REST API on the same port. The agent endpoints above are
+	// exact patterns, so ServeMux routes them ahead of this subtree; the
+	// SPA fallback below never sees /api/ paths.
+	mux.Handle("/api/v1/", api.NewRouter(st, api.RouterOptions{
+		CSRFEnabled: true,
+		Enroll:      enrollSvc,
+		TSDB:        db,
+	}))
+
+	if *o.UIEnabled {
+		mux.Handle("/", newUIHandler())
+	}
 	s.handler = mux
 
 	return s, nil
+}
+
+// newUIHandler serves the embedded frontend from internal/ui. Real static
+// files are served as-is; every other non-API path falls back to
+// index.html so the SPA's client-side routes survive a page refresh. API
+// paths are never served from the static filesystem.
+func newUIHandler() http.Handler {
+	dist, err := fs.Sub(ui.Dist, "dist")
+	if err != nil {
+		// dist is embedded at compile time; a missing subtree would be a
+		// build error. Fall back to the raw FS rather than panic.
+		dist = ui.Dist
+	}
+	files := http.FileServer(http.FS(dist))
+	index, err := fs.ReadFile(dist, "index.html")
+	if err != nil {
+		index = []byte("<!DOCTYPE html><html><body>opsx UI not built</body></html>")
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			http.NotFound(w, r)
+			return
+		}
+		// Serve a real static file when the path maps to one.
+		if name := strings.TrimPrefix(path.Clean(r.URL.Path), "/"); name != "" && name != "." {
+			if f, err := dist.Open(name); err == nil {
+				info, statErr := f.Stat()
+				f.Close()
+				if statErr == nil && !info.IsDir() {
+					files.ServeHTTP(w, r)
+					return
+				}
+			}
+		}
+		// SPA fallback: the root and any client-side route get index.html.
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(index)
+	})
 }
 
 // Start begins listening and serving. It is non-blocking; the actual
