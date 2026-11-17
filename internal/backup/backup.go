@@ -1,0 +1,265 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package backup implements control-plane backups for opsx. A backup is a
+// tar.gz archive containing a consistent SQLite snapshot (produced with
+// VACUUM INTO), the TSDB data directory copied as-is, and a manifest.json
+// with per-file SHA-256 checksums. Master key material is never included.
+package backup
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// BackupOptions configures Create.
+type BackupOptions struct {
+	// DataDir is the control-plane data directory containing opsx.db and
+	// optionally tsdb/.
+	DataDir string
+	// OutputDir is the directory the backup archive is written to. It is
+	// created if missing.
+	OutputDir string
+}
+
+// Create builds a backup archive of the control-plane data in opts.DataDir
+// and returns the path of the resulting tar.gz file, named
+// opsx-backup-<YYYYMMDD-HHmmss>.tar.gz inside opts.OutputDir.
+//
+// The SQLite database is snapshotted with VACUUM INTO over a read-only
+// connection, so a running server keeps writing without lock conflicts.
+// TSDB files are copied as-is; the TSDB replays its WAL on open, so it does
+// not need to be stopped. Unreadable TSDB files are logged as warnings and
+// skipped. Master key material is never included: only opsx.db, tsdb/ and
+// manifest.json are archived.
+func Create(opts BackupOptions) (string, error) {
+	if opts.DataDir == "" {
+		return "", errors.New("backup: DataDir is required")
+	}
+	if opts.OutputDir == "" {
+		return "", errors.New("backup: OutputDir is required")
+	}
+	dbPath := filepath.Join(opts.DataDir, "opsx.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return "", fmt.Errorf("backup: stat database: %w", err)
+	}
+
+	stageDir, err := os.MkdirTemp("", "opsx-backup-")
+	if err != nil {
+		return "", fmt.Errorf("backup: create staging dir: %w", err)
+	}
+	defer os.RemoveAll(stageDir)
+
+	// 1. Consistent SQLite snapshot.
+	stagedDB := filepath.Join(stageDir, "opsx.db")
+	if err := vacuumInto(dbPath, stagedDB); err != nil {
+		return "", err
+	}
+	dbEntry, err := hashFile("opsx.db", stagedDB)
+	if err != nil {
+		return "", err
+	}
+	entries := []FileEntry{dbEntry}
+
+	// 2. TSDB directory (optional).
+	tsdbEntries, err := collectTSDB(opts.DataDir, stageDir)
+	if err != nil {
+		return "", err
+	}
+	entries = append(entries, tsdbEntries...)
+
+	// 3. Manifest with per-file checksums.
+	m := Manifest{
+		Version:   manifestVersion,
+		CreatedAt: time.Now().UTC(),
+		Files:     entries,
+	}
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("backup: marshal manifest: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(stageDir, "manifest.json"), data, 0o644); err != nil {
+		return "", fmt.Errorf("backup: write manifest: %w", err)
+	}
+
+	// 4. tar.gz archive.
+	if err := os.MkdirAll(opts.OutputDir, 0o755); err != nil {
+		return "", fmt.Errorf("backup: create output dir: %w", err)
+	}
+	name := fmt.Sprintf("opsx-backup-%s.tar.gz", time.Now().Format("20060102-150405"))
+	outPath := filepath.Join(opts.OutputDir, name)
+	if err := writeArchive(stageDir, outPath); err != nil {
+		os.Remove(outPath)
+		return "", err
+	}
+	return outPath, nil
+}
+
+// vacuumInto snapshots srcPath into destPath using VACUUM INTO over a
+// read-only connection, avoiding lock conflicts with a running store.
+// destPath must not already exist.
+func vacuumInto(srcPath, destPath string) error {
+	abs, err := filepath.Abs(srcPath)
+	if err != nil {
+		return fmt.Errorf("backup: resolve database path: %w", err)
+	}
+	// The modernc.org/sqlite driver only honors SQLite URI parameters such
+	// as mode=ro for file: URIs; a plain "path?mode=ro" would silently open
+	// read-write. Build a percent-encoded file:/// URI that works on both
+	// POSIX and Windows paths.
+	segments := strings.Split(strings.TrimPrefix(filepath.ToSlash(abs), "/"), "/")
+	for i, s := range segments {
+		segments[i] = url.PathEscape(s)
+	}
+	dsn := "file:///" + strings.Join(segments, "/") + "?mode=ro&_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return fmt.Errorf("backup: open database read-only: %w", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		return fmt.Errorf("backup: ping database: %w", err)
+	}
+	if _, err := db.Exec("VACUUM INTO ?", destPath); err != nil {
+		return fmt.Errorf("backup: vacuum into: %w", err)
+	}
+	return nil
+}
+
+// collectTSDB copies DataDir/tsdb into the staging directory, preserving
+// paths relative to DataDir. A missing directory is skipped. Files that
+// cannot be read (locked, or removed by a running TSDB mid-walk) are logged
+// as warnings and skipped; WAL replay restores consistency after restore.
+func collectTSDB(dataDir, stageDir string) ([]FileEntry, error) {
+	srcDir := filepath.Join(dataDir, "tsdb")
+	info, err := os.Stat(srcDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("backup: stat tsdb dir: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("backup: %s is not a directory", srcDir)
+	}
+	var entries []FileEntry
+	walkErr := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			slog.Warn("backup: skipping unreadable tsdb path", "path", path, "error", err)
+			return nil
+		}
+		rel, err := filepath.Rel(dataDir, path)
+		if err != nil {
+			return fmt.Errorf("backup: relative path %s: %w", path, err)
+		}
+		dest := filepath.Join(stageDir, rel)
+		if d.IsDir() {
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				return fmt.Errorf("backup: create dir %s: %w", dest, err)
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			slog.Warn("backup: skipping non-regular tsdb file", "path", path)
+			return nil
+		}
+		entry, err := copyFile(filepath.ToSlash(rel), path, dest)
+		if err != nil {
+			slog.Warn("backup: skipping unreadable tsdb file", "path", path, "error", err)
+			return nil
+		}
+		entries = append(entries, entry)
+		return nil
+	})
+	if walkErr != nil {
+		return nil, walkErr
+	}
+	return entries, nil
+}
+
+// writeArchive packs the staging directory into a tar.gz file at outPath.
+// Archive member names are slash-separated paths relative to the staging
+// root (opsx.db, tsdb/..., manifest.json).
+func writeArchive(stageDir, outPath string) error {
+	f, err := os.Create(outPath)
+	if err != nil {
+		return fmt.Errorf("backup: create archive: %w", err)
+	}
+	defer f.Close()
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+	walkErr := filepath.WalkDir(stageDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(stageDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		hdr, err := tar.FileInfoHeader(info, "")
+		if err != nil {
+			return err
+		}
+		hdr.Name = filepath.ToSlash(rel)
+		if d.IsDir() {
+			hdr.Name += "/"
+			return tw.WriteHeader(hdr)
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		src, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		_, err = io.Copy(tw, src)
+		return err
+	})
+	if walkErr != nil {
+		return fmt.Errorf("backup: write archive: %w", walkErr)
+	}
+	if err := tw.Close(); err != nil {
+		return fmt.Errorf("backup: close tar: %w", err)
+	}
+	if err := gw.Close(); err != nil {
+		return fmt.Errorf("backup: close gzip: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("backup: close archive: %w", err)
+	}
+	return nil
+}
