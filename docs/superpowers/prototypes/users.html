@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>opsx - 用户管理</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #0f172a;
+    color: #f1f5f9;
+  }
+  .layout {
+    display: flex;
+    min-height: 100vh;
+  }
+  .sidebar {
+    width: 200px;
+    background: #1e293b;
+    border-right: 1px solid #334155;
+    padding: 20px 0;
+  }
+  .sidebar-logo {
+    padding: 0 20px 20px;
+    border-bottom: 1px solid #334155;
+    margin-bottom: 16px;
+  }
+  .sidebar-logo h2 {
+    font-size: 20px;
+    font-weight: 600;
+    color: #f1f5f9;
+  }
+  .sidebar-menu {
+    list-style: none;
+  }
+  .sidebar-menu li {
+    padding: 12px 20px;
+    cursor: pointer;
+    transition: background 0.2s;
+    font-size: 14px;
+    color: #94a3b8;
+  }
+  .sidebar-menu li:hover {
+    background: #334155;
+    color: #f1f5f9;
+  }
+  .sidebar-menu li.active {
+    background: #3b82f6;
+    color: white;
+  }
+  .main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+  .topnav {
+    height: 60px;
+    background: #1e293b;
+    border-bottom: 1px solid #334155;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 24px;
+  }
+  .topnav-left {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .topnav-title {
+    font-size: 16px;
+    font-weight: 500;
+  }
+  .topnav-right {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .icon-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: #334155;
+    border: none;
+    color: #94a3b8;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 16px;
+  }
+  .avatar {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: #3b82f6;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    font-weight: 500;
+    color: white;
+  }
+  .content {
+    padding: 24px;
+    flex: 1;
+  }
+  .content-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 20px;
+  }
+  .content-header h1 {
+    font-size: 20px;
+    font-weight: 600;
+  }
+  .btn-create {
+    padding: 8px 16px;
+    background: #3b82f6;
+    color: white;
+    border: none;
+    border-radius: 6px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .btn-create:hover {
+    background: #2563eb;
+  }
+  .table-container {
+    background: #1e293b;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid #334155;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  th {
+    background: #1e293b;
+    padding: 12px 16px;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 500;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    border-bottom: 1px solid #334155;
+  }
+  td {
+    padding: 12px 16px;
+    font-size: 14px;
+    border-bottom: 1px solid #334155;
+  }
+  tr:last-child td {
+    border-bottom: none;
+  }
+  tr:hover td {
+    background: #334155;
+  }
+  .role-badge {
+    display: inline-block;
+    padding: 4px 10px;
+    border-radius: 12px;
+    font-size: 12px;
+    font-weight: 500;
+    background: rgba(59, 130, 246, 0.1);
+    color: #3b82f6;
+  }
+  .action-btn {
+    background: none;
+    border: none;
+    color: #94a3b8;
+    cursor: pointer;
+    padding: 4px 8px;
+    font-size: 14px;
+  }
+  .action-btn:hover {
+    color: #f1f5f9;
+  }
+  
+  /* Modal */
+  .modal-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(0, 0, 0, 0.7);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 1000;
+  }
+  .modal {
+    background: #1e293b;
+    border-radius: 8px;
+    padding: 24px;
+    width: 100%;
+    max-width: 480px;
+    box-shadow: 0 20px 25px rgba(0, 0, 0, 0.5);
+  }
+  .modal-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 20px;
+  }
+  .modal-header h2 {
+    font-size: 18px;
+    font-weight: 600;
+  }
+  .modal-close {
+    background: none;
+    border: none;
+    color: #94a3b8;
+    font-size: 20px;
+    cursor: pointer;
+  }
+  .form-group {
+    margin-bottom: 16px;
+  }
+  .form-group label {
+    display: block;
+    font-size: 14px;
+    margin-bottom: 8px;
+    color: #f1f5f9;
+  }
+  .form-group input,
+  .form-group select {
+    width: 100%;
+    padding: 10px 12px;
+    background: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    color: #f1f5f9;
+    font-size: 14px;
+    outline: none;
+  }
+  .form-group input:focus,
+  .form-group select:focus {
+    border-color: #3b82f6;
+  }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 12px;
+    margin-top: 24px;
+  }
+  .btn-secondary {
+    padding: 8px 16px;
+    background: #334155;
+    color: #f1f5f9;
+    border: none;
+    border-radius: 6px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .btn-primary {
+    padding: 8px 16px;
+    background: #3b82f6;
+    color: white;
+    border: none;
+    border-radius: 6px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-logo">
+        <h2>opsx</h2>
+      </div>
+      <ul class="sidebar-menu">
+        <li>服务器</li>
+        <li>令牌</li>
+        <li>看板</li>
+        <li>审计</li>
+        <li class="active">用户</li>
+      </ul>
+    </aside>
+    
+    <div class="main">
+      <header class="topnav">
+        <div class="topnav-left">
+          <span class="topnav-title">用户管理</span>
+        </div>
+        <div class="topnav-right">
+          <button class="icon-btn">🔔</button>
+          <div class="avatar">A</div>
+        </div>
+      </header>
+      
+      <div class="content">
+        <div class="content-header">
+          <h1>管理员账号</h1>
+          <button class="btn-create" onclick="showModal()">+ 创建用户</button>
+        </div>
+        
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th>用户名</th>
+                <th>角色</th>
+                <th>创建时间</th>
+                <th>最后登录</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>admin</td>
+                <td><span class="role-badge">管理员</span></td>
+                <td>2026-11-01 10:00</td>
+                <td>2026-11-17 14:30</td>
+                <td><button class="action-btn">✏️</button></td>
+              </tr>
+              <tr>
+                <td>ops-user</td>
+                <td><span class="role-badge">运维</span></td>
+                <td>2026-11-05 09:00</td>
+                <td>2026-11-17 11:20</td>
+                <td><button class="action-btn">✏️</button></td>
+              </tr>
+              <tr>
+                <td>viewer</td>
+                <td><span class="role-badge">只读</span></td>
+                <td>2026-11-10 14:00</td>
+                <td>2026-11-16 16:45</td>
+                <td><button class="action-btn">✏️</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+  
+  <!-- Modal -->
+  <div class="modal-overlay" id="modal" style="display: none;">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>创建用户</h2>
+        <button class="modal-close" onclick="hideModal()">✕</button>
+      </div>
+      <div class="form-group">
+        <label>用户名</label>
+        <input type="text" placeholder="请输入用户名">
+      </div>
+      <div class="form-group">
+        <label>角色</label>
+        <select>
+          <option>管理员</option>
+          <option>运维</option>
+          <option>发布</option>
+          <option>只读</option>
+          <option>审计员</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>密码</label>
+        <input type="password" placeholder="请输入密码">
+      </div>
+      <div class="form-group">
+        <label>确认密码</label>
+        <input type="password" placeholder="请再次输入密码">
+      </div>
+      <div class="modal-actions">
+        <button class="btn-secondary" onclick="hideModal()">取消</button>
+        <button class="btn-primary">创建</button>
+      </div>
+    </div>
+  </div>
+  
+  <script>
+    function showModal() {
+      document.getElementById('modal').style.display = 'flex';
+    }
+    function hideModal() {
+      document.getElementById('modal').style.display = 'none';
+    }
+  </script>
+</body>
+</html>

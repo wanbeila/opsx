@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>opsx 管理界面 - 完整原型导航</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #0f172a;
+    color: #f1f5f9;
+    padding: 40px 20px;
+  }
+  .container {
+    max-width: 1200px;
+    margin: 0 auto;
+  }
+  h1 {
+    font-size: 28px;
+    font-weight: 600;
+    margin-bottom: 8px;
+  }
+  .subtitle {
+    color: #94a3b8;
+    font-size: 14px;
+    margin-bottom: 32px;
+  }
+  .section-title {
+    font-size: 18px;
+    font-weight: 600;
+    margin: 32px 0 16px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid #334155;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 20px;
+  }
+  .card {
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 24px;
+    cursor: pointer;
+    transition: all 0.2s;
+    text-decoration: none;
+    color: inherit;
+    display: block;
+  }
+  .card:hover {
+    border-color: #3b82f6;
+    transform: translateY(-2px);
+    box-shadow: 0 4px 12px rgba(59, 130, 246, 0.2);
+  }
+  .card-icon {
+    font-size: 32px;
+    margin-bottom: 16px;
+  }
+  .card h3 {
+    font-size: 18px;
+    margin-bottom: 8px;
+  }
+  .card p {
+    color: #94a3b8;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .card-tag {
+    display: inline-block;
+    padding: 4px 8px;
+    background: rgba(59, 130, 246, 0.1);
+    color: #3b82f6;
+    border-radius: 4px;
+    font-size: 12px;
+    margin-top: 12px;
+  }
+  .card-tag.p3 {
+    background: rgba(16, 185, 129, 0.1);
+    color: #10b981;
+  }
+  .card-tag.p4 {
+    background: rgba(245, 158, 11, 0.1);
+    color: #f59e0b;
+  }
+  .specs {
+    margin-top: 40px;
+    padding: 24px;
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 8px;
+  }
+  .specs h2 {
+    font-size: 18px;
+    margin-bottom: 16px;
+  }
+  .specs-table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  .specs-table td {
+    padding: 8px 12px;
+    border-bottom: 1px solid #334155;
+    font-size: 14px;
+  }
+  .specs-table td:first-child {
+    color: #94a3b8;
+    width: 120px;
+  }
+  .color-swatch {
+    display: inline-block;
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    margin-right: 8px;
+    vertical-align: middle;
+    border: 1px solid #475569;
+  }
+  .summary {
+    margin-top: 24px;
+    padding: 16px;
+    background: rgba(59, 130, 246, 0.1);
+    border: 1px solid rgba(59, 130, 246, 0.3);
+    border-radius: 8px;
+    font-size: 14px;
+    color: #3b82f6;
+  }
+</style>
+</head>
+<body>
+  <div class="container">
+    <h1>opsx 管理界面 - 完整原型</h1>
+    <p class="subtitle">10 个页面 · 深色主题 · 专业运维工具风格 · 点击卡片查看</p>
+    
+    <div class="summary">
+      ✅ 所有原型已完成！包含 P3 要求的 6 个页面 + 4 个扩展页面（节点详情、用户管理、系统设置、备份管理）
+    </div>
+    
+    <h2 class="section-title">P3 核心页面（管理界面）</h2>
+    <div class="grid">
+      <a href="login.html" class="card">
+        <div class="card-icon">🔐</div>
+        <h3>登录页</h3>
+        <p>居中卡片布局，用户名密码输入，蓝色主按钮</p>
+        <span class="card-tag p3">P3 Task 9</span>
+      </a>
+      
+      <a href="init.html" class="card">
+        <div class="card-icon">⚙️</div>
+        <h3>初始化向导</h3>
+        <p>首次启动设置管理员密码，密钥托管导出，步骤指示器</p>
+        <span class="card-tag p3">P3 Task 12</span>
+      </a>
+      
+      <a href="servers.html" class="card">
+        <div class="card-icon">🖥️</div>
+        <h3>服务器列表</h3>
+        <p>侧边栏导航，数据表格，状态徽章，操作菜单</p>
+        <span class="card-tag p3">P3 Task 10</span>
+      </a>
+      
+      <a href="tokens.html" class="card">
+        <div class="card-icon">🔑</div>
+        <h3>令牌管理</h3>
+        <p>创建令牌，模态框显示密钥（只显示一次），复制 toast 提示</p>
+        <span class="card-tag p3">P3 Task 10</span>
+      </a>
+      
+      <a href="dashboard.html" class="card">
+        <div class="card-icon">📊</div>
+        <h3>主机看板</h3>
+        <p>统计卡片，CPU/内存/磁盘趋势图表，自动刷新</p>
+        <span class="card-tag p3">P3 Task 10</span>
+      </a>
+      
+      <a href="audit.html" class="card">
+        <div class="card-icon">📋</div>
+        <h3>审计日志</h3>
+        <p>操作记录表格，哈希链防篡改，筛选导出，分页</p>
+        <span class="card-tag p3">P3 Task 8</span>
+      </a>
+    </div>
+    
+    <h2 class="section-title">扩展页面（完整系统）</h2>
+    <div class="grid">
+      <a href="node-detail.html" class="card">
+        <div class="card-icon">📄</div>
+        <h3>节点详情</h3>
+        <p>基本信息、主机信息、证书信息、身份特征，变更历史表格</p>
+        <span class="card-tag">扩展</span>
+      </a>
+      
+      <a href="users.html" class="card">
+        <div class="card-icon">👥</div>
+        <h3>用户管理</h3>
+        <p>管理员账号列表，角色分配，创建用户模态框</p>
+        <span class="card-tag">扩展</span>
+      </a>
+      
+      <a href="settings.html" class="card">
+        <div class="card-icon">⚙️</div>
+        <h3>系统设置</h3>
+        <p>TSDB 配置、序列数限制、心跳配置、证书配置、备份配置、安全配置</p>
+        <span class="card-tag">扩展</span>
+      </a>
+      
+      <a href="backup.html" class="card">
+        <div class="card-icon">💾</div>
+        <h3>备份管理</h3>
+        <p>备份列表，密钥托管状态，恢复/下载/删除操作</p>
+        <span class="card-tag p4">P4</span>
+      </a>
+    </div>
+    
+    <div class="specs">
+      <h2>设计规范</h2>
+      <table class="specs-table">
+        <tr>
+          <td>背景色</td>
+          <td><span class="color-swatch" style="background: #0f172a;"></span> #0f172a（深蓝黑）</td>
+        </tr>
+        <tr>
+          <td>卡片色</td>
+          <td><span class="color-swatch" style="background: #1e293b;"></span> #1e293b（深灰）</td>
+        </tr>
+        <tr>
+          <td>边框色</td>
+          <td><span class="color-swatch" style="background: #334155;"></span> #334155（中灰）</td>
+        </tr>
+        <tr>
+          <td>主文字</td>
+          <td><span class="color-swatch" style="background: #f1f5f9;"></span> #f1f5f9（浅灰白）</td>
+        </tr>
+        <tr>
+          <td>次要文字</td>
+          <td><span class="color-swatch" style="background: #94a3b8;"></span> #94a3b8（中灰）</td>
+        </tr>
+        <tr>
+          <td>主色</td>
+          <td><span class="color-swatch" style="background: #3b82f6;"></span> #3b82f6（蓝色）</td>
+        </tr>
+        <tr>
+          <td>成功/在线</td>
+          <td><span class="color-swatch" style="background: #10b981;"></span> #10b981（绿色）</td>
+        </tr>
+        <tr>
+          <td>警告</td>
+          <td><span class="color-swatch" style="background: #f59e0b;"></span> #f59e0b（黄色）</td>
+        </tr>
+        <tr>
+          <td>错误/离线</td>
+          <td><span class="color-swatch" style="background: #ef4444;"></span> #ef4444（红色）</td>
+        </tr>
+        <tr>
+          <td>圆角</td>
+          <td>8px（卡片）、6px（按钮/输入框）、12px（徽章）</td>
+        </tr>
+        <tr>
+          <td>字体</td>
+          <td>-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif</td>
+        </tr>
+        <tr>
+          <td>等宽字体</td>
+          <td>'Courier New', monospace（密钥/命令/哈希/文件名）</td>
+        </tr>
+      </table>
+    </div>
+  </div>
+</body>
+</html>

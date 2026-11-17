@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>opsx - 备份管理</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #0f172a;
+    color: #f1f5f9;
+  }
+  .layout {
+    display: flex;
+    min-height: 100vh;
+  }
+  .sidebar {
+    width: 200px;
+    background: #1e293b;
+    border-right: 1px solid #334155;
+    padding: 20px 0;
+  }
+  .sidebar-logo {
+    padding: 0 20px 20px;
+    border-bottom: 1px solid #334155;
+    margin-bottom: 16px;
+  }
+  .sidebar-logo h2 {
+    font-size: 20px;
+    font-weight: 600;
+    color: #f1f5f9;
+  }
+  .sidebar-menu {
+    list-style: none;
+  }
+  .sidebar-menu li {
+    padding: 12px 20px;
+    cursor: pointer;
+    transition: background 0.2s;
+    font-size: 14px;
+    color: #94a3b8;
+  }
+  .sidebar-menu li:hover {
+    background: #334155;
+    color: #f1f5f9;
+  }
+  .sidebar-menu li.active {
+    background: #3b82f6;
+    color: white;
+  }
+  .main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+  .topnav {
+    height: 60px;
+    background: #1e293b;
+    border-bottom: 1px solid #334155;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 24px;
+  }
+  .topnav-left {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .topnav-title {
+    font-size: 16px;
+    font-weight: 500;
+  }
+  .topnav-right {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .icon-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: #334155;
+    border: none;
+    color: #94a3b8;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 16px;
+  }
+  .avatar {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: #3b82f6;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    font-weight: 500;
+    color: white;
+  }
+  .content {
+    padding: 24px;
+    flex: 1;
+  }
+  .content-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 20px;
+  }
+  .content-header h1 {
+    font-size: 20px;
+    font-weight: 600;
+  }
+  .btn-primary {
+    padding: 8px 16px;
+    background: #3b82f6;
+    color: white;
+    border: none;
+    border-radius: 6px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .btn-primary:hover {
+    background: #2563eb;
+  }
+  .btn-secondary {
+    padding: 8px 16px;
+    background: #334155;
+    color: #f1f5f9;
+    border: none;
+    border-radius: 6px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .btn-secondary:hover {
+    background: #475569;
+  }
+  .btn-danger {
+    padding: 8px 16px;
+    background: #ef4444;
+    color: white;
+    border: none;
+    border-radius: 6px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .btn-danger:hover {
+    background: #dc2626;
+  }
+  
+  /* Stats */
+  .stats-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 16px;
+    margin-bottom: 24px;
+  }
+  .stat-card {
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 16px;
+  }
+  .stat-label {
+    font-size: 12px;
+    color: #94a3b8;
+    margin-bottom: 8px;
+  }
+  .stat-value {
+    font-size: 24px;
+    font-weight: 600;
+  }
+  
+  /* Table */
+  .table-container {
+    background: #1e293b;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid #334155;
+    margin-bottom: 24px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  th {
+    background: #1e293b;
+    padding: 12px 16px;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 500;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    border-bottom: 1px solid #334155;
+  }
+  td {
+    padding: 12px 16px;
+    font-size: 14px;
+    border-bottom: 1px solid #334155;
+  }
+  tr:last-child td {
+    border-bottom: none;
+  }
+  tr:hover td {
+    background: #334155;
+  }
+  .status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 12px;
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .status-success {
+    background: rgba(16, 185, 129, 0.1);
+    color: #10b981;
+  }
+  .status-failed {
+    background: rgba(239, 68, 68, 0.1);
+    color: #ef4444;
+  }
+  .status-running {
+    background: rgba(59, 130, 246, 0.1);
+    color: #3b82f6;
+  }
+  .action-btns {
+    display: flex;
+    gap: 8px;
+  }
+  .action-btn {
+    padding: 4px 10px;
+    background: #334155;
+    border: none;
+    border-radius: 4px;
+    color: #f1f5f9;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .action-btn:hover {
+    background: #475569;
+  }
+  
+  /* Key Export Section */
+  .key-export-card {
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 24px;
+    margin-bottom: 24px;
+  }
+  .key-export-card h3 {
+    font-size: 16px;
+    font-weight: 600;
+    margin-bottom: 16px;
+  }
+  .key-export-card p {
+    color: #94a3b8;
+    font-size: 14px;
+    margin-bottom: 16px;
+  }
+  .key-status {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px;
+    background: rgba(16, 185, 129, 0.1);
+    border-radius: 6px;
+    margin-bottom: 16px;
+  }
+  .key-status-icon {
+    font-size: 20px;
+    color: #10b981;
+  }
+  .key-status-text {
+    font-size: 14px;
+    color: #10b981;
+  }
+</style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-logo">
+        <h2>opsx</h2>
+      </div>
+      <ul class="sidebar-menu">
+        <li>服务器</li>
+        <li>令牌</li>
+        <li>看板</li>
+        <li>审计</li>
+        <li class="active">备份</li>
+      </ul>
+    </aside>
+    
+    <div class="main">
+      <header class="topnav">
+        <div class="topnav-left">
+          <span class="topnav-title">备份管理</span>
+        </div>
+        <div class="topnav-right">
+          <button class="icon-btn">🔔</button>
+          <div class="avatar">A</div>
+        </div>
+      </header>
+      
+      <div class="content">
+        <div class="content-header">
+          <h1>备份与恢复</h1>
+          <button class="btn-primary">立即备份</button>
+        </div>
+        
+        <!-- Stats -->
+        <div class="stats-row">
+          <div class="stat-card">
+            <div class="stat-label">备份总数</div>
+            <div class="stat-value">12</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">最近备份</div>
+            <div class="stat-value" style="font-size: 16px;">2 小时前</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">备份大小</div>
+            <div class="stat-value" style="font-size: 16px;">256 MB</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">密钥托管</div>
+            <div class="stat-value" style="font-size: 16px; color: #10b981;">已配置</div>
+          </div>
+        </div>
+        
+        <!-- Key Export Status -->
+        <div class="key-export-card">
+          <h3>主密钥托管</h3>
+          <p>主密钥已使用托管口令加密导出，请确保离线保存了密钥文件。</p>
+          <div class="key-status">
+            <span class="key-status-icon">✓</span>
+            <span class="key-status-text">密钥托管材料已导出 (2026-11-01)</span>
+          </div>
+          <div style="display: flex; gap: 12px;">
+            <button class="btn-secondary">重新导出</button>
+            <button class="btn-secondary">导入密钥</button>
+          </div>
+        </div>
+        
+        <!-- Backup List -->
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th>备份时间</th>
+                <th>文件名</th>
+                <th>大小</th>
+                <th>类型</th>
+                <th>状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>2026-11-17 12:00</td>
+                <td style="font-family: monospace; font-size: 12px;">opsx-backup-20261117-120000.tar.gz</td>
+                <td>128 MB</td>
+                <td>自动</td>
+                <td><span class="status-badge status-success">成功</span></td>
+                <td>
+                  <div class="action-btns">
+                    <button class="action-btn">下载</button>
+                    <button class="action-btn">恢复</button>
+                    <button class="action-btn">删除</button>
+                  </div>
+                </td>
+              </tr>
+              <tr>
+                <td>2026-11-16 12:00</td>
+                <td style="font-family: monospace; font-size: 12px;">opsx-backup-20261116-120000.tar.gz</td>
+                <td>125 MB</td>
+                <td>自动</td>
+                <td><span class="status-badge status-success">成功</span></td>
+                <td>
+                  <div class="action-btns">
+                    <button class="action-btn">下载</button>
+                    <button class="action-btn">恢复</button>
+                    <button class="action-btn">删除</button>
+                  </div>
+                </td>
+              </tr>
+              <tr>
+                <td>2026-11-15 12:00</td>
+                <td style="font-family: monospace; font-size: 12px;">opsx-backup-20261115-120000.tar.gz</td>
+                <td>120 MB</td>
+                <td>自动</td>
+                <td><span class="status-badge status-success">成功</span></td>
+                <td>
+                  <div class="action-btns">
+                    <button class="action-btn">下载</button>
+                    <button class="action-btn">恢复</button>
+                    <button class="action-btn">删除</button>
+                  </div>
+                </td>
+              </tr>
+              <tr>
+                <td>2026-11-14 12:00</td>
+                <td style="font-family: monospace; font-size: 12px;">opsx-backup-20261114-120000.tar.gz</td>
+                <td>-</td>
+                <td>自动</td>
+                <td><span class="status-badge status-failed">失败</span></td>
+                <td>
+                  <div class="action-btns">
+                    <button class="action-btn">重试</button>
+                    <button class="action-btn">删除</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

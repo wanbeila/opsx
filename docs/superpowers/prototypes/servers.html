@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>opsx - 服务器列表</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #0f172a;
+    color: #f1f5f9;
+  }
+  .layout {
+    display: flex;
+    min-height: 100vh;
+  }
+  /* Sidebar */
+  .sidebar {
+    width: 200px;
+    background: #1e293b;
+    border-right: 1px solid #334155;
+    padding: 20px 0;
+  }
+  .sidebar-logo {
+    padding: 0 20px 20px;
+    border-bottom: 1px solid #334155;
+    margin-bottom: 16px;
+  }
+  .sidebar-logo h2 {
+    font-size: 20px;
+    font-weight: 600;
+    color: #f1f5f9;
+  }
+  .sidebar-menu {
+    list-style: none;
+  }
+  .sidebar-menu li {
+    padding: 12px 20px;
+    cursor: pointer;
+    transition: background 0.2s;
+    font-size: 14px;
+    color: #94a3b8;
+  }
+  .sidebar-menu li:hover {
+    background: #334155;
+    color: #f1f5f9;
+  }
+  .sidebar-menu li.active {
+    background: #3b82f6;
+    color: white;
+  }
+  /* Main Content */
+  .main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+  /* Top Nav */
+  .topnav {
+    height: 60px;
+    background: #1e293b;
+    border-bottom: 1px solid #334155;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 24px;
+  }
+  .topnav-left {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .topnav-title {
+    font-size: 16px;
+    font-weight: 500;
+  }
+  .topnav-right {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .icon-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: #334155;
+    border: none;
+    color: #94a3b8;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 16px;
+  }
+  .avatar {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: #3b82f6;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    font-weight: 500;
+    color: white;
+  }
+  /* Content */
+  .content {
+    padding: 24px;
+    flex: 1;
+  }
+  .content-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 20px;
+  }
+  .content-header h1 {
+    font-size: 20px;
+    font-weight: 600;
+  }
+  .btn-create {
+    padding: 8px 16px;
+    background: #3b82f6;
+    color: white;
+    border: none;
+    border-radius: 6px;
+    font-size: 14px;
+    cursor: pointer;
+    transition: background 0.2s;
+  }
+  .btn-create:hover {
+    background: #2563eb;
+  }
+  /* Table */
+  .table-container {
+    background: #1e293b;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid #334155;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  th {
+    background: #1e293b;
+    padding: 12px 16px;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 500;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    border-bottom: 1px solid #334155;
+  }
+  td {
+    padding: 12px 16px;
+    font-size: 14px;
+    border-bottom: 1px solid #334155;
+  }
+  tr:last-child td {
+    border-bottom: none;
+  }
+  tr:hover td {
+    background: #334155;
+  }
+  .status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 12px;
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .status-online {
+    background: rgba(16, 185, 129, 0.1);
+    color: #10b981;
+  }
+  .status-offline {
+    background: rgba(239, 68, 68, 0.1);
+    color: #ef4444;
+  }
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .action-btn {
+    background: none;
+    border: none;
+    color: #94a3b8;
+    cursor: pointer;
+    padding: 4px 8px;
+    font-size: 16px;
+  }
+  .action-btn:hover {
+    color: #f1f5f9;
+  }
+</style>
+</head>
+<body>
+  <div class="layout">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-logo">
+        <h2>opsx</h2>
+      </div>
+      <ul class="sidebar-menu">
+        <li class="active">服务器</li>
+        <li>令牌</li>
+        <li>看板</li>
+        <li>审计</li>
+      </ul>
+    </aside>
+    
+    <!-- Main -->
+    <div class="main">
+      <!-- Top Nav -->
+      <header class="topnav">
+        <div class="topnav-left">
+          <span class="topnav-title">服务器管理</span>
+        </div>
+        <div class="topnav-right">
+          <button class="icon-btn">🔔</button>
+          <div class="avatar">A</div>
+        </div>
+      </header>
+      
+      <!-- Content -->
+      <div class="content">
+        <div class="content-header">
+          <h1>服务器列表</h1>
+          <button class="btn-create">+ 创建令牌</button>
+        </div>
+        
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>主机名</th>
+                <th>分组</th>
+                <th>状态</th>
+                <th>最近在线</th>
+                <th>Agent 版本</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>n1</td>
+                <td>web-01</td>
+                <td>prod</td>
+                <td><span class="status-badge status-online"><span class="status-dot"></span>在线</span></td>
+                <td>2 分钟前</td>
+                <td>0.1.0</td>
+                <td><button class="action-btn">⋮</button></td>
+              </tr>
+              <tr>
+                <td>n2</td>
+                <td>db-01</td>
+                <td>prod</td>
+                <td><span class="status-badge status-online"><span class="status-dot"></span>在线</span></td>
+                <td>5 分钟前</td>
+                <td>0.1.0</td>
+                <td><button class="action-btn">⋮</button></td>
+              </tr>
+              <tr>
+                <td>n3</td>
+                <td>cache-01</td>
+                <td>test</td>
+                <td><span class="status-badge status-offline"><span class="status-dot"></span>离线</span></td>
+                <td>2 小时前</td>
+                <td>0.0.9</td>
+                <td><button class="action-btn">⋮</button></td>
+              </tr>
+              <tr>
+                <td>n4</td>
+                <td>app-01</td>
+                <td>prod</td>
+                <td><span class="status-badge status-online"><span class="status-dot"></span>在线</span></td>
+                <td>刚刚</td>
+                <td>0.1.0</td>
+                <td><button class="action-btn">⋮</button></td>
+              </tr>
+              <tr>
+                <td>n5</td>
+                <td>worker-01</td>
+                <td>prod</td>
+                <td><span class="status-badge status-online"><span class="status-dot"></span>在线</span></td>
+                <td>1 分钟前</td>
+                <td>0.1.0</td>
+                <td><button class="action-btn">⋮</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

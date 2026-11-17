@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>opsx - 主机看板</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #0f172a;
+    color: #f1f5f9;
+  }
+  .layout {
+    display: flex;
+    min-height: 100vh;
+  }
+  .sidebar {
+    width: 200px;
+    background: #1e293b;
+    border-right: 1px solid #334155;
+    padding: 20px 0;
+  }
+  .sidebar-logo {
+    padding: 0 20px 20px;
+    border-bottom: 1px solid #334155;
+    margin-bottom: 16px;
+  }
+  .sidebar-logo h2 {
+    font-size: 20px;
+    font-weight: 600;
+    color: #f1f5f9;
+  }
+  .sidebar-menu {
+    list-style: none;
+  }
+  .sidebar-menu li {
+    padding: 12px 20px;
+    cursor: pointer;
+    transition: background 0.2s;
+    font-size: 14px;
+    color: #94a3b8;
+  }
+  .sidebar-menu li:hover {
+    background: #334155;
+    color: #f1f5f9;
+  }
+  .sidebar-menu li.active {
+    background: #3b82f6;
+    color: white;
+  }
+  .main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+  .topnav {
+    height: 60px;
+    background: #1e293b;
+    border-bottom: 1px solid #334155;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 24px;
+  }
+  .topnav-left {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .topnav-title {
+    font-size: 16px;
+    font-weight: 500;
+  }
+  .topnav-right {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .icon-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: #334155;
+    border: none;
+    color: #94a3b8;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 16px;
+  }
+  .avatar {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: #3b82f6;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    font-weight: 500;
+    color: white;
+  }
+  .content {
+    padding: 24px;
+    flex: 1;
+  }
+  .content-header {
+    margin-bottom: 24px;
+  }
+  .content-header h1 {
+    font-size: 20px;
+    font-weight: 600;
+  }
+  
+  /* Stat Cards */
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 16px;
+    margin-bottom: 24px;
+  }
+  .stat-card {
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 20px;
+  }
+  .stat-label {
+    font-size: 12px;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    margin-bottom: 8px;
+  }
+  .stat-value {
+    font-size: 28px;
+    font-weight: 600;
+    color: #f1f5f9;
+    margin-bottom: 8px;
+  }
+  .stat-change {
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .stat-change.up {
+    color: #10b981;
+  }
+  .stat-change.down {
+    color: #ef4444;
+  }
+  
+  /* Charts */
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 16px;
+  }
+  .chart-card {
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 20px;
+  }
+  .chart-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 16px;
+  }
+  .chart-title {
+    font-size: 14px;
+    font-weight: 500;
+  }
+  .chart-legend {
+    display: flex;
+    gap: 12px;
+    font-size: 12px;
+    color: #94a3b8;
+  }
+  .legend-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .legend-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+  }
+  .chart-area {
+    height: 200px;
+    position: relative;
+    border-bottom: 1px solid #334155;
+    border-left: 1px solid #334155;
+  }
+  .chart-line {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    height: 100%;
+  }
+  .chart-svg {
+    width: 100%;
+    height: 100%;
+  }
+</style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-logo">
+        <h2>opsx</h2>
+      </div>
+      <ul class="sidebar-menu">
+        <li>服务器</li>
+        <li>令牌</li>
+        <li class="active">看板</li>
+        <li>审计</li>
+      </ul>
+    </aside>
+    
+    <div class="main">
+      <header class="topnav">
+        <div class="topnav-left">
+          <span class="topnav-title">主机看板</span>
+        </div>
+        <div class="topnav-right">
+          <button class="icon-btn">🔔</button>
+          <div class="avatar">A</div>
+        </div>
+      </header>
+      
+      <div class="content">
+        <div class="content-header">
+          <h1>系统概览</h1>
+        </div>
+        
+        <!-- Stat Cards -->
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-label">在线服务器</div>
+            <div class="stat-value">20</div>
+            <div class="stat-change up">↑ 2 较昨日</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">CPU 使用率</div>
+            <div class="stat-value">68%</div>
+            <div class="stat-change up">↑ 5% 较昨日</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">内存使用率</div>
+            <div class="stat-value">72%</div>
+            <div class="stat-change down">↓ 3% 较昨日</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">磁盘使用率</div>
+            <div class="stat-value">45%</div>
+            <div class="stat-change up">↑ 1% 较昨日</div>
+          </div>
+        </div>
+        
+        <!-- Charts -->
+        <div class="charts-grid">
+          <div class="chart-card">
+            <div class="chart-header">
+              <div class="chart-title">CPU 使用率趋势</div>
+              <div class="chart-legend">
+                <div class="legend-item">
+                  <div class="legend-dot" style="background: #3b82f6;"></div>
+                  平均
+                </div>
+                <div class="legend-item">
+                  <div class="legend-dot" style="background: #10b981;"></div>
+                  峰值
+                </div>
+              </div>
+            </div>
+            <div class="chart-area">
+              <svg class="chart-svg" viewBox="0 0 400 200" preserveAspectRatio="none">
+                <polyline points="0,140 50,120 100,100 150,110 200,80 250,90 300,60 350,70 400,50" 
+                          fill="none" stroke="#3b82f6" stroke-width="2"/>
+                <polyline points="0,120 50,100 100,80 150,90 200,60 250,70 300,40 350,50 400,30" 
+                          fill="none" stroke="#10b981" stroke-width="2" stroke-dasharray="4"/>
+              </svg>
+            </div>
+          </div>
+          
+          <div class="chart-card">
+            <div class="chart-header">
+              <div class="chart-title">内存使用率趋势</div>
+              <div class="chart-legend">
+                <div class="legend-item">
+                  <div class="legend-dot" style="background: #3b82f6;"></div>
+                  已用
+                </div>
+                <div class="legend-item">
+                  <div class="legend-dot" style="background: #8b5cf6;"></div>
+                  缓存
+                </div>
+              </div>
+            </div>
+            <div class="chart-area">
+              <svg class="chart-svg" viewBox="0 0 400 200" preserveAspectRatio="none">
+                <polyline points="0,100 50,90 100,85 150,80 200,75 250,70 300,65 350,60 400,55" 
+                          fill="none" stroke="#3b82f6" stroke-width="2"/>
+                <polyline points="0,150 50,145 100,140 150,138 200,135 250,132 300,130 350,128 400,125" 
+                          fill="none" stroke="#8b5cf6" stroke-width="2"/>
+              </svg>
+            </div>
+          </div>
+          
+          <div class="chart-card">
+            <div class="chart-header">
+              <div class="chart-title">磁盘使用率趋势</div>
+              <div class="chart-legend">
+                <div class="legend-item">
+                  <div class="legend-dot" style="background: #f59e0b;"></div>
+                  已用
+                </div>
+              </div>
+            </div>
+            <div class="chart-area">
+              <svg class="chart-svg" viewBox="0 0 400 200" preserveAspectRatio="none">
+                <polyline points="0,160 50,155 100,150 150,145 200,140 250,135 300,130 350,125 400,120" 
+                          fill="none" stroke="#f59e0b" stroke-width="2"/>
+              </svg>
+            </div>
+          </div>
+          
+          <div class="chart-card">
+            <div class="chart-header">
+              <div class="chart-title">网络流量趋势</div>
+              <div class="chart-legend">
+                <div class="legend-item">
+                  <div class="legend-dot" style="background: #3b82f6;"></div>
+                  入站
+                </div>
+                <div class="legend-item">
+                  <div class="legend-dot" style="background: #10b981;"></div>
+                  出站
+                </div>
+              </div>
+            </div>
+            <div class="chart-area">
+              <svg class="chart-svg" viewBox="0 0 400 200" preserveAspectRatio="none">
+                <polyline points="0,100 50,80 100,90 150,70 200,85 250,60 300,75 350,50 400,65" 
+                          fill="none" stroke="#3b82f6" stroke-width="2"/>
+                <polyline points="0,150 50,140 100,145 150,130 200,135 250,120 300,125 350,110 400,115" 
+                          fill="none" stroke="#10b981" stroke-width="2"/>
+              </svg>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

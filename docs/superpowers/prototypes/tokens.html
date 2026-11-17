@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>opsx - 令牌管理</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #0f172a;
+    color: #f1f5f9;
+  }
+  .layout {
+    display: flex;
+    min-height: 100vh;
+  }
+  .sidebar {
+    width: 200px;
+    background: #1e293b;
+    border-right: 1px solid #334155;
+    padding: 20px 0;
+  }
+  .sidebar-logo {
+    padding: 0 20px 20px;
+    border-bottom: 1px solid #334155;
+    margin-bottom: 16px;
+  }
+  .sidebar-logo h2 {
+    font-size: 20px;
+    font-weight: 600;
+    color: #f1f5f9;
+  }
+  .sidebar-menu {
+    list-style: none;
+  }
+  .sidebar-menu li {
+    padding: 12px 20px;
+    cursor: pointer;
+    transition: background 0.2s;
+    font-size: 14px;
+    color: #94a3b8;
+  }
+  .sidebar-menu li:hover {
+    background: #334155;
+    color: #f1f5f9;
+  }
+  .sidebar-menu li.active {
+    background: #3b82f6;
+    color: white;
+  }
+  .main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+  .topnav {
+    height: 60px;
+    background: #1e293b;
+    border-bottom: 1px solid #334155;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 24px;
+  }
+  .topnav-left {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .topnav-title {
+    font-size: 16px;
+    font-weight: 500;
+  }
+  .topnav-right {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+  .icon-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: #334155;
+    border: none;
+    color: #94a3b8;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 16px;
+  }
+  .avatar {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: #3b82f6;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    font-weight: 500;
+    color: white;
+  }
+  .content {
+    padding: 24px;
+    flex: 1;
+  }
+  .content-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 20px;
+  }
+  .content-header h1 {
+    font-size: 20px;
+    font-weight: 600;
+  }
+  .btn-create {
+    padding: 8px 16px;
+    background: #3b82f6;
+    color: white;
+    border: none;
+    border-radius: 6px;
+    font-size: 14px;
+    cursor: pointer;
+    transition: background 0.2s;
+  }
+  .btn-create:hover {
+    background: #2563eb;
+  }
+  .table-container {
+    background: #1e293b;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid #334155;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  th {
+    background: #1e293b;
+    padding: 12px 16px;
+    text-align: left;
+    font-size: 12px;
+    font-weight: 500;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    border-bottom: 1px solid #334155;
+  }
+  td {
+    padding: 12px 16px;
+    font-size: 14px;
+    border-bottom: 1px solid #334155;
+  }
+  tr:last-child td {
+    border-bottom: none;
+  }
+  tr:hover td {
+    background: #334155;
+  }
+  .status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 12px;
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .status-unused {
+    background: rgba(59, 130, 246, 0.1);
+    color: #3b82f6;
+  }
+  .status-used {
+    background: rgba(148, 163, 184, 0.1);
+    color: #94a3b8;
+  }
+  .action-btn {
+    background: none;
+    border: none;
+    color: #94a3b8;
+    cursor: pointer;
+    padding: 4px 8px;
+    font-size: 16px;
+  }
+  .action-btn:hover {
+    color: #ef4444;
+  }
+  
+  /* Modal */
+  .modal-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(0, 0, 0, 0.7);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 1000;
+  }
+  .modal {
+    background: #1e293b;
+    border-radius: 8px;
+    padding: 24px;
+    width: 100%;
+    max-width: 560px;
+    box-shadow: 0 20px 25px rgba(0, 0, 0, 0.5);
+  }
+  .modal-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 16px;
+  }
+  .modal-header h2 {
+    font-size: 18px;
+    font-weight: 600;
+  }
+  .modal-close {
+    background: none;
+    border: none;
+    color: #94a3b8;
+    font-size: 20px;
+    cursor: pointer;
+    padding: 4px;
+  }
+  .modal-close:hover {
+    color: #f1f5f9;
+  }
+  .modal-warning {
+    background: rgba(245, 158, 11, 0.1);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    color: #f59e0b;
+    padding: 12px;
+    border-radius: 6px;
+    font-size: 14px;
+    margin-bottom: 20px;
+  }
+  .modal-section {
+    margin-bottom: 20px;
+  }
+  .modal-section label {
+    display: block;
+    font-size: 12px;
+    color: #94a3b8;
+    margin-bottom: 8px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+  .token-display {
+    background: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 12px;
+    font-family: 'Courier New', monospace;
+    font-size: 13px;
+    color: #f1f5f9;
+    word-break: break-all;
+    margin-bottom: 8px;
+  }
+  .btn-copy {
+    padding: 6px 12px;
+    background: #334155;
+    color: #f1f5f9;
+    border: none;
+    border-radius: 4px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 0.2s;
+  }
+  .btn-copy:hover {
+    background: #475569;
+  }
+  .command-display {
+    background: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 12px;
+    font-family: 'Courier New', monospace;
+    font-size: 12px;
+    color: #10b981;
+    word-break: break-all;
+    line-height: 1.6;
+    margin-bottom: 8px;
+  }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 12px;
+    margin-top: 24px;
+  }
+  .btn-secondary {
+    padding: 8px 16px;
+    background: #334155;
+    color: #f1f5f9;
+    border: none;
+    border-radius: 6px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .btn-secondary:hover {
+    background: #475569;
+  }
+  .btn-primary {
+    padding: 8px 16px;
+    background: #3b82f6;
+    color: white;
+    border: none;
+    border-radius: 6px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .btn-primary:hover {
+    background: #2563eb;
+  }
+  
+  /* Toast */
+  .toast {
+    position: fixed;
+    top: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: #ef4444;
+    color: white;
+    padding: 12px 20px;
+    border-radius: 6px;
+    font-size: 14px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
+    z-index: 2000;
+    animation: slideDown 0.3s ease;
+  }
+  @keyframes slideDown {
+    from { transform: translate(-50%, -100%); opacity: 0; }
+    to { transform: translate(-50%, 0); opacity: 1; }
+  }
+  .toast-icon {
+    font-size: 16px;
+  }
+</style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-logo">
+        <h2>opsx</h2>
+      </div>
+      <ul class="sidebar-menu">
+        <li>服务器</li>
+        <li class="active">令牌</li>
+        <li>看板</li>
+        <li>审计</li>
+      </ul>
+    </aside>
+    
+    <div class="main">
+      <header class="topnav">
+        <div class="topnav-left">
+          <span class="topnav-title">令牌管理</span>
+        </div>
+        <div class="topnav-right">
+          <button class="icon-btn">🔔</button>
+          <div class="avatar">A</div>
+        </div>
+      </header>
+      
+      <div class="content">
+        <div class="content-header">
+          <h1>加入令牌</h1>
+          <button class="btn-create" onclick="showModal()">+ 创建令牌</button>
+        </div>
+        
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>分组</th>
+                <th>过期时间</th>
+                <th>使用状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>tk_abc123</td>
+                <td>prod</td>
+                <td>2026-11-18 14:30</td>
+                <td><span class="status-badge status-unused">未使用</span></td>
+                <td><button class="action-btn">🗑️</button></td>
+              </tr>
+              <tr>
+                <td>tk_def456</td>
+                <td>test</td>
+                <td>2026-11-17 10:00</td>
+                <td><span class="status-badge status-used">已使用</span></td>
+                <td>-</td>
+              </tr>
+              <tr>
+                <td>tk_ghi789</td>
+                <td>prod</td>
+                <td>2026-11-18 15:00</td>
+                <td><span class="status-badge status-unused">未使用</span></td>
+                <td><button class="action-btn">🗑️</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+  
+  <!-- Modal -->
+  <div class="modal-overlay" id="modal">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>令牌已创建</h2>
+        <button class="modal-close" onclick="hideModal()">✕</button>
+      </div>
+      <div class="modal-warning">
+        ⚠️ 令牌只在创建时显示一次，关闭后无法再查看，只能重置。
+      </div>
+      <div class="modal-section">
+        <label>令牌</label>
+        <div class="token-display">tk_abc123def456ghi789jkl012mno345</div>
+        <button class="btn-copy" onclick="copyToken()">复制令牌</button>
+      </div>
+      <div class="modal-section">
+        <label>加入命令</label>
+        <div class="command-display">opsx-agent join --server https://10.0.0.1 --token tk_abc123def456... --ca-pin sha256:a1b2c3d4e5f6...</div>
+        <button class="btn-copy" onclick="copyCommand()">复制命令</button>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-secondary" onclick="hideModal()">关闭</button>
+        <button class="btn-primary" onclick="copyCommand(); hideModal();">复制并关闭</button>
+      </div>
+    </div>
+  </div>
+  
+  <!-- Toast -->
+  <div class="toast" id="toast" style="display: none;">
+    <span class="toast-icon">✕</span>
+    <span>复制失败，请手动选取复制</span>
+  </div>
+  
+  <script>
+    function showModal() {
+      document.getElementById('modal').style.display = 'flex';
+    }
+    function hideModal() {
+      document.getElementById('modal').style.display = 'none';
+    }
+    function copyToken() {
+      showToast();
+    }
+    function copyCommand() {
+      showToast();
+    }
+    function showToast() {
+      const toast = document.getElementById('toast');
+      toast.style.display = 'flex';
+      setTimeout(() => {
+        toast.style.display = 'none';
+      }, 3000);
+    }
+  </script>
+</body>
+</html>
