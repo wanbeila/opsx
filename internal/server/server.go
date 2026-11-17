@@ -36,6 +36,7 @@ import (
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/api"
+	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/enroll"
@@ -143,6 +144,7 @@ type Server struct {
 	logger    *slog.Logger
 	sessions  *registry
 	tasks     *task.Service
+	artifacts *artifact.Service
 	tsdb      *tsdb.DB
 	limiter   *tsdb.SeriesLimiter
 	initToken string // pending initialization token, empty once initialized
@@ -202,6 +204,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.tasks = task.NewService(st, taskSessionLookup{srv: s}, o.Logger, task.WithReconcileWindow(o.ReconcileWindow))
+	s.artifacts = artifact.NewService(filepath.Join(o.DataDir, "artifacts"), st)
 	fail := func(err error) (*Server, error) {
 		s.cancel()
 		db.Close()
@@ -258,6 +261,12 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	mux.Handle("/api/v1/agent/ca", enrollHandler)
 	mux.Handle("/api/v1/agent/join", enrollHandler)
 	mux.HandleFunc(wire.WSPath, s.handleConnect)
+
+	// Content-addressed artifact downloads (mTLS + Range). The trailing-slash
+	// subtree is more specific than the "/api/v1/" admin subtree below, so
+	// ServeMux routes artifact GETs here ahead of the management router. The
+	// exact "/api/v1/artifacts" list endpoint is served by the admin router.
+	mux.Handle("/api/v1/artifacts/", s.artifacts.Handler())
 
 	// Management REST API on the same port. The agent endpoints above are
 	// exact patterns, so ServeMux routes them ahead of this subtree; the
@@ -417,6 +426,11 @@ func (l taskSessionLookup) Session(nodeID string) (task.AgentSession, bool) {
 // Tasks returns the task orchestration service.
 func (s *Server) Tasks() *task.Service {
 	return s.tasks
+}
+
+// Artifacts returns the content-addressed artifact service.
+func (s *Server) Artifacts() *artifact.Service {
+	return s.artifacts
 }
 
 // Close shuts down all sessions, the HTTP server, the TSDB and the store.
