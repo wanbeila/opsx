@@ -1,0 +1,328 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/auth"
+	"github.com/suaniao-tech/opsx/internal/store"
+)
+
+// maxAuditBodyBytes caps how much of a request body is captured for the
+// audit params field. The handler still receives the full body.
+const maxAuditBodyBytes = 64 << 10 // 64 KiB
+
+// sessionContextKey is the context key under which SessionAuth stores the
+// authenticated session.
+type sessionContextKey struct{}
+
+// SessionFromContext returns the session authenticated by SessionAuth, or
+// nil when the request carries no valid session (e.g. the login route).
+func SessionFromContext(ctx context.Context) *auth.Session {
+	sess, _ := ctx.Value(sessionContextKey{}).(*auth.Session)
+	return sess
+}
+
+// SessionAuth authenticates requests via the opsx_session cookie: it
+// loads the session, rejects expired sessions (absolute lifetime) and
+// sessions idle beyond idleTimeout, and refreshes LastActiveAt on every
+// accepted request. Failures produce 401. The login route is exempt so
+// unauthenticated clients can sign in.
+func SessionAuth(st *store.Store, idleTimeout time.Duration) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == loginPath {
+				next.ServeHTTP(w, r)
+				return
+			}
+			cookie, err := r.Cookie(auth.SessionCookieName)
+			if err != nil || cookie.Value == "" {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			sess, err := auth.GetSession(r.Context(), st, cookie.Value)
+			if errors.Is(err, auth.ErrSessionInvalid) {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "internal error")
+				return
+			}
+			if idleTimeout > 0 && time.Since(sess.LastActiveAt) > idleTimeout {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			if err := sess.Touch(r.Context(), st); err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					writeError(w, http.StatusUnauthorized, "unauthorized")
+					return
+				}
+				writeError(w, http.StatusInternalServerError, "internal error")
+				return
+			}
+			ctx := context.WithValue(r.Context(), sessionContextKey{}, sess)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+// CSRF protects mutating requests (POST/PUT/PATCH/DELETE) with the
+// double submit cookie pattern: the X-CSRF-Token header must match the
+// _csrf cookie. Failures produce 403. Safe methods and the login route
+// are exempt. When enabled is false the middleware is a pass-through.
+func CSRF(enabled bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !enabled || !isMutatingMethod(r.Method) || r.URL.Path == loginPath {
+				next.ServeHTTP(w, r)
+				return
+			}
+			var cookieValue string
+			if cookie, err := r.Cookie(auth.CSRFCookieName); err == nil {
+				cookieValue = cookie.Value
+			}
+			if !auth.ValidateCSRF(cookieValue, r.Header.Get(auth.CSRFHeaderName)) {
+				writeError(w, http.StatusForbidden, "csrf token missing or invalid")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// auditActions maps mutating routes to their audit action names. Login
+// and logout are absent on purpose: their handlers (Task 7) write their
+// own audit entries with success/failure semantics, and the middleware
+// skips those routes to avoid double records. Handlers for the routes
+// listed here must NOT write audit entries themselves.
+var auditActions = map[string]string{
+	"POST /api/v1/tokens":        "token.create",
+	"DELETE /api/v1/tokens/{id}": "token.delete",
+	"DELETE /api/v1/nodes/{id}":  "node.delete",
+}
+
+// AuditLog appends an audit record after each mutating request completes
+// (spec §11: login plus all mutating API calls; reads are not audited).
+// The actor comes from the authenticated session, the source IP from
+// X-Forwarded-For or RemoteAddr, the action from the route name, and the
+// params from the request body with secret fields masked. Login and
+// logout are skipped because their handlers own those audit entries.
+//
+// A failing audit write is logged but does not alter the response: the
+// handler has already run by then.
+func AuditLog(st *store.Store) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !isMutatingMethod(r.Method) || r.URL.Path == loginPath || r.URL.Path == logoutPath {
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			// Capture a bounded prefix of the body for the audit params,
+			// then hand the full stream back to the handler.
+			prefix, err := io.ReadAll(io.LimitReader(r.Body, maxAuditBodyBytes+1))
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid request body")
+				return
+			}
+			r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(prefix), r.Body))
+			paramsBody := prefix
+			if len(paramsBody) > maxAuditBodyBytes {
+				paramsBody = paramsBody[:maxAuditBodyBytes]
+			}
+
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			next.ServeHTTP(rec, r)
+
+			actor := "anonymous"
+			if sess := SessionFromContext(r.Context()); sess != nil {
+				actor = sess.Username
+			}
+			action := auditAction(r)
+			entry := audit.Entry{
+				Timestamp:  time.Now(),
+				Actor:      actor,
+				SourceIP:   sourceIP(r),
+				Action:     action,
+				TargetType: targetType(action),
+				TargetID:   chi.URLParam(r, "id"),
+				Params:     maskSecrets(paramsBody),
+				Result:     auditResult(rec.status),
+			}
+			if err := audit.Log(r.Context(), st, entry); err != nil {
+				slog.Error("api: write audit log", "action", action, "error", err)
+			}
+		})
+	}
+}
+
+// requestLogger logs one line per request via slog.
+func requestLogger(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		slog.Info("api request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"duration", time.Since(start),
+		)
+	})
+}
+
+// statusRecorder captures the response status code for logging/audit.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+// isMutatingMethod reports whether the method changes server state and
+// therefore needs CSRF protection and auditing.
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+// auditAction resolves the audit action name from the matched route
+// pattern. Unmapped mutating routes fall back to "method pattern" so they
+// are still recorded truthfully.
+func auditAction(r *http.Request) string {
+	key := r.Method + " " + r.URL.Path
+	if rc := chi.RouteContext(r.Context()); rc != nil && rc.RoutePattern() != "" {
+		key = r.Method + " " + rc.RoutePattern()
+	}
+	if action, ok := auditActions[key]; ok {
+		return action
+	}
+	return strings.ToLower(key)
+}
+
+// targetType derives the audit target type from the action's resource
+// prefix ("node.delete" → "node").
+func targetType(action string) string {
+	if i := strings.IndexByte(action, '.'); i > 0 {
+		return action[:i]
+	}
+	return ""
+}
+
+// sourceIP returns the client IP: the first X-Forwarded-For entry when
+// present, otherwise the RemoteAddr host.
+func sourceIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if first := strings.TrimSpace(strings.SplitN(xff, ",", 2)[0]); first != "" {
+			return first
+		}
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// auditResult maps the response status to the audit result vocabulary:
+// "success", "denied" (auth/authz rejection) or "failure".
+func auditResult(status int) string {
+	switch {
+	case status >= 200 && status < 300:
+		return "success"
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return "denied"
+	default:
+		return "failure"
+	}
+}
+
+// secretKeyParts are the case-insensitive substrings that mark a JSON
+// field as secret; matching values are replaced with "***" in audit
+// params. Over-masking is deliberate: losing a benign field is cheaper
+// than leaking a credential.
+var secretKeyParts = []string{"password", "secret", "token", "private_key", "api_key", "apikey", "credential"}
+
+// maskSecrets renders a request body as audit params: JSON objects are
+// re-encoded with every secret field (at any depth) replaced by "***".
+// Empty or non-JSON bodies yield "" so unstructured payloads can never
+// leak secrets into the log.
+func maskSecrets(body []byte) string {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return ""
+	}
+	var v any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return ""
+	}
+	maskValue(v)
+	out, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(out)
+}
+
+// maskValue walks decoded JSON and masks secret fields in place.
+func maskValue(v any) {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			if isSecretKey(k) {
+				t[k] = "***"
+			} else {
+				maskValue(val)
+			}
+		}
+	case []any:
+		for _, val := range t {
+			maskValue(val)
+		}
+	}
+}
+
+// isSecretKey reports whether a JSON field name looks like a credential.
+func isSecretKey(key string) bool {
+	lk := strings.ToLower(key)
+	for _, part := range secretKeyParts {
+		if strings.Contains(lk, part) {
+			return true
+		}
+	}
+	return false
+}
