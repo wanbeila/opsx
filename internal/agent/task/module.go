@@ -104,7 +104,8 @@ func (r *Registry) Get(name string) (Module, error) {
 //   - any mode other than "manage" denies every module, except the
 //     read-only health.wait probe, which "monitor" mode also allows;
 //   - a non-empty allowlist must contain name;
-//   - file.* targets (path/dest) must lie under a writable prefix;
+//   - file.* targets (path/dest) and artifact.fetch dest must lie under
+//     a writable prefix;
 //   - systemd.* units must carry the configured unit prefix.
 func (r *Registry) CheckPolicy(name string, args json.RawMessage) error {
 	r.mu.RLock()
@@ -119,7 +120,7 @@ func (r *Registry) CheckPolicy(name string, args json.RawMessage) error {
 		}
 	}
 	switch {
-	case strings.HasPrefix(name, "file."):
+	case strings.HasPrefix(name, "file."), name == "artifact.fetch":
 		return r.checkFilePaths(args)
 	case strings.HasPrefix(name, "systemd."):
 		return r.checkUnit(args)
@@ -128,8 +129,8 @@ func (r *Registry) CheckPolicy(name string, args json.RawMessage) error {
 }
 
 // checkFilePaths verifies that every write target in args (path for
-// file.write, dest for file.extract) lies under a writable prefix.
-// Unparseable args or missing targets are denied.
+// file.write, dest for file.extract and artifact.fetch) lies under a
+// writable prefix. Unparseable args or missing targets are denied.
 func (r *Registry) checkFilePaths(args json.RawMessage) error {
 	var a struct {
 		Path string `json:"path"`
@@ -146,7 +147,7 @@ func (r *Registry) checkFilePaths(args json.RawMessage) error {
 		targets = append(targets, a.Dest)
 	}
 	if len(targets) == 0 {
-		return fmt.Errorf("%w: file module requires path or dest", ErrPolicyDenied)
+		return fmt.Errorf("%w: module requires path or dest", ErrPolicyDenied)
 	}
 	for _, target := range targets {
 		if !r.writableContains(target) {

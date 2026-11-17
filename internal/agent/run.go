@@ -37,6 +37,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/agent/artifact"
 	"github.com/suaniao-tech/opsx/internal/agent/facts"
 	"github.com/suaniao-tech/opsx/internal/agent/metrics"
 	"github.com/suaniao-tech/opsx/internal/agent/task"
@@ -84,6 +85,13 @@ type Options struct {
 	WALDir          string
 	WALMaxBytes     int64
 	WALMaxDuration  time.Duration
+
+	// ArtifactCacheDir holds the sha256-addressed artifact cache used
+	// by artifact.fetch (default /opt/opsx/cache/artifacts);
+	// ArtifactCacheMaxBytes (default 10GiB) caps it, evicting the oldest
+	// entries first.
+	ArtifactCacheDir      string
+	ArtifactCacheMaxBytes int64
 }
 
 // withDefaults fills zero-valued options.
@@ -121,6 +129,12 @@ func (o Options) withDefaults() Options {
 	}
 	if o.WALMaxDuration <= 0 {
 		o.WALMaxDuration = metrics.DefaultWALMaxDuration
+	}
+	if o.ArtifactCacheDir == "" {
+		o.ArtifactCacheDir = DefaultArtifactCacheDir
+	}
+	if o.ArtifactCacheMaxBytes <= 0 {
+		o.ArtifactCacheMaxBytes = artifact.DefaultMaxBytes
 	}
 	if o.Facts == nil {
 		o.Facts = facts.NewHost()
@@ -183,6 +197,8 @@ func Run(ctx context.Context, o Options) error {
 	reg.Register(task.NewSystemd("stop"))
 	reg.Register(task.NewSystemd("restart"))
 	reg.Register(task.NewHealthWait())
+	artifactCache := artifact.NewCache(o.ArtifactCacheDir, o.ArtifactCacheMaxBytes)
+	reg.Register(task.NewArtifactFetch(NewFetcher(o.Config.Servers, o.Config.PKIDir, artifactCache)))
 	maxConcurrent := p.MaxConcurrentTasks
 	if maxConcurrent <= 0 {
 		maxConcurrent = 2
