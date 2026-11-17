@@ -1,0 +1,519 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/hashicorp/yamux"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/agent/facts"
+	"github.com/suaniao-tech/opsx/internal/crypto/pki"
+	"github.com/suaniao-tech/opsx/internal/fsutil"
+	"github.com/suaniao-tech/opsx/internal/identity"
+	"github.com/suaniao-tech/opsx/internal/version"
+	"github.com/suaniao-tech/opsx/internal/wire"
+)
+
+// ErrIdentityChanged is returned when the current machine identity no
+// longer matches the identity recorded at join time (suspected
+// whole-machine clone). Run refuses to connect in that case.
+var ErrIdentityChanged = errors.New("identity changed")
+
+const (
+	defaultFactsInterval = 5 * time.Minute
+	defaultRenewCheck    = time.Hour
+
+	// rpcTimeout bounds each individual control-plane RPC.
+	rpcTimeout = 10 * time.Second
+	// shutdownTimeout bounds the final shutting-down heartbeat.
+	shutdownTimeout = 2 * time.Second
+)
+
+// Options configures Run. Zero-valued fields fall back to safe defaults
+// (see withDefaults).
+type Options struct {
+	Config        Config
+	Policy        Policy
+	Facts         facts.Collector
+	Identity      func() (identity.Features, error)
+	Version       string
+	Timing        wire.Timing
+	FactsInterval time.Duration
+	RenewCheck    time.Duration
+	Logger        *slog.Logger
+	Rand          *rand.Rand
+}
+
+// withDefaults fills zero-valued options.
+func (o Options) withDefaults() Options {
+	if o.Identity == nil {
+		o.Identity = identity.Collect
+	}
+	if o.Version == "" {
+		o.Version = version.Version
+	}
+	def := wire.DefaultTiming()
+	if o.Timing.Interval <= 0 {
+		o.Timing.Interval = def.Interval
+	}
+	if o.Timing.Misses <= 0 {
+		o.Timing.Misses = def.Misses
+	}
+	if o.FactsInterval <= 0 {
+		o.FactsInterval = defaultFactsInterval
+	}
+	if o.RenewCheck <= 0 {
+		o.RenewCheck = defaultRenewCheck
+	}
+	if o.Facts == nil {
+		o.Facts = facts.NewHost()
+	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
+	if o.Rand == nil {
+		o.Rand = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+	return o
+}
+
+// Run is the agent main loop. It first compares the recorded identity
+// with the current machine and refuses to connect when they differ
+// (ErrIdentityChanged). Otherwise it keeps a connection to the first
+// reachable server: serving AgentService, sending Hello, reporting facts,
+// heartbeating, and renewing the node certificate when due. Disconnections
+// trigger reconnects with exponential backoff; when ctx is cancelled Run
+// announces an orderly shutdown and returns nil.
+func Run(ctx context.Context, o Options) error {
+	o = o.withDefaults()
+	if len(o.Config.Servers) == 0 {
+		return errors.New("agent: run: no servers configured")
+	}
+	if o.Config.PKIDir == "" {
+		return errors.New("agent: run: PKI dir is required")
+	}
+	r := &runner{opts: o, log: o.Logger}
+
+	// 1. Identity check before any connection: a cloned machine must not
+	// be able to use the original's certificate.
+	recorded, err := identity.Load(filepath.Join(o.Config.PKIDir, IdentityFile))
+	if err != nil {
+		return fmt.Errorf("agent: load recorded identity: %w (请先执行 opsx-agent join)", err)
+	}
+	current, err := o.Identity()
+	if err != nil {
+		return fmt.Errorf("agent: collect current identity: %w", err)
+	}
+	if changed, reason := identity.Changed(recorded, current); changed {
+		return fmt.Errorf("%w: %s，请在本机重新执行 opsx-agent join", ErrIdentityChanged, reason)
+	}
+
+	// 2. Load the PKI material written by Join.
+	if err := r.loadPKI(); err != nil {
+		return err
+	}
+
+	// 3. Connection loop: try every server in order, back off when all
+	// fail, and reset the attempt counter after each successful connect.
+	attempt := 0
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		sess, ok := r.dialAny(ctx)
+		if !ok {
+			if ctx.Err() != nil {
+				return nil
+			}
+			wait := wire.Backoff(attempt, o.Rand)
+			r.log.Warn("agent: all servers unreachable, backing off",
+				"attempt", attempt, "wait", wait)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(wait):
+			}
+			attempt++
+			continue
+		}
+		attempt = 0
+		if err := r.serve(ctx, sess); err != nil {
+			r.log.Warn("agent: session ended, reconnecting", "err", err)
+			continue
+		}
+		return nil // orderly shutdown
+	}
+}
+
+// runner holds the state shared across reconnects: the node key, the
+// current certificate (swapped on renewal) and the last reported facts.
+type runner struct {
+	opts Options
+	log  *slog.Logger
+
+	key    *ecdsa.PrivateKey
+	roots  *x509.CertPool
+	tlsCfg *tls.Config
+
+	certMu sync.Mutex
+	cert   *tls.Certificate // Leaf is always set
+
+	lastFacts []byte // deterministic serialization of the last reported facts
+}
+
+// loadPKI reads ca.crt, node.crt and node.key from the PKI dir and builds
+// the client TLS config. GetClientCertificate always reads the current
+// certificate so renewals take effect on the next connection.
+func (r *runner) loadPKI() error {
+	dir := r.opts.Config.PKIDir
+	caPEM, err := os.ReadFile(filepath.Join(dir, CAFile))
+	if err != nil {
+		return fmt.Errorf("agent: read %s: %w (请先执行 opsx-agent join)", CAFile, err)
+	}
+	caCert, err := pki.ParseCertPEM(caPEM)
+	if err != nil {
+		return fmt.Errorf("agent: parse %s: %w", CAFile, err)
+	}
+	certPEM, err := os.ReadFile(filepath.Join(dir, CertFile))
+	if err != nil {
+		return fmt.Errorf("agent: read %s: %w (请先执行 opsx-agent join)", CertFile, err)
+	}
+	cert, err := pki.ParseCertPEM(certPEM)
+	if err != nil {
+		return fmt.Errorf("agent: parse %s: %w", CertFile, err)
+	}
+	keyPEM, err := os.ReadFile(filepath.Join(dir, KeyFile))
+	if err != nil {
+		return fmt.Errorf("agent: read %s: %w (请先执行 opsx-agent join)", KeyFile, err)
+	}
+	key, err := pki.ParseKeyPEM(keyPEM)
+	if err != nil {
+		return fmt.Errorf("agent: parse %s: %w", KeyFile, err)
+	}
+	if pub, ok := cert.PublicKey.(*ecdsa.PublicKey); !ok || !pub.Equal(key.Public()) {
+		return errors.New("agent: node key does not match node certificate")
+	}
+
+	r.key = key
+	r.cert = &tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: key, Leaf: cert}
+	r.roots = x509.NewCertPool()
+	r.roots.AddCert(caCert)
+	r.tlsCfg = &tls.Config{
+		RootCAs:    r.roots,
+		MinVersion: tls.VersionTLS13,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return r.currentCert(), nil
+		},
+	}
+	return nil
+}
+
+// currentCert returns the certificate currently in use.
+func (r *runner) currentCert() *tls.Certificate {
+	r.certMu.Lock()
+	defer r.certMu.Unlock()
+	return r.cert
+}
+
+// dialAny tries every configured server in order, returning the first
+// successful session.
+func (r *runner) dialAny(ctx context.Context) (*yamux.Session, bool) {
+	for _, server := range r.opts.Config.Servers {
+		sess, err := r.dialServer(ctx, server)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false
+			}
+			r.logDialError(server, err)
+			continue
+		}
+		if ctx.Err() != nil {
+			sess.Close()
+			return nil, false
+		}
+		r.log.Info("agent: connected", "server", server)
+		return sess, true
+	}
+	return nil, false
+}
+
+// dialServer dials one server. wire.Dial ties the websocket net.Conn
+// lifetime to the context it is given, so the session is dialled with a
+// context detached from ctx: the connection must stay usable after ctx
+// cancellation long enough to send the shutting-down heartbeat, and is
+// torn down explicitly instead. ctx still bounds the dial attempt itself.
+func (r *runner) dialServer(ctx context.Context, server string) (*yamux.Session, error) {
+	type dialResult struct {
+		sess *yamux.Session
+		err  error
+	}
+	ch := make(chan dialResult, 1)
+	go func() {
+		sess, err := wire.Dial(context.WithoutCancel(ctx), server, r.tlsCfg, r.opts.Version)
+		ch <- dialResult{sess: sess, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		// Close the session if the dial completes after cancellation.
+		go func() {
+			if res := <-ch; res.sess != nil {
+				res.sess.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	case res := <-ch:
+		return res.sess, res.err
+	}
+}
+
+// logDialError logs a failed connection attempt, calling out revocation
+// (403) and certificate-in-use (409) explicitly; both keep retrying with
+// backoff.
+func (r *runner) logDialError(server string, err error) {
+	var he *wire.HandshakeError
+	if errors.As(err, &he) {
+		switch he.StatusCode {
+		case http.StatusForbidden:
+			r.log.Error("agent: 本机已被吊销，需重新加入", "server", server)
+			return
+		case http.StatusConflict:
+			r.log.Error("agent: 证书正在其他地址使用", "server", server)
+			return
+		}
+	}
+	r.log.Warn("agent: connect failed", "server", server, "err", err)
+}
+
+// serve runs one connected session until ctx is cancelled (returns nil
+// after announcing shutdown) or the connection breaks (returns an error
+// so Run reconnects).
+func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
+	defer sess.Close()
+
+	// Serve AgentService (only GetFacts in this milestone) towards the
+	// control plane on the same yamux session.
+	agentSrv := grpc.NewServer(
+		grpc.MaxRecvMsgSize(wire.MaxMessageBytes),
+		grpc.MaxSendMsgSize(wire.MaxMessageBytes),
+	)
+	agentv1.RegisterAgentServiceServer(agentSrv, &agentService{collector: r.opts.Facts})
+	go func() { _ = agentSrv.Serve(sess) }()
+	defer agentSrv.Stop()
+
+	cc, err := wire.ClientConn(sess)
+	if err != nil {
+		return fmt.Errorf("agent: grpc client: %w", err)
+	}
+	defer cc.Close()
+	control := agentv1.NewControlServiceClient(cc)
+
+	if err := r.hello(ctx, control); err != nil {
+		return err
+	}
+	if err := r.reportFacts(ctx, control, true); err != nil {
+		return err
+	}
+
+	monCtx, monCancel := context.WithCancel(ctx)
+	defer monCancel()
+	monitorDone := make(chan error, 1)
+	go func() { monitorDone <- wire.Monitor(monCtx, sess, r.opts.Timing) }()
+
+	heartbeatTick := time.NewTicker(r.opts.Timing.Interval)
+	defer heartbeatTick.Stop()
+	factsTick := time.NewTicker(r.opts.FactsInterval)
+	defer factsTick.Stop()
+	renewTick := time.NewTicker(r.opts.RenewCheck)
+	defer renewTick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return r.gracefulStop(control)
+		case err := <-monitorDone:
+			if ctx.Err() != nil {
+				return r.gracefulStop(control)
+			}
+			return fmt.Errorf("agent: session monitor: %w", err)
+		case <-sess.CloseChan():
+			if ctx.Err() != nil {
+				return r.gracefulStop(control)
+			}
+			return errors.New("agent: session closed by peer")
+		case <-heartbeatTick.C:
+			if err := r.heartbeat(ctx, control); err != nil {
+				if ctx.Err() != nil {
+					return r.gracefulStop(control)
+				}
+				return err
+			}
+		case <-factsTick.C:
+			if err := r.reportFacts(ctx, control, false); err != nil {
+				if ctx.Err() != nil {
+					return r.gracefulStop(control)
+				}
+				return err
+			}
+		case <-renewTick.C:
+			if err := r.renewIfDue(ctx, control); err != nil {
+				// The current certificate is still valid; retry on the
+				// next tick instead of tearing down the session.
+				r.log.Warn("agent: certificate renewal failed", "err", err)
+			}
+		}
+	}
+}
+
+// gracefulStop announces an orderly shutdown with a bounded heartbeat and
+// always reports success so Run returns nil.
+func (r *runner) gracefulStop(control agentv1.ControlServiceClient) error {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	_, err := control.Heartbeat(ctx, &agentv1.HeartbeatRequest{
+		AgentTime:    timestamppb.Now(),
+		ShuttingDown: true,
+	})
+	if err != nil {
+		r.log.Warn("agent: shutdown heartbeat failed", "err", err)
+	}
+	return nil
+}
+
+// hello introduces the agent and its local policy summary.
+func (r *runner) hello(ctx context.Context, control agentv1.ControlServiceClient) error {
+	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	resp, err := control.Hello(ctx, &agentv1.HelloRequest{
+		AgentVersion: r.opts.Version,
+		Policy: &agentv1.PolicySummary{
+			Mode:     r.opts.Policy.Mode,
+			Terminal: r.opts.Policy.Terminal,
+			Scripts:  r.opts.Policy.Scripts.Enabled,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("agent: hello: %w", err)
+	}
+	if resp.GetOutdated() {
+		r.log.Warn("agent: version is outdated",
+			"agent_version", r.opts.Version, "server_version", resp.GetServerVersion())
+	}
+	return nil
+}
+
+// heartbeat refreshes last_seen on the control plane.
+func (r *runner) heartbeat(ctx context.Context, control agentv1.ControlServiceClient) error {
+	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	_, err := control.Heartbeat(ctx, &agentv1.HeartbeatRequest{AgentTime: timestamppb.Now()})
+	if err != nil {
+		return fmt.Errorf("agent: heartbeat: %w", err)
+	}
+	return nil
+}
+
+// reportFacts collects and reports host facts. With force=false the
+// report is skipped when the deterministic serialization is unchanged.
+func (r *runner) reportFacts(ctx context.Context, control agentv1.ControlServiceClient, force bool) error {
+	f, err := r.opts.Facts.Collect(ctx)
+	if err != nil {
+		return fmt.Errorf("agent: collect facts: %w", err)
+	}
+	blob, err := proto.MarshalOptions{Deterministic: true}.Marshal(f)
+	if err != nil {
+		return fmt.Errorf("agent: marshal facts: %w", err)
+	}
+	if !force && bytes.Equal(blob, r.lastFacts) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	if _, err := control.ReportFacts(ctx, f); err != nil {
+		return fmt.Errorf("agent: report facts: %w", err)
+	}
+	r.lastFacts = blob
+	return nil
+}
+
+// renewIfDue checks pki.RenewDue and, when due, renews the certificate
+// with the same key, atomically writes node.crt and only then swaps the
+// in-memory certificate used for future connections.
+func (r *runner) renewIfDue(ctx context.Context, control agentv1.ControlServiceClient) error {
+	cur := r.currentCert()
+	if !pki.RenewDue(cur.Leaf, time.Now()) {
+		return nil
+	}
+	csr, err := pki.NewCSR(r.key)
+	if err != nil {
+		return fmt.Errorf("create CSR: %w", err)
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	resp, err := control.RenewCertificate(rpcCtx, &agentv1.RenewRequest{CsrDer: csr})
+	if err != nil {
+		return fmt.Errorf("renew RPC: %w", err)
+	}
+	cert, err := x509.ParseCertificate(resp.GetCertDer())
+	if err != nil {
+		return fmt.Errorf("parse renewed certificate: %w", err)
+	}
+	if pub, ok := cert.PublicKey.(*ecdsa.PublicKey); !ok || !pub.Equal(r.key.Public()) {
+		return errors.New("renewed certificate does not match the node key")
+	}
+	if cert.Subject.CommonName != cur.Leaf.Subject.CommonName {
+		return errors.New("renewed certificate belongs to a different node")
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	if err := fsutil.WriteFileAtomic(filepath.Join(r.opts.Config.PKIDir, CertFile), certPEM, 0o644); err != nil {
+		return fmt.Errorf("write renewed certificate: %w", err)
+	}
+	r.certMu.Lock()
+	r.cert = &tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: r.key, Leaf: cert}
+	r.certMu.Unlock()
+	r.log.Info("agent: certificate renewed",
+		"serial", cert.SerialNumber.String(), "not_after", cert.NotAfter)
+	return nil
+}
+
+// agentService implements the control-plane-facing AgentService. Only
+// GetFacts is implemented in this milestone; every other RPC stays
+// Unimplemented.
+type agentService struct {
+	agentv1.UnimplementedAgentServiceServer
+	collector facts.Collector
+}
+
+func (s *agentService) GetFacts(ctx context.Context, _ *agentv1.FactsRequest) (*agentv1.Facts, error) {
+	return s.collector.Collect(ctx)
+}
