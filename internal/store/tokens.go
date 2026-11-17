@@ -69,6 +69,12 @@ func (s *Store) ConsumeJoinToken(ctx context.Context, id string, secretHash []by
 	return s.getJoinToken(ctx, id)
 }
 
+// GetJoinToken loads a join token by id without consuming it. It returns
+// ErrNotFound when the token does not exist.
+func (s *Store) GetJoinToken(ctx context.Context, id string) (JoinToken, error) {
+	return s.getJoinToken(ctx, id)
+}
+
 // getJoinToken loads a token row by id.
 func (s *Store) getJoinToken(ctx context.Context, id string) (JoinToken, error) {
 	var t JoinToken
