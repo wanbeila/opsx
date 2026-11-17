@@ -54,6 +54,9 @@ const openAPISpec = `{
     { "name": "nodes", "description": "被管节点" },
     { "name": "tokens", "description": "agent 接入令牌" },
     { "name": "tasks", "description": "任务编排" },
+    { "name": "packages", "description": "安装包导入与查询" },
+    { "name": "artifacts", "description": "制品元数据（下载走 mTLS 端点）" },
+    { "name": "trusted-keys", "description": "包签名受信公钥" },
     { "name": "metrics", "description": "PromQL 指标查询" },
     { "name": "audit", "description": "审计日志" },
     { "name": "init", "description": "首次启动初始化" },
@@ -498,6 +501,233 @@ const openAPISpec = `{
               }
             }
           }
+        }
+      }
+    },
+    "/api/v1/packages": {
+      "get": {
+        "tags": ["packages"],
+        "summary": "安装包列表",
+        "description": "返回全部已导入的安装包，按 name/version/revision 排序。",
+        "operationId": "listPackages",
+        "responses": {
+          "200": {
+            "description": "安装包列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PackageList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/packages/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "包 ID（name-version-revision）",
+          "schema": { "type": "string" }
+        }
+      ],
+      "get": {
+        "tags": ["packages"],
+        "summary": "安装包详情",
+        "description": "返回包元数据及 package.yaml（manifest）与 artifacts.lock（lock）的 YAML 原文。",
+        "operationId": "getPackage",
+        "responses": {
+          "200": {
+            "description": "包详情与清单原文",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PackageDetail" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/packages/import": {
+      "post": {
+        "tags": ["packages"],
+        "summary": "导入安装包",
+        "description": "multipart 上传 .opsx 归档（archive 必填）与可选的分离签名文件（sig）。导入前完成解包安全检查、签名验证（受信公钥表）、清单/模板校验与 lock 制品在库检查；未签名包默认拒绝，含 scripts/ 的未签名包一律拒绝。重复导入同一包 ID 为替换。校验失败返回 400 及原因。未配置导入器时返回 501。",
+        "operationId": "importPackage",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["archive"],
+                "properties": {
+                  "archive": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": ".opsx 安装包归档（tar.gz），不超过 256 MiB"
+                  },
+                  "sig": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "分离签名文件（JSON：v/key_id/sig），可选"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "导入成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PackageResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "归档不安全、签名不受信、清单/模板校验失败或 lock 制品缺失等导入拒绝",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置包导入器",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/artifacts": {
+      "get": {
+        "tags": ["artifacts"],
+        "summary": "制品元数据列表",
+        "description": "返回全部制品的元数据（最新优先）。制品字节的下载走 mTLS 端点 GET /api/v1/artifacts/{sha256}（agent 客户端证书认证，支持 Range），不在本管理 API 内。未配置制品服务时返回 501。",
+        "operationId": "listArtifacts",
+        "responses": {
+          "200": {
+            "description": "制品元数据列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ArtifactList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置制品服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/trusted-keys": {
+      "get": {
+        "tags": ["trusted-keys"],
+        "summary": "受信公钥列表",
+        "description": "返回全部受信发布方公钥，按 name/key_id 排序。",
+        "operationId": "listTrustedKeys",
+        "responses": {
+          "200": {
+            "description": "受信公钥列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TrustedKeyList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      },
+      "post": {
+        "tags": ["trusted-keys"],
+        "summary": "添加受信公钥",
+        "description": "登记 PEM（PKIX）编码的 ed25519 发布方公钥；key_id 由公钥推导（hex(sha256(pub)[:8])）。重复添加同一公钥返回 409。",
+        "operationId": "addTrustedKey",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/AddTrustedKeyRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "公钥已登记",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AddTrustedKeyResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": {
+            "description": "该公钥已在受信表中",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/trusted-keys/{key_id}": {
+      "parameters": [
+        {
+          "name": "key_id",
+          "in": "path",
+          "required": true,
+          "description": "公钥 ID（hex16）",
+          "schema": { "type": "string" }
+        }
+      ],
+      "delete": {
+        "tags": ["trusted-keys"],
+        "summary": "移除受信公钥",
+        "description": "从受信表移除公钥；此后该密钥签名的包将无法导入。已导入包的 trust 记录不受影响。",
+        "operationId": "removeTrustedKey",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "responses": {
+          "204": { "description": "公钥已移除" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
         }
       }
     },
@@ -993,6 +1223,108 @@ const openAPISpec = `{
           "tasks": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/Task" }
+          }
+        }
+      },
+      "PackageSummary": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "description": "包 ID：name-version-revision" },
+          "name": { "type": "string" },
+          "version": { "type": "string" },
+          "revision": { "type": "integer" },
+          "trust": {
+            "type": "string",
+            "enum": ["signed", "unsigned"],
+            "description": "信任级别：signed 为受信密钥验签通过，unsigned 为配置允许后导入的未签名包"
+          },
+          "signer_key_id": { "type": "string", "description": "签名公钥 ID；未签名包为空" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "PackageList": {
+        "type": "object",
+        "required": ["packages"],
+        "properties": {
+          "packages": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PackageSummary" }
+          }
+        }
+      },
+      "PackageResponse": {
+        "type": "object",
+        "required": ["package"],
+        "properties": {
+          "package": { "$ref": "#/components/schemas/PackageSummary" }
+        }
+      },
+      "PackageDetail": {
+        "type": "object",
+        "required": ["package", "manifest", "lock"],
+        "properties": {
+          "package": { "$ref": "#/components/schemas/PackageSummary" },
+          "manifest": { "type": "string", "description": "package.yaml 原文（YAML 文本）" },
+          "lock": { "type": "string", "description": "artifacts.lock 原文（YAML 文本）" }
+        }
+      },
+      "ArtifactMeta": {
+        "type": "object",
+        "properties": {
+          "sha256": { "type": "string", "description": "内容 SHA-256（64 位小写 hex），即制品 ID" },
+          "size": { "type": "integer", "format": "int64" },
+          "name": { "type": "string", "description": "首次上传时的名称" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ArtifactList": {
+        "type": "object",
+        "required": ["artifacts"],
+        "properties": {
+          "artifacts": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ArtifactMeta" }
+          }
+        }
+      },
+      "TrustedKey": {
+        "type": "object",
+        "properties": {
+          "key_id": { "type": "string", "description": "hex(sha256(公钥)[:8])" },
+          "name": { "type": "string" },
+          "pubkey": { "type": "string", "description": "ed25519 原始公钥字节的 base64（标准编码）" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "TrustedKeyList": {
+        "type": "object",
+        "required": ["keys"],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/TrustedKey" }
+          }
+        }
+      },
+      "AddTrustedKeyRequest": {
+        "type": "object",
+        "required": ["name", "pubkey_pem"],
+        "properties": {
+          "name": { "type": "string", "description": "发布方名称" },
+          "pubkey_pem": { "type": "string", "description": "PEM（PKIX \"PUBLIC KEY\"）编码的 ed25519 公钥" }
+        }
+      },
+      "AddTrustedKeyResponse": {
+        "type": "object",
+        "required": ["key"],
+        "properties": {
+          "key": {
+            "type": "object",
+            "required": ["key_id", "name"],
+            "properties": {
+              "key_id": { "type": "string" },
+              "name": { "type": "string" }
+            }
           }
         }
       },

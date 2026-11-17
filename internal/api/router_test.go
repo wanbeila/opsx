@@ -88,7 +88,10 @@ func TestRouterRequiresAuth(t *testing.T) {
 
 	// Other protected routes behave the same. openapi.json is public
 	// and covered by openapi_test.go.
-	for _, path := range []string{"/api/v1/auth/me", "/api/v1/tokens", "/api/v1/audit/logs", "/api/v1/tasks"} {
+	for _, path := range []string{
+		"/api/v1/auth/me", "/api/v1/tokens", "/api/v1/audit/logs", "/api/v1/tasks",
+		"/api/v1/packages", "/api/v1/packages/pkg-1", "/api/v1/artifacts", "/api/v1/trusted-keys",
+	} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
@@ -110,9 +113,10 @@ func TestRouterAcceptsValidSession(t *testing.T) {
 
 // TestRouterRoutesRegistered checks every resource route in the table
 // resolves (not 404/405) and reaches its handler. The auth routes are
-// covered by auth_test.go. Without Enroll/TSDB/Tasks configured, token
-// creation, metrics queries and task management report 501; openapi.json
-// serves the public spec.
+// covered by auth_test.go. Without Enroll/TSDB/Tasks/Packages/Artifacts
+// configured, token creation, metrics queries, task management, package
+// import and the artifact list report 501; openapi.json serves the
+// public spec.
 func TestRouterRoutesRegistered(t *testing.T) {
 	st := openTestStore(t)
 	h := NewRouter(st, RouterOptions{})
@@ -135,6 +139,13 @@ func TestRouterRoutesRegistered(t *testing.T) {
 		{http.MethodGet, "/api/v1/tasks", http.StatusNotImplemented},
 		{http.MethodGet, "/api/v1/tasks/task-1", http.StatusNotImplemented},
 		{http.MethodPost, "/api/v1/tasks/task-1/cancel", http.StatusNotImplemented},
+		{http.MethodGet, "/api/v1/packages", http.StatusOK},
+		{http.MethodGet, "/api/v1/packages/pkg-1", http.StatusNotFound},
+		{http.MethodPost, "/api/v1/packages/import", http.StatusNotImplemented},
+		{http.MethodGet, "/api/v1/artifacts", http.StatusNotImplemented},
+		{http.MethodGet, "/api/v1/trusted-keys", http.StatusOK},
+		{http.MethodPost, "/api/v1/trusted-keys", http.StatusBadRequest},
+		{http.MethodDelete, "/api/v1/trusted-keys/key-1", http.StatusNotFound},
 		{http.MethodGet, "/api/v1/openapi.json", http.StatusOK},
 	}
 	for _, rt := range routes {

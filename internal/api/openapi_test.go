@@ -84,6 +84,13 @@ func TestOpenAPISpecCoversAllRoutes(t *testing.T) {
 		{http.MethodGet, "/api/v1/tasks"},
 		{http.MethodGet, "/api/v1/tasks/{id}"},
 		{http.MethodPost, "/api/v1/tasks/{id}/cancel"},
+		{http.MethodGet, "/api/v1/packages"},
+		{http.MethodGet, "/api/v1/packages/{id}"},
+		{http.MethodPost, "/api/v1/packages/import"},
+		{http.MethodGet, "/api/v1/artifacts"},
+		{http.MethodGet, "/api/v1/trusted-keys"},
+		{http.MethodPost, "/api/v1/trusted-keys"},
+		{http.MethodDelete, "/api/v1/trusted-keys/{key_id}"},
 		{http.MethodPost, "/api/v1/init"},
 		{http.MethodGet, "/api/v1/openapi.json"},
 	}

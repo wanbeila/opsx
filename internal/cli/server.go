@@ -68,8 +68,8 @@ const (
 )
 
 // NewServerCommand builds the opsx root command with the server,
-// install/uninstall, backup/restore, key custody, token, node, task and
-// version subcommands.
+// install/uninstall, backup/restore, key custody, token, node, task,
+// pkg/artifact and version subcommands.
 func NewServerCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:          "opsx",
@@ -88,6 +88,8 @@ func NewServerCommand() *cobra.Command {
 		newInitTokenCommand(),
 		newNodeCommand(),
 		newTaskCommand(),
+		newPkgCommand(),
+		newArtifactCommand(),
 		newQueryCommand(),
 		newVersionCommand("opsx"),
 	)
@@ -381,15 +383,16 @@ func readKeyPassphrase(cmd *cobra.Command) (string, error) {
 // (or cancellation of the command context) closes the server before exit.
 func newServerRunCommand() *cobra.Command {
 	var (
-		dataDir            string
-		listen             string
-		advertise          []string
-		masterKeyFile      string
-		denySweep          time.Duration
-		heartbeat          time.Duration
-		tsdbRetention      string
-		seriesLimitTarget  int
-		seriesLimitPerNode int
+		dataDir               string
+		listen                string
+		advertise             []string
+		masterKeyFile         string
+		denySweep             time.Duration
+		heartbeat             time.Duration
+		tsdbRetention         string
+		seriesLimitTarget     int
+		seriesLimitPerNode    int
+		allowUnsignedPackages bool
 	)
 	cmd := &cobra.Command{
 		Use:   "server",
@@ -404,16 +407,17 @@ func newServerRunCommand() *cobra.Command {
 
 			logger := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil))
 			srv, err := server.New(ctx, server.Options{
-				DataDir:              dataDir,
-				Listen:               listen,
-				Advertise:            advertise,
-				MasterKeyFile:        masterKeyFile,
-				Timing:               wire.Timing{Interval: heartbeat},
-				DenySweep:            denySweep,
-				Logger:               logger,
-				TSDBRetention:        retention,
-				SeriesLimitPerTarget: seriesLimitTarget,
-				SeriesLimitPerNode:   seriesLimitPerNode,
+				DataDir:               dataDir,
+				Listen:                listen,
+				Advertise:             advertise,
+				MasterKeyFile:         masterKeyFile,
+				Timing:                wire.Timing{Interval: heartbeat},
+				DenySweep:             denySweep,
+				Logger:                logger,
+				TSDBRetention:         retention,
+				SeriesLimitPerTarget:  seriesLimitTarget,
+				SeriesLimitPerNode:    seriesLimitPerNode,
+				AllowUnsignedPackages: allowUnsignedPackages,
 			})
 			if err != nil {
 				return err
@@ -447,6 +451,7 @@ func newServerRunCommand() *cobra.Command {
 	cmd.Flags().StringVar(&tsdbRetention, "tsdb-retention", "15d", "指标保留时长（如 15d 或 360h）")
 	cmd.Flags().IntVar(&seriesLimitTarget, "series-limit-per-target", tsdb.DefaultSeriesLimitPerTarget, "单采集目标活跃序列数上限")
 	cmd.Flags().IntVar(&seriesLimitPerNode, "series-limit-per-node", tsdb.DefaultSeriesLimitPerNode, "单节点活跃序列数上限")
+	cmd.Flags().BoolVar(&allowUnsignedPackages, "allow-unsigned-packages", false, "允许导入未签名安装包（含 scripts/ 的未签名包仍会被拒绝）")
 	_ = cmd.Flags().MarkHidden("deny-sweep-interval")
 	_ = cmd.Flags().MarkHidden("heartbeat-interval")
 	_ = cmd.MarkFlagRequired("advertise")

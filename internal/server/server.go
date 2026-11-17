@@ -40,6 +40,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/enroll"
+	"github.com/suaniao-tech/opsx/internal/pkgimport"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
@@ -77,6 +78,11 @@ type Options struct {
 	// a false pointer for a headless control plane. The REST API is always
 	// mounted regardless of this setting.
 	UIEnabled *bool
+
+	// AllowUnsignedPackages permits importing packages without a
+	// signature. It defaults to false (reject unsigned packages);
+	// unsigned packages carrying scripts/ are rejected regardless.
+	AllowUnsignedPackages bool
 }
 
 // withDefaults fills zero-valued options.
@@ -145,6 +151,7 @@ type Server struct {
 	sessions  *registry
 	tasks     *task.Service
 	artifacts *artifact.Service
+	importer  *pkgimport.Importer
 	tsdb      *tsdb.DB
 	limiter   *tsdb.SeriesLimiter
 	initToken string // pending initialization token, empty once initialized
@@ -205,6 +212,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.tasks = task.NewService(st, taskSessionLookup{srv: s}, o.Logger, task.WithReconcileWindow(o.ReconcileWindow))
 	s.artifacts = artifact.NewService(filepath.Join(o.DataDir, "artifacts"), st)
+	s.importer = pkgimport.NewImporter(st, s.artifacts, o.AllowUnsignedPackages)
 	fail := func(err error) (*Server, error) {
 		s.cancel()
 		db.Close()
@@ -264,9 +272,14 @@ func New(ctx context.Context, o Options) (*Server, error) {
 
 	// Content-addressed artifact downloads (mTLS + Range). The trailing-slash
 	// subtree is more specific than the "/api/v1/" admin subtree below, so
-	// ServeMux routes artifact GETs here ahead of the management router. The
-	// exact "/api/v1/artifacts" list endpoint is served by the admin router.
+	// ServeMux routes artifact GETs here ahead of the management router.
 	mux.Handle("/api/v1/artifacts/", s.artifacts.Handler())
+
+	// The exact "/api/v1/artifacts" metadata list needs its own root-mux
+	// registration: without it ServeMux would 301-redirect the exact path
+	// to the trailing-slash download subtree above. The handler enforces
+	// the admin session itself (it bypasses the chi router's middleware).
+	mux.Handle("/api/v1/artifacts", api.ArtifactsListHandler(st, s.artifacts))
 
 	// Management REST API on the same port. The agent endpoints above are
 	// exact patterns, so ServeMux routes them ahead of this subtree; the
@@ -276,6 +289,8 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		Enroll:      enrollSvc,
 		TSDB:        db,
 		Tasks:       s.tasks,
+		Packages:    s.importer,
+		Artifacts:   s.artifacts,
 	}))
 
 	if *o.UIEnabled {
@@ -431,6 +446,12 @@ func (s *Server) Tasks() *task.Service {
 // Artifacts returns the content-addressed artifact service.
 func (s *Server) Artifacts() *artifact.Service {
 	return s.artifacts
+}
+
+// Importer returns the package/bundle importer. Whether unsigned
+// packages are accepted follows Options.AllowUnsignedPackages.
+func (s *Server) Importer() *pkgimport.Importer {
+	return s.importer
 }
 
 // Close shuts down all sessions, the HTTP server, the TSDB and the store.

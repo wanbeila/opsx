@@ -26,8 +26,10 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/enroll"
+	"github.com/suaniao-tech/opsx/internal/pkgimport"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
@@ -59,6 +61,12 @@ type RouterOptions struct {
 	// Tasks backs the task management endpoints. When nil, they return
 	// 501 until the task service is wired in.
 	Tasks *task.Service
+	// Packages backs POST /api/v1/packages/import. When nil, that
+	// endpoint returns 501 until the package importer is wired in.
+	Packages *pkgimport.Importer
+	// Artifacts backs GET /api/v1/artifacts (metadata list). When nil,
+	// that endpoint returns 501 until the artifact service is wired in.
+	Artifacts *artifact.Service
 }
 
 // NewRouter assembles the management REST API. The middleware chain is
@@ -66,9 +74,10 @@ type RouterOptions struct {
 // from CSRF and session authentication inside those middlewares.
 //
 // openapi.json is registered outside the authenticated group: the API
-// documentation is public. Token creation, metrics queries and task
-// management additionally require RouterOptions.Enroll,
-// RouterOptions.TSDB and RouterOptions.Tasks respectively.
+// documentation is public. Token creation, metrics queries, task
+// management, package import and the artifact list additionally require
+// RouterOptions.Enroll, RouterOptions.TSDB, RouterOptions.Tasks,
+// RouterOptions.Packages and RouterOptions.Artifacts respectively.
 func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 	idleTimeout := opts.SessionIdleTimeout
 	if idleTimeout <= 0 {
@@ -119,6 +128,18 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/tasks", listTasksHandler(opts.Tasks))
 		r.Get("/tasks/{id}", getTaskHandler(opts.Tasks))
 		r.Post("/tasks/{id}/cancel", cancelTaskHandler(opts.Tasks))
+
+		r.Get("/packages", listPackagesHandler(st))
+		r.Get("/packages/{id}", getPackageHandler(st))
+		r.Post("/packages/import", importPackageHandler(opts.Packages, st))
+		// Exact-path metadata list; artifact bytes are downloaded via
+		// the mTLS endpoint /api/v1/artifacts/{sha256} served elsewhere.
+		// The server's root mux must also register this exact path (see
+		// ArtifactsListHandler) to override ServeMux's slash redirect.
+		r.Get("/artifacts", listArtifactsHandler(opts.Artifacts))
+		r.Get("/trusted-keys", listTrustedKeysHandler(st))
+		r.Post("/trusted-keys", addTrustedKeyHandler(st))
+		r.Delete("/trusted-keys/{key_id}", removeTrustedKeyHandler(st))
 	})
 	return r
 }

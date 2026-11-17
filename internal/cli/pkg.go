@@ -1,0 +1,552 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package cli
+
+import (
+	"crypto/ed25519"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"text/tabwriter"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/suaniao-tech/opsx/internal/artifact"
+	"github.com/suaniao-tech/opsx/internal/pkgimport"
+	"github.com/suaniao-tech/opsx/internal/pkgsign"
+	"github.com/suaniao-tech/opsx/internal/store"
+)
+
+// newPkgCommand builds the "opsx pkg" subcommand group: package import
+// and inspection plus trusted publisher key management. Like "node
+// list" the commands read and write the data directory directly, so
+// packages can be imported before (or without) a running control plane.
+func newPkgCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "pkg",
+		Short: "管理安装包（导入、查询、受信公钥）",
+	}
+	cmd.AddCommand(
+		newPkgImportCommand(),
+		newPkgImportBundleCommand(),
+		newPkgListCommand(),
+		newPkgGetCommand(),
+		newPkgTrustCommand(),
+	)
+	return cmd
+}
+
+// newArtifactCommand builds the "opsx artifact" subcommand group:
+// artifact metadata listing and direct upload (development/emergency
+// use; normal artifact ingestion happens through signed bundle import).
+func newArtifactCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "artifact",
+		Short: "管理制品（元数据查询、直接上传）",
+	}
+	cmd.AddCommand(newArtifactListCommand(), newArtifactPutCommand())
+	return cmd
+}
+
+// cliPackageView is the JSON representation of a package used by
+// "pkg list --json" and "pkg get --json".
+type cliPackageView struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Version     string    `json:"version"`
+	Revision    int       `json:"revision"`
+	Trust       string    `json:"trust"`
+	SignerKeyID string    `json:"signer_key_id"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// newCLIPackageView converts a stored package record to its CLI
+// representation.
+func newCLIPackageView(p store.PackageRecord) cliPackageView {
+	return cliPackageView{
+		ID:          p.ID,
+		Name:        p.Name,
+		Version:     p.Version,
+		Revision:    p.Revision,
+		Trust:       p.Trust,
+		SignerKeyID: p.SignerKeyID,
+		CreatedAt:   p.CreatedAt,
+	}
+}
+
+// cliArtifactView is the JSON representation of artifact metadata used
+// by "artifact list --json".
+type cliArtifactView struct {
+	SHA256    string    `json:"sha256"`
+	Size      int64     `json:"size"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// cliTrustedKeyView is the JSON representation of a trusted key used by
+// "pkg trust list --json".
+type cliTrustedKeyView struct {
+	KeyID     string    `json:"key_id"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// newPkgImporter opens the store and builds the artifact service and
+// importer rooted in dataDir, mirroring the control plane's wiring
+// (<DataDir>/artifacts). The caller owns closing the returned store.
+func newPkgImporter(dataDir string, allowUnsigned bool) (*store.Store, *pkgimport.Importer, error) {
+	st, err := openStore(dataDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	arts := artifact.NewService(filepath.Join(dataDir, "artifacts"), st)
+	return st, pkgimport.NewImporter(st, arts, allowUnsigned), nil
+}
+
+// newPkgImportCommand builds "opsx pkg import <file.opsx>": it imports
+// a single package archive with an optional detached signature file.
+// Unsigned packages are rejected unless --allow-unsigned is given.
+func newPkgImportCommand() *cobra.Command {
+	var (
+		dataDir       string
+		sigFile       string
+		allowUnsigned bool
+	)
+	cmd := &cobra.Command{
+		Use:   "import <file.opsx>",
+		Short: "导入单个安装包（可选分离签名）",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, im, err := newPkgImporter(dataDir, allowUnsigned)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+
+			archive, err := os.ReadFile(args[0])
+			if err != nil {
+				return fmt.Errorf("读取安装包: %w", err)
+			}
+			var sig []byte
+			if sigFile != "" {
+				sig, err = os.ReadFile(sigFile)
+				if err != nil {
+					return fmt.Errorf("读取签名文件: %w", err)
+				}
+			}
+			p, err := im.ImportPackage(cmd.Context(), archive, sig)
+			if err != nil {
+				return err
+			}
+			rec, err := st.GetPackage(cmd.Context(), p.ID())
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "已导入包 %s（trust: %s）\n", rec.ID, rec.Trust)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	cmd.Flags().StringVar(&sigFile, "sig", "", "分离签名文件路径（.sig）")
+	cmd.Flags().BoolVar(&allowUnsigned, "allow-unsigned", false, "允许导入未签名包（含 scripts/ 的未签名包仍会被拒绝）")
+	return cmd
+}
+
+// newPkgImportBundleCommand builds "opsx pkg import-bundle <file.tar>":
+// it imports an offline bundle (signed SHA256SUMS, artifacts and signed
+// packages). Every package in a bundle must be signed.
+func newPkgImportBundleCommand() *cobra.Command {
+	var dataDir string
+	cmd := &cobra.Command{
+		Use:   "import-bundle <file.tar>",
+		Short: "导入离线 bundle（SHA256SUMS 验签 + 逐包验签）",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, im, err := newPkgImporter(dataDir, false)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+
+			pkgs, err := im.ImportBundle(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "已导入 bundle，共 %d 个包:\n", len(pkgs))
+			for _, p := range pkgs {
+				fmt.Fprintf(out, "  %s\n", p.ID())
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	return cmd
+}
+
+// newPkgListCommand builds "opsx pkg list", printing a table or, with
+// --json, a JSON array of packages.
+func newPkgListCommand() *cobra.Command {
+	var (
+		dataDir string
+		asJSON  bool
+	)
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "列出已导入的安装包",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := openStore(dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			pkgs, err := st.ListPackages(cmd.Context())
+			if err != nil {
+				return err
+			}
+
+			out := cmd.OutOrStdout()
+			if asJSON {
+				views := make([]cliPackageView, 0, len(pkgs))
+				for _, p := range pkgs {
+					views = append(views, newCLIPackageView(p))
+				}
+				blob, err := json.MarshalIndent(views, "", "  ")
+				if err != nil {
+					return err
+				}
+				fmt.Fprintln(out, string(blob))
+				return nil
+			}
+
+			tw := tabwriter.NewWriter(out, 2, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "ID\tNAME\tVERSION\tREVISION\tTRUST\tCREATED")
+			for _, p := range pkgs {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\n",
+					p.ID, p.Name, p.Version, p.Revision, p.Trust, p.CreatedAt.Format("2006-01-02 15:04:05"))
+			}
+			return tw.Flush()
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "以 JSON 输出")
+	return cmd
+}
+
+// newPkgGetCommand builds "opsx pkg get <id>", printing the package
+// metadata plus the original package.yaml and artifacts.lock text, or
+// with --json a {"package":...,"manifest":...,"lock":...} object.
+func newPkgGetCommand() *cobra.Command {
+	var (
+		dataDir string
+		asJSON  bool
+	)
+	cmd := &cobra.Command{
+		Use:   "get <id>",
+		Short: "查看包详情与清单原文",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := openStore(dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			id := args[0]
+			p, err := st.GetPackage(cmd.Context(), id)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return fmt.Errorf("包 %s 不存在", id)
+				}
+				return err
+			}
+
+			out := cmd.OutOrStdout()
+			if asJSON {
+				blob, err := json.MarshalIndent(map[string]any{
+					"package":  newCLIPackageView(p),
+					"manifest": string(p.Manifest),
+					"lock":     string(p.Lock),
+				}, "", "  ")
+				if err != nil {
+					return err
+				}
+				fmt.Fprintln(out, string(blob))
+				return nil
+			}
+
+			fmt.Fprintf(out, "ID:       %s\n", p.ID)
+			fmt.Fprintf(out, "Name:     %s\n", p.Name)
+			fmt.Fprintf(out, "Version:  %s\n", p.Version)
+			fmt.Fprintf(out, "Revision: %d\n", p.Revision)
+			fmt.Fprintf(out, "Trust:    %s\n", p.Trust)
+			signer := p.SignerKeyID
+			if signer == "" {
+				signer = "-"
+			}
+			fmt.Fprintf(out, "Signer:   %s\n", signer)
+			fmt.Fprintf(out, "Created:  %s\n", p.CreatedAt.Format("2006-01-02 15:04:05"))
+			fmt.Fprintln(out, "\n--- package.yaml ---")
+			fmt.Fprintln(out, string(p.Manifest))
+			fmt.Fprintln(out, "--- artifacts.lock ---")
+			fmt.Fprintln(out, string(p.Lock))
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "以 JSON 输出")
+	return cmd
+}
+
+// newPkgTrustCommand builds the "opsx pkg trust" subcommand group.
+func newPkgTrustCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "trust",
+		Short: "管理包签名受信公钥",
+	}
+	cmd.AddCommand(newPkgTrustAddCommand(), newPkgTrustListCommand(), newPkgTrustRemoveCommand())
+	return cmd
+}
+
+// newPkgTrustAddCommand builds "opsx pkg trust add --name N --key <pem
+// 文件>": it registers an ed25519 publisher public key and prints the
+// derived key id.
+func newPkgTrustAddCommand() *cobra.Command {
+	var (
+		dataDir string
+		name    string
+		keyFile string
+	)
+	cmd := &cobra.Command{
+		Use:   "add",
+		Short: "添加受信公钥（PEM 编码的 ed25519 公钥）",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := openStore(dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+
+			b, err := os.ReadFile(keyFile)
+			if err != nil {
+				return fmt.Errorf("读取公钥文件: %w", err)
+			}
+			pub, err := parseEd25519PubPEM(b)
+			if err != nil {
+				return err
+			}
+			if err := st.AddTrustedKey(cmd.Context(), name, pub); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "已添加受信公钥 %s（key_id: %s）\n", name, pkgsign.KeyID(pub))
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	cmd.Flags().StringVar(&name, "name", "", "发布方名称")
+	cmd.Flags().StringVar(&keyFile, "key", "", "PEM（PKIX）编码的 ed25519 公钥文件")
+	_ = cmd.MarkFlagRequired("name")
+	_ = cmd.MarkFlagRequired("key")
+	return cmd
+}
+
+// newPkgTrustListCommand builds "opsx pkg trust list", printing a table
+// or, with --json, a JSON array of trusted keys.
+func newPkgTrustListCommand() *cobra.Command {
+	var (
+		dataDir string
+		asJSON  bool
+	)
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "列出受信公钥",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := openStore(dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			keys, err := st.ListTrustedKeys(cmd.Context())
+			if err != nil {
+				return err
+			}
+
+			out := cmd.OutOrStdout()
+			if asJSON {
+				views := make([]cliTrustedKeyView, 0, len(keys))
+				for _, k := range keys {
+					views = append(views, cliTrustedKeyView{KeyID: k.KeyID, Name: k.Name, CreatedAt: k.CreatedAt})
+				}
+				blob, err := json.MarshalIndent(views, "", "  ")
+				if err != nil {
+					return err
+				}
+				fmt.Fprintln(out, string(blob))
+				return nil
+			}
+
+			tw := tabwriter.NewWriter(out, 2, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "KEY ID\tNAME\tCREATED")
+			for _, k := range keys {
+				fmt.Fprintf(tw, "%s\t%s\t%s\n", k.KeyID, k.Name, k.CreatedAt.Format("2006-01-02 15:04:05"))
+			}
+			return tw.Flush()
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "以 JSON 输出")
+	return cmd
+}
+
+// newPkgTrustRemoveCommand builds "opsx pkg trust remove <key-id>".
+func newPkgTrustRemoveCommand() *cobra.Command {
+	var dataDir string
+	cmd := &cobra.Command{
+		Use:   "remove <key-id>",
+		Short: "移除受信公钥",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := openStore(dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			keyID := args[0]
+			if err := st.RemoveTrustedKey(cmd.Context(), keyID); err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return fmt.Errorf("受信公钥 %s 不存在", keyID)
+				}
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "已移除受信公钥 %s\n", keyID)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	return cmd
+}
+
+// newArtifactListCommand builds "opsx artifact list", printing a table
+// or, with --json, a JSON array of artifact metadata.
+func newArtifactListCommand() *cobra.Command {
+	var (
+		dataDir string
+		asJSON  bool
+	)
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "列出制品元数据",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := openStore(dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			arts := artifact.NewService(filepath.Join(dataDir, "artifacts"), st)
+			metas, err := arts.List(cmd.Context())
+			if err != nil {
+				return err
+			}
+
+			out := cmd.OutOrStdout()
+			if asJSON {
+				views := make([]cliArtifactView, 0, len(metas))
+				for _, m := range metas {
+					views = append(views, cliArtifactView{SHA256: m.SHA256, Size: m.Size, Name: m.Name, CreatedAt: m.CreatedAt})
+				}
+				blob, err := json.MarshalIndent(views, "", "  ")
+				if err != nil {
+					return err
+				}
+				fmt.Fprintln(out, string(blob))
+				return nil
+			}
+
+			tw := tabwriter.NewWriter(out, 2, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "SHA256\tSIZE\tNAME\tCREATED")
+			for _, m := range metas {
+				fmt.Fprintf(tw, "%s\t%d\t%s\t%s\n", m.SHA256, m.Size, m.Name, m.CreatedAt.Format("2006-01-02 15:04:05"))
+			}
+			return tw.Flush()
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "以 JSON 输出")
+	return cmd
+}
+
+// newArtifactPutCommand builds "opsx artifact put <file>": it stores
+// the file's bytes content-addressed and prints the sha256 and size.
+// Intended for development and emergency use; production artifacts
+// arrive through signed bundle import.
+func newArtifactPutCommand() *cobra.Command {
+	var (
+		dataDir string
+		name    string
+	)
+	cmd := &cobra.Command{
+		Use:   "put <file>",
+		Short: "直接上传制品（开发/应急用）",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := openStore(dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			arts := artifact.NewService(filepath.Join(dataDir, "artifacts"), st)
+
+			f, err := os.Open(args[0])
+			if err != nil {
+				return fmt.Errorf("打开制品文件: %w", err)
+			}
+			defer f.Close()
+			if name == "" {
+				name = filepath.Base(args[0])
+			}
+			meta, err := arts.Put(cmd.Context(), name, f)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "已存储制品 %s（sha256: %s, size: %d）\n", meta.Name, meta.SHA256, meta.Size)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	cmd.Flags().StringVar(&name, "name", "", "制品名称（默认取文件名）")
+	return cmd
+}
+
+// parseEd25519PubPEM decodes a PEM-encoded PKIX public key and requires
+// it to be ed25519, the only package signature algorithm in M2.
+func parseEd25519PubPEM(b []byte) (ed25519.PublicKey, error) {
+	block, _ := pem.Decode(b)
+	if block == nil {
+		return nil, errors.New("公钥文件不是有效的 PEM 数据")
+	}
+	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("公钥文件不是有效的 PKIX 公钥: %w", err)
+	}
+	edPub, ok := pub.(ed25519.PublicKey)
+	if !ok {
+		return nil, errors.New("仅支持 ed25519 公钥")
+	}
+	return edPub, nil
+}

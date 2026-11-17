@@ -124,11 +124,14 @@ func CSRF(enabled bool) func(http.Handler) http.Handler {
 // those routes to avoid double records. Handlers for the routes listed
 // here must NOT write audit entries themselves.
 var auditActions = map[string]string{
-	"POST /api/v1/tokens":            "token.create",
-	"DELETE /api/v1/tokens/{id}":     "token.delete",
-	"DELETE /api/v1/nodes/{id}":      "node.delete",
-	"POST /api/v1/tasks":             "task.create",
-	"POST /api/v1/tasks/{id}/cancel": "task.cancel",
+	"POST /api/v1/tokens":                  "token.create",
+	"DELETE /api/v1/tokens/{id}":           "token.delete",
+	"DELETE /api/v1/nodes/{id}":            "node.delete",
+	"POST /api/v1/tasks":                   "task.create",
+	"POST /api/v1/tasks/{id}/cancel":       "task.cancel",
+	"POST /api/v1/packages/import":         "package.import",
+	"POST /api/v1/trusted-keys":            "trustedkey.add",
+	"DELETE /api/v1/trusted-keys/{key_id}": "trustedkey.remove",
 }
 
 // AuditLog appends an audit record after each mutating request completes
