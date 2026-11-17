@@ -19,9 +19,11 @@
 package cli
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -70,6 +72,7 @@ func NewServerCommand() *cobra.Command {
 	root.AddCommand(
 		newServerRunCommand(),
 		newServerInstallCommand(),
+		newServerUninstallCommand(),
 		newTokenCommand(),
 		newInitTokenCommand(),
 		newNodeCommand(),
@@ -114,6 +117,68 @@ func newServerInstallCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&coLocated, "co-located", false, "同机模式：本机同时运行 agent，服务单元将限制 CPU 与内存")
 	cmd.Flags().BoolVar(&forceUnsafe, "i-know-what-i-am-doing", false, "跳过同机模式资源检查（仅限明确知晓风险时使用）")
 	return cmd
+}
+
+// newServerUninstallCommand builds "opsx uninstall": it prints what
+// will be removed, stops and disables the service and deletes the
+// platform files. --purge-data additionally removes the data and config
+// directories and requires confirmation unless --yes is given.
+func newServerUninstallCommand() *cobra.Command {
+	var (
+		purgeData bool
+		yes       bool
+	)
+	cmd := &cobra.Command{
+		Use:   "uninstall",
+		Short: "卸载控制面（停止并禁用服务、删除二进制与 systemd 单元）",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := requireLinux(); err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			fmt.Fprintln(out, "将执行以下卸载操作:")
+			fmt.Fprintln(out, "  - systemctl stop opsx 并 systemctl disable opsx")
+			fmt.Fprintf(out, "  - 删除 %s\n", filepath.Join(install.DefaultUnitDir, "opsx.service"))
+			fmt.Fprintf(out, "  - 删除 %s\n", filepath.Join(install.DefaultBinDir, "opsx"))
+			if purgeData {
+				fmt.Fprintf(out, "  - 删除数据目录 %s\n", install.DefaultServerDataDir)
+				fmt.Fprintf(out, "  - 删除配置目录 %s\n", install.DefaultConfigDir)
+			} else {
+				fmt.Fprintf(out, "保留数据目录 %s 与配置目录 %s（--purge-data 可一并删除）\n",
+					install.DefaultServerDataDir, install.DefaultConfigDir)
+			}
+			if purgeData && !yes {
+				ok, err := confirmPrompt(cmd, "确认删除数据与配置目录？此操作不可恢复 [y/N]: ")
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return errors.New("已取消卸载：未确认 --purge-data")
+				}
+			}
+			if err := install.UninstallServer(install.UninstallOptions{PurgeData: purgeData}); err != nil {
+				return err
+			}
+			fmt.Fprintln(out, "控制面已卸载")
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&purgeData, "purge-data", false, "同时删除数据目录与配置目录")
+	cmd.Flags().BoolVar(&yes, "yes", false, "跳过 --purge-data 的交互确认（供脚本使用）")
+	return cmd
+}
+
+// confirmPrompt asks a yes/no question on the command's input and
+// returns true only for an explicit "y"/"yes" answer; anything else
+// (including EOF) declines.
+func confirmPrompt(cmd *cobra.Command, prompt string) (bool, error) {
+	fmt.Fprint(cmd.OutOrStdout(), prompt)
+	line, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	answer := strings.ToLower(strings.TrimSpace(line))
+	return answer == "y" || answer == "yes", nil
 }
 
 // requireLinux rejects install commands on non-Linux platforms:

@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -48,6 +49,7 @@ func NewAgentCommand() *cobra.Command {
 	}
 	root.AddCommand(
 		newAgentInstallCommand(),
+		newAgentUninstallCommand(),
 		newAgentJoinCommand(),
 		newAgentRunCommand(),
 		newVersionCommand("opsx-agent"),
@@ -73,6 +75,55 @@ func newAgentInstallCommand() *cobra.Command {
 			return nil
 		},
 	}
+	return cmd
+}
+
+// newAgentUninstallCommand builds "opsx-agent uninstall": it prints what
+// will be removed, stops and disables the service and deletes the
+// platform files. --purge-data additionally removes the agent state and
+// config directories and requires confirmation unless --yes is given.
+func newAgentUninstallCommand() *cobra.Command {
+	var (
+		purgeData bool
+		yes       bool
+	)
+	cmd := &cobra.Command{
+		Use:   "uninstall",
+		Short: "卸载 agent（停止并禁用服务、删除二进制与 systemd 单元）",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := requireLinux(); err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			fmt.Fprintln(out, "将执行以下卸载操作:")
+			fmt.Fprintln(out, "  - systemctl stop opsx-agent 并 systemctl disable opsx-agent")
+			fmt.Fprintf(out, "  - 删除 %s\n", filepath.Join(install.DefaultUnitDir, "opsx-agent.service"))
+			fmt.Fprintf(out, "  - 删除 %s\n", filepath.Join(install.DefaultBinDir, "opsx-agent"))
+			if purgeData {
+				fmt.Fprintf(out, "  - 删除数据目录 %s\n", install.DefaultAgentDataDir)
+				fmt.Fprintf(out, "  - 删除配置目录 %s\n", install.DefaultConfigDir)
+			} else {
+				fmt.Fprintf(out, "保留数据目录 %s 与配置目录 %s（--purge-data 可一并删除）\n",
+					install.DefaultAgentDataDir, install.DefaultConfigDir)
+			}
+			if purgeData && !yes {
+				ok, err := confirmPrompt(cmd, "确认删除数据与配置目录？此操作不可恢复 [y/N]: ")
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return errors.New("已取消卸载：未确认 --purge-data")
+				}
+			}
+			if err := install.UninstallAgent(install.UninstallOptions{PurgeData: purgeData}); err != nil {
+				return err
+			}
+			fmt.Fprintln(out, "agent 已卸载")
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&purgeData, "purge-data", false, "同时删除数据目录与配置目录")
+	cmd.Flags().BoolVar(&yes, "yes", false, "跳过 --purge-data 的交互确认（供脚本使用）")
 	return cmd
 }
 
