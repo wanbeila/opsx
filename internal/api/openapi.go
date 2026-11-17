@@ -1,0 +1,782 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package api
+
+import (
+	"io"
+	"net/http"
+)
+
+// openAPIHandler serves GET /api/v1/openapi.json: the hand-maintained
+// OpenAPI 3.0 document describing the management API. M1 keeps the spec
+// as a literal instead of pulling in the swag toolchain; the endpoint
+// count is small enough to maintain by hand. The route is registered
+// outside the authenticated group, so the documentation is public.
+func openAPIHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, openAPISpec)
+}
+
+// openAPISpec is the OpenAPI 3.0 document of the management REST API.
+// Keep it in sync with router.go and the handler request/response shapes.
+const openAPISpec = `{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "opsx Management API",
+    "description": "opsx 控制面管理 REST API（M1）。除登录、首次初始化和本文档端点外，所有接口都需要 opsx_session 会话 Cookie；变更类请求（POST/DELETE）还需要 X-CSRF-Token 头与 _csrf Cookie 的双提交校验。错误响应统一为 {\"error\": \"...\"}。",
+    "version": "1.0.0",
+    "license": {
+      "name": "Apache-2.0",
+      "url": "https://www.apache.org/licenses/LICENSE-2.0"
+    }
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "opsx 控制面"
+    }
+  ],
+  "tags": [
+    { "name": "auth", "description": "登录与会话" },
+    { "name": "nodes", "description": "被管节点" },
+    { "name": "tokens", "description": "agent 接入令牌" },
+    { "name": "metrics", "description": "PromQL 指标查询" },
+    { "name": "audit", "description": "审计日志" },
+    { "name": "init", "description": "首次启动初始化" },
+    { "name": "docs", "description": "API 文档" }
+  ],
+  "security": [
+    { "sessionCookie": [] }
+  ],
+  "paths": {
+    "/api/v1/auth/login": {
+      "post": {
+        "tags": ["auth"],
+        "summary": "登录",
+        "description": "校验用户名/密码，成功后销毁旧会话并下发新的会话 Cookie 与 CSRF Cookie。15 分钟内连续失败 5 次将临时锁定账号（429）。无需认证与 CSRF。",
+        "operationId": "login",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/LoginRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "登录成功",
+            "headers": {
+              "Set-Cookie": {
+                "description": "下发 opsx_session 会话 Cookie 与 _csrf Cookie",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/LoginResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "429": {
+            "description": "登录失败次数过多，账号临时锁定",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/auth/logout": {
+      "post": {
+        "tags": ["auth"],
+        "summary": "退出登录",
+        "description": "销毁当前会话并清除 Cookie；幂等，会话已失效时仍返回成功。",
+        "operationId": "logout",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "responses": {
+          "204": { "description": "会话已销毁" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/auth/me": {
+      "get": {
+        "tags": ["auth"],
+        "summary": "当前用户",
+        "description": "返回当前会话对应的用户名与角色。",
+        "operationId": "getCurrentUser",
+        "responses": {
+          "200": {
+            "description": "当前用户信息",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/User" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/nodes": {
+      "get": {
+        "tags": ["nodes"],
+        "summary": "节点列表",
+        "description": "返回全部节点，按 id 排序；可选 status/group 参数按精确匹配过滤。",
+        "operationId": "listNodes",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "按节点状态精确过滤",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "description": "按分组精确过滤",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "节点列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/NodeList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/nodes/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "节点 ID",
+          "schema": { "type": "string" }
+        }
+      ],
+      "get": {
+        "tags": ["nodes"],
+        "summary": "节点详情",
+        "description": "返回节点的主机身份、在线状态与 agent 版本等信息。",
+        "operationId": "getNode",
+        "responses": {
+          "200": {
+            "description": "节点详情",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Node" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      },
+      "delete": {
+        "tags": ["nodes"],
+        "summary": "删除节点",
+        "description": "删除节点并加入黑名单，防止其静默重新接入；reason 记录在黑名单条目上。",
+        "operationId": "deleteNode",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "reason",
+            "in": "query",
+            "required": false,
+            "description": "删除原因，记录到黑名单条目",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": { "description": "节点已删除" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/tokens": {
+      "post": {
+        "tags": ["tokens"],
+        "summary": "创建接入令牌",
+        "description": "创建绑定分组的一次性 agent 接入令牌，同时返回控制面 CA 指纹。未配置接入服务时返回 501。",
+        "operationId": "createToken",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateTokenRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "令牌创建成功",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CreateTokenResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置接入服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": ["tokens"],
+        "summary": "令牌列表",
+        "description": "返回全部接入令牌（最新优先），不含密钥材料。",
+        "operationId": "listTokens",
+        "responses": {
+          "200": {
+            "description": "令牌列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TokenList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/tokens/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "令牌 ID（不含密钥部分）",
+          "schema": { "type": "string" }
+        }
+      ],
+      "delete": {
+        "tags": ["tokens"],
+        "summary": "删除接入令牌",
+        "description": "删除未使用的接入令牌；已使用的令牌作为接入历史保留，返回 409。",
+        "operationId": "deleteToken",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "responses": {
+          "204": { "description": "令牌已删除" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "令牌已被使用，不可删除",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/metrics/query": {
+      "get": {
+        "tags": ["metrics"],
+        "summary": "即时 PromQL 查询",
+        "description": "在指定时刻（默认当前时间）求值 PromQL 表达式，响应为 Prometheus HTTP API 格式。未配置指标存储时返回 501。",
+        "operationId": "metricsQuery",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": true,
+            "description": "PromQL 表达式",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "time",
+            "in": "query",
+            "required": false,
+            "description": "求值时刻（RFC3339），默认当前时间",
+            "schema": { "type": "string", "format": "date-time" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "查询结果",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/MetricsResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "501": {
+            "description": "未配置指标存储",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/metrics/query_range": {
+      "get": {
+        "tags": ["metrics"],
+        "summary": "区间 PromQL 查询",
+        "description": "在 [start, end] 区间按 step 步长求值 PromQL 表达式，最多 11000 个求值点。未配置指标存储时返回 501。",
+        "operationId": "metricsQueryRange",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": true,
+            "description": "PromQL 表达式",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": true,
+            "description": "区间起点（RFC3339）",
+            "schema": { "type": "string", "format": "date-time" }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": true,
+            "description": "区间终点（RFC3339），必须晚于 start",
+            "schema": { "type": "string", "format": "date-time" }
+          },
+          {
+            "name": "step",
+            "in": "query",
+            "required": false,
+            "description": "求值步长，Go duration 字符串（如 \"1m\"），默认 1m",
+            "schema": { "type": "string", "default": "1m" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "查询结果",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/MetricsResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "501": {
+            "description": "未配置指标存储",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/audit/logs": {
+      "get": {
+        "tags": ["audit"],
+        "summary": "审计日志",
+        "description": "返回 start <= timestamp <= end 的审计记录（最新优先）。start 默认 end 前 24 小时，end 默认当前时间，limit 默认 100、上限 1000。",
+        "operationId": "listAuditLogs",
+        "parameters": [
+          {
+            "name": "start",
+            "in": "query",
+            "required": false,
+            "description": "起始时间（RFC3339），默认 end 前 24 小时",
+            "schema": { "type": "string", "format": "date-time" }
+          },
+          {
+            "name": "end",
+            "in": "query",
+            "required": false,
+            "description": "截止时间（RFC3339），默认当前时间",
+            "schema": { "type": "string", "format": "date-time" }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "返回条数上限，默认 100，最大 1000",
+            "schema": { "type": "integer", "default": 100, "maximum": 1000 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "审计日志列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AuditLogList" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/init": {
+      "post": {
+        "tags": ["init"],
+        "summary": "首次启动初始化",
+        "description": "使用首次启动时控制台输出的一次性初始化令牌创建 admin 用户。初始化完成后该端点拒绝再次调用（403）。无需会话。",
+        "operationId": "initSystem",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/InitRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "初始化成功，admin 用户已创建" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "403": {
+            "description": "初始化令牌无效或系统已完成初始化",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "tags": ["docs"],
+        "summary": "OpenAPI 文档",
+        "description": "返回本 OpenAPI 3.0 文档。公开端点，无需认证。",
+        "operationId": "getOpenAPISpec",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.0 文档",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "opsx_session",
+        "description": "登录成功后由 Set-Cookie 下发的会话 ID。"
+      },
+      "csrfToken": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-CSRF-Token",
+        "description": "双提交 CSRF 令牌，必须与 _csrf Cookie 的值一致；仅变更类请求需要。"
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "请求参数或请求体无效",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "未认证或会话已过期",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "CSRF 校验失败或无权执行该操作",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "资源不存在",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "服务端内部错误",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": { "type": "string", "description": "错误信息" }
+        }
+      },
+      "LoginRequest": {
+        "type": "object",
+        "required": ["username", "password"],
+        "properties": {
+          "username": { "type": "string" },
+          "password": { "type": "string", "format": "password" }
+        }
+      },
+      "LoginResponse": {
+        "type": "object",
+        "required": ["username", "csrf_token"],
+        "properties": {
+          "username": { "type": "string" },
+          "csrf_token": {
+            "type": "string",
+            "description": "与 _csrf Cookie 一致；变更类请求需通过 X-CSRF-Token 头回传"
+          }
+        }
+      },
+      "User": {
+        "type": "object",
+        "required": ["username", "role"],
+        "properties": {
+          "username": { "type": "string" },
+          "role": {
+            "type": "string",
+            "enum": ["admin"],
+            "description": "M1 仅有 admin 角色"
+          }
+        }
+      },
+      "IdentityFeatures": {
+        "type": "object",
+        "description": "主机身份指纹",
+        "properties": {
+          "machine_id": { "type": "string" },
+          "macs": { "type": "array", "items": { "type": "string" } },
+          "hostname": { "type": "string" },
+          "disk_serials": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "Node": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "hostname": { "type": "string" },
+          "role": { "type": "string" },
+          "group": { "type": "string" },
+          "identity": { "$ref": "#/components/schemas/IdentityFeatures" },
+          "status": { "type": "string" },
+          "agent_version": { "type": "string" },
+          "outdated": { "type": "boolean" },
+          "last_addr": { "type": "string" },
+          "last_seen": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "最近一次连接时间；从未连接时为 null"
+          },
+          "clock_skew_ms": { "type": "integer", "format": "int64" },
+          "suspected_copy": { "type": "boolean" },
+          "cert_serial": { "type": "string" },
+          "cert_not_after": { "type": "string", "format": "date-time" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "NodeList": {
+        "type": "object",
+        "required": ["nodes"],
+        "properties": {
+          "nodes": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Node" }
+          }
+        }
+      },
+      "CreateTokenRequest": {
+        "type": "object",
+        "required": ["group"],
+        "properties": {
+          "group": { "type": "string", "description": "令牌绑定的分组" },
+          "ttl": {
+            "type": "string",
+            "description": "有效期，Go duration 字符串（如 \"1h\"）；缺省使用默认 TTL"
+          }
+        }
+      },
+      "CreateTokenResponse": {
+        "type": "object",
+        "required": ["token", "ca_fingerprint"],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "一次性接入令牌，完整值仅在此响应中出现"
+          },
+          "ca_fingerprint": {
+            "type": "string",
+            "description": "控制面 CA 证书指纹，agent 用于固定控制面"
+          }
+        }
+      },
+      "Token": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "description": "令牌 ID（不含密钥部分）" },
+          "group": { "type": "string" },
+          "expires_at": { "type": "string", "format": "date-time" },
+          "used_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "使用时间；未使用时为 null"
+          }
+        }
+      },
+      "TokenList": {
+        "type": "object",
+        "required": ["tokens"],
+        "properties": {
+          "tokens": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Token" }
+          }
+        }
+      },
+      "AuditLog": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer", "format": "int64" },
+          "timestamp": { "type": "string", "format": "date-time" },
+          "actor": { "type": "string" },
+          "source_ip": { "type": "string" },
+          "action": { "type": "string" },
+          "target_type": { "type": "string" },
+          "target_id": { "type": "string" },
+          "params": { "type": "string", "description": "脱敏后的请求参数 JSON" },
+          "result": {
+            "type": "string",
+            "enum": ["success", "denied", "failure"]
+          }
+        }
+      },
+      "AuditLogList": {
+        "type": "object",
+        "required": ["logs"],
+        "properties": {
+          "logs": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/AuditLog" }
+          }
+        }
+      },
+      "InitRequest": {
+        "type": "object",
+        "required": ["token", "password"],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "首次启动时控制台输出的一次性初始化令牌"
+          },
+          "password": {
+            "type": "string",
+            "format": "password",
+            "description": "admin 用户密码"
+          }
+        }
+      },
+      "MetricsResponse": {
+        "type": "object",
+        "description": "Prometheus HTTP API 响应格式",
+        "required": ["status", "data"],
+        "properties": {
+          "status": { "type": "string", "enum": ["success"] },
+          "data": {
+            "type": "object",
+            "required": ["resultType", "result"],
+            "properties": {
+              "resultType": {
+                "type": "string",
+                "enum": ["vector", "matrix", "scalar", "string"]
+              },
+              "result": {
+                "description": "PromQL 求值结果，结构随 resultType 变化"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+`

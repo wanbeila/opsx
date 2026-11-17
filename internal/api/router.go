@@ -61,8 +61,8 @@ type RouterOptions struct {
 // Recoverer → Logger → CSRF → SessionAuth → AuditLog; login is exempt
 // from CSRF and session authentication inside those middlewares.
 //
-// The auth, node, token, metrics and audit handlers are implemented;
-// openapi.json is still a placeholder. Token creation and metrics queries
+// openapi.json is registered outside the authenticated group: the API
+// documentation is public. Token creation and metrics queries
 // additionally require RouterOptions.Enroll and RouterOptions.TSDB.
 func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 	idleTimeout := opts.SessionIdleTimeout
@@ -82,10 +82,17 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 
 	authHandlers := &authAPI{st: st}
 
+	// Public API documentation: registered on the root router so it
+	// bypasses the session/CSRF/audit middleware of the /api/v1 group.
+	// Chi matches this static route before the group's catch-all mount.
+	r.Get("/api/v1/openapi.json", openAPIHandler)
+
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Use(CSRF(opts.CSRFEnabled))
 		r.Use(SessionAuth(st, idleTimeout))
 		r.Use(AuditLog(st))
+
+		r.Post("/init", initHandler(st))
 
 		r.Post("/auth/login", authHandlers.login)
 		r.Post("/auth/logout", authHandlers.logout)
@@ -102,15 +109,8 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/metrics/query", metricsQueryHandler(opts.TSDB))
 		r.Get("/metrics/query_range", metricsQueryRangeHandler(opts.TSDB))
 		r.Get("/audit/logs", listAuditLogsHandler(st))
-		r.Get("/openapi.json", notImplemented)
 	})
 	return r
-}
-
-// notImplemented is the placeholder handler for routes whose real
-// implementations have not landed yet (currently openapi.json).
-func notImplemented(w http.ResponseWriter, _ *http.Request) {
-	writeError(w, http.StatusNotImplemented, "not implemented")
 }
 
 // writeError sends a JSON error body {"error": msg}, the error shape used
