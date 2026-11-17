@@ -1,0 +1,158 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package store
+
+import (
+	"database/sql"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// columnInfo describes one column as reported by PRAGMA table_info.
+type columnInfo struct {
+	typ     string
+	notNull bool
+	dflt    sql.NullString
+	pk      int
+}
+
+// requireTable fails the test unless the named table exists.
+func requireTable(t *testing.T, s *Store, name string) {
+	t.Helper()
+	var n int
+	require.NoError(t, s.db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, name).Scan(&n))
+	require.Equal(t, 1, n, "table %s must exist", name)
+}
+
+// requireIndex fails the test unless the named index exists.
+func requireIndex(t *testing.T, s *Store, name string) {
+	t.Helper()
+	var n int
+	require.NoError(t, s.db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&n))
+	require.Equal(t, 1, n, "index %s must exist", name)
+}
+
+// tableColumns returns the columns of a table keyed by column name.
+func tableColumns(t *testing.T, s *Store, table string) map[string]columnInfo {
+	t.Helper()
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	require.NoError(t, err)
+	defer rows.Close()
+	cols := make(map[string]columnInfo)
+	for rows.Next() {
+		var cid int
+		var name string
+		var c columnInfo
+		require.NoError(t, rows.Scan(&cid, &name, &c.typ, &c.notNull, &c.dflt, &c.pk))
+		cols[name] = c
+	}
+	require.NoError(t, rows.Err())
+	return cols
+}
+
+func TestMigrationsCreateAuditTable(t *testing.T) {
+	s := openTestStore(t)
+	requireTable(t, s, "audit_logs")
+
+	cols := tableColumns(t, s, "audit_logs")
+	for _, name := range []string{
+		"id", "timestamp", "actor", "source_ip", "action",
+		"target_type", "target_id", "params", "result", "prev_hash", "hash",
+	} {
+		require.Contains(t, cols, name, "audit_logs must have column %s", name)
+	}
+	require.Equal(t, 1, cols["id"].pk, "id must be the primary key")
+	require.Equal(t, "INTEGER", cols["timestamp"].typ, "timestamp must store Unix milliseconds")
+	for _, name := range []string{"timestamp", "actor", "action", "result", "hash"} {
+		require.True(t, cols[name].notNull, "audit_logs.%s must be NOT NULL", name)
+	}
+	require.Equal(t, "BLOB", cols["prev_hash"].typ)
+	require.Equal(t, "BLOB", cols["hash"].typ)
+
+	requireIndex(t, s, "idx_audit_timestamp")
+}
+
+func TestMigrationsCreateUsersTable(t *testing.T) {
+	s := openTestStore(t)
+	requireTable(t, s, "users")
+
+	cols := tableColumns(t, s, "users")
+	for _, name := range []string{"username", "password_hash", "role", "created_at", "last_login_at"} {
+		require.Contains(t, cols, name, "users must have column %s", name)
+	}
+	require.Equal(t, 1, cols["username"].pk, "username must be the primary key")
+	require.Equal(t, "BLOB", cols["password_hash"].typ)
+	require.True(t, cols["password_hash"].notNull)
+	require.True(t, cols["role"].notNull)
+	require.True(t, cols["created_at"].notNull)
+	require.False(t, cols["last_login_at"].notNull, "last_login_at must be nullable until first login")
+
+	// role defaults to 'admin' when omitted on insert.
+	_, err := s.db.Exec(
+		`INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)`,
+		"alice", []byte("argon2id-hash"), int64(1_700_000_000_000))
+	require.NoError(t, err)
+	var role string
+	require.NoError(t, s.db.QueryRow(`SELECT role FROM users WHERE username = ?`, "alice").Scan(&role))
+	require.Equal(t, "admin", role)
+}
+
+func TestMigrationsCreateSessionsTable(t *testing.T) {
+	s := openTestStore(t)
+	requireTable(t, s, "sessions")
+
+	cols := tableColumns(t, s, "sessions")
+	for _, name := range []string{"id", "username", "created_at", "last_active_at", "expires_at"} {
+		require.Contains(t, cols, name, "sessions must have column %s", name)
+	}
+	require.Equal(t, 1, cols["id"].pk, "id must be the primary key")
+	require.Equal(t, "TEXT", cols["id"].typ, "id must be the hex encoding of random bytes")
+	for _, name := range []string{"username", "created_at", "last_active_at", "expires_at"} {
+		require.True(t, cols[name].notNull, "sessions.%s must be NOT NULL", name)
+	}
+
+	requireIndex(t, s, "idx_sessions_expires")
+}
+
+func TestMigrationsIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+
+	s1, err := Open(path)
+	require.NoError(t, err)
+	var v1 int
+	require.NoError(t, s1.db.QueryRow(`SELECT MAX(version) FROM schema_version`).Scan(&v1))
+	require.GreaterOrEqual(t, v1, 5, "all migrations through 0005 must be applied")
+	require.NoError(t, s1.Close())
+
+	// Opening the same path a second time must not error or re-apply.
+	s2, err := Open(path)
+	require.NoError(t, err)
+	defer s2.Close()
+	var v2 int
+	require.NoError(t, s2.db.QueryRow(`SELECT MAX(version) FROM schema_version`).Scan(&v2))
+	require.Equal(t, v1, v2, "reopening must not re-apply migrations")
+
+	// The new tables must exist and be usable after the second open.
+	for _, table := range []string{"audit_logs", "users", "sessions"} {
+		requireTable(t, s2, table)
+		var n int
+		require.NoError(t, s2.db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n))
+		require.Equal(t, 0, n)
+	}
+}

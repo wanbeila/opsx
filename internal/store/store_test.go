@@ -71,7 +71,7 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	require.NoError(t, err)
 	var v1 int
 	require.NoError(t, s1.db.QueryRow(`SELECT MAX(version) FROM schema_version`).Scan(&v1))
-	require.Equal(t, 1, v1)
+	require.GreaterOrEqual(t, v1, 5, "all migrations through 0005 must be applied")
 	require.NoError(t, s1.Close())
 
 	s2, err := Open(path)
@@ -79,7 +79,7 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	defer s2.Close()
 	var v2 int
 	require.NoError(t, s2.db.QueryRow(`SELECT MAX(version) FROM schema_version`).Scan(&v2))
-	require.Equal(t, 1, v2, "reopening must not re-apply migrations")
+	require.Equal(t, v1, v2, "reopening must not re-apply migrations")
 
 	// The schema must be usable after the second open.
 	var n int
