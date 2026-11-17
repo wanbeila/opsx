@@ -27,9 +27,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/suaniao-tech/opsx/internal/auth"
-	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/store"
-	"github.com/suaniao-tech/opsx/internal/tsdb"
 )
 
 // Paths of the authentication endpoints. They are exempt from session
@@ -49,21 +47,14 @@ type RouterOptions struct {
 	// CSRFEnabled turns on double-submit-cookie CSRF protection for
 	// mutating requests. It should be true in production.
 	CSRFEnabled bool
-	// Enroll backs POST /api/v1/tokens. When nil, that endpoint returns
-	// 501 until the enrollment service is wired in.
-	Enroll *enroll.Service
-	// TSDB backs the metrics query endpoints. When nil, they return 501
-	// until the metrics storage is wired in.
-	TSDB *tsdb.DB
 }
 
 // NewRouter assembles the management REST API. The middleware chain is
 // Recoverer → Logger → CSRF → SessionAuth → AuditLog; login is exempt
 // from CSRF and session authentication inside those middlewares.
 //
-// The auth, node, token, metrics and audit handlers are implemented;
-// openapi.json is still a placeholder. Token creation and metrics queries
-// additionally require RouterOptions.Enroll and RouterOptions.TSDB.
+// The authentication endpoints are implemented (Task 7); the remaining
+// handlers are placeholders returning 501 until Task 8 replaces them.
 func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 	idleTimeout := opts.SessionIdleTimeout
 	if idleTimeout <= 0 {
@@ -91,24 +82,23 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/auth/logout", authHandlers.logout)
 		r.Get("/auth/me", authHandlers.me)
 
-		r.Get("/nodes", listNodesHandler(st))
-		r.Get("/nodes/{id}", getNodeHandler(st))
-		r.Delete("/nodes/{id}", deleteNodeHandler(st))
+		r.Get("/nodes", notImplemented)
+		r.Get("/nodes/{id}", notImplemented)
+		r.Delete("/nodes/{id}", notImplemented)
 
-		r.Post("/tokens", createTokenHandler(opts.Enroll))
-		r.Get("/tokens", listTokensHandler(st))
-		r.Delete("/tokens/{id}", deleteTokenHandler(st))
+		r.Post("/tokens", notImplemented)
+		r.Get("/tokens", notImplemented)
+		r.Delete("/tokens/{id}", notImplemented)
 
-		r.Get("/metrics/query", metricsQueryHandler(opts.TSDB))
-		r.Get("/metrics/query_range", metricsQueryRangeHandler(opts.TSDB))
-		r.Get("/audit/logs", listAuditLogsHandler(st))
+		r.Get("/metrics/query", notImplemented)
+		r.Get("/audit/logs", notImplemented)
 		r.Get("/openapi.json", notImplemented)
 	})
 	return r
 }
 
-// notImplemented is the placeholder handler for routes whose real
-// implementations have not landed yet (currently openapi.json).
+// notImplemented is the placeholder handler for the resource routes
+// until the real implementations land in Task 8.
 func notImplemented(w http.ResponseWriter, _ *http.Request) {
 	writeError(w, http.StatusNotImplemented, "not implemented")
 }
