@@ -39,6 +39,7 @@ import (
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/agent/facts"
 	"github.com/suaniao-tech/opsx/internal/agent/metrics"
+	"github.com/suaniao-tech/opsx/internal/agent/task"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/fsutil"
 	"github.com/suaniao-tech/opsx/internal/identity"
@@ -169,7 +170,26 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 
-	// 3. Metrics pipeline: the host collector and the offline WAL are
+	// 3. Task engine: the registry enforces the local policy and the
+	// executor persists task state under StateDir. Both are shared
+	// across reconnects so running tasks stay cancellable and
+	// idempotency records survive session changes.
+	p := o.Policy
+	reg := task.NewRegistry(p.Mode, p.Modules.Allow, p.Paths.Writable, p.Systemd.UnitPrefix)
+	reg.Register(task.NewFileWrite())
+	reg.Register(task.NewFileExtract())
+	reg.Register(task.NewExecCommand())
+	reg.Register(task.NewSystemd("start"))
+	reg.Register(task.NewSystemd("stop"))
+	reg.Register(task.NewSystemd("restart"))
+	reg.Register(task.NewHealthWait())
+	maxConcurrent := p.MaxConcurrentTasks
+	if maxConcurrent <= 0 {
+		maxConcurrent = 2
+	}
+	r.exec = task.NewExecutor(reg, o.Config.StateDir, maxConcurrent, r.log)
+
+	// 4. Metrics pipeline: the host collector and the offline WAL are
 	// shared across reconnects. The node ID is the certificate's
 	// common name, assigned by the control plane at join time.
 	hostname, err := os.Hostname()
@@ -183,7 +203,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 	defer r.wal.Close()
 
-	// 4. Connection loop: try every server in order, back off when all
+	// 5. Connection loop: try every server in order, back off when all
 	// fail, and reset the attempt counter after each successful connect.
 	attempt := 0
 	for {
@@ -216,8 +236,8 @@ func Run(ctx context.Context, o Options) error {
 }
 
 // runner holds the state shared across reconnects: the node key, the
-// current certificate (swapped on renewal), the last reported facts and
-// the metrics pipeline (collector + offline WAL).
+// current certificate (swapped on renewal), the last reported facts,
+// the metrics pipeline (collector + offline WAL) and the task executor.
 type runner struct {
 	opts Options
 	log  *slog.Logger
@@ -233,6 +253,7 @@ type runner struct {
 
 	collector metrics.Collector
 	wal       *metrics.WAL
+	exec      *task.Executor
 }
 
 // loadPKI reads ca.crt, node.crt and node.key from the PKI dir and builds
@@ -364,22 +385,32 @@ func (r *runner) logDialError(server string, err error) {
 func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 	defer sess.Close()
 
-	// Serve AgentService (only GetFacts in this milestone) towards the
-	// control plane on the same yamux session.
-	agentSrv := grpc.NewServer(
-		grpc.MaxRecvMsgSize(wire.MaxMessageBytes),
-		grpc.MaxSendMsgSize(wire.MaxMessageBytes),
-	)
-	agentv1.RegisterAgentServiceServer(agentSrv, &agentService{collector: r.opts.Facts})
-	go func() { _ = agentSrv.Serve(sess) }()
-	defer agentSrv.Stop()
-
 	cc, err := wire.ClientConn(sess)
 	if err != nil {
 		return fmt.Errorf("agent: grpc client: %w", err)
 	}
 	defer cc.Close()
 	control := agentv1.NewControlServiceClient(cc)
+
+	// Serve AgentService towards the control plane on the same yamux
+	// session: RunTask/CancelTask delegate to the shared task executor,
+	// GetFacts keeps the facts collector. Policy denials are reported
+	// over this session's control client.
+	taskSvc := task.NewService(r.exec, func(d *agentv1.PolicyDenial) {
+		rpcCtx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		defer cancel()
+		if _, err := control.ReportPolicyDenial(rpcCtx, d); err != nil {
+			r.log.Warn("agent: report policy denial failed",
+				"task_id", d.GetTaskId(), "step_id", d.GetStepId(), "err", err)
+		}
+	}, r.log)
+	agentSrv := grpc.NewServer(
+		grpc.MaxRecvMsgSize(wire.MaxMessageBytes),
+		grpc.MaxSendMsgSize(wire.MaxMessageBytes),
+	)
+	agentv1.RegisterAgentServiceServer(agentSrv, &agentService{Service: taskSvc, collector: r.opts.Facts})
+	go func() { _ = agentSrv.Serve(sess) }()
+	defer agentSrv.Stop()
 
 	if err := r.hello(ctx, control); err != nil {
 		return err
@@ -575,11 +606,11 @@ func (r *runner) renewIfDue(ctx context.Context, control agentv1.ControlServiceC
 	return nil
 }
 
-// agentService implements the control-plane-facing AgentService. Only
-// GetFacts is implemented in this milestone; every other RPC stays
-// Unimplemented.
+// agentService implements the control-plane-facing AgentService.
+// RunTask and CancelTask are delegated to the task engine, GetFacts
+// keeps the facts collector; every other RPC stays Unimplemented.
 type agentService struct {
-	agentv1.UnimplementedAgentServiceServer
+	*task.Service
 	collector facts.Collector
 }
 
