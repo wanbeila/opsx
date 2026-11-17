@@ -130,6 +130,21 @@ func TestMigrationsCreateSessionsTable(t *testing.T) {
 	requireIndex(t, s, "idx_sessions_expires")
 }
 
+func TestMigrationsCreateLoginFailuresTable(t *testing.T) {
+	s := openTestStore(t)
+	requireTable(t, s, "login_failures")
+
+	cols := tableColumns(t, s, "login_failures")
+	for _, name := range []string{"username", "failure_count", "last_failure_at"} {
+		require.Contains(t, cols, name, "login_failures must have column %s", name)
+	}
+	require.Equal(t, 1, cols["username"].pk, "username must be the primary key")
+	require.Equal(t, "INTEGER", cols["failure_count"].typ)
+	require.True(t, cols["failure_count"].notNull)
+	require.Equal(t, "INTEGER", cols["last_failure_at"].typ, "last_failure_at must store Unix milliseconds")
+	require.True(t, cols["last_failure_at"].notNull)
+}
+
 func TestMigrationsIdempotent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
 
@@ -137,7 +152,7 @@ func TestMigrationsIdempotent(t *testing.T) {
 	require.NoError(t, err)
 	var v1 int
 	require.NoError(t, s1.db.QueryRow(`SELECT MAX(version) FROM schema_version`).Scan(&v1))
-	require.GreaterOrEqual(t, v1, 5, "all migrations through 0005 must be applied")
+	require.GreaterOrEqual(t, v1, 6, "all migrations through 0006 must be applied")
 	require.NoError(t, s1.Close())
 
 	// Opening the same path a second time must not error or re-apply.
@@ -149,10 +164,10 @@ func TestMigrationsIdempotent(t *testing.T) {
 	require.Equal(t, v1, v2, "reopening must not re-apply migrations")
 
 	// The new tables must exist and be usable after the second open.
-	for _, table := range []string{"audit_logs", "users", "sessions"} {
+	for _, table := range []string{"audit_logs", "users", "sessions", "login_failures"} {
 		requireTable(t, s2, table)
 		var n int
-		require.NoError(t, s2.db.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n))
+		require.NoError(t, s2.db.QueryRow(`SELECT COUNT(*) FROM `+table).Scan(&n))
 		require.Equal(t, 0, n)
 	}
 }

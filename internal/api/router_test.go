@@ -47,8 +47,8 @@ func openTestStore(t *testing.T) *store.Store {
 }
 
 // newSession creates a live login session for "admin" directly in the
-// store. The login handler is a placeholder until Task 7, so tests
-// authenticate this way instead of calling POST /api/v1/auth/login.
+// store, bypassing the login handler. Middleware tests use it so they do
+// not depend on a seeded user row or password hashing.
 func newSession(t *testing.T, st *store.Store) *auth.Session {
 	t.Helper()
 	sess, err := auth.CreateSession(context.Background(), st, "admin")
@@ -107,18 +107,16 @@ func TestRouterAcceptsValidSession(t *testing.T) {
 	require.Equal(t, http.StatusNotImplemented, w.Code)
 }
 
-// TestRouterRoutesRegistered checks every route in the table resolves
-// (not 404/405). All handlers are placeholders until Tasks 7/8, so an
-// authenticated request must reach the 501 placeholder.
+// TestRouterRoutesRegistered checks every resource route in the table
+// resolves (not 404/405). Those handlers are placeholders until Task 8,
+// so an authenticated request must reach the 501 placeholder. The auth
+// routes are real handlers now and are covered by auth_test.go.
 func TestRouterRoutesRegistered(t *testing.T) {
 	st := openTestStore(t)
 	h := NewRouter(st, RouterOptions{})
 	sess := newSession(t, st)
 
 	routes := []struct{ method, path string }{
-		{http.MethodPost, "/api/v1/auth/login"},
-		{http.MethodPost, "/api/v1/auth/logout"},
-		{http.MethodGet, "/api/v1/auth/me"},
 		{http.MethodGet, "/api/v1/nodes"},
 		{http.MethodGet, "/api/v1/nodes/node-1"},
 		{http.MethodDelete, "/api/v1/nodes/node-1"},

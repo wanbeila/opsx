@@ -36,8 +36,8 @@ import (
 func TestCSRFRejectsMissingToken(t *testing.T) {
 	st := openTestStore(t)
 	h := NewRouter(st, RouterOptions{CSRFEnabled: true})
-	// Authenticate first (login handler is a placeholder until Task 7,
-	// so the session is created directly), then POST without X-CSRF-Token.
+	// Authenticate with a session created directly in the store, then
+	// POST without X-CSRF-Token.
 	sess := newSession(t, st)
 
 	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/tokens", strings.NewReader(`{"group":"prod"}`)), sess)
@@ -78,8 +78,8 @@ func TestCSRFExemptsLogin(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"test"}`))
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
-	// Missing CSRF must not cause 403 on login. (With the real Task 7
-	// handler a wrong password may yield 401, but never 403.)
+	// Missing CSRF must not cause 403 on login. (Unknown credentials
+	// yield 401, but never 403.)
 	require.NotEqual(t, http.StatusForbidden, w.Code)
 }
 
@@ -187,8 +187,8 @@ func TestAuditLogMiddlewareRecordsAction(t *testing.T) {
 	h := NewRouter(st, RouterOptions{CSRFEnabled: true})
 	sess := newSession(t, st)
 
-	// Login is a placeholder until Task 7, so the session is created
-	// directly; then create a token through the API.
+	// The session is created directly in the store; then create a token
+	// through the API.
 	body := `{"group":"prod","ttl":"1h","password":"hunter2","nested":{"secret":"deep-secret"}}`
 	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/tokens", strings.NewReader(body)), sess)
 	withCSRF(req, newCSRFToken(t))
@@ -239,16 +239,21 @@ func TestAuditLogSkipsReadsAndAuthRoutes(t *testing.T) {
 	// Reads are not audited (spec §11: login + mutating calls only).
 	req := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil), sess)
 	h.ServeHTTP(httptest.NewRecorder(), req)
-	// Login/logout audit entries are written by their handlers (Task 7),
-	// not by the middleware.
+	// A malformed login body is rejected before any audit entry exists.
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{}`)))
+	// Login/logout audit entries are written by their handlers, not by
+	// the middleware: the successful logout below must produce exactly
+	// one user.logout record, with no duplicate from the middleware.
 	req = withSession(httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil), sess)
 	withCSRF(req, newCSRFToken(t))
 	h.ServeHTTP(httptest.NewRecorder(), req)
 
 	entries, err := audit.List(context.Background(), st, time.Now().Add(-time.Minute), time.Now().Add(time.Minute), 0)
 	require.NoError(t, err)
-	require.Empty(t, entries)
+	require.Len(t, entries, 1)
+	require.Equal(t, "user.logout", entries[0].Action)
+	require.Equal(t, "admin", entries[0].Actor)
+	require.Equal(t, "success", entries[0].Result)
 }
 
 func TestAuditLogRecordsSuccessAndAnonymousActor(t *testing.T) {
