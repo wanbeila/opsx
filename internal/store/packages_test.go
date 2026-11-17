@@ -1,0 +1,164 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package store
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/suaniao-tech/opsx/internal/pkgsign"
+)
+
+func TestMigrationsCreatePackagesTables(t *testing.T) {
+	s := openTestStore(t)
+	requireTable(t, s, "packages")
+	requireTable(t, s, "trusted_keys")
+
+	cols := tableColumns(t, s, "packages")
+	for _, name := range []string{"id", "name", "version", "revision", "manifest", "lock", "trust", "signer_key_id", "created_at"} {
+		require.Contains(t, cols, name, "packages must have column %s", name)
+	}
+	require.Equal(t, 1, cols["id"].pk, "id must be the primary key")
+	require.Equal(t, "BLOB", cols["manifest"].typ)
+	require.Equal(t, "BLOB", cols["lock"].typ)
+	require.Equal(t, "INTEGER", cols["revision"].typ)
+	require.Equal(t, "INTEGER", cols["created_at"].typ, "created_at must store Unix milliseconds")
+	for _, name := range []string{"name", "version", "revision", "manifest", "lock", "trust", "signer_key_id", "created_at"} {
+		require.True(t, cols[name].notNull, "packages.%s must be NOT NULL", name)
+	}
+	requireIndex(t, s, "idx_packages_name")
+
+	keyCols := tableColumns(t, s, "trusted_keys")
+	for _, name := range []string{"key_id", "name", "pubkey", "created_at"} {
+		require.Contains(t, keyCols, name, "trusted_keys must have column %s", name)
+	}
+	require.Equal(t, 1, keyCols["key_id"].pk, "key_id must be the primary key")
+	require.Equal(t, "BLOB", keyCols["pubkey"].typ)
+	require.Equal(t, "INTEGER", keyCols["created_at"].typ, "created_at must store Unix milliseconds")
+	for _, name := range []string{"name", "pubkey", "created_at"} {
+		require.True(t, keyCols[name].notNull, "trusted_keys.%s must be NOT NULL", name)
+	}
+}
+
+func TestPackageCRUD(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	now := time.UnixMilli(1_700_000_000_000)
+
+	_, err := s.GetPackage(ctx, "missing")
+	require.ErrorIs(t, err, ErrNotFound)
+
+	signed := PackageRecord{
+		ID:          "docker-engine-1.4.0-1",
+		Name:        "docker-engine",
+		Version:     "1.4.0",
+		Revision:    1,
+		Manifest:    []byte("apiVersion: opsx.suaniao.tech/v1alpha1\nkind: Package\n"),
+		Lock:        []byte("artifacts:\n  docker-engine.tar.gz:\n    sha256: abcd\n"),
+		Trust:       string(pkgsign.TrustSigned),
+		SignerKeyID: "0123456789abcdef",
+		CreatedAt:   now,
+	}
+	require.NoError(t, s.PutPackage(ctx, signed))
+	got, err := s.GetPackage(ctx, signed.ID)
+	require.NoError(t, err)
+	require.Equal(t, signed, got, "all package fields must round-trip")
+
+	unsigned := PackageRecord{
+		ID:        "tools-0.1.0-1",
+		Name:      "tools",
+		Version:   "0.1.0",
+		Revision:  1,
+		Manifest:  []byte("kind: Package\n"),
+		Lock:      []byte("artifacts: {}\n"),
+		Trust:     string(pkgsign.TrustUnsigned),
+		CreatedAt: now.Add(time.Second),
+	}
+	require.NoError(t, s.PutPackage(ctx, unsigned))
+	got, err = s.GetPackage(ctx, unsigned.ID)
+	require.NoError(t, err)
+	require.Equal(t, unsigned, got)
+	require.Empty(t, got.SignerKeyID, "unsigned packages have no signer key id")
+
+	list, err := s.ListPackages(ctx)
+	require.NoError(t, err)
+	require.Len(t, list, 2)
+	require.Equal(t, "docker-engine-1.4.0-1", list[0].ID, "list must be ordered by name")
+	require.Equal(t, "tools-0.1.0-1", list[1].ID)
+
+	// Re-importing the same id replaces the record instead of duplicating.
+	signed.Manifest = []byte("updated manifest")
+	require.NoError(t, s.PutPackage(ctx, signed))
+	got, err = s.GetPackage(ctx, signed.ID)
+	require.NoError(t, err)
+	require.Equal(t, []byte("updated manifest"), got.Manifest)
+	list, err = s.ListPackages(ctx)
+	require.NoError(t, err)
+	require.Len(t, list, 2)
+}
+
+func TestTrustedKeyCRUD(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	keyID := pkgsign.KeyID(pub)
+
+	_, _, err = s.GetTrustedKey(ctx, keyID)
+	require.ErrorIs(t, err, ErrNotFound)
+
+	require.NoError(t, s.AddTrustedKey(ctx, "vendor-a", pub))
+	name, gotPub, err := s.GetTrustedKey(ctx, keyID)
+	require.NoError(t, err)
+	require.Equal(t, "vendor-a", name)
+	require.Equal(t, pub, gotPub)
+
+	pub2, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	require.NoError(t, s.AddTrustedKey(ctx, "vendor-b", pub2))
+
+	keys, err := s.ListTrustedKeys(ctx)
+	require.NoError(t, err)
+	require.Len(t, keys, 2)
+	require.Equal(t, "vendor-a", keys[0].Name, "list must be ordered by name")
+	require.Equal(t, keyID, keys[0].KeyID)
+	require.Equal(t, pub, keys[0].PubKey)
+	require.False(t, keys[0].CreatedAt.IsZero())
+	require.Equal(t, "vendor-b", keys[1].Name)
+	require.Equal(t, pkgsign.KeyID(pub2), keys[1].KeyID)
+
+	// Adding the same key again is an error, not a silent overwrite.
+	require.Error(t, s.AddTrustedKey(ctx, "vendor-a-again", pub))
+
+	// Invalid inputs are rejected.
+	require.Error(t, s.AddTrustedKey(ctx, "", pub))
+	require.Error(t, s.AddTrustedKey(ctx, "bad-key", ed25519.PublicKey([]byte{1, 2, 3})))
+
+	require.NoError(t, s.RemoveTrustedKey(ctx, keyID))
+	_, _, err = s.GetTrustedKey(ctx, keyID)
+	require.ErrorIs(t, err, ErrNotFound)
+	require.ErrorIs(t, s.RemoveTrustedKey(ctx, keyID), ErrNotFound)
+
+	keys, err = s.ListTrustedKeys(ctx)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	require.Equal(t, "vendor-b", keys[0].Name)
+}
