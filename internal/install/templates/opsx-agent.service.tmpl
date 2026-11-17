@@ -1,0 +1,14 @@
+[Unit]
+Description=opsx agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/opsx/bin/opsx-agent run
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
