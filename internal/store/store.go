@@ -74,6 +74,14 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// DB exposes the underlying database handle for packages that implement
+// their own storage operations on top of the shared schema (e.g. audit).
+// The handle is limited to a single connection; callers must not change
+// its concurrency settings.
+func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
 // migrate applies every embedded migration whose version is newer than the
 // recorded schema version. Each migration runs in its own transaction.
 func (s *Store) migrate() error {
