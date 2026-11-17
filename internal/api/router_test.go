@@ -103,35 +103,39 @@ func TestRouterAcceptsValidSession(t *testing.T) {
 	req := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil), sess)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
-	// Auth passes; the handler is still a placeholder (Task 8).
-	require.Equal(t, http.StatusNotImplemented, w.Code)
+	// Auth passes and the nodes handler returns the (empty) list.
+	require.Equal(t, http.StatusOK, w.Code)
 }
 
 // TestRouterRoutesRegistered checks every resource route in the table
-// resolves (not 404/405). Those handlers are placeholders until Task 8,
-// so an authenticated request must reach the 501 placeholder. The auth
-// routes are real handlers now and are covered by auth_test.go.
+// resolves (not 404/405) and reaches its handler. The auth routes are
+// covered by auth_test.go. Without Enroll/TSDB configured, token creation
+// and metrics queries report 501; openapi.json is still a placeholder.
 func TestRouterRoutesRegistered(t *testing.T) {
 	st := openTestStore(t)
 	h := NewRouter(st, RouterOptions{})
 	sess := newSession(t, st)
 
-	routes := []struct{ method, path string }{
-		{http.MethodGet, "/api/v1/nodes"},
-		{http.MethodGet, "/api/v1/nodes/node-1"},
-		{http.MethodDelete, "/api/v1/nodes/node-1"},
-		{http.MethodPost, "/api/v1/tokens"},
-		{http.MethodGet, "/api/v1/tokens"},
-		{http.MethodDelete, "/api/v1/tokens/token-1"},
-		{http.MethodGet, "/api/v1/metrics/query"},
-		{http.MethodGet, "/api/v1/audit/logs"},
-		{http.MethodGet, "/api/v1/openapi.json"},
+	routes := []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodGet, "/api/v1/nodes", http.StatusOK},
+		{http.MethodGet, "/api/v1/nodes/node-1", http.StatusNotFound},
+		{http.MethodDelete, "/api/v1/nodes/node-1", http.StatusNotFound},
+		{http.MethodPost, "/api/v1/tokens", http.StatusNotImplemented},
+		{http.MethodGet, "/api/v1/tokens", http.StatusOK},
+		{http.MethodDelete, "/api/v1/tokens/token-1", http.StatusNotFound},
+		{http.MethodGet, "/api/v1/metrics/query", http.StatusNotImplemented},
+		{http.MethodGet, "/api/v1/metrics/query_range", http.StatusNotImplemented},
+		{http.MethodGet, "/api/v1/audit/logs", http.StatusOK},
+		{http.MethodGet, "/api/v1/openapi.json", http.StatusNotImplemented},
 	}
 	for _, rt := range routes {
 		req := withSession(httptest.NewRequest(rt.method, rt.path, nil), sess)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
-		require.Equal(t, http.StatusNotImplemented, w.Code, "%s %s", rt.method, rt.path)
+		require.Equal(t, rt.want, w.Code, "%s %s", rt.method, rt.path)
 	}
 }
 

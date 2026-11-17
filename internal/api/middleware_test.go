@@ -104,7 +104,7 @@ func TestCSRFAllowsValidToken(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	require.NotEqual(t, http.StatusForbidden, w.Code)
-	require.Equal(t, http.StatusNotImplemented, w.Code) // placeholder handler
+	require.Equal(t, http.StatusNotImplemented, w.Code) // no enrollment service configured
 }
 
 func TestCSRFDisabledIsPassThrough(t *testing.T) {
@@ -175,7 +175,7 @@ func TestSessionAuthTouchesSession(t *testing.T) {
 	req := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil), sess)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
-	require.Equal(t, http.StatusNotImplemented, w.Code)
+	require.Equal(t, http.StatusOK, w.Code)
 
 	got, err := st.GetLoginSession(context.Background(), sess.ID)
 	require.NoError(t, err)
@@ -195,7 +195,7 @@ func TestAuditLogMiddlewareRecordsAction(t *testing.T) {
 	req.Header.Set("X-Forwarded-For", "203.0.113.7, 10.0.0.1")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
-	require.Equal(t, http.StatusNotImplemented, w.Code) // placeholder handler
+	require.Equal(t, http.StatusNotImplemented, w.Code) // no enrollment service configured
 
 	entries, err := audit.List(context.Background(), st, time.Now().Add(-time.Minute), time.Now().Add(time.Minute), 0)
 	require.NoError(t, err)
@@ -205,7 +205,7 @@ func TestAuditLogMiddlewareRecordsAction(t *testing.T) {
 	require.Equal(t, "admin", e.Actor)
 	require.Equal(t, "203.0.113.7", e.SourceIP)
 	require.Equal(t, "token", e.TargetType)
-	require.Equal(t, "failure", e.Result) // placeholder responds 501
+	require.Equal(t, "failure", e.Result) // unconfigured service responds 501
 	require.Contains(t, e.Params, "prod")
 	require.Contains(t, e.Params, "***")
 	require.NotContains(t, e.Params, "hunter2")

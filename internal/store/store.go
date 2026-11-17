@@ -39,6 +39,9 @@ var (
 	// The reason (unknown, wrong secret, expired or already used) is
 	// deliberately not distinguished.
 	ErrTokenInvalid = errors.New("invalid join token")
+	// ErrTokenUsed is returned when an operation requires an unused join
+	// token but the token has already been consumed.
+	ErrTokenUsed = errors.New("join token already used")
 )
 
 // Store wraps the control-plane SQLite database.

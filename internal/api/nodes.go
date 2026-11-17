@@ -1,0 +1,143 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package api
+
+import (
+	"errors"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/suaniao-tech/opsx/internal/identity"
+	"github.com/suaniao-tech/opsx/internal/store"
+)
+
+// nodeView is the JSON representation of a node in management API
+// responses. Times are RFC3339; last_seen is null while the node has
+// never connected.
+type nodeView struct {
+	ID            string            `json:"id"`
+	Hostname      string            `json:"hostname"`
+	Role          string            `json:"role"`
+	Group         string            `json:"group"`
+	Identity      identity.Features `json:"identity"`
+	Status        string            `json:"status"`
+	AgentVersion  string            `json:"agent_version"`
+	Outdated      bool              `json:"outdated"`
+	LastAddr      string            `json:"last_addr"`
+	LastSeen      *time.Time        `json:"last_seen"`
+	ClockSkewMS   int64             `json:"clock_skew_ms"`
+	SuspectedCopy bool              `json:"suspected_copy"`
+	CertSerial    string            `json:"cert_serial"`
+	CertNotAfter  time.Time         `json:"cert_not_after"`
+	CreatedAt     time.Time         `json:"created_at"`
+}
+
+// newNodeView converts a stored node to its API representation.
+func newNodeView(n store.Node) nodeView {
+	return nodeView{
+		ID:            n.ID,
+		Hostname:      n.Hostname,
+		Role:          string(n.Role),
+		Group:         n.Group,
+		Identity:      n.Identity,
+		Status:        n.Status,
+		AgentVersion:  n.AgentVersion,
+		Outdated:      n.Outdated,
+		LastAddr:      n.LastAddr,
+		LastSeen:      n.LastSeen,
+		ClockSkewMS:   n.ClockSkew.Milliseconds(),
+		SuspectedCopy: n.SuspectedCopy,
+		CertSerial:    n.CertSerial,
+		CertNotAfter:  n.CertNotAfter,
+		CreatedAt:     n.CreatedAt,
+	}
+}
+
+// listNodesHandler serves GET /api/v1/nodes. The optional status and group
+// query parameters filter the list by exact match; without them every
+// node is returned, ordered by id.
+func listNodesHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		nodes, err := st.ListNodes(r.Context())
+		if err != nil {
+			slog.Error("api: list nodes", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		status := r.URL.Query().Get("status")
+		group := r.URL.Query().Get("group")
+		views := make([]nodeView, 0, len(nodes))
+		for _, n := range nodes {
+			if status != "" && n.Status != status {
+				continue
+			}
+			if group != "" && n.Group != group {
+				continue
+			}
+			views = append(views, newNodeView(n))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"nodes": views})
+	}
+}
+
+// getNodeHandler serves GET /api/v1/nodes/{id}: the node's host identity,
+// online status and agent version. Unknown ids yield 404.
+func getNodeHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		n, err := st.GetNode(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		if err != nil {
+			slog.Error("api: get node", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, newNodeView(n))
+	}
+}
+
+// deleteNodeHandler serves DELETE /api/v1/nodes/{id}. It removes the node
+// and denylists it so it cannot silently rejoin; the optional reason query
+// parameter is recorded on the denylist entry. Success yields 204, unknown
+// ids 404.
+//
+// The AuditLog middleware already records node.delete for this route; the
+// handler must not write an audit entry itself.
+func deleteNodeHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		reason := r.URL.Query().Get("reason")
+		if reason == "" {
+			reason = "deleted via management API"
+		}
+		err := st.DeleteNode(r.Context(), id, reason)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		if err != nil {
+			slog.Error("api: delete node", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}

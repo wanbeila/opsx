@@ -75,20 +75,82 @@ func (s *Store) GetJoinToken(ctx context.Context, id string) (JoinToken, error) 
 	return s.getJoinToken(ctx, id)
 }
 
+// joinTokenColumns is the canonical column list used by join token
+// queries; it must stay in sync with scanJoinToken.
+const joinTokenColumns = `id, secret_hash, group_name, expires_at, used_at, used_by, created_at`
+
+// ListJoinTokens returns all join tokens, newest first (ties broken by id).
+func (s *Store) ListJoinTokens(ctx context.Context) ([]JoinToken, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+joinTokenColumns+` FROM join_tokens ORDER BY created_at DESC, id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list join tokens: %w", err)
+	}
+	defer rows.Close()
+	tokens := make([]JoinToken, 0)
+	for rows.Next() {
+		t, err := scanJoinToken(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: list join tokens: %w", err)
+		}
+		tokens = append(tokens, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list join tokens: %w", err)
+	}
+	return tokens, nil
+}
+
+// DeleteJoinToken removes an unused join token. It returns ErrNotFound
+// when no token has the given id and ErrTokenUsed when the token has
+// already been consumed; consumed tokens are kept as enrollment history.
+func (s *Store) DeleteJoinToken(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM join_tokens WHERE id = ? AND used_at IS NULL`, id)
+	if err != nil {
+		return fmt.Errorf("store: delete join token %q: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: delete join token %q: %w", id, err)
+	}
+	if n > 0 {
+		return nil
+	}
+	// Nothing was deleted: distinguish an unknown id from a used token.
+	var exists int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM join_tokens WHERE id = ?)`, id).Scan(&exists); err != nil {
+		return fmt.Errorf("store: delete join token %q: %w", id, err)
+	}
+	if exists == 0 {
+		return ErrNotFound
+	}
+	return ErrTokenUsed
+}
+
 // getJoinToken loads a token row by id.
 func (s *Store) getJoinToken(ctx context.Context, id string) (JoinToken, error) {
-	var t JoinToken
-	var expiresAt, createdAt int64
-	var usedAt sql.NullInt64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, secret_hash, group_name, expires_at, used_at, used_by, created_at
-		 FROM join_tokens WHERE id = ?`, id).
-		Scan(&t.ID, &t.SecretHash, &t.Group, &expiresAt, &usedAt, &t.UsedBy, &createdAt)
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+joinTokenColumns+` FROM join_tokens WHERE id = ?`, id)
+	t, err := scanJoinToken(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return JoinToken{}, ErrNotFound
 	}
 	if err != nil {
 		return JoinToken{}, fmt.Errorf("store: get join token %q: %w", id, err)
+	}
+	return t, nil
+}
+
+// scanJoinToken decodes one join_tokens row. It accepts both *sql.Row and
+// *sql.Rows.
+func scanJoinToken(row interface{ Scan(dest ...any) error }) (JoinToken, error) {
+	var t JoinToken
+	var expiresAt, createdAt int64
+	var usedAt sql.NullInt64
+	err := row.Scan(&t.ID, &t.SecretHash, &t.Group, &expiresAt, &usedAt, &t.UsedBy, &createdAt)
+	if err != nil {
+		return JoinToken{}, err
 	}
 	t.ExpiresAt = time.UnixMilli(expiresAt)
 	t.CreatedAt = time.UnixMilli(createdAt)
