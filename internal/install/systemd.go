@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package install renders the systemd service units used to install the
-// opsx control plane and agent on Linux hosts.
+// Package install installs the opsx control plane and agent on Linux
+// hosts: it renders the systemd service units, copies the binaries into
+// place and enables the services.
 package install
 
 import (

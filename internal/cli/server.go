@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/enroll"
+	"github.com/suaniao-tech/opsx/internal/install"
 	"github.com/suaniao-tech/opsx/internal/server"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
@@ -67,6 +69,7 @@ func NewServerCommand() *cobra.Command {
 	}
 	root.AddCommand(
 		newServerRunCommand(),
+		newServerInstallCommand(),
 		newTokenCommand(),
 		newInitTokenCommand(),
 		newNodeCommand(),
@@ -74,6 +77,52 @@ func NewServerCommand() *cobra.Command {
 		newVersionCommand("opsx"),
 	)
 	return root
+}
+
+// newServerInstallCommand builds "opsx install": it copies the running
+// binary into place, renders the systemd unit and enables the service.
+// Installation only supports Linux (systemd).
+func newServerInstallCommand() *cobra.Command {
+	var (
+		coLocated   bool
+		forceUnsafe bool
+	)
+	cmd := &cobra.Command{
+		Use:   "install",
+		Short: "安装控制面（复制二进制、生成 systemd 单元并启用服务）",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := requireLinux(); err != nil {
+				return err
+			}
+			if coLocated && forceUnsafe {
+				fmt.Fprintln(cmd.ErrOrStderr(), "警告: 已跳过同机模式资源检查（--i-know-what-i-am-doing）")
+			}
+			err := install.InstallServer(install.ServerInstallOptions{
+				CoLocated:   coLocated,
+				ForceUnsafe: forceUnsafe,
+			})
+			if errors.Is(err, install.ErrInsufficientResources) {
+				return fmt.Errorf("%w；如确认风险，可使用 --i-know-what-i-am-doing 跳过资源检查", err)
+			}
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "控制面已安装，运行 systemctl start opsx 启动服务")
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&coLocated, "co-located", false, "同机模式：本机同时运行 agent，服务单元将限制 CPU 与内存")
+	cmd.Flags().BoolVar(&forceUnsafe, "i-know-what-i-am-doing", false, "跳过同机模式资源检查（仅限明确知晓风险时使用）")
+	return cmd
+}
+
+// requireLinux rejects install commands on non-Linux platforms:
+// installation targets systemd, which only exists on Linux.
+func requireLinux() error {
+	if runtime.GOOS != "linux" {
+		return fmt.Errorf("install 仅支持 Linux（systemd），当前平台 %s 不支持", runtime.GOOS)
+	}
+	return nil
 }
 
 // newServerRunCommand builds the "opsx server" subcommand. SIGINT/SIGTERM

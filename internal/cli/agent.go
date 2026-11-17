@@ -27,6 +27,7 @@ import (
 
 	"github.com/suaniao-tech/opsx/internal/agent"
 	"github.com/suaniao-tech/opsx/internal/identity"
+	"github.com/suaniao-tech/opsx/internal/install"
 	"github.com/suaniao-tech/opsx/internal/version"
 	"github.com/suaniao-tech/opsx/internal/wire"
 )
@@ -46,11 +47,33 @@ func NewAgentCommand() *cobra.Command {
 		SilenceUsage: true,
 	}
 	root.AddCommand(
+		newAgentInstallCommand(),
 		newAgentJoinCommand(),
 		newAgentRunCommand(),
 		newVersionCommand("opsx-agent"),
 	)
 	return root
+}
+
+// newAgentInstallCommand builds "opsx-agent install": it copies the
+// running binary into place, renders the systemd unit and enables the
+// service. Installation only supports Linux (systemd).
+func newAgentInstallCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "install",
+		Short: "安装 agent（复制二进制、生成 systemd 单元并启用服务）",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := requireLinux(); err != nil {
+				return err
+			}
+			if err := install.InstallAgent(install.AgentInstallOptions{}); err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "agent 已安装，请先运行 opsx-agent join 加入控制面，再运行 systemctl start opsx-agent 启动服务")
+			return nil
+		},
+	}
+	return cmd
 }
 
 // newAgentJoinCommand builds "opsx-agent join": it enrolls this machine
