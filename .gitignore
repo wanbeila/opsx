@@ -35,3 +35,6 @@ Thumbs.db
 # Test coverage
 coverage.html
 coverage.out
+
+# Subagent 实施工作目录（任务 brief 等过程文件）
+/.superpowers/
