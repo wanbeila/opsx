@@ -198,6 +198,41 @@ func (w *WAL) Close() error {
 	return nil
 }
 
+// rotate closes the active segment so the next Write opens a fresh
+// one. Backfill calls it before replaying the backlog: batches buffered
+// afterwards land in a new segment that WALReader.Drain never deletes,
+// and the sealed files can be removed while the WAL stays open for
+// writing (Windows forbids deleting open files).
+func (w *WAL) rotate() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return errWALClosed
+	}
+	if w.cur != nil {
+		err := w.cur.Close()
+		w.cur = nil
+		return err
+	}
+	return nil
+}
+
+// syncAfterDrain drops bookkeeping for segment files deleted externally
+// by WALReader.Drain, so TotalBytes, OldestTimestamp and eviction stay
+// accurate after a successful backfill. The active segment, if any, is
+// left untouched.
+func (w *WAL) syncAfterDrain() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	kept := w.segments[:0]
+	for _, seg := range w.segments {
+		if _, err := os.Stat(filepath.Join(w.dir, seg.name)); err == nil {
+			kept = append(kept, seg)
+		}
+	}
+	w.segments = kept
+}
+
 // TotalBytes returns the sum of all segment file sizes.
 func (w *WAL) TotalBytes() int64 {
 	w.mu.Lock()

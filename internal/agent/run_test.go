@@ -49,6 +49,7 @@ type runFixture struct {
 	nodeID   string
 	config   Config
 	features identity.Features
+	agentDir string
 }
 
 // newRunFixture starts a control plane in a temp dir, creates a join
@@ -115,6 +116,7 @@ func newRunFixture(t *testing.T, mutate func(*server.Options)) *runFixture {
 		nodeID:   res.NodeID,
 		config:   cfg,
 		features: features,
+		agentDir: agentDir,
 	}
 }
 
@@ -130,19 +132,23 @@ func fixedIdentity(f identity.Features) func() (identity.Features, error) {
 	return func() (identity.Features, error) { return f, nil }
 }
 
-// runOptions builds fast-timing Run options for the fixture.
+// runOptions builds fast-timing Run options for the fixture. The
+// metrics WAL lives in the fixture's temp dir so tests never touch the
+// default state dir.
 func (fx *runFixture) runOptions() Options {
 	return Options{
-		Config:        fx.config,
-		Policy:        DefaultPolicy(),
-		Facts:         fakeFacts{hostname: "test-host"},
-		Identity:      fixedIdentity(fx.features),
-		Version:       "0.1.0",
-		Timing:        fastTiming,
-		FactsInterval: 100 * time.Millisecond,
-		RenewCheck:    200 * time.Millisecond,
-		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Rand:          rand.New(rand.NewSource(1)),
+		Config:          fx.config,
+		Policy:          DefaultPolicy(),
+		Facts:           fakeFacts{hostname: "test-host"},
+		Identity:        fixedIdentity(fx.features),
+		Version:         "0.1.0",
+		Timing:          fastTiming,
+		FactsInterval:   100 * time.Millisecond,
+		RenewCheck:      200 * time.Millisecond,
+		MetricsInterval: 100 * time.Millisecond,
+		WALDir:          filepath.Join(fx.agentDir, "wal"),
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Rand:            rand.New(rand.NewSource(1)),
 	}
 }
 

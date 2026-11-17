@@ -38,6 +38,7 @@ import (
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/agent/facts"
+	"github.com/suaniao-tech/opsx/internal/agent/metrics"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/fsutil"
 	"github.com/suaniao-tech/opsx/internal/identity"
@@ -73,6 +74,15 @@ type Options struct {
 	RenewCheck    time.Duration
 	Logger        *slog.Logger
 	Rand          *rand.Rand
+
+	// MetricsInterval is the host metrics collection period (default
+	// 15s). WALDir holds the offline metrics backlog (default
+	// <StateDir>/wal); WALMaxBytes (default 512MB) and WALMaxDuration
+	// (default 24h) cap it, evicting the oldest data first.
+	MetricsInterval time.Duration
+	WALDir          string
+	WALMaxBytes     int64
+	WALMaxDuration  time.Duration
 }
 
 // withDefaults fills zero-valued options.
@@ -95,6 +105,21 @@ func (o Options) withDefaults() Options {
 	}
 	if o.RenewCheck <= 0 {
 		o.RenewCheck = defaultRenewCheck
+	}
+	if o.MetricsInterval <= 0 {
+		o.MetricsInterval = metrics.DefaultInterval
+	}
+	if o.Config.StateDir == "" {
+		o.Config.StateDir = DefaultStateDir
+	}
+	if o.WALDir == "" {
+		o.WALDir = filepath.Join(o.Config.StateDir, "wal")
+	}
+	if o.WALMaxBytes <= 0 {
+		o.WALMaxBytes = metrics.DefaultWALMaxBytes
+	}
+	if o.WALMaxDuration <= 0 {
+		o.WALMaxDuration = metrics.DefaultWALMaxDuration
 	}
 	if o.Facts == nil {
 		o.Facts = facts.NewHost()
@@ -144,7 +169,21 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 
-	// 3. Connection loop: try every server in order, back off when all
+	// 3. Metrics pipeline: the host collector and the offline WAL are
+	// shared across reconnects. The node ID is the certificate's
+	// common name, assigned by the control plane at join time.
+	hostname, err := os.Hostname()
+	if err != nil {
+		r.log.Warn("agent: hostname lookup failed", "err", err)
+	}
+	r.collector = metrics.NewHostCollector(r.cert.Leaf.Subject.CommonName, hostname)
+	r.wal, err = metrics.OpenWAL(o.WALDir, o.WALMaxBytes, o.WALMaxDuration)
+	if err != nil {
+		return fmt.Errorf("agent: open metrics WAL: %w", err)
+	}
+	defer r.wal.Close()
+
+	// 4. Connection loop: try every server in order, back off when all
 	// fail, and reset the attempt counter after each successful connect.
 	attempt := 0
 	for {
@@ -177,7 +216,8 @@ func Run(ctx context.Context, o Options) error {
 }
 
 // runner holds the state shared across reconnects: the node key, the
-// current certificate (swapped on renewal) and the last reported facts.
+// current certificate (swapped on renewal), the last reported facts and
+// the metrics pipeline (collector + offline WAL).
 type runner struct {
 	opts Options
 	log  *slog.Logger
@@ -190,6 +230,9 @@ type runner struct {
 	cert   *tls.Certificate // Leaf is always set
 
 	lastFacts []byte // deterministic serialization of the last reported facts
+
+	collector metrics.Collector
+	wal       *metrics.WAL
 }
 
 // loadPKI reads ca.crt, node.crt and node.key from the PKI dir and builds
@@ -344,6 +387,32 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 	if err := r.reportFacts(ctx, control, true); err != nil {
 		return err
 	}
+
+	// Metrics: push live batches every MetricsInterval and replay any
+	// WAL backlog left by an outage (or a previous run) over a separate
+	// rate-limited stream. Both stop when this session ends; the WAL
+	// itself survives reconnects.
+	pusher := metrics.NewPusher(control, r.collector, r.wal, r.opts.MetricsInterval, r.log)
+	pushCtx, pushCancel := context.WithCancel(ctx)
+	var pushWG sync.WaitGroup
+	pushWG.Add(1)
+	go func() {
+		defer pushWG.Done()
+		_ = pusher.Run(pushCtx)
+	}()
+	if r.wal.TotalBytes() > 0 {
+		pushWG.Add(1)
+		go func() {
+			defer pushWG.Done()
+			if err := pusher.Backfill(pushCtx); err != nil && pushCtx.Err() == nil {
+				r.log.Warn("agent: metrics backfill failed", "err", err)
+			}
+		}()
+	}
+	defer func() {
+		pushCancel()
+		pushWG.Wait()
+	}()
 
 	monCtx, monCancel := context.WithCancel(ctx)
 	defer monCancel()
