@@ -1,0 +1,193 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package enroll implements the control-plane side of agent enrollment:
+// one-time join tokens, the join service and its HTTP endpoints.
+package enroll
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/suaniao-tech/opsx/internal/crypto/pki"
+	"github.com/suaniao-tech/opsx/internal/identity"
+	"github.com/suaniao-tech/opsx/internal/store"
+)
+
+// ErrBadCSR is returned when the submitted CSR cannot be parsed or fails
+// validation. It is reported before the join token is consumed.
+var ErrBadCSR = errors.New("bad CSR")
+
+// Service implements agent enrollment on the control plane.
+type Service struct {
+	Store   *store.Store
+	CA      *pki.CA          // may be nil when only creating tokens
+	Now     func() time.Time // nil means time.Now
+	CertTTL time.Duration    // 0 means pki.NodeCertTTL
+}
+
+// now returns the current time according to the service clock.
+func (s *Service) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+// certTTL returns the effective node certificate validity period.
+func (s *Service) certTTL() time.Duration {
+	if s.CertTTL > 0 {
+		return s.CertTTL
+	}
+	return pki.NodeCertTTL
+}
+
+// JoinRequest is the body of an agent join request.
+type JoinRequest struct {
+	Token        string            `json:"token"`
+	CSR          []byte            `json:"csr"`
+	Identity     identity.Features `json:"identity"`
+	AgentVersion string            `json:"agent_version"`
+}
+
+// JoinResponse is returned to a successfully joined agent. Cert is the
+// PEM-encoded node certificate.
+type JoinResponse struct {
+	NodeID   string   `json:"node_id"`
+	Cert     []byte   `json:"cert"`
+	Warnings []string `json:"warnings"`
+}
+
+// Join enrolls an agent: it validates the token format and the CSR, consumes
+// the one-time token, signs a node certificate and creates a pending node
+// record whose group comes from the token. Duplicate identity features only
+// produce warnings; clones are allowed to join.
+func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, error) {
+	// 1. Parse the token format (no side effects).
+	id, secretHash, err := parseToken(req.Token)
+	if err != nil {
+		return JoinResponse{}, err
+	}
+
+	// 2. Validate the CSR before consuming the token so a malformed
+	// request does not burn a one-time token.
+	if err := validateCSR(req.CSR); err != nil {
+		return JoinResponse{}, err
+	}
+
+	// 3. Generate the node ID.
+	u, err := uuid.NewV7()
+	if err != nil {
+		return JoinResponse{}, fmt.Errorf("enroll: generate node id: %w", err)
+	}
+	nodeID := u.String()
+	now := s.now()
+
+	// 4. Consume the token atomically.
+	tok, err := s.Store.ConsumeJoinToken(ctx, id, secretHash, now, nodeID)
+	if err != nil {
+		if errors.Is(err, store.ErrTokenInvalid) {
+			return JoinResponse{}, ErrInvalidToken
+		}
+		return JoinResponse{}, err
+	}
+
+	// 5. Sign the node certificate.
+	if s.CA == nil {
+		return JoinResponse{}, errors.New("enroll: CA is not configured")
+	}
+	cert, err := s.CA.SignNode(req.CSR, nodeID, pki.RoleAgent, s.certTTL(), now)
+	if err != nil {
+		return JoinResponse{}, fmt.Errorf("enroll: sign node certificate: %w", err)
+	}
+
+	// 6. Create the node record as pending; the group comes from the token.
+	if err := s.Store.CreateNode(ctx, store.Node{
+		ID:           nodeID,
+		Hostname:     req.Identity.Hostname,
+		Role:         pki.RoleAgent,
+		Group:        tok.Group,
+		Identity:     req.Identity,
+		CertSerial:   cert.SerialNumber.String(),
+		CertNotAfter: cert.NotAfter,
+		Status:       store.StatusPending,
+		AgentVersion: req.AgentVersion,
+		CreatedAt:    now,
+	}); err != nil {
+		return JoinResponse{}, fmt.Errorf("enroll: create node: %w", err)
+	}
+
+	// 7. Warn about identity features shared with existing nodes.
+	warnings, err := s.duplicateWarnings(ctx, nodeID, req.Identity)
+	if err != nil {
+		return JoinResponse{}, err
+	}
+
+	return JoinResponse{
+		NodeID:   nodeID,
+		Cert:     pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}),
+		Warnings: warnings,
+	}, nil
+}
+
+// validateCSR parses and checks a DER-encoded CSR. It mirrors the checks
+// performed by pki.CA.SignNode so invalid CSRs are rejected before the join
+// token is consumed.
+func validateCSR(csrDER []byte) error {
+	csr, err := x509.ParseCertificateRequest(csrDER)
+	if err != nil {
+		return fmt.Errorf("%w: parse: %v", ErrBadCSR, err)
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return fmt.Errorf("%w: signature: %v", ErrBadCSR, err)
+	}
+	pub, ok := csr.PublicKey.(*ecdsa.PublicKey)
+	if !ok || pub.Curve != elliptic.P256() {
+		return fmt.Errorf("%w: key must be ECDSA P-256", ErrBadCSR)
+	}
+	return nil
+}
+
+// duplicateWarnings builds one warning per existing node whose identity
+// features overlap with the joining node's. The joining node itself (already
+// stored) is excluded.
+func (s *Service) duplicateWarnings(ctx context.Context, selfID string, f identity.Features) ([]string, error) {
+	nodes, err := s.Store.ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var warnings []string
+	for _, n := range nodes {
+		if n.ID == selfID {
+			continue
+		}
+		dups := identity.Duplicates(n.Identity, f)
+		if len(dups) == 0 {
+			continue
+		}
+		warnings = append(warnings, fmt.Sprintf(
+			"身份特征与节点 %s（%s）重复：%s；如为模板克隆，请在本机执行 systemd-machine-id-setup 后重新加入",
+			n.ID, n.Hostname, strings.Join(dups, "、")))
+	}
+	return warnings, nil
+}
