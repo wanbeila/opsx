@@ -1,0 +1,128 @@
+syntax = "proto3";
+
+package opsx.agent.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/suaniao-tech/opsx/gen/opsx/agent/v1;agentv1";
+
+// agent 调用控制面
+service ControlService {
+  rpc Hello(HelloRequest) returns (HelloResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  rpc ReportFacts(Facts) returns (Ack); // 主机信息
+  rpc PushMetrics(stream MetricsBatch) returns (Ack); // remote_write 格式
+  rpc ReportTaskEvents(stream TaskEvent) returns (Ack); // 任务进度与日志
+  rpc ReportAudit(stream LocalAuditRecord) returns (Ack); // 本地审计补报
+  rpc ReportPolicyDenial(PolicyDenial) returns (Ack); // 超出本地策略的请求
+  rpc RenewCertificate(RenewRequest) returns (RenewResponse);
+}
+
+// 控制面调用 agent
+service AgentService {
+  rpc RunTask(TaskSpec) returns (stream TaskEvent); // 执行任务并流式返回
+  rpc CancelTask(CancelRequest) returns (Ack);
+  rpc GetFacts(FactsRequest) returns (Facts);
+  rpc TailLogs(LogRequest) returns (stream LogLine); // journald 或容器日志
+  rpc OpenTerminal(stream TerminalInput) returns (stream TerminalOutput);
+  rpc Probe(ProbeRequest) returns (ProbeResult); // 端口、HTTP、时钟偏差等预检
+  rpc ReloadScrapeTargets(ScrapeTargets) returns (Ack);
+}
+
+// ===== 本计划（M1-P1）用到的消息 =====
+
+message HelloRequest {
+  string agent_version = 1;
+  PolicySummary policy = 2;
+}
+
+message PolicySummary {
+  string mode = 1;
+  bool terminal = 2;
+  bool scripts = 3;
+}
+
+message HelloResponse {
+  string node_id = 1;
+  string server_version = 2;
+  bool outdated = 3;
+}
+
+message HeartbeatRequest {
+  google.protobuf.Timestamp agent_time = 1;
+  bool shutting_down = 2;
+}
+
+message HeartbeatResponse {
+  google.protobuf.Timestamp server_time = 1;
+}
+
+message Facts {
+  string hostname = 1;
+  string os = 2;
+  string os_version = 3;
+  string kernel = 4;
+  string arch = 5;
+  int32 cpu_cores = 6;
+  uint64 memory_bytes = 7;
+  repeated Disk disks = 8;
+  repeated Nic nics = 9;
+  string timezone = 10;
+  string docker_version = 11;
+  string containerd_version = 12;
+  string selinux = 13;
+  string firewall = 14;
+}
+
+message Disk {
+  string mountpoint = 1;
+  string device = 2;
+  string fstype = 3;
+  uint64 total_bytes = 4;
+}
+
+message Nic {
+  string name = 1;
+  string mac = 2;
+  repeated string addrs = 3;
+}
+
+message RenewRequest {
+  bytes csr_der = 1;
+}
+
+message RenewResponse {
+  bytes cert_der = 1;
+}
+
+message Ack {}
+
+message FactsRequest {}
+
+// ===== 其他消息（本计划定义为空，后续计划补字段） =====
+
+message MetricsBatch {}
+
+message TaskEvent {}
+
+message LocalAuditRecord {}
+
+message PolicyDenial {}
+
+message TaskSpec {}
+
+message CancelRequest {}
+
+message LogRequest {}
+
+message LogLine {}
+
+message TerminalInput {}
+
+message TerminalOutput {}
+
+message ProbeRequest {}
+
+message ProbeResult {}
+
+message ScrapeTargets {}
