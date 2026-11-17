@@ -68,8 +68,8 @@ const (
 )
 
 // NewServerCommand builds the opsx root command with the server,
-// install/uninstall, backup/restore, key custody, token, node and version
-// subcommands.
+// install/uninstall, backup/restore, key custody, token, node, task and
+// version subcommands.
 func NewServerCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:          "opsx",
@@ -87,6 +87,7 @@ func NewServerCommand() *cobra.Command {
 		newTokenCommand(),
 		newInitTokenCommand(),
 		newNodeCommand(),
+		newTaskCommand(),
 		newQueryCommand(),
 		newVersionCommand("opsx"),
 	)

@@ -80,6 +80,10 @@ func TestOpenAPISpecCoversAllRoutes(t *testing.T) {
 		{http.MethodGet, "/api/v1/metrics/query"},
 		{http.MethodGet, "/api/v1/metrics/query_range"},
 		{http.MethodGet, "/api/v1/audit/logs"},
+		{http.MethodPost, "/api/v1/tasks"},
+		{http.MethodGet, "/api/v1/tasks"},
+		{http.MethodGet, "/api/v1/tasks/{id}"},
+		{http.MethodPost, "/api/v1/tasks/{id}/cancel"},
 		{http.MethodPost, "/api/v1/init"},
 		{http.MethodGet, "/api/v1/openapi.json"},
 	}

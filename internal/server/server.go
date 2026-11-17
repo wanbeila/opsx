@@ -266,6 +266,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		CSRFEnabled: true,
 		Enroll:      enrollSvc,
 		TSDB:        db,
+		Tasks:       s.tasks,
 	}))
 
 	if *o.UIEnabled {

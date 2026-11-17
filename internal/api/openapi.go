@@ -53,6 +53,7 @@ const openAPISpec = `{
     { "name": "auth", "description": "登录与会话" },
     { "name": "nodes", "description": "被管节点" },
     { "name": "tokens", "description": "agent 接入令牌" },
+    { "name": "tasks", "description": "任务编排" },
     { "name": "metrics", "description": "PromQL 指标查询" },
     { "name": "audit", "description": "审计日志" },
     { "name": "init", "description": "首次启动初始化" },
@@ -325,6 +326,178 @@ const openAPISpec = `{
             }
           },
           "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/tasks": {
+      "post": {
+        "tags": ["tasks"],
+        "summary": "创建任务",
+        "description": "为指定节点创建 pending 任务，节点在线时立即下发。同一 (node_id, instance) 同时只允许一个 pending/running 任务，instance 为空时按节点级加锁。未配置任务服务时返回 501。",
+        "operationId": "createTask",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateTaskRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "任务已创建",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TaskResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": {
+            "description": "节点不存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "409": {
+            "description": "同一 (node_id, instance) 已有活跃任务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置任务服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": ["tasks"],
+        "summary": "任务列表",
+        "description": "返回全部任务（最新优先）；可选 node_id/status 参数按精确匹配过滤。未配置任务服务时返回 501。",
+        "operationId": "listTasks",
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "query",
+            "required": false,
+            "description": "按节点 ID 精确过滤",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "按任务状态精确过滤",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "任务列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TaskList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置任务服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "任务 ID",
+          "schema": { "type": "string" }
+        }
+      ],
+      "get": {
+        "tags": ["tasks"],
+        "summary": "任务详情",
+        "description": "返回任务及其事件列表（按 seq 升序）。未配置任务服务时返回 501。",
+        "operationId": "getTask",
+        "responses": {
+          "200": {
+            "description": "任务详情与事件",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TaskDetail" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置任务服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/{id}/cancel": {
+      "post": {
+        "tags": ["tasks"],
+        "summary": "取消任务",
+        "description": "节点在线时通知 agent 取消任务；离线时直接置为 cancelled。已终态的任务取消为幂等操作。未配置任务服务时返回 501。",
+        "operationId": "cancelTask",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "任务 ID",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": { "description": "任务已取消" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置任务服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
         }
       }
     },
@@ -710,6 +883,116 @@ const openAPISpec = `{
           "tokens": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/Token" }
+          }
+        }
+      },
+      "CreateTaskRequest": {
+        "type": "object",
+        "required": ["node_id", "steps"],
+        "properties": {
+          "node_id": { "type": "string", "description": "目标节点 ID" },
+          "instance": {
+            "type": "string",
+            "description": "实例名，可选；为空时按节点级加锁"
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/components/schemas/TaskStep" }
+          }
+        }
+      },
+      "TaskStep": {
+        "type": "object",
+        "required": ["id", "idempotency_key", "module"],
+        "properties": {
+          "id": { "type": "string", "description": "步骤 ID，任务内唯一" },
+          "idempotency_key": {
+            "type": "string",
+            "description": "幂等键；agent 重复收到同一幂等键的步骤时直接返回上次结果"
+          },
+          "module": {
+            "type": "string",
+            "description": "内置模块名，如 file.write、exec.command"
+          },
+          "args": {
+            "type": "object",
+            "description": "模块参数，JSON 对象；缺省为空对象"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "步骤超时（秒）；0 使用模块默认超时"
+          }
+        }
+      },
+      "Task": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "node_id": { "type": "string" },
+          "instance": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "running", "succeeded", "failed", "cancelled", "unknown"]
+          },
+          "steps": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/TaskStep" }
+          },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "TaskEvent": {
+        "type": "object",
+        "properties": {
+          "task_id": { "type": "string" },
+          "step_id": { "type": "string", "description": "任务级事件为空" },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "任务内从 1 单调递增"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["task_started", "step_started", "log", "step_succeeded", "step_failed", "task_succeeded", "task_failed", "task_cancelled"]
+          },
+          "timestamp": { "type": "string", "format": "date-time" },
+          "message": { "type": "string" },
+          "exit_code": { "type": "integer", "format": "int32" },
+          "result": {
+            "type": "object",
+            "description": "步骤结果 JSON；无结果的事件省略该字段"
+          }
+        }
+      },
+      "TaskResponse": {
+        "type": "object",
+        "required": ["task"],
+        "properties": {
+          "task": { "$ref": "#/components/schemas/Task" }
+        }
+      },
+      "TaskDetail": {
+        "type": "object",
+        "required": ["task", "events"],
+        "properties": {
+          "task": { "$ref": "#/components/schemas/Task" },
+          "events": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/TaskEvent" }
+          }
+        }
+      },
+      "TaskList": {
+        "type": "object",
+        "required": ["tasks"],
+        "properties": {
+          "tasks": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Task" }
           }
         }
       },

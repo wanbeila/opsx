@@ -88,7 +88,7 @@ func TestRouterRequiresAuth(t *testing.T) {
 
 	// Other protected routes behave the same. openapi.json is public
 	// and covered by openapi_test.go.
-	for _, path := range []string{"/api/v1/auth/me", "/api/v1/tokens", "/api/v1/audit/logs"} {
+	for _, path := range []string{"/api/v1/auth/me", "/api/v1/tokens", "/api/v1/audit/logs", "/api/v1/tasks"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
@@ -110,8 +110,9 @@ func TestRouterAcceptsValidSession(t *testing.T) {
 
 // TestRouterRoutesRegistered checks every resource route in the table
 // resolves (not 404/405) and reaches its handler. The auth routes are
-// covered by auth_test.go. Without Enroll/TSDB configured, token creation
-// and metrics queries report 501; openapi.json serves the public spec.
+// covered by auth_test.go. Without Enroll/TSDB/Tasks configured, token
+// creation, metrics queries and task management report 501; openapi.json
+// serves the public spec.
 func TestRouterRoutesRegistered(t *testing.T) {
 	st := openTestStore(t)
 	h := NewRouter(st, RouterOptions{})
@@ -130,6 +131,10 @@ func TestRouterRoutesRegistered(t *testing.T) {
 		{http.MethodGet, "/api/v1/metrics/query", http.StatusNotImplemented},
 		{http.MethodGet, "/api/v1/metrics/query_range", http.StatusNotImplemented},
 		{http.MethodGet, "/api/v1/audit/logs", http.StatusOK},
+		{http.MethodPost, "/api/v1/tasks", http.StatusNotImplemented},
+		{http.MethodGet, "/api/v1/tasks", http.StatusNotImplemented},
+		{http.MethodGet, "/api/v1/tasks/task-1", http.StatusNotImplemented},
+		{http.MethodPost, "/api/v1/tasks/task-1/cancel", http.StatusNotImplemented},
 		{http.MethodGet, "/api/v1/openapi.json", http.StatusOK},
 	}
 	for _, rt := range routes {

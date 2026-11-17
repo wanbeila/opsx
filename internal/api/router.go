@@ -29,6 +29,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/task"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
 )
 
@@ -55,6 +56,9 @@ type RouterOptions struct {
 	// TSDB backs the metrics query endpoints. When nil, they return 501
 	// until the metrics storage is wired in.
 	TSDB *tsdb.DB
+	// Tasks backs the task management endpoints. When nil, they return
+	// 501 until the task service is wired in.
+	Tasks *task.Service
 }
 
 // NewRouter assembles the management REST API. The middleware chain is
@@ -62,8 +66,9 @@ type RouterOptions struct {
 // from CSRF and session authentication inside those middlewares.
 //
 // openapi.json is registered outside the authenticated group: the API
-// documentation is public. Token creation and metrics queries
-// additionally require RouterOptions.Enroll and RouterOptions.TSDB.
+// documentation is public. Token creation, metrics queries and task
+// management additionally require RouterOptions.Enroll,
+// RouterOptions.TSDB and RouterOptions.Tasks respectively.
 func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 	idleTimeout := opts.SessionIdleTimeout
 	if idleTimeout <= 0 {
@@ -109,6 +114,11 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/metrics/query", metricsQueryHandler(opts.TSDB))
 		r.Get("/metrics/query_range", metricsQueryRangeHandler(opts.TSDB))
 		r.Get("/audit/logs", listAuditLogsHandler(st))
+
+		r.Post("/tasks", createTaskHandler(opts.Tasks, st))
+		r.Get("/tasks", listTasksHandler(opts.Tasks))
+		r.Get("/tasks/{id}", getTaskHandler(opts.Tasks))
+		r.Post("/tasks/{id}/cancel", cancelTaskHandler(opts.Tasks))
 	})
 	return r
 }
