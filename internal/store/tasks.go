@@ -1,0 +1,270 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// ErrTaskLocked is returned when creating a task while another
+// pending/running task already holds the (node_id, instance) lock.
+var ErrTaskLocked = errors.New("instance already has an active task")
+
+// Task status values (spec 02 section 5).
+const (
+	TaskStatusPending   = "pending"
+	TaskStatusRunning   = "running"
+	TaskStatusSucceeded = "succeeded"
+	TaskStatusFailed    = "failed"
+	TaskStatusCancelled = "cancelled"
+	TaskStatusUnknown   = "unknown"
+)
+
+// Task is a unit of work dispatched to an agent. At most one
+// pending/running task may exist per (NodeID, Instance); an empty
+// Instance locks the whole node.
+type Task struct {
+	ID        string
+	NodeID    string
+	Instance  string
+	Status    string
+	Spec      []byte // JSON-serialized step list
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// TaskEventRecord is one event reported by an agent for a task. Seq is
+// monotonic from 1 within a task; (TaskID, Seq) is the deduplication key.
+type TaskEventRecord struct {
+	TaskID    string
+	StepID    string // empty for task-level events
+	Seq       int64
+	Type      string
+	Timestamp time.Time
+	Message   string
+	ExitCode  int32
+	Result    []byte // JSON step result, used for idempotent replay
+}
+
+// taskColumns is the canonical column list used by task queries; it must
+// stay in sync with scanTask.
+const taskColumns = `id, node_id, instance, status, spec, created_at, updated_at`
+
+// taskEventColumns is the canonical column list used by task event
+// queries; it must stay in sync with scanTaskEvent.
+const taskEventColumns = `task_id, seq, step_id, type, timestamp, message, exit_code, result`
+
+// CreateTask inserts a new task after checking the instance lock inside
+// the same transaction: if a pending/running task already exists for the
+// same (node_id, instance), it returns ErrTaskLocked. An empty instance
+// means a node-level lock: it conflicts with every active task on the
+// node, and an active node-level task blocks every new task on the node.
+// An empty Status defaults to pending.
+func (s *Store) CreateTask(ctx context.Context, t Task) error {
+	if t.Status == "" {
+		t.Status = TaskStatusPending
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: create task %q: %w", t.ID, err)
+	}
+	defer tx.Rollback()
+
+	var active int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM tasks
+		 WHERE node_id = ? AND status IN (?, ?)
+		   AND (? = '' OR instance = '' OR instance = ?)`,
+		t.NodeID, TaskStatusPending, TaskStatusRunning, t.Instance, t.Instance).Scan(&active); err != nil {
+		return fmt.Errorf("store: create task %q: %w", t.ID, err)
+	}
+	if active > 0 {
+		return ErrTaskLocked
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO tasks (`+taskColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.NodeID, t.Instance, t.Status, t.Spec, t.CreatedAt.UnixMilli(), t.UpdatedAt.UnixMilli()); err != nil {
+		return fmt.Errorf("store: create task %q: %w", t.ID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: create task %q: %w", t.ID, err)
+	}
+	return nil
+}
+
+// GetTask returns the task with the given id, or ErrNotFound.
+func (s *Store) GetTask(ctx context.Context, id string) (Task, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+taskColumns+` FROM tasks WHERE id = ?`, id)
+	t, err := scanTask(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Task{}, ErrNotFound
+	}
+	if err != nil {
+		return Task{}, fmt.Errorf("store: get task %q: %w", id, err)
+	}
+	return t, nil
+}
+
+// ListTasks returns tasks ordered newest first (ties broken by id).
+// Empty nodeID or status values do not filter.
+func (s *Store) ListTasks(ctx context.Context, nodeID, status string) ([]Task, error) {
+	query := `SELECT ` + taskColumns + ` FROM tasks WHERE 1 = 1`
+	args := make([]any, 0, 2)
+	if nodeID != "" {
+		query += ` AND node_id = ?`
+		args = append(args, nodeID)
+	}
+	if status != "" {
+		query += ` AND status = ?`
+		args = append(args, status)
+	}
+	query += ` ORDER BY created_at DESC, id`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list tasks: %w", err)
+	}
+	defer rows.Close()
+	tasks := make([]Task, 0)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: list tasks: %w", err)
+		}
+		tasks = append(tasks, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list tasks: %w", err)
+	}
+	return tasks, nil
+}
+
+// UpdateTaskStatus sets the task status and refreshes updated_at. It
+// returns ErrNotFound when no task has the given id.
+func (s *Store) UpdateTaskStatus(ctx context.Context, id, status string, now time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?`,
+		status, now.UnixMilli(), id)
+	return checkUpdated(res, err, "update task status", id)
+}
+
+// AppendTaskEvents inserts events, ignoring duplicates on the
+// (task_id, seq) primary key, and returns the number of rows actually
+// inserted. All inserts happen in one transaction.
+func (s *Store) AppendTaskEvents(ctx context.Context, evs []TaskEventRecord) (int, error) {
+	if len(evs) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("store: append task events: %w", err)
+	}
+	defer tx.Rollback()
+	inserted := 0
+	for _, ev := range evs {
+		res, err := tx.ExecContext(ctx,
+			`INSERT OR IGNORE INTO task_events (`+taskEventColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			ev.TaskID, ev.Seq, ev.StepID, ev.Type, ev.Timestamp.UnixMilli(), ev.Message, ev.ExitCode, ev.Result)
+		if err != nil {
+			return 0, fmt.Errorf("store: append task event %q seq %d: %w", ev.TaskID, ev.Seq, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("store: append task event %q seq %d: %w", ev.TaskID, ev.Seq, err)
+		}
+		inserted += int(n)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: append task events: %w", err)
+	}
+	return inserted, nil
+}
+
+// TaskEvents returns the events of a task in ascending seq order.
+func (s *Store) TaskEvents(ctx context.Context, taskID string) ([]TaskEventRecord, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+taskEventColumns+` FROM task_events WHERE task_id = ? ORDER BY seq`, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("store: task events %q: %w", taskID, err)
+	}
+	defer rows.Close()
+	evs := make([]TaskEventRecord, 0)
+	for rows.Next() {
+		ev, err := scanTaskEvent(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: task events %q: %w", taskID, err)
+		}
+		evs = append(evs, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: task events %q: %w", taskID, err)
+	}
+	return evs, nil
+}
+
+// ActiveTasksByNode returns the pending/running tasks of a node, oldest
+// first (ties broken by id).
+func (s *Store) ActiveTasksByNode(ctx context.Context, nodeID string) ([]Task, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+taskColumns+` FROM tasks
+		 WHERE node_id = ? AND status IN (?, ?) ORDER BY created_at, id`,
+		nodeID, TaskStatusPending, TaskStatusRunning)
+	if err != nil {
+		return nil, fmt.Errorf("store: active tasks by node %q: %w", nodeID, err)
+	}
+	defer rows.Close()
+	tasks := make([]Task, 0)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: active tasks by node %q: %w", nodeID, err)
+		}
+		tasks = append(tasks, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: active tasks by node %q: %w", nodeID, err)
+	}
+	return tasks, nil
+}
+
+// scanTask decodes one tasks row. It accepts both *sql.Row and *sql.Rows.
+func scanTask(row interface{ Scan(dest ...any) error }) (Task, error) {
+	var t Task
+	var createdAt, updatedAt int64
+	err := row.Scan(&t.ID, &t.NodeID, &t.Instance, &t.Status, &t.Spec, &createdAt, &updatedAt)
+	if err != nil {
+		return Task{}, err
+	}
+	t.CreatedAt = time.UnixMilli(createdAt)
+	t.UpdatedAt = time.UnixMilli(updatedAt)
+	return t, nil
+}
+
+// scanTaskEvent decodes one task_events row. It accepts both *sql.Row and
+// *sql.Rows.
+func scanTaskEvent(row interface{ Scan(dest ...any) error }) (TaskEventRecord, error) {
+	var ev TaskEventRecord
+	var timestamp int64
+	err := row.Scan(&ev.TaskID, &ev.Seq, &ev.StepID, &ev.Type, &timestamp, &ev.Message, &ev.ExitCode, &ev.Result)
+	if err != nil {
+		return TaskEventRecord{}, err
+	}
+	ev.Timestamp = time.UnixMilli(timestamp)
+	return ev, nil
+}
