@@ -1,0 +1,246 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/suaniao-tech/opsx/internal/crypto/pki"
+	"github.com/suaniao-tech/opsx/internal/identity"
+)
+
+// Node status values.
+const (
+	StatusPending = "pending"
+	StatusOnline  = "online"
+	StatusOffline = "offline"
+	StatusStopped = "stopped"
+)
+
+// Node is the control-plane record of a managed machine.
+type Node struct {
+	ID            string
+	Hostname      string
+	Role          pki.Role
+	Group         string
+	Identity      identity.Features
+	CertSerial    string
+	CertNotAfter  time.Time
+	Status        string
+	LastAddr      string
+	LastSeen      *time.Time
+	ClockSkew     time.Duration
+	SuspectedCopy bool
+	AgentVersion  string
+	Outdated      bool
+	CreatedAt     time.Time
+}
+
+// nodeColumns is the canonical column list used by node queries; it must
+// stay in sync with scanNode.
+const nodeColumns = `id, hostname, role, group_name, identity, cert_serial, cert_not_after,
+	status, last_addr, last_seen, clock_skew, suspected_copy, agent_version, outdated, created_at`
+
+// CreateNode inserts a new node record.
+func (s *Store) CreateNode(ctx context.Context, n Node) error {
+	identityJSON, err := json.Marshal(n.Identity)
+	if err != nil {
+		return fmt.Errorf("store: marshal identity: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO nodes (`+nodeColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		n.ID, n.Hostname, string(n.Role), n.Group, string(identityJSON),
+		n.CertSerial, n.CertNotAfter.UnixMilli(), n.Status, n.LastAddr, nullMS(n.LastSeen),
+		int64(n.ClockSkew), boolToInt(n.SuspectedCopy), n.AgentVersion, boolToInt(n.Outdated),
+		n.CreatedAt.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("store: create node %q: %w", n.ID, err)
+	}
+	return nil
+}
+
+// GetNode returns the node with the given id, or ErrNotFound.
+func (s *Store) GetNode(ctx context.Context, id string) (Node, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+nodeColumns+` FROM nodes WHERE id = ?`, id)
+	n, err := scanNode(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Node{}, ErrNotFound
+	}
+	if err != nil {
+		return Node{}, fmt.Errorf("store: get node %q: %w", id, err)
+	}
+	return n, nil
+}
+
+// ListNodes returns all nodes ordered by id.
+func (s *Store) ListNodes(ctx context.Context) ([]Node, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+nodeColumns+` FROM nodes ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list nodes: %w", err)
+	}
+	defer rows.Close()
+	nodes := make([]Node, 0)
+	for rows.Next() {
+		n, err := scanNode(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: list nodes: %w", err)
+		}
+		nodes = append(nodes, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list nodes: %w", err)
+	}
+	return nodes, nil
+}
+
+// SessionUpdate carries the fields refreshed on every agent session.
+type SessionUpdate struct {
+	Status       string
+	Addr         string
+	Seen         time.Time
+	AgentVersion string
+	Outdated     bool
+}
+
+// UpdateNodeSession refreshes session fields. Empty Addr and AgentVersion
+// values keep the previously stored values.
+func (s *Store) UpdateNodeSession(ctx context.Context, id string, u SessionUpdate) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE nodes SET status = ?, last_seen = ?, outdated = ?,
+		 last_addr = COALESCE(NULLIF(?, ''), last_addr),
+		 agent_version = COALESCE(NULLIF(?, ''), agent_version)
+		 WHERE id = ?`,
+		u.Status, u.Seen.UnixMilli(), boolToInt(u.Outdated), u.Addr, u.AgentVersion, id)
+	return checkUpdated(res, err, "update node session", id)
+}
+
+// UpdateNodeCert records the certificate serial and expiry of a node.
+func (s *Store) UpdateNodeCert(ctx context.Context, id, serial string, notAfter time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE nodes SET cert_serial = ?, cert_not_after = ? WHERE id = ?`,
+		serial, notAfter.UnixMilli(), id)
+	return checkUpdated(res, err, "update node cert", id)
+}
+
+// SetClockSkew records the measured clock skew of a node (stored in
+// nanoseconds).
+func (s *Store) SetClockSkew(ctx context.Context, id string, skew time.Duration) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE nodes SET clock_skew = ? WHERE id = ?`, int64(skew), id)
+	return checkUpdated(res, err, "set clock skew", id)
+}
+
+// MarkSuspectedCopy flags a node as a suspected clone.
+func (s *Store) MarkSuspectedCopy(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE nodes SET suspected_copy = 1 WHERE id = ?`, id)
+	return checkUpdated(res, err, "mark suspected copy", id)
+}
+
+// DeleteNode removes a node and its facts and adds it to the denylist, all
+// in one transaction.
+func (s *Store) DeleteNode(ctx context.Context, id, reason string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: delete node %q: %w", id, err)
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("store: delete node %q: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: delete node %q: %w", id, err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM node_facts WHERE node_id = ?`, id); err != nil {
+		return fmt.Errorf("store: delete node facts %q: %w", id, err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO node_denylist (node_id, reason, created_at) VALUES (?, ?, ?)
+		 ON CONFLICT(node_id) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at`,
+		id, reason, time.Now().UnixMilli()); err != nil {
+		return fmt.Errorf("store: denylist node %q: %w", id, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: delete node %q: %w", id, err)
+	}
+	return nil
+}
+
+// IsDenied reports whether a node id is on the denylist.
+func (s *Store) IsDenied(ctx context.Context, id string) (bool, error) {
+	var exists int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM node_denylist WHERE node_id = ?)`, id).Scan(&exists); err != nil {
+		return false, fmt.Errorf("store: is denied %q: %w", id, err)
+	}
+	return exists != 0, nil
+}
+
+// DeniedIDs returns the set of all denylisted node ids.
+func (s *Store) DeniedIDs(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT node_id FROM node_denylist`)
+	if err != nil {
+		return nil, fmt.Errorf("store: denied ids: %w", err)
+	}
+	defer rows.Close()
+	ids := make(map[string]struct{})
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("store: denied ids: %w", err)
+		}
+		ids[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: denied ids: %w", err)
+	}
+	return ids, nil
+}
+
+// scanNode decodes one node row. It accepts both *sql.Row and *sql.Rows.
+func scanNode(row interface{ Scan(dest ...any) error }) (Node, error) {
+	var n Node
+	var role, identityJSON string
+	var certNotAfter, createdAt, clockSkew int64
+	var lastSeen sql.NullInt64
+	var suspectedCopy, outdated int
+	err := row.Scan(&n.ID, &n.Hostname, &role, &n.Group, &identityJSON,
+		&n.CertSerial, &certNotAfter, &n.Status, &n.LastAddr, &lastSeen,
+		&clockSkew, &suspectedCopy, &n.AgentVersion, &outdated, &createdAt)
+	if err != nil {
+		return Node{}, err
+	}
+	n.Role = pki.Role(role)
+	if err := json.Unmarshal([]byte(identityJSON), &n.Identity); err != nil {
+		return Node{}, fmt.Errorf("store: unmarshal identity: %w", err)
+	}
+	n.CertNotAfter = time.UnixMilli(certNotAfter)
+	n.CreatedAt = time.UnixMilli(createdAt)
+	n.LastSeen = timeFromNull(lastSeen)
+	n.ClockSkew = time.Duration(clockSkew)
+	n.SuspectedCopy = suspectedCopy != 0
+	n.Outdated = outdated != 0
+	return n, nil
+}

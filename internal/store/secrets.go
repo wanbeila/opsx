@@ -1,0 +1,82 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// HasSealedData reports whether the secrets table contains any rows.
+func (s *Store) HasSealedData(ctx context.Context) (bool, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM secrets`).Scan(&n); err != nil {
+		return false, fmt.Errorf("store: has sealed data: %w", err)
+	}
+	return n > 0, nil
+}
+
+// PutSecret inserts or replaces the sealed blob stored under name.
+func (s *Store) PutSecret(ctx context.Context, name string, blob []byte) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO secrets (name, blob, created_at) VALUES (?, ?, ?)
+		 ON CONFLICT(name) DO UPDATE SET blob = excluded.blob, created_at = excluded.created_at`,
+		name, blob, time.Now().UnixMilli())
+	if err != nil {
+		return fmt.Errorf("store: put secret %q: %w", name, err)
+	}
+	return nil
+}
+
+// GetSecret returns the sealed blob stored under name, or ErrNotFound.
+func (s *Store) GetSecret(ctx context.Context, name string) ([]byte, error) {
+	var blob []byte
+	err := s.db.QueryRowContext(ctx, `SELECT blob FROM secrets WHERE name = ?`, name).Scan(&blob)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get secret %q: %w", name, err)
+	}
+	return blob, nil
+}
+
+// PutSetting inserts or replaces a setting value.
+func (s *Store) PutSetting(ctx context.Context, name, value string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO settings (name, value) VALUES (?, ?)
+		 ON CONFLICT(name) DO UPDATE SET value = excluded.value`,
+		name, value)
+	if err != nil {
+		return fmt.Errorf("store: put setting %q: %w", name, err)
+	}
+	return nil
+}
+
+// GetSetting returns a setting value, or ErrNotFound.
+func (s *Store) GetSetting(ctx context.Context, name string) (string, error) {
+	var value string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE name = ?`, name).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("store: get setting %q: %w", name, err)
+	}
+	return value, nil
+}
