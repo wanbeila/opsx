@@ -47,9 +47,9 @@ func TestRegistryPolicyGate(t *testing.T) {
 	unitArgs := mustArgs(t, map[string]string{"unit": "opsx-foo.service"})
 	badUnitArgs := mustArgs(t, map[string]string{"unit": "nginx.service"})
 
-	t.Run("monitor denies everything", func(t *testing.T) {
+	t.Run("monitor denies mutating modules", func(t *testing.T) {
 		r := NewRegistry("monitor", nil, []string{dir}, "opsx-")
-		for _, name := range []string{"file.write", "file.extract", "exec.command", "systemd.start", "health.wait"} {
+		for _, name := range []string{"file.write", "file.extract", "exec.command", "systemd.start"} {
 			if err := r.CheckPolicy(name, writeArgs); !errors.Is(err, ErrPolicyDenied) {
 				t.Errorf("CheckPolicy(%s) = %v, want ErrPolicyDenied", name, err)
 			}

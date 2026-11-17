@@ -101,7 +101,8 @@ func (r *Registry) Get(name string) (Module, error) {
 // CheckPolicy reports whether the local policy allows running module
 // name with args. It fails closed:
 //
-//   - any mode other than "manage" denies every module;
+//   - any mode other than "manage" denies every module, except the
+//     read-only health.wait probe, which "monitor" mode also allows;
 //   - a non-empty allowlist must contain name;
 //   - file.* targets (path/dest) must lie under a writable prefix;
 //   - systemd.* units must carry the configured unit prefix.
@@ -109,7 +110,7 @@ func (r *Registry) CheckPolicy(name string, args json.RawMessage) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	if r.mode != "manage" {
+	if r.mode != "manage" && !(r.mode == "monitor" && name == "health.wait") {
 		return fmt.Errorf("%w: mode %q does not allow tasks", ErrPolicyDenied, r.mode)
 	}
 	if len(r.allow) > 0 {
