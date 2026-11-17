@@ -1,0 +1,362 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package cli implements the opsx control-plane and agent command lines.
+// The control-plane commands read and write the data directory directly,
+// so tokens can be created and nodes inspected and revoked before the
+// admin UI exists.
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/suaniao-tech/opsx/internal/crypto/pki"
+	"github.com/suaniao-tech/opsx/internal/enroll"
+	"github.com/suaniao-tech/opsx/internal/server"
+	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/version"
+	"github.com/suaniao-tech/opsx/internal/wire"
+)
+
+// Default control-plane paths and listen address.
+const (
+	defaultServerDataDir = "/var/lib/opsx/server"
+	defaultListen        = ":443"
+	defaultMasterKeyFile = "/etc/opsx/master.key"
+)
+
+// Setting names persisted by the control plane. They must stay in sync
+// with internal/server (bootstrap.go).
+const (
+	settingAdvertise = "advertise"
+	settingCACertPEM = "ca_cert_pem"
+)
+
+// NewServerCommand builds the opsx root command with the server, token,
+// node and version subcommands.
+func NewServerCommand() *cobra.Command {
+	root := &cobra.Command{
+		Use:          "opsx",
+		Short:        "opsx 控制面",
+		SilenceUsage: true,
+	}
+	root.AddCommand(
+		newServerRunCommand(),
+		newTokenCommand(),
+		newNodeCommand(),
+		newVersionCommand("opsx"),
+	)
+	return root
+}
+
+// newServerRunCommand builds the "opsx server" subcommand. SIGINT/SIGTERM
+// (or cancellation of the command context) closes the server before exit.
+func newServerRunCommand() *cobra.Command {
+	var (
+		dataDir       string
+		listen        string
+		advertise     []string
+		masterKeyFile string
+		denySweep     time.Duration
+		heartbeat     time.Duration
+	)
+	cmd := &cobra.Command{
+		Use:   "server",
+		Short: "启动控制面服务",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			logger := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil))
+			srv, err := server.New(ctx, server.Options{
+				DataDir:       dataDir,
+				Listen:        listen,
+				Advertise:     advertise,
+				MasterKeyFile: masterKeyFile,
+				Timing:        wire.Timing{Interval: heartbeat},
+				DenySweep:     denySweep,
+				Logger:        logger,
+			})
+			if err != nil {
+				return err
+			}
+			if err := srv.Start(); err != nil {
+				srv.Close()
+				return err
+			}
+			logger.Info("opsx: control plane listening", "addr", srv.Addr(), "data_dir", dataDir)
+			fmt.Fprintf(cmd.OutOrStdout(), "控制面已启动，监听 %s\n", srv.Addr())
+
+			<-ctx.Done()
+			logger.Info("opsx: shutting down")
+			return srv.Close()
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "数据目录")
+	cmd.Flags().StringVar(&listen, "listen", defaultListen, "监听地址")
+	cmd.Flags().StringSliceVar(&advertise, "advertise", nil, "对外通告地址（逗号分隔，可重复）")
+	cmd.Flags().StringVar(&masterKeyFile, "master-key-file", defaultMasterKeyFile, "主密钥文件路径")
+	cmd.Flags().DurationVar(&denySweep, "deny-sweep-interval", 0, "吊销清扫间隔（测试用）")
+	cmd.Flags().DurationVar(&heartbeat, "heartbeat-interval", 0, "心跳间隔（测试用）")
+	_ = cmd.Flags().MarkHidden("deny-sweep-interval")
+	_ = cmd.Flags().MarkHidden("heartbeat-interval")
+	_ = cmd.MarkFlagRequired("advertise")
+	return cmd
+}
+
+// newTokenCommand builds the "opsx token" subcommand group.
+func newTokenCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "token",
+		Short: "管理加入令牌",
+	}
+	cmd.AddCommand(newTokenCreateCommand())
+	return cmd
+}
+
+// newTokenCreateCommand builds "opsx token create". It only needs the
+// data directory: the advertise address and CA certificate are read from
+// settings, so no master key is required. It prints exactly three lines:
+// the token, the CA fingerprint and the ready-to-run join command.
+func newTokenCreateCommand() *cobra.Command {
+	var (
+		dataDir string
+		group   string
+		ttl     time.Duration
+	)
+	cmd := &cobra.Command{
+		Use:   "create",
+		Short: "创建一次性加入令牌",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := openStore(dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			ctx := cmd.Context()
+
+			advertise, err := st.GetSetting(ctx, settingAdvertise)
+			if err != nil {
+				return settingError(err, "advertise")
+			}
+			first := strings.TrimSpace(strings.Split(advertise, ",")[0])
+			if first == "" {
+				return errors.New("控制面未配置通告地址（advertise），无法生成加入命令")
+			}
+			caPEM, err := st.GetSetting(ctx, settingCACertPEM)
+			if err != nil {
+				return settingError(err, "ca_cert_pem")
+			}
+			cert, err := pki.ParseCertPEM([]byte(caPEM))
+			if err != nil {
+				return fmt.Errorf("解析 CA 证书: %w", err)
+			}
+			pin := pki.Fingerprint(cert)
+
+			svc := &enroll.Service{Store: st}
+			token, err := svc.CreateToken(ctx, group, ttl)
+			if err != nil {
+				return err
+			}
+
+			out := cmd.OutOrStdout()
+			fmt.Fprintln(out, token)
+			fmt.Fprintln(out, pin)
+			fmt.Fprintf(out, "opsx-agent join --server https://%s --token %s --ca-pin %s\n", first, token, pin)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	cmd.Flags().StringVar(&group, "group", "default", "节点分组")
+	cmd.Flags().DurationVar(&ttl, "ttl", enroll.DefaultTokenTTL, "令牌有效期")
+	return cmd
+}
+
+// newNodeCommand builds the "opsx node" subcommand group.
+func newNodeCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "node",
+		Short: "管理节点",
+	}
+	cmd.AddCommand(newNodeListCommand(), newNodeDeleteCommand())
+	return cmd
+}
+
+// nodeView is the JSON representation of a node used by "node list --json".
+type nodeView struct {
+	ID            string     `json:"id"`
+	Hostname      string     `json:"hostname"`
+	Group         string     `json:"group"`
+	Status        string     `json:"status"`
+	LastSeen      *time.Time `json:"last_seen"`
+	AgentVersion  string     `json:"agent_version"`
+	SuspectedCopy bool       `json:"suspected_copy"`
+	Outdated      bool       `json:"outdated"`
+}
+
+// newNodeListCommand builds "opsx node list", printing a table or, with
+// --json, a JSON array of nodes.
+func newNodeListCommand() *cobra.Command {
+	var (
+		dataDir string
+		asJSON  bool
+	)
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "列出节点",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := openStore(dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			nodes, err := st.ListNodes(cmd.Context())
+			if err != nil {
+				return err
+			}
+
+			out := cmd.OutOrStdout()
+			if asJSON {
+				views := make([]nodeView, 0, len(nodes))
+				for _, n := range nodes {
+					views = append(views, nodeView{
+						ID:            n.ID,
+						Hostname:      n.Hostname,
+						Group:         n.Group,
+						Status:        n.Status,
+						LastSeen:      n.LastSeen,
+						AgentVersion:  n.AgentVersion,
+						SuspectedCopy: n.SuspectedCopy,
+						Outdated:      n.Outdated,
+					})
+				}
+				blob, err := json.MarshalIndent(views, "", "  ")
+				if err != nil {
+					return err
+				}
+				fmt.Fprintln(out, string(blob))
+				return nil
+			}
+
+			tw := tabwriter.NewWriter(out, 2, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "ID\tHOSTNAME\tGROUP\tSTATUS\tLAST SEEN\tAGENT VERSION\tFLAGS")
+			for _, n := range nodes {
+				seen := "-"
+				if n.LastSeen != nil {
+					seen = n.LastSeen.Format("2006-01-02 15:04:05")
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+					n.ID, n.Hostname, n.Group, n.Status, seen, n.AgentVersion, nodeFlags(n))
+			}
+			return tw.Flush()
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "以 JSON 输出")
+	return cmd
+}
+
+// nodeFlags renders the suspected-copy and outdated markers.
+func nodeFlags(n store.Node) string {
+	var flags []string
+	if n.SuspectedCopy {
+		flags = append(flags, "suspected-copy")
+	}
+	if n.Outdated {
+		flags = append(flags, "outdated")
+	}
+	if len(flags) == 0 {
+		return "-"
+	}
+	return strings.Join(flags, ",")
+}
+
+// newNodeDeleteCommand builds "opsx node delete <id>", removing the node
+// and denylisting it so live sessions are closed and reconnects refused.
+func newNodeDeleteCommand() *cobra.Command {
+	var (
+		dataDir string
+		reason  string
+	)
+	cmd := &cobra.Command{
+		Use:   "delete <id>",
+		Short: "删除节点并吊销其证书",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			st, err := openStore(dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			id := args[0]
+			if err := st.DeleteNode(cmd.Context(), id, reason); err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return fmt.Errorf("节点 %s 不存在", id)
+				}
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "已删除节点 %s 并加入吊销列表\n", id)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	cmd.Flags().StringVar(&reason, "reason", "", "吊销原因")
+	return cmd
+}
+
+// newVersionCommand builds the version subcommand shared by both binaries.
+func newVersionCommand(name string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "显示版本",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", name, version.Version)
+			return nil
+		},
+	}
+}
+
+// openStore opens the control-plane database inside dataDir. It refuses
+// to create a fresh database: the directory must have been initialized by
+// a previous "opsx server" run.
+func openStore(dataDir string) (*store.Store, error) {
+	dbPath := filepath.Join(dataDir, "opsx.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil, errors.New("数据目录尚未初始化，请先运行 opsx server")
+		}
+		return nil, err
+	}
+	return store.Open(dbPath)
+}
+
+// settingError translates a missing setting into an actionable message.
+func settingError(err error, name string) error {
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("数据目录缺少 %s 设置，请先运行 opsx server 完成初始化", name)
+	}
+	return err
+}

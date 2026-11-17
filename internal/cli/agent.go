@@ -1,0 +1,150 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/suaniao-tech/opsx/internal/agent"
+	"github.com/suaniao-tech/opsx/internal/identity"
+	"github.com/suaniao-tech/opsx/internal/version"
+	"github.com/suaniao-tech/opsx/internal/wire"
+)
+
+// Default agent paths.
+const (
+	defaultAgentConfig = "/etc/opsx/agent.yaml"
+	defaultAgentPKIDir = "/etc/opsx/pki"
+)
+
+// NewAgentCommand builds the opsx-agent root command with the join, run
+// and version subcommands.
+func NewAgentCommand() *cobra.Command {
+	root := &cobra.Command{
+		Use:          "opsx-agent",
+		Short:        "opsx agent",
+		SilenceUsage: true,
+	}
+	root.AddCommand(
+		newAgentJoinCommand(),
+		newAgentRunCommand(),
+		newVersionCommand("opsx-agent"),
+	)
+	return root
+}
+
+// newAgentJoinCommand builds "opsx-agent join": it enrolls this machine
+// with the control plane and prints the assigned node ID plus every
+// warning returned by the server.
+func newAgentJoinCommand() *cobra.Command {
+	var (
+		serverURL  string
+		token      string
+		caPin      string
+		configPath string
+		pkiDir     string
+	)
+	cmd := &cobra.Command{
+		Use:   "join",
+		Short: "加入控制面",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			features, err := identity.Collect()
+			if err != nil {
+				return fmt.Errorf("采集本机身份: %w", err)
+			}
+			res, err := agent.Join(cmd.Context(), agent.JoinOptions{
+				Server:       serverURL,
+				Token:        token,
+				CAPin:        caPin,
+				ConfigPath:   configPath,
+				PKIDir:       pkiDir,
+				Identity:     features,
+				AgentVersion: version.Version,
+			})
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "节点 ID: %s\n", res.NodeID)
+			for _, w := range res.Warnings {
+				fmt.Fprintf(out, "警告: %s\n", w)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&serverURL, "server", "", "控制面地址，如 https://opsx.example.com:443")
+	cmd.Flags().StringVar(&token, "token", "", "一次性加入令牌")
+	cmd.Flags().StringVar(&caPin, "ca-pin", "", "CA 证书指纹（sha256:...）")
+	cmd.Flags().StringVar(&configPath, "config", defaultAgentConfig, "配置文件写入路径")
+	cmd.Flags().StringVar(&pkiDir, "pki-dir", defaultAgentPKIDir, "PKI 材料目录")
+	_ = cmd.MarkFlagRequired("server")
+	_ = cmd.MarkFlagRequired("token")
+	_ = cmd.MarkFlagRequired("ca-pin")
+	return cmd
+}
+
+// newAgentRunCommand builds "opsx-agent run". SIGINT/SIGTERM (or
+// cancellation of the command context) cancels the run context and waits
+// for agent.Run to return. ErrIdentityChanged exits with code 2.
+func newAgentRunCommand() *cobra.Command {
+	var (
+		configPath string
+		heartbeat  time.Duration
+	)
+	cmd := &cobra.Command{
+		Use:   "run",
+		Short: "运行 agent 主循环",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := agent.LoadConfig(configPath)
+			if err != nil {
+				return err
+			}
+			policy, err := agent.LoadPolicy(cfg.PolicyFile)
+			if err != nil {
+				return err
+			}
+
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			logger := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil))
+			err = agent.Run(ctx, agent.Options{
+				Config: cfg,
+				Policy: policy,
+				Timing: wire.Timing{Interval: heartbeat},
+				Logger: logger,
+			})
+			if errors.Is(err, agent.ErrIdentityChanged) {
+				// A changed machine identity must be distinguishable by
+				// supervisors (e.g. systemd) from ordinary failures.
+				fmt.Fprintln(cmd.ErrOrStderr(), err)
+				os.Exit(2)
+			}
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&configPath, "config", defaultAgentConfig, "配置文件路径")
+	cmd.Flags().DurationVar(&heartbeat, "heartbeat-interval", 0, "心跳间隔（测试用，须与控制面一致）")
+	_ = cmd.Flags().MarkHidden("heartbeat-interval")
+	return cmd
+}
