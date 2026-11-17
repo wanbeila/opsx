@@ -23,6 +23,11 @@ const darkTheme: ThemeConfig = {
     colorText: '#f1f5f9',
     colorTextSecondary: '#94a3b8',
     colorTextPlaceholder: '#64748b',
+    // Status palette from docs/superpowers/prototypes/servers.html.
+    colorSuccess: '#10b981',
+    colorError: '#ef4444',
+    colorWarning: '#f59e0b',
+    colorInfo: '#3b82f6',
     borderRadius: 6,
   },
   components: {
@@ -32,6 +37,14 @@ const darkTheme: ThemeConfig = {
     },
     Form: {
       labelColor: '#94a3b8',
+    },
+    // Sidebar menu follows the prototype: muted items, solid blue active.
+    Menu: {
+      itemColor: '#94a3b8',
+      itemHoverColor: '#f1f5f9',
+      itemHoverBg: '#334155',
+      itemSelectedColor: '#ffffff',
+      itemSelectedBg: '#3b82f6',
     },
   },
 }

@@ -34,4 +34,88 @@ export function login(username: string, password: string) {
   return client.post<LoginResponse>('/auth/login', { username, password })
 }
 
+// Maps backend error responses ({"error": msg}) to user-facing text.
+export function apiErrorMessage(err: unknown, fallback: string): string {
+  if (axios.isAxiosError(err)) {
+    const serverMsg = (err.response?.data as { error?: string } | undefined)?.error
+    if (serverMsg) return serverMsg
+    if (!err.response) return '无法连接服务器，请稍后重试'
+  }
+  return fallback
+}
+
+// ---- Nodes (internal/api/nodes.go) ----
+
+export interface NodeView {
+  id: string
+  hostname: string
+  role: string
+  group: string
+  status: string // "online" | "offline"
+  agent_version: string
+  outdated: boolean
+  last_addr: string
+  last_seen: string | null // RFC3339; null while never connected
+  clock_skew_ms: number
+  suspected_copy: boolean
+  cert_serial: string
+  cert_not_after: string
+  created_at: string
+}
+
+export function listNodes() {
+  return client.get<{ nodes: NodeView[] }>('/nodes')
+}
+
+export function deleteNode(id: string) {
+  return client.delete(`/nodes/${encodeURIComponent(id)}`)
+}
+
+// ---- Join tokens (internal/api/tokens.go) ----
+
+export interface TokenView {
+  id: string
+  group: string
+  expires_at: string
+  used_at: string | null
+}
+
+export interface CreateTokenResponse {
+  token: string
+  ca_fingerprint: string // "sha256:<hex>"
+}
+
+export function listTokens() {
+  return client.get<{ tokens: TokenView[] }>('/tokens')
+}
+
+// ttl is a Go duration string such as "1h"; empty selects the backend default.
+export function createToken(group: string, ttl: string) {
+  return client.post<CreateTokenResponse>('/tokens', { group, ttl })
+}
+
+export function deleteToken(id: string) {
+  return client.delete(`/tokens/${encodeURIComponent(id)}`)
+}
+
+// ---- Metrics (internal/api/metrics.go, Prometheus HTTP API shape) ----
+
+// Instant-vector sample: value is [unixSeconds, "<number>"].
+export interface VectorSample {
+  metric: Record<string, string>
+  value: [number, string]
+}
+
+export interface QueryResponse {
+  status: string
+  data: {
+    resultType: string
+    result: VectorSample[]
+  }
+}
+
+export function queryMetrics(query: string) {
+  return client.get<QueryResponse>('/metrics/query', { params: { query } })
+}
+
 export default client

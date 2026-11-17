@@ -1,0 +1,88 @@
+import { Layout, Menu } from 'antd'
+import { Outlet, useLocation, useNavigate } from 'react-router-dom'
+
+const { Sider, Header, Content } = Layout
+
+// Sidebar entries follow docs/superpowers/prototypes/servers.html.
+const menuItems = [
+  { key: '/nodes', label: '服务器' },
+  { key: '/tokens', label: '令牌' },
+  { key: '/dashboard', label: '看板' },
+]
+
+const pageTitles: Record<string, string> = {
+  '/nodes': '服务器管理',
+  '/tokens': '令牌管理',
+  '/dashboard': '主机看板',
+}
+
+export default function AppLayout() {
+  const navigate = useNavigate()
+  const { pathname } = useLocation()
+  const selectedKey =
+    menuItems.find((item) => pathname === item.key || pathname.startsWith(`${item.key}/`))?.key ??
+    '/nodes'
+
+  return (
+    <Layout style={{ minHeight: '100vh' }}>
+      <Sider
+        width={200}
+        style={{ background: '#1e293b', borderRight: '1px solid #334155' }}
+      >
+        <div
+          style={{
+            padding: '0 20px 20px',
+            paddingTop: 20,
+            borderBottom: '1px solid #334155',
+            marginBottom: 16,
+          }}
+        >
+          <h2 style={{ margin: 0, fontSize: 20, fontWeight: 600, color: '#f1f5f9' }}>opsx</h2>
+        </div>
+        <Menu
+          mode="inline"
+          selectedKeys={[selectedKey]}
+          items={menuItems}
+          onClick={({ key }) => navigate(key)}
+          style={{ background: 'transparent', borderInlineEnd: 'none' }}
+        />
+      </Sider>
+      <Layout>
+        <Header
+          style={{
+            height: 60,
+            background: '#1e293b',
+            borderBottom: '1px solid #334155',
+            padding: '0 24px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <span style={{ fontSize: 16, fontWeight: 500, color: '#f1f5f9' }}>
+            {pageTitles[selectedKey]}
+          </span>
+          <div
+            style={{
+              width: 36,
+              height: 36,
+              borderRadius: '50%',
+              background: '#3b82f6',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              fontSize: 14,
+              fontWeight: 500,
+              color: '#fff',
+            }}
+          >
+            A
+          </div>
+        </Header>
+        <Content style={{ padding: 24 }}>
+          <Outlet />
+        </Content>
+      </Layout>
+    </Layout>
+  )
+}
