@@ -125,17 +125,49 @@ message Sample {
   int64 timestamp = 2;  // Unix 毫秒
 }
 
+// ===== 任务引擎（M2-P1） =====
+
+message TaskSpec {
+  string task_id = 1;
+  string instance = 2;          // 可空；控制面按 (node, instance) 加锁
+  repeated Step steps = 3;
+}
+
+message Step {
+  string id = 1;
+  string idempotency_key = 2;
+  string module = 3;            // "file.write" 等
+  bytes args = 4;               // JSON
+  int64 timeout_seconds = 5;    // 0 = 模块默认
+}
+
+message TaskEvent {
+  string task_id = 1;
+  string step_id = 2;           // 任务级事件为空
+  int64 seq = 3;                // 任务内从 1 递增
+  string type = 4;              // task_started|step_started|log|step_succeeded|step_failed|task_succeeded|task_failed|task_cancelled
+  int64 timestamp = 5;          // Unix 毫秒
+  string message = 6;
+  int32 exit_code = 7;
+  bytes result = 8;             // JSON，步骤结果（幂等重放用）
+}
+
+message CancelRequest { string task_id = 1; }
+
+message PolicyDenial {
+  string task_id = 1;
+  string step_id = 2;
+  string module = 3;
+  string reason = 4;
+}
+
+message LocalAuditRecord {
+  int64 timestamp = 1;
+  string action = 2;
+  string detail = 3;
+}
+
 // ===== 其他消息（本计划定义为空，后续计划补字段） =====
-
-message TaskEvent {}
-
-message LocalAuditRecord {}
-
-message PolicyDenial {}
-
-message TaskSpec {}
-
-message CancelRequest {}
 
 message LogRequest {}
 
