@@ -80,3 +80,13 @@ func (s *Store) GetSetting(ctx context.Context, name string) (string, error) {
 	}
 	return value, nil
 }
+
+// DeleteSetting removes a setting. Deleting an absent setting is not an
+// error.
+func (s *Store) DeleteSetting(ctx context.Context, name string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM settings WHERE name = ?`, name)
+	if err != nil {
+		return fmt.Errorf("store: delete setting %q: %w", name, err)
+	}
+	return nil
+}

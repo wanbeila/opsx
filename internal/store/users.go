@@ -46,6 +46,16 @@ func (s *Store) CreateUser(ctx context.Context, u User) error {
 	return nil
 }
 
+// CountUsers returns the number of management-UI accounts. A count of
+// zero means the control plane has not been initialized yet.
+func (s *Store) CountUsers(ctx context.Context) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: count users: %w", err)
+	}
+	return n, nil
+}
+
 // GetUser loads a user by username. It returns ErrNotFound when the user
 // does not exist.
 func (s *Store) GetUser(ctx context.Context, username string) (User, error) {

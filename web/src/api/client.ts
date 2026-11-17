@@ -34,6 +34,18 @@ export function login(username: string, password: string) {
   return client.post<LoginResponse>('/auth/login', { username, password })
 }
 
+// ---- First-run initialization (internal/api/init.go) ----
+
+export interface InitResponse {
+  username: string
+}
+
+// initSystem consumes the one-time initialization token printed at first
+// startup and creates the admin account with the chosen password.
+export function initSystem(token: string, password: string) {
+  return client.post<InitResponse>('/init', { token, password })
+}
+
 // Maps backend error responses ({"error": msg}) to user-facing text.
 export function apiErrorMessage(err: unknown, fallback: string): string {
   if (axios.isAxiosError(err)) {

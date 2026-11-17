@@ -16,6 +16,9 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -34,7 +37,46 @@ const (
 
 	settingCACertPEM = "ca_cert_pem"
 	settingAdvertise = "advertise"
+
+	// settingInitTokenHash holds hex(sha256(token)) of the pending
+	// initialization token. It must stay in sync with internal/api
+	// (init.go), which verifies and consumes the token.
+	settingInitTokenHash = "init_token_hash"
 )
+
+// initTokenBytes is the entropy of the initialization token: 32 random
+// bytes, printed as 64 hex characters.
+const initTokenBytes = 32
+
+// ErrAlreadyInitialized is returned by CreateInitToken once any admin
+// user exists: the initialization token can no longer be issued.
+var ErrAlreadyInitialized = errors.New("server: control plane already initialized")
+
+// CreateInitToken generates a fresh one-time initialization token and
+// persists only its SHA-256 hash, so the plaintext token never touches
+// the database. It refuses with ErrAlreadyInitialized once any user
+// exists. Any previously pending token is invalidated: the token is
+// regenerated on every startup while uninitialized and on every
+// "opsx init-token" invocation, and only the most recent one works.
+func CreateInitToken(ctx context.Context, st *store.Store) (string, error) {
+	n, err := st.CountUsers(ctx)
+	if err != nil {
+		return "", err
+	}
+	if n > 0 {
+		return "", ErrAlreadyInitialized
+	}
+	var raw [initTokenBytes]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("server: generate init token: %w", err)
+	}
+	token := hex.EncodeToString(raw[:])
+	sum := sha256.Sum256([]byte(token))
+	if err := st.PutSetting(ctx, settingInitTokenHash, hex.EncodeToString(sum[:])); err != nil {
+		return "", err
+	}
+	return token, nil
+}
 
 // ErrMasterKeyMissing is returned when the database already holds sealed
 // data but the master key is unavailable. It wraps seal.ErrNoMasterKey;

@@ -134,6 +134,7 @@ type Server struct {
 	sessions  *registry
 	tsdb      *tsdb.DB
 	limiter   *tsdb.SeriesLimiter
+	initToken string // pending initialization token, empty once initialized
 
 	walMu      sync.Mutex // guards walBacklog
 	walBacklog map[string]WALBacklog
@@ -155,7 +156,9 @@ type Server struct {
 //  2. load or create the master key (creation only while no sealed data exists);
 //  3. load or create the site CA;
 //  4. load or reissue the server certificate for Advertise ∪ {localhost, 127.0.0.1};
-//  5. persist the advertise setting.
+//  5. persist the advertise setting;
+//  6. while no admin user exists, issue a fresh one-time initialization
+//     token (available via InitToken for console printing).
 func New(ctx context.Context, o Options) (*Server, error) {
 	o = o.withDefaults()
 	if o.DataDir == "" {
@@ -214,6 +217,16 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		return fail(err)
 	}
 
+	// First-startup detection: while the users table is empty, issue a
+	// fresh one-time initialization token. Only its hash is persisted;
+	// the plaintext is returned once for console printing and consumed
+	// by POST /api/v1/init.
+	token, err := CreateInitToken(ctx, st)
+	if err != nil && !errors.Is(err, ErrAlreadyInitialized) {
+		return fail(err)
+	}
+	s.initToken = token
+
 	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return fail(fmt.Errorf("server: load server key pair: %w", err))
@@ -244,7 +257,26 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	}))
 
 	if *o.UIEnabled {
-		mux.Handle("/", newUIHandler())
+		uiHandler := newUIHandler()
+		// /init serves the SPA initialization wizard only while the
+		// control plane is uninitialized; once an admin user exists the
+		// page returns 404 so initialization cannot be repeated. The
+		// check runs per request because init may complete while the
+		// server is running.
+		mux.HandleFunc("/init", func(w http.ResponseWriter, r *http.Request) {
+			n, err := st.CountUsers(r.Context())
+			if err != nil {
+				s.logger.Error("server: count users for /init", "err", err)
+				http.Error(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			if n > 0 {
+				http.NotFound(w, r)
+				return
+			}
+			uiHandler.ServeHTTP(w, r)
+		})
+		mux.Handle("/", uiHandler)
 	}
 	s.handler = mux
 
@@ -336,6 +368,14 @@ func (s *Server) Addr() string {
 // ("sha256:<hex>"), used by agents to pin trust at join time.
 func (s *Server) CAFingerprint() string {
 	return pki.Fingerprint(s.ca.Cert)
+}
+
+// InitToken returns the pending one-time initialization token issued at
+// startup while the users table was empty, or "" once the control plane
+// is initialized. The CLI prints it so an operator can complete
+// initialization at https://<advertise>/init.
+func (s *Server) InitToken() string {
+	return s.initToken
 }
 
 // Session returns the node's current live session, if any.

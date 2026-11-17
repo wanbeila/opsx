@@ -68,6 +68,7 @@ func NewServerCommand() *cobra.Command {
 	root.AddCommand(
 		newServerRunCommand(),
 		newTokenCommand(),
+		newInitTokenCommand(),
 		newNodeCommand(),
 		newQueryCommand(),
 		newVersionCommand("opsx"),
@@ -122,6 +123,14 @@ func newServerRunCommand() *cobra.Command {
 			}
 			logger.Info("opsx: control plane listening", "addr", srv.Addr(), "data_dir", dataDir)
 			fmt.Fprintf(cmd.OutOrStdout(), "控制面已启动，监听 %s\n", srv.Addr())
+
+			// First startup: the users table is empty, so print the
+			// one-time initialization token and point the operator at
+			// the /init wizard to set the admin password.
+			if token := srv.InitToken(); token != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), "Initialization token: %s\n", token)
+				fmt.Fprintf(cmd.OutOrStdout(), "请访问 https://%s/init 完成初始化（设置管理员密码）\n", advertise[0])
+			}
 
 			<-ctx.Done()
 			logger.Info("opsx: shutting down")
@@ -229,6 +238,37 @@ func newTokenCreateCommand() *cobra.Command {
 	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
 	cmd.Flags().StringVar(&group, "group", "default", "节点分组")
 	cmd.Flags().DurationVar(&ttl, "ttl", enroll.DefaultTokenTTL, "令牌有效期")
+	return cmd
+}
+
+// newInitTokenCommand builds "opsx init-token". It generates a fresh
+// one-time initialization token for scripted deployments and prints
+// exactly the token (one line). Only the token hash is persisted, and
+// any previously pending token is invalidated. It refuses once the
+// control plane has been initialized.
+func newInitTokenCommand() *cobra.Command {
+	var dataDir string
+	cmd := &cobra.Command{
+		Use:   "init-token",
+		Short: "生成一次性初始化令牌",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := openStore(dataDir)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			token, err := server.CreateInitToken(cmd.Context(), st)
+			if errors.Is(err, server.ErrAlreadyInitialized) {
+				return errors.New("控制面已完成初始化，无需初始化令牌")
+			}
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), token)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
 	return cmd
 }
 

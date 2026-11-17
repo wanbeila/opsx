@@ -51,12 +51,13 @@ func SessionFromContext(ctx context.Context) *auth.Session {
 // SessionAuth authenticates requests via the opsx_session cookie: it
 // loads the session, rejects expired sessions (absolute lifetime) and
 // sessions idle beyond idleTimeout, and refreshes LastActiveAt on every
-// accepted request. Failures produce 401. The login route is exempt so
-// unauthenticated clients can sign in.
+// accepted request. Failures produce 401. The login and init routes are
+// exempt so unauthenticated clients can sign in and bootstrap the first
+// admin account.
 func SessionAuth(st *store.Store, idleTimeout time.Duration) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == loginPath {
+			if r.URL.Path == loginPath || r.URL.Path == initPath {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -94,12 +95,13 @@ func SessionAuth(st *store.Store, idleTimeout time.Duration) func(http.Handler) 
 
 // CSRF protects mutating requests (POST/PUT/PATCH/DELETE) with the
 // double submit cookie pattern: the X-CSRF-Token header must match the
-// _csrf cookie. Failures produce 403. Safe methods and the login route
-// are exempt. When enabled is false the middleware is a pass-through.
+// _csrf cookie. Failures produce 403. Safe methods and the login and
+// init routes are exempt (neither has a CSRF cookie yet). When enabled
+// is false the middleware is a pass-through.
 func CSRF(enabled bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !enabled || !isMutatingMethod(r.Method) || r.URL.Path == loginPath {
+			if !enabled || !isMutatingMethod(r.Method) || r.URL.Path == loginPath || r.URL.Path == initPath {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -116,11 +118,11 @@ func CSRF(enabled bool) func(http.Handler) http.Handler {
 	}
 }
 
-// auditActions maps mutating routes to their audit action names. Login
-// and logout are absent on purpose: their handlers (Task 7) write their
-// own audit entries with success/failure semantics, and the middleware
-// skips those routes to avoid double records. Handlers for the routes
-// listed here must NOT write audit entries themselves.
+// auditActions maps mutating routes to their audit action names. Login,
+// logout and init are absent on purpose: their handlers write their own
+// audit entries with success/failure semantics, and the middleware skips
+// those routes to avoid double records. Handlers for the routes listed
+// here must NOT write audit entries themselves.
 var auditActions = map[string]string{
 	"POST /api/v1/tokens":        "token.create",
 	"DELETE /api/v1/tokens/{id}": "token.delete",
@@ -139,7 +141,7 @@ var auditActions = map[string]string{
 func AuditLog(st *store.Store) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !isMutatingMethod(r.Method) || r.URL.Path == loginPath || r.URL.Path == logoutPath {
+			if !isMutatingMethod(r.Method) || r.URL.Path == loginPath || r.URL.Path == logoutPath || r.URL.Path == initPath {
 				next.ServeHTTP(w, r)
 				return
 			}
