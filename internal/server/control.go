@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/x509"
+	"errors"
 	"io"
 	"time"
 
@@ -28,7 +29,9 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/task"
 	"github.com/suaniao-tech/opsx/internal/wire"
 )
 
@@ -137,6 +140,71 @@ func toPromTimeSeries(ts *agentv1.TimeSeries) *prompb.TimeSeries {
 		out.Samples = append(out.Samples, prompb.Sample{Value: s.GetValue(), Timestamp: s.GetTimestamp()})
 	}
 	return out
+}
+
+// ReportTaskEvents ingests the agent's streamed task events into the task
+// service, which deduplicates them and applies the implied status
+// transitions. Events for another node's task (or an unknown task) abort
+// the stream. The stream is acknowledged once the client half-closes it.
+func (c *controlService) ReportTaskEvents(stream agentv1.ControlService_ReportTaskEventsServer) error {
+	for {
+		ev, err := stream.Recv()
+		if err == io.EOF {
+			return stream.SendAndClose(&agentv1.Ack{})
+		}
+		if err != nil {
+			return err
+		}
+		if err := c.srv.tasks.IngestEvents(c.sess.NodeID, []*agentv1.TaskEvent{ev}); err != nil {
+			switch {
+			case errors.Is(err, task.ErrForeignNode):
+				return status.Errorf(codes.PermissionDenied, "ingest task event: %v", err)
+			case errors.Is(err, store.ErrNotFound):
+				return status.Errorf(codes.NotFound, "ingest task event: %v", err)
+			default:
+				return status.Errorf(codes.Internal, "ingest task event: %v", err)
+			}
+		}
+	}
+}
+
+// ReportPolicyDenial records a task step the agent refused under its
+// local policy: a warning log plus a chained audit entry.
+func (c *controlService) ReportPolicyDenial(ctx context.Context, req *agentv1.PolicyDenial) (*agentv1.Ack, error) {
+	c.srv.tasks.RecordDenial(c.sess.NodeID, req)
+	return &agentv1.Ack{}, nil
+}
+
+// ReportAudit appends the agent's backfilled local audit records to the
+// control-plane audit log, attributed to the session's node. The stream
+// is acknowledged once the client half-closes it.
+func (c *controlService) ReportAudit(stream agentv1.ControlService_ReportAuditServer) error {
+	for {
+		rec, err := stream.Recv()
+		if err == io.EOF {
+			return stream.SendAndClose(&agentv1.Ack{})
+		}
+		if err != nil {
+			return err
+		}
+		ts := time.Now()
+		if rec.GetTimestamp() > 0 {
+			ts = time.UnixMilli(rec.GetTimestamp())
+		}
+		entry := audit.Entry{
+			Timestamp:  ts,
+			Actor:      "node:" + c.sess.NodeID,
+			SourceIP:   c.sess.RemoteIP,
+			Action:     rec.GetAction(),
+			TargetType: "node",
+			TargetID:   c.sess.NodeID,
+			Params:     rec.GetDetail(),
+			Result:     "success",
+		}
+		if err := audit.Log(stream.Context(), c.srv.store, entry); err != nil {
+			return status.Errorf(codes.Internal, "append audit record: %v", err)
+		}
+	}
 }
 
 // RenewCertificate signs a new certificate for the session's node. The CSR

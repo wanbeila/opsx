@@ -34,11 +34,13 @@ import (
 	"sync"
 	"time"
 
+	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/api"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/task"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
 	"github.com/suaniao-tech/opsx/internal/ui"
 	"github.com/suaniao-tech/opsx/internal/version"
@@ -57,6 +59,11 @@ type Options struct {
 	CertTTL       time.Duration // validity of issued node certificates
 	Version       string        // control-plane version reported to agents
 	Logger        *slog.Logger
+
+	// ReconcileWindow is how long a running task may go without fresh
+	// events after its node reconnects before it is marked unknown.
+	// It defaults to task.DefaultReconcileWindow (10s).
+	ReconcileWindow time.Duration
 
 	TSDBDir              string        // metrics storage directory, default <DataDir>/tsdb
 	TSDBRetention        time.Duration // how long metrics are kept, default 15 days
@@ -86,6 +93,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.DenySweep <= 0 {
 		o.DenySweep = 10 * time.Second
+	}
+	if o.ReconcileWindow <= 0 {
+		o.ReconcileWindow = task.DefaultReconcileWindow
 	}
 	if o.CertTTL <= 0 {
 		o.CertTTL = pki.NodeCertTTL
@@ -132,6 +142,7 @@ type Server struct {
 	handler   http.Handler
 	logger    *slog.Logger
 	sessions  *registry
+	tasks     *task.Service
 	tsdb      *tsdb.DB
 	limiter   *tsdb.SeriesLimiter
 	initToken string // pending initialization token, empty once initialized
@@ -190,6 +201,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		walBacklog: make(map[string]WALBacklog),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.tasks = task.NewService(st, taskSessionLookup{srv: s}, o.Logger, task.WithReconcileWindow(o.ReconcileWindow))
 	fail := func(err error) (*Server, error) {
 		s.cancel()
 		db.Close()
@@ -381,6 +393,29 @@ func (s *Server) InitToken() string {
 // Session returns the node's current live session, if any.
 func (s *Server) Session(nodeID string) (*Session, bool) {
 	return s.sessions.get(nodeID)
+}
+
+// AgentClient returns the session's agent gRPC client, adapting the
+// session to task.AgentSession.
+func (sess *Session) AgentClient() agentv1.AgentServiceClient {
+	return sess.Agent
+}
+
+// taskSessionLookup adapts the server's session registry to the
+// task.Service session interface without exposing *Session itself.
+type taskSessionLookup struct{ srv *Server }
+
+func (l taskSessionLookup) Session(nodeID string) (task.AgentSession, bool) {
+	sess, ok := l.srv.sessions.get(nodeID)
+	if !ok {
+		return nil, false
+	}
+	return sess, true
+}
+
+// Tasks returns the task orchestration service.
+func (s *Server) Tasks() *task.Service {
+	return s.tasks
 }
 
 // Close shuts down all sessions, the HTTP server, the TSDB and the store.

@@ -65,18 +65,23 @@ type SessionLookup interface {
 
 // Service orchestrates tasks on the control plane.
 type Service struct {
-	store    *store.Store
-	sessions SessionLookup
-	log      *slog.Logger
+	store           *store.Store
+	sessions        SessionLookup
+	log             *slog.Logger
+	reconcileWindow time.Duration
 }
 
 // NewService creates a task service. A nil logger falls back to
-// slog.Default().
-func NewService(st *store.Store, sessions SessionLookup, logger *slog.Logger) *Service {
+// slog.Default(); options (see reconcile.go) tune reconnect behavior.
+func NewService(st *store.Store, sessions SessionLookup, logger *slog.Logger, opts ...Option) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Service{store: st, sessions: sessions, log: logger}
+	s := &Service{store: st, sessions: sessions, log: logger, reconcileWindow: DefaultReconcileWindow}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // Create persists a new pending task for the node and, when the node is

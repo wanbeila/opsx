@@ -162,6 +162,10 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		old.close()
 	}
 	go s.runSession(sess)
+
+	// A (re)connected node may carry tasks from a previous session:
+	// dispatch pending ones and settle running ones without fresh events.
+	go s.tasks.Reconcile(s.ctx, nodeID)
 }
 
 // runSession monitors the session until the peer stops answering pings or
