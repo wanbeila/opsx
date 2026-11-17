@@ -70,8 +70,14 @@ func Open(dir string, retention, oooWindow time.Duration) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("tsdb: open: %w", err)
 	}
-	engine := promql.NewEngine(promql.EngineOpts{
-		Logger:                   logger,
+	return &DB{storage: storage, engine: newEngine()}, nil
+}
+
+// newEngine builds the PromQL engine shared by the writable DB and the
+// read-only query path.
+func newEngine() *promql.Engine {
+	return promql.NewEngine(promql.EngineOpts{
+		Logger:                   promslog.NewNopLogger(),
 		MaxSamples:               defaultMaxSamples,
 		Timeout:                  defaultQueryTimeout,
 		LookbackDelta:            defaultLookbackDelta,
@@ -79,7 +85,6 @@ func Open(dir string, retention, oooWindow time.Duration) (*DB, error) {
 		EnableNegativeOffset:     true,
 		NoStepSubqueryIntervalFn: func(int64) int64 { return int64(time.Minute / time.Millisecond) },
 	})
-	return &DB{storage: storage, engine: engine}, nil
 }
 
 // Close flushes and closes the underlying storage. It is safe to call

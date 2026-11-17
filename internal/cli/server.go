@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -37,6 +38,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/server"
 	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/tsdb"
 	"github.com/suaniao-tech/opsx/internal/version"
 	"github.com/suaniao-tech/opsx/internal/wire"
 )
@@ -67,6 +69,7 @@ func NewServerCommand() *cobra.Command {
 		newServerRunCommand(),
 		newTokenCommand(),
 		newNodeCommand(),
+		newQueryCommand(),
 		newVersionCommand("opsx"),
 	)
 	return root
@@ -76,29 +79,39 @@ func NewServerCommand() *cobra.Command {
 // (or cancellation of the command context) closes the server before exit.
 func newServerRunCommand() *cobra.Command {
 	var (
-		dataDir       string
-		listen        string
-		advertise     []string
-		masterKeyFile string
-		denySweep     time.Duration
-		heartbeat     time.Duration
+		dataDir            string
+		listen             string
+		advertise          []string
+		masterKeyFile      string
+		denySweep          time.Duration
+		heartbeat          time.Duration
+		tsdbRetention      string
+		seriesLimitTarget  int
+		seriesLimitPerNode int
 	)
 	cmd := &cobra.Command{
 		Use:   "server",
 		Short: "启动控制面服务",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			retention, err := parseRetention(tsdbRetention)
+			if err != nil {
+				return fmt.Errorf("--tsdb-retention: %w", err)
+			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
 			logger := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil))
 			srv, err := server.New(ctx, server.Options{
-				DataDir:       dataDir,
-				Listen:        listen,
-				Advertise:     advertise,
-				MasterKeyFile: masterKeyFile,
-				Timing:        wire.Timing{Interval: heartbeat},
-				DenySweep:     denySweep,
-				Logger:        logger,
+				DataDir:              dataDir,
+				Listen:               listen,
+				Advertise:            advertise,
+				MasterKeyFile:        masterKeyFile,
+				Timing:               wire.Timing{Interval: heartbeat},
+				DenySweep:            denySweep,
+				Logger:               logger,
+				TSDBRetention:        retention,
+				SeriesLimitPerTarget: seriesLimitTarget,
+				SeriesLimitPerNode:   seriesLimitPerNode,
 			})
 			if err != nil {
 				return err
@@ -121,10 +134,34 @@ func newServerRunCommand() *cobra.Command {
 	cmd.Flags().StringVar(&masterKeyFile, "master-key-file", defaultMasterKeyFile, "主密钥文件路径")
 	cmd.Flags().DurationVar(&denySweep, "deny-sweep-interval", 0, "吊销清扫间隔（测试用）")
 	cmd.Flags().DurationVar(&heartbeat, "heartbeat-interval", 0, "心跳间隔（测试用）")
+	cmd.Flags().StringVar(&tsdbRetention, "tsdb-retention", "15d", "指标保留时长（如 15d 或 360h）")
+	cmd.Flags().IntVar(&seriesLimitTarget, "series-limit-per-target", tsdb.DefaultSeriesLimitPerTarget, "单采集目标活跃序列数上限")
+	cmd.Flags().IntVar(&seriesLimitPerNode, "series-limit-per-node", tsdb.DefaultSeriesLimitPerNode, "单节点活跃序列数上限")
 	_ = cmd.Flags().MarkHidden("deny-sweep-interval")
 	_ = cmd.Flags().MarkHidden("heartbeat-interval")
 	_ = cmd.MarkFlagRequired("advertise")
 	return cmd
+}
+
+// parseRetention parses a TSDB retention duration. In addition to Go
+// durations (e.g. "360h") it accepts whole days with a "d" suffix
+// (e.g. "15d"), which time.ParseDuration does not support.
+func parseRetention(s string) (time.Duration, error) {
+	if days, ok := strings.CutSuffix(s, "d"); ok {
+		n, err := strconv.ParseFloat(days, 64)
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("无效的天数 %q", days)
+		}
+		return time.Duration(n * float64(24*time.Hour)), nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, err
+	}
+	if d <= 0 {
+		return 0, errors.New("保留时长必须为正")
+	}
+	return d, nil
 }
 
 // newTokenCommand builds the "opsx token" subcommand group.

@@ -108,8 +108,10 @@ func newAgentJoinCommand() *cobra.Command {
 // for agent.Run to return. ErrIdentityChanged exits with code 2.
 func newAgentRunCommand() *cobra.Command {
 	var (
-		configPath string
-		heartbeat  time.Duration
+		configPath      string
+		heartbeat       time.Duration
+		metricsInterval time.Duration
+		walDir          string
 	)
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -129,10 +131,12 @@ func newAgentRunCommand() *cobra.Command {
 
 			logger := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil))
 			err = agent.Run(ctx, agent.Options{
-				Config: cfg,
-				Policy: policy,
-				Timing: wire.Timing{Interval: heartbeat},
-				Logger: logger,
+				Config:          cfg,
+				Policy:          policy,
+				Timing:          wire.Timing{Interval: heartbeat},
+				Logger:          logger,
+				MetricsInterval: metricsInterval,
+				WALDir:          walDir,
 			})
 			if errors.Is(err, agent.ErrIdentityChanged) {
 				// A changed machine identity must be distinguishable by
@@ -145,6 +149,8 @@ func newAgentRunCommand() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&configPath, "config", defaultAgentConfig, "配置文件路径")
 	cmd.Flags().DurationVar(&heartbeat, "heartbeat-interval", 0, "心跳间隔（测试用，须与控制面一致）")
+	cmd.Flags().DurationVar(&metricsInterval, "metrics-interval", 15*time.Second, "主机指标采集间隔")
+	cmd.Flags().StringVar(&walDir, "wal-dir", "", "断线指标缓存 WAL 目录（默认 <state_dir>/wal，即 /var/lib/opsx/wal）")
 	_ = cmd.Flags().MarkHidden("heartbeat-interval")
 	return cmd
 }
