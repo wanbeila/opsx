@@ -1,0 +1,134 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package server
+
+import (
+	"context"
+	"crypto"
+	"crypto/x509"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/wire"
+)
+
+// controlService implements the agent-facing ControlService for one
+// session. Every RPC is implicitly bound to the session's node ID; all
+// other RPCs stay Unimplemented.
+type controlService struct {
+	agentv1.UnimplementedControlServiceServer
+	srv  *Server
+	sess *Session
+}
+
+// Hello records the agent version and whether it is outdated, and returns
+// the node ID, the server version and the outdated flag.
+func (c *controlService) Hello(ctx context.Context, req *agentv1.HelloRequest) (*agentv1.HelloResponse, error) {
+	agentVersion := req.GetAgentVersion()
+	outdated := wire.AgentOutdated(c.srv.opts.Version, agentVersion)
+	if err := c.srv.store.UpdateNodeSession(ctx, c.sess.NodeID, store.SessionUpdate{
+		Status:       store.StatusOnline,
+		Seen:         time.Now(),
+		AgentVersion: agentVersion,
+		Outdated:     outdated,
+	}); err != nil {
+		return nil, status.Errorf(codes.Internal, "record hello: %v", err)
+	}
+	return &agentv1.HelloResponse{
+		NodeId:        c.sess.NodeID,
+		ServerVersion: c.srv.opts.Version,
+		Outdated:      outdated,
+	}, nil
+}
+
+// Heartbeat refreshes last_seen, measures the agent's clock skew against
+// the receive time and flags an announced orderly shutdown.
+func (c *controlService) Heartbeat(ctx context.Context, req *agentv1.HeartbeatRequest) (*agentv1.HeartbeatResponse, error) {
+	now := time.Now()
+	if req.GetShuttingDown() {
+		c.sess.markShuttingDown()
+	}
+	if err := c.srv.setNodeStatus(ctx, c.sess.NodeID, store.StatusOnline, now); err != nil {
+		return nil, status.Errorf(codes.Internal, "record heartbeat: %v", err)
+	}
+	if agentTime := req.GetAgentTime(); agentTime != nil {
+		skew := agentTime.AsTime().Sub(now)
+		if err := c.srv.store.SetClockSkew(ctx, c.sess.NodeID, skew); err != nil {
+			return nil, status.Errorf(codes.Internal, "record clock skew: %v", err)
+		}
+	}
+	return &agentv1.HeartbeatResponse{ServerTime: timestamppb.New(now)}, nil
+}
+
+// ReportFacts stores the facts blob, serialized deterministically so that
+// identical facts always produce identical bytes and the store's change
+// detection works.
+func (c *controlService) ReportFacts(ctx context.Context, req *agentv1.Facts) (*agentv1.Ack, error) {
+	blob, err := proto.MarshalOptions{Deterministic: true}.Marshal(req)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "marshal facts: %v", err)
+	}
+	if _, err := c.srv.store.SaveFacts(ctx, c.sess.NodeID, blob, time.Now()); err != nil {
+		return nil, status.Errorf(codes.Internal, "save facts: %v", err)
+	}
+	return &agentv1.Ack{}, nil
+}
+
+// RenewCertificate signs a new certificate for the session's node. The CSR
+// must carry the same public key as the client certificate presented at
+// handshake; a different key is refused with PermissionDenied so a stolen
+// session cannot mint certificates for another key pair.
+func (c *controlService) RenewCertificate(ctx context.Context, req *agentv1.RenewRequest) (*agentv1.RenewResponse, error) {
+	csr, err := x509.ParseCertificateRequest(req.GetCsrDer())
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "parse CSR: %v", err)
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "CSR signature: %v", err)
+	}
+	if !samePublicKey(csr.PublicKey, c.sess.cert.PublicKey) {
+		return nil, status.Error(codes.PermissionDenied, "CSR public key does not match the session certificate")
+	}
+	node, err := c.srv.store.GetNode(ctx, c.sess.NodeID)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "get node: %v", err)
+	}
+	cert, err := c.srv.ca.SignNode(req.GetCsrDer(), c.sess.NodeID, node.Role, c.srv.opts.CertTTL, time.Now())
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "sign certificate: %v", err)
+	}
+	if err := c.srv.store.UpdateNodeCert(ctx, c.sess.NodeID, cert.SerialNumber.String(), cert.NotAfter); err != nil {
+		return nil, status.Errorf(codes.Internal, "update node certificate: %v", err)
+	}
+	return &agentv1.RenewResponse{CertDer: cert.Raw}, nil
+}
+
+// samePublicKey reports whether two public keys are identical.
+func samePublicKey(a, b crypto.PublicKey) bool {
+	type equaler interface {
+		Equal(crypto.PublicKey) bool
+	}
+	ea, ok := a.(equaler)
+	if !ok {
+		return false
+	}
+	return ea.Equal(b)
+}

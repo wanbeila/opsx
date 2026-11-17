@@ -1,0 +1,278 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package server assembles the opsx control plane: it bootstraps the master
+// key, site CA and server certificate, serves the enrollment endpoints and
+// the WebSocket gateway, and tracks one live session per node.
+package server
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/suaniao-tech/opsx/internal/crypto/pki"
+	"github.com/suaniao-tech/opsx/internal/crypto/seal"
+	"github.com/suaniao-tech/opsx/internal/enroll"
+	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/version"
+	"github.com/suaniao-tech/opsx/internal/wire"
+)
+
+// Options configures the control-plane server. Zero-valued fields fall back
+// to safe defaults (see withDefaults).
+type Options struct {
+	DataDir       string        // directory holding opsx.db (required)
+	Listen        string        // TCP listen address, e.g. "127.0.0.1:8443"
+	Advertise     []string      // addresses agents should connect to
+	MasterKeyFile string        // path of the base64 master key file
+	Timing        wire.Timing   // session heartbeat parameters
+	DenySweep     time.Duration // interval of the revocation sweep
+	CertTTL       time.Duration // validity of issued node certificates
+	Version       string        // control-plane version reported to agents
+	Logger        *slog.Logger
+}
+
+// withDefaults fills zero-valued options.
+func (o Options) withDefaults() Options {
+	if o.Timing == (wire.Timing{}) {
+		o.Timing = wire.DefaultTiming()
+	} else {
+		def := wire.DefaultTiming()
+		if o.Timing.Interval <= 0 {
+			o.Timing.Interval = def.Interval
+		}
+		if o.Timing.Misses <= 0 {
+			o.Timing.Misses = def.Misses
+		}
+	}
+	if o.DenySweep <= 0 {
+		o.DenySweep = 10 * time.Second
+	}
+	if o.CertTTL <= 0 {
+		o.CertTTL = pki.NodeCertTTL
+	}
+	if o.Version == "" {
+		o.Version = version.Version
+	}
+	if o.MasterKeyFile == "" {
+		o.MasterKeyFile = "/etc/opsx/master.key"
+	}
+	if o.Logger == nil {
+		o.Logger = slog.Default()
+	}
+	return o
+}
+
+// Server is the assembled control plane. Create it with New, begin serving
+// with Start and tear everything down with Close.
+type Server struct {
+	opts      Options
+	store     *store.Store
+	masterKey seal.Key
+	ca        *pki.CA
+	tlsCfg    *tls.Config
+	handler   http.Handler
+	logger    *slog.Logger
+	sessions  *registry
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup // serve loop, deny sweep and session goroutines
+
+	mu      sync.Mutex // guards started/closed/addr/httpSrv
+	started bool
+	closed  bool
+	addr    string
+	httpSrv *http.Server
+}
+
+// New bootstraps the control plane without listening yet:
+//
+//  1. open <DataDir>/opsx.db;
+//  2. load or create the master key (creation only while no sealed data exists);
+//  3. load or create the site CA;
+//  4. load or reissue the server certificate for Advertise ∪ {localhost, 127.0.0.1};
+//  5. persist the advertise setting.
+func New(ctx context.Context, o Options) (*Server, error) {
+	o = o.withDefaults()
+	if o.DataDir == "" {
+		return nil, errors.New("server: DataDir is required")
+	}
+	if err := os.MkdirAll(o.DataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("server: create data dir: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(o.MasterKeyFile), 0o700); err != nil {
+		return nil, fmt.Errorf("server: create master key dir: %w", err)
+	}
+
+	st, err := store.Open(filepath.Join(o.DataDir, "opsx.db"))
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{
+		opts:     o,
+		store:    st,
+		logger:   o.Logger,
+		sessions: newRegistry(),
+	}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	fail := func(err error) (*Server, error) {
+		s.cancel()
+		st.Close()
+		return nil, err
+	}
+
+	key, err := loadMasterKey(ctx, st, o.MasterKeyFile)
+	if err != nil {
+		return fail(err)
+	}
+	s.masterKey = key
+
+	ca, err := loadOrCreateCA(ctx, st, key)
+	if err != nil {
+		return fail(err)
+	}
+	s.ca = ca
+
+	certPEM, keyPEM, err := loadOrIssueServerCert(ctx, st, key, ca, serverHosts(o.Advertise))
+	if err != nil {
+		return fail(err)
+	}
+	if err := st.PutSetting(ctx, settingAdvertise, strings.Join(o.Advertise, ",")); err != nil {
+		return fail(err)
+	}
+
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return fail(fmt.Errorf("server: load server key pair: %w", err))
+	}
+	clientCAs := x509.NewCertPool()
+	clientCAs.AddCert(ca.Cert)
+	s.tlsCfg = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.VerifyClientCertIfGiven,
+		ClientCAs:    clientCAs,
+		Certificates: []tls.Certificate{pair},
+	}
+
+	enrollSvc := &enroll.Service{Store: st, CA: ca, CertTTL: o.CertTTL}
+	enrollHandler := enrollSvc.Handler()
+	mux := http.NewServeMux()
+	mux.Handle("/api/v1/agent/ca", enrollHandler)
+	mux.Handle("/api/v1/agent/join", enrollHandler)
+	mux.HandleFunc(wire.WSPath, s.handleConnect)
+	s.handler = mux
+
+	return s, nil
+}
+
+// Start begins listening and serving. It is non-blocking; the actual
+// listen address is available via Addr afterwards.
+func (s *Server) Start() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("server: already closed")
+	}
+	if s.started {
+		return errors.New("server: already started")
+	}
+	ln, err := net.Listen("tcp", s.opts.Listen)
+	if err != nil {
+		return fmt.Errorf("server: listen: %w", err)
+	}
+	s.addr = ln.Addr().String()
+	s.httpSrv = &http.Server{
+		Handler:           s.handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelError),
+	}
+	tlsLn := tls.NewListener(ln, s.tlsCfg)
+	s.wg.Add(2)
+	go func() {
+		defer s.wg.Done()
+		if err := s.httpSrv.Serve(tlsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.logger.Error("server: serve", "err", err)
+		}
+	}()
+	go s.denySweepLoop()
+	s.started = true
+	return nil
+}
+
+// Addr returns the actual listen address (useful with port 0). It is empty
+// before Start.
+func (s *Server) Addr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addr
+}
+
+// CAFingerprint returns the SHA-256 fingerprint of the site CA certificate
+// ("sha256:<hex>"), used by agents to pin trust at join time.
+func (s *Server) CAFingerprint() string {
+	return pki.Fingerprint(s.ca.Cert)
+}
+
+// Session returns the node's current live session, if any.
+func (s *Server) Session(nodeID string) (*Session, bool) {
+	return s.sessions.get(nodeID)
+}
+
+// Close shuts down all sessions, the HTTP server and the store. It is
+// idempotent and blocks until session goroutines have finished their final
+// status writes.
+func (s *Server) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	httpSrv := s.httpSrv
+	s.mu.Unlock()
+
+	s.cancel()
+	s.sessions.closeAll()
+	if httpSrv != nil {
+		httpSrv.Close()
+	}
+	s.wg.Wait()
+	return s.store.Close()
+}
+
+// setNodeStatus writes a session status while preserving the node's
+// recorded agent version and outdated flag.
+func (s *Server) setNodeStatus(ctx context.Context, nodeID, status string, seen time.Time) error {
+	n, err := s.store.GetNode(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	return s.store.UpdateNodeSession(ctx, nodeID, store.SessionUpdate{
+		Status:   status,
+		Seen:     seen,
+		Outdated: n.Outdated,
+	})
+}
