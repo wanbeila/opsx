@@ -329,6 +329,15 @@ func (e *Executor) ActiveCount() int {
 	return len(e.active)
 }
 
+// IsActive reports whether taskID is currently running. The reconnect
+// re-report uses it to tell live tasks from process-restart residue.
+func (e *Executor) IsActive(taskID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, ok := e.active[taskID]
+	return ok
+}
+
 // LoadCached reads the persisted record of taskID. It returns an error
 // wrapping os.ErrNotExist when the task has no cache file.
 func (e *Executor) LoadCached(taskID string) (*CachedTask, error) {

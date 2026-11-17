@@ -415,6 +415,25 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 	if err := r.hello(ctx, control); err != nil {
 		return err
 	}
+
+	// Re-report task events persisted while disconnected (and fail any
+	// running tasks left over from a previous process). The scan is
+	// bound to this session and stops when serve returns; the next
+	// connection starts a fresh one.
+	replayCtx, replayCancel := context.WithCancel(ctx)
+	var replayWG sync.WaitGroup
+	replayWG.Add(1)
+	go func() {
+		defer replayWG.Done()
+		if err := task.Replay(replayCtx, control, r.exec, r.log); err != nil && replayCtx.Err() == nil {
+			r.log.Warn("agent: task event replay failed", "err", err)
+		}
+	}()
+	defer func() {
+		replayCancel()
+		replayWG.Wait()
+	}()
+
 	if err := r.reportFacts(ctx, control, true); err != nil {
 		return err
 	}
