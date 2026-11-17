@@ -1,0 +1,73 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package pkgformat parses and structurally validates opsx installation
+// package manifests (package.yaml) and artifact locks (artifacts.lock).
+// It covers the M2 subset of docs/specs/03-package-format.md; fields outside
+// the modeled subset are tolerated so the format can evolve. Template
+// rendering validation is deliberately out of scope (see internal/render).
+package pkgformat
+
+import (
+	"fmt"
+
+	"go.yaml.in/yaml/v3"
+)
+
+const (
+	// APIGroup is the fixed apiVersion group name (spec D-56).
+	APIGroup = "opsx.suaniao.tech"
+	// APIVersion is the only apiVersion version accepted in M2.
+	APIVersion = "v1alpha1"
+)
+
+// Package is the M2 subset of a package.yaml manifest. Unmodeled fields
+// (requires, uses, outputs, jobs, gateway, hooks, ...) are ignored on parse.
+type Package struct {
+	APIVersion string `yaml:"apiVersion"`
+	Kind       string `yaml:"kind"`
+	Metadata   struct {
+		Name     string            `yaml:"name"`
+		Version  string            `yaml:"version"`
+		Revision int               `yaml:"revision"`
+		Title    map[string]string `yaml:"title"`
+	} `yaml:"metadata"`
+	Platforms []string             `yaml:"platforms"`
+	Scope     string               `yaml:"scope"` // instance (default) or node
+	Provides  []string             `yaml:"provides"`
+	Params    yaml.Node            `yaml:"params"`   // JSON Schema subset; stored, not deep-validated in M2
+	Runtimes  map[string]yaml.Node `yaml:"runtimes"` // systemd/compose/static; at least one required
+	Preflight []yaml.Node          `yaml:"preflight"`
+	Health    map[string]yaml.Node `yaml:"health"`
+	Upgrade   struct {
+		From     string `yaml:"from"`
+		Rollback string `yaml:"rollback"`
+	} `yaml:"upgrade"`
+}
+
+// ID returns the package identity name-version-revision, for example
+// "docker-engine-29.9.3-1".
+func (p *Package) ID() string {
+	return fmt.Sprintf("%s-%s-%d", p.Metadata.Name, p.Metadata.Version, p.Metadata.Revision)
+}
+
+// ParsePackage decodes a package.yaml manifest. Unknown fields are
+// tolerated; structural checks are performed separately by Validate.
+func ParsePackage(b []byte) (*Package, error) {
+	var p Package
+	if err := yaml.Unmarshal(b, &p); err != nil {
+		return nil, fmt.Errorf("pkgformat: parse package.yaml: %w", err)
+	}
+	return &p, nil
+}
