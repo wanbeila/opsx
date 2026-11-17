@@ -99,9 +99,33 @@ message Ack {}
 
 message FactsRequest {}
 
-// ===== 其他消息（本计划定义为空，后续计划补字段） =====
+// ===== 指标上报（M1-P2） =====
 
-message MetricsBatch {}
+// MetricsBatch 是 agent 流式上报的一批指标，格式与 Prometheus
+// remote_write 对齐。wal_bytes / wal_oldest_ts 描述 agent 侧断线
+// WAL 的积压情况，供控制面补传调度使用。
+message MetricsBatch {
+  repeated TimeSeries timeseries = 1;
+  int64 wal_bytes = 2;      // agent 积压量（字节）
+  int64 wal_oldest_ts = 3;  // 最旧积压样本时间戳（Unix 毫秒）
+}
+
+message TimeSeries {
+  repeated Label labels = 1;
+  repeated Sample samples = 2;
+}
+
+message Label {
+  string name = 1;
+  string value = 2;
+}
+
+message Sample {
+  double value = 1;
+  int64 timestamp = 2;  // Unix 毫秒
+}
+
+// ===== 其他消息（本计划定义为空，后续计划补字段） =====
 
 message TaskEvent {}
 

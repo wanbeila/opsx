@@ -18,8 +18,10 @@ import (
 	"context"
 	"crypto"
 	"crypto/x509"
+	"io"
 	"time"
 
+	"github.com/prometheus/prometheus/prompb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -90,6 +92,51 @@ func (c *controlService) ReportFacts(ctx context.Context, req *agentv1.Facts) (*
 		return nil, status.Errorf(codes.Internal, "save facts: %v", err)
 	}
 	return &agentv1.Ack{}, nil
+}
+
+// PushMetrics receives the agent's streamed metric batches, drops series
+// beyond the per-target/per-node ceilings (the limiter logs a warning for
+// every drop), writes the allowed series to the embedded TSDB and records
+// the agent's reported WAL backlog for backfill scheduling. The stream is
+// acknowledged once the client half-closes it.
+func (c *controlService) PushMetrics(stream agentv1.ControlService_PushMetricsServer) error {
+	for {
+		batch, err := stream.Recv()
+		if err == io.EOF {
+			return stream.SendAndClose(&agentv1.Ack{})
+		}
+		if err != nil {
+			return err
+		}
+
+		series := make([]*prompb.TimeSeries, 0, len(batch.GetTimeseries()))
+		for _, ts := range batch.GetTimeseries() {
+			series = append(series, toPromTimeSeries(ts))
+		}
+		allowed, _ := c.srv.limiter.Check(c.sess.NodeID, "agent", series)
+		if err := c.srv.tsdb.Write(allowed); err != nil {
+			return status.Errorf(codes.Internal, "write metrics: %v", err)
+		}
+		c.srv.recordWALBacklog(c.sess.NodeID, batch.GetWalBytes(), batch.GetWalOldestTs())
+	}
+}
+
+// toPromTimeSeries converts one wire TimeSeries to the Prometheus
+// remote_write representation consumed by the TSDB and the series
+// limiter. Labels and samples map one-to-one; timestamps stay Unix
+// milliseconds.
+func toPromTimeSeries(ts *agentv1.TimeSeries) *prompb.TimeSeries {
+	out := &prompb.TimeSeries{
+		Labels:  make([]prompb.Label, 0, len(ts.GetLabels())),
+		Samples: make([]prompb.Sample, 0, len(ts.GetSamples())),
+	}
+	for _, l := range ts.GetLabels() {
+		out.Labels = append(out.Labels, prompb.Label{Name: l.GetName(), Value: l.GetValue()})
+	}
+	for _, s := range ts.GetSamples() {
+		out.Samples = append(out.Samples, prompb.Sample{Value: s.GetValue(), Timestamp: s.GetTimestamp()})
+	}
+	return out
 }
 
 // RenewCertificate signs a new certificate for the session's node. The CSR

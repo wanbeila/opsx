@@ -36,6 +36,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/tsdb"
 	"github.com/suaniao-tech/opsx/internal/version"
 	"github.com/suaniao-tech/opsx/internal/wire"
 )
@@ -52,6 +53,12 @@ type Options struct {
 	CertTTL       time.Duration // validity of issued node certificates
 	Version       string        // control-plane version reported to agents
 	Logger        *slog.Logger
+
+	TSDBDir              string        // metrics storage directory, default <DataDir>/tsdb
+	TSDBRetention        time.Duration // how long metrics are kept, default 15 days
+	OOOWindow            time.Duration // out-of-order write window, default 24h
+	SeriesLimitPerTarget int           // active-series ceiling per scrape target, default 10000
+	SeriesLimitPerNode   int           // active-series ceiling per node, default 50000
 }
 
 // withDefaults fills zero-valued options.
@@ -82,6 +89,21 @@ func (o Options) withDefaults() Options {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
+	if o.TSDBDir == "" {
+		o.TSDBDir = filepath.Join(o.DataDir, "tsdb")
+	}
+	if o.TSDBRetention <= 0 {
+		o.TSDBRetention = tsdb.DefaultRetention
+	}
+	if o.OOOWindow <= 0 {
+		o.OOOWindow = tsdb.DefaultOOOWindow
+	}
+	if o.SeriesLimitPerTarget <= 0 {
+		o.SeriesLimitPerTarget = tsdb.DefaultSeriesLimitPerTarget
+	}
+	if o.SeriesLimitPerNode <= 0 {
+		o.SeriesLimitPerNode = tsdb.DefaultSeriesLimitPerNode
+	}
 	return o
 }
 
@@ -96,6 +118,11 @@ type Server struct {
 	handler   http.Handler
 	logger    *slog.Logger
 	sessions  *registry
+	tsdb      *tsdb.DB
+	limiter   *tsdb.SeriesLimiter
+
+	walMu      sync.Mutex // guards walBacklog
+	walBacklog map[string]WALBacklog
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -110,7 +137,7 @@ type Server struct {
 
 // New bootstraps the control plane without listening yet:
 //
-//  1. open <DataDir>/opsx.db;
+//  1. open <DataDir>/opsx.db and the metrics TSDB (with its series limiter);
 //  2. load or create the master key (creation only while no sealed data exists);
 //  3. load or create the site CA;
 //  4. load or reissue the server certificate for Advertise ∪ {localhost, 127.0.0.1};
@@ -131,15 +158,24 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	db, err := tsdb.Open(o.TSDBDir, o.TSDBRetention, o.OOOWindow)
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
 	s := &Server{
-		opts:     o,
-		store:    st,
-		logger:   o.Logger,
-		sessions: newRegistry(),
+		opts:       o,
+		store:      st,
+		logger:     o.Logger,
+		sessions:   newRegistry(),
+		tsdb:       db,
+		limiter:    tsdb.NewSeriesLimiter(o.SeriesLimitPerTarget, o.SeriesLimitPerNode),
+		walBacklog: make(map[string]WALBacklog),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	fail := func(err error) (*Server, error) {
 		s.cancel()
+		db.Close()
 		st.Close()
 		return nil, err
 	}
@@ -241,9 +277,9 @@ func (s *Server) Session(nodeID string) (*Session, bool) {
 	return s.sessions.get(nodeID)
 }
 
-// Close shuts down all sessions, the HTTP server and the store. It is
-// idempotent and blocks until session goroutines have finished their final
-// status writes.
+// Close shuts down all sessions, the HTTP server, the TSDB and the store.
+// It is idempotent and blocks until session goroutines have finished their
+// final status writes.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -260,7 +296,47 @@ func (s *Server) Close() error {
 		httpSrv.Close()
 	}
 	s.wg.Wait()
-	return s.store.Close()
+	return errors.Join(s.tsdb.Close(), s.store.Close())
+}
+
+// TSDB returns the embedded metrics storage, for querying and tests.
+func (s *Server) TSDB() *tsdb.DB {
+	return s.tsdb
+}
+
+// WALBacklog is the agent-side offline WAL backlog last reported by a node
+// through PushMetrics, used to schedule backfill.
+type WALBacklog struct {
+	Bytes    int64     // WAL size reported by the agent
+	OldestTS time.Time // timestamp of the oldest backlogged sample, zero when unknown
+}
+
+// WALBacklog returns the node's last reported WAL backlog, if any. A
+// report of zero bytes clears the record.
+func (s *Server) WALBacklog(nodeID string) (WALBacklog, bool) {
+	s.walMu.Lock()
+	defer s.walMu.Unlock()
+	b, ok := s.walBacklog[nodeID]
+	return b, ok
+}
+
+// recordWALBacklog stores the backlog reported with a metrics batch. A
+// positive byte count records (or refreshes) the backlog; a zero count
+// means the agent's WAL is drained and removes the record.
+func (s *Server) recordWALBacklog(nodeID string, walBytes, walOldestTS int64) {
+	s.walMu.Lock()
+	defer s.walMu.Unlock()
+	if walBytes <= 0 {
+		delete(s.walBacklog, nodeID)
+		return
+	}
+	b := WALBacklog{Bytes: walBytes}
+	if walOldestTS > 0 {
+		b.OldestTS = time.UnixMilli(walOldestTS)
+	}
+	s.walBacklog[nodeID] = b
+	s.logger.Warn("server: agent reports WAL backlog",
+		"node", nodeID, "wal_bytes", walBytes, "wal_oldest_ts", walOldestTS)
 }
 
 // setNodeStatus writes a session status while preserving the node's

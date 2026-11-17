@@ -726,8 +726,14 @@ func (*FactsRequest) Descriptor() ([]byte, []int) {
 	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{11}
 }
 
+// MetricsBatch 是 agent 流式上报的一批指标，格式与 Prometheus
+// remote_write 对齐。wal_bytes / wal_oldest_ts 描述 agent 侧断线
+// WAL 的积压情况，供控制面补传调度使用。
 type MetricsBatch struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	Timeseries    []*TimeSeries          `protobuf:"bytes,1,rep,name=timeseries,proto3" json:"timeseries,omitempty"`
+	WalBytes      int64                  `protobuf:"varint,2,opt,name=wal_bytes,json=walBytes,proto3" json:"wal_bytes,omitempty"`            // agent 积压量（字节）
+	WalOldestTs   int64                  `protobuf:"varint,3,opt,name=wal_oldest_ts,json=walOldestTs,proto3" json:"wal_oldest_ts,omitempty"` // 最旧积压样本时间戳（Unix 毫秒）
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -762,6 +768,183 @@ func (*MetricsBatch) Descriptor() ([]byte, []int) {
 	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{12}
 }
 
+func (x *MetricsBatch) GetTimeseries() []*TimeSeries {
+	if x != nil {
+		return x.Timeseries
+	}
+	return nil
+}
+
+func (x *MetricsBatch) GetWalBytes() int64 {
+	if x != nil {
+		return x.WalBytes
+	}
+	return 0
+}
+
+func (x *MetricsBatch) GetWalOldestTs() int64 {
+	if x != nil {
+		return x.WalOldestTs
+	}
+	return 0
+}
+
+type TimeSeries struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Labels        []*Label               `protobuf:"bytes,1,rep,name=labels,proto3" json:"labels,omitempty"`
+	Samples       []*Sample              `protobuf:"bytes,2,rep,name=samples,proto3" json:"samples,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TimeSeries) Reset() {
+	*x = TimeSeries{}
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TimeSeries) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TimeSeries) ProtoMessage() {}
+
+func (x *TimeSeries) ProtoReflect() protoreflect.Message {
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TimeSeries.ProtoReflect.Descriptor instead.
+func (*TimeSeries) Descriptor() ([]byte, []int) {
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *TimeSeries) GetLabels() []*Label {
+	if x != nil {
+		return x.Labels
+	}
+	return nil
+}
+
+func (x *TimeSeries) GetSamples() []*Sample {
+	if x != nil {
+		return x.Samples
+	}
+	return nil
+}
+
+type Label struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Value         string                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Label) Reset() {
+	*x = Label{}
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Label) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Label) ProtoMessage() {}
+
+func (x *Label) ProtoReflect() protoreflect.Message {
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Label.ProtoReflect.Descriptor instead.
+func (*Label) Descriptor() ([]byte, []int) {
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *Label) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *Label) GetValue() string {
+	if x != nil {
+		return x.Value
+	}
+	return ""
+}
+
+type Sample struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Value         float64                `protobuf:"fixed64,1,opt,name=value,proto3" json:"value,omitempty"`
+	Timestamp     int64                  `protobuf:"varint,2,opt,name=timestamp,proto3" json:"timestamp,omitempty"` // Unix 毫秒
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Sample) Reset() {
+	*x = Sample{}
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Sample) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Sample) ProtoMessage() {}
+
+func (x *Sample) ProtoReflect() protoreflect.Message {
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Sample.ProtoReflect.Descriptor instead.
+func (*Sample) Descriptor() ([]byte, []int) {
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *Sample) GetValue() float64 {
+	if x != nil {
+		return x.Value
+	}
+	return 0
+}
+
+func (x *Sample) GetTimestamp() int64 {
+	if x != nil {
+		return x.Timestamp
+	}
+	return 0
+}
+
 type TaskEvent struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -770,7 +953,7 @@ type TaskEvent struct {
 
 func (x *TaskEvent) Reset() {
 	*x = TaskEvent{}
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[13]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -782,7 +965,7 @@ func (x *TaskEvent) String() string {
 func (*TaskEvent) ProtoMessage() {}
 
 func (x *TaskEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[13]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -795,7 +978,7 @@ func (x *TaskEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskEvent.ProtoReflect.Descriptor instead.
 func (*TaskEvent) Descriptor() ([]byte, []int) {
-	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{13}
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{16}
 }
 
 type LocalAuditRecord struct {
@@ -806,7 +989,7 @@ type LocalAuditRecord struct {
 
 func (x *LocalAuditRecord) Reset() {
 	*x = LocalAuditRecord{}
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[14]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -818,7 +1001,7 @@ func (x *LocalAuditRecord) String() string {
 func (*LocalAuditRecord) ProtoMessage() {}
 
 func (x *LocalAuditRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[14]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -831,7 +1014,7 @@ func (x *LocalAuditRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LocalAuditRecord.ProtoReflect.Descriptor instead.
 func (*LocalAuditRecord) Descriptor() ([]byte, []int) {
-	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{14}
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{17}
 }
 
 type PolicyDenial struct {
@@ -842,7 +1025,7 @@ type PolicyDenial struct {
 
 func (x *PolicyDenial) Reset() {
 	*x = PolicyDenial{}
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[15]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -854,7 +1037,7 @@ func (x *PolicyDenial) String() string {
 func (*PolicyDenial) ProtoMessage() {}
 
 func (x *PolicyDenial) ProtoReflect() protoreflect.Message {
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[15]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -867,7 +1050,7 @@ func (x *PolicyDenial) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PolicyDenial.ProtoReflect.Descriptor instead.
 func (*PolicyDenial) Descriptor() ([]byte, []int) {
-	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{15}
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{18}
 }
 
 type TaskSpec struct {
@@ -878,7 +1061,7 @@ type TaskSpec struct {
 
 func (x *TaskSpec) Reset() {
 	*x = TaskSpec{}
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[16]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -890,7 +1073,7 @@ func (x *TaskSpec) String() string {
 func (*TaskSpec) ProtoMessage() {}
 
 func (x *TaskSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[16]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -903,7 +1086,7 @@ func (x *TaskSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskSpec.ProtoReflect.Descriptor instead.
 func (*TaskSpec) Descriptor() ([]byte, []int) {
-	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{16}
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{19}
 }
 
 type CancelRequest struct {
@@ -914,7 +1097,7 @@ type CancelRequest struct {
 
 func (x *CancelRequest) Reset() {
 	*x = CancelRequest{}
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[17]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -926,7 +1109,7 @@ func (x *CancelRequest) String() string {
 func (*CancelRequest) ProtoMessage() {}
 
 func (x *CancelRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[17]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -939,7 +1122,7 @@ func (x *CancelRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelRequest.ProtoReflect.Descriptor instead.
 func (*CancelRequest) Descriptor() ([]byte, []int) {
-	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{17}
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{20}
 }
 
 type LogRequest struct {
@@ -950,7 +1133,7 @@ type LogRequest struct {
 
 func (x *LogRequest) Reset() {
 	*x = LogRequest{}
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[18]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -962,7 +1145,7 @@ func (x *LogRequest) String() string {
 func (*LogRequest) ProtoMessage() {}
 
 func (x *LogRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[18]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -975,7 +1158,7 @@ func (x *LogRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogRequest.ProtoReflect.Descriptor instead.
 func (*LogRequest) Descriptor() ([]byte, []int) {
-	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{18}
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{21}
 }
 
 type LogLine struct {
@@ -986,7 +1169,7 @@ type LogLine struct {
 
 func (x *LogLine) Reset() {
 	*x = LogLine{}
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[19]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -998,7 +1181,7 @@ func (x *LogLine) String() string {
 func (*LogLine) ProtoMessage() {}
 
 func (x *LogLine) ProtoReflect() protoreflect.Message {
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[19]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1011,7 +1194,7 @@ func (x *LogLine) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LogLine.ProtoReflect.Descriptor instead.
 func (*LogLine) Descriptor() ([]byte, []int) {
-	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{19}
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{22}
 }
 
 type TerminalInput struct {
@@ -1022,7 +1205,7 @@ type TerminalInput struct {
 
 func (x *TerminalInput) Reset() {
 	*x = TerminalInput{}
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[20]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1034,7 +1217,7 @@ func (x *TerminalInput) String() string {
 func (*TerminalInput) ProtoMessage() {}
 
 func (x *TerminalInput) ProtoReflect() protoreflect.Message {
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[20]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1047,7 +1230,7 @@ func (x *TerminalInput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TerminalInput.ProtoReflect.Descriptor instead.
 func (*TerminalInput) Descriptor() ([]byte, []int) {
-	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{20}
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{23}
 }
 
 type TerminalOutput struct {
@@ -1058,7 +1241,7 @@ type TerminalOutput struct {
 
 func (x *TerminalOutput) Reset() {
 	*x = TerminalOutput{}
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[21]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1070,7 +1253,7 @@ func (x *TerminalOutput) String() string {
 func (*TerminalOutput) ProtoMessage() {}
 
 func (x *TerminalOutput) ProtoReflect() protoreflect.Message {
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[21]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1083,7 +1266,7 @@ func (x *TerminalOutput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TerminalOutput.ProtoReflect.Descriptor instead.
 func (*TerminalOutput) Descriptor() ([]byte, []int) {
-	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{21}
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{24}
 }
 
 type ProbeRequest struct {
@@ -1094,7 +1277,7 @@ type ProbeRequest struct {
 
 func (x *ProbeRequest) Reset() {
 	*x = ProbeRequest{}
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[22]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1106,7 +1289,7 @@ func (x *ProbeRequest) String() string {
 func (*ProbeRequest) ProtoMessage() {}
 
 func (x *ProbeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[22]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1119,7 +1302,7 @@ func (x *ProbeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProbeRequest.ProtoReflect.Descriptor instead.
 func (*ProbeRequest) Descriptor() ([]byte, []int) {
-	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{22}
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{25}
 }
 
 type ProbeResult struct {
@@ -1130,7 +1313,7 @@ type ProbeResult struct {
 
 func (x *ProbeResult) Reset() {
 	*x = ProbeResult{}
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[23]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1142,7 +1325,7 @@ func (x *ProbeResult) String() string {
 func (*ProbeResult) ProtoMessage() {}
 
 func (x *ProbeResult) ProtoReflect() protoreflect.Message {
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[23]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1155,7 +1338,7 @@ func (x *ProbeResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProbeResult.ProtoReflect.Descriptor instead.
 func (*ProbeResult) Descriptor() ([]byte, []int) {
-	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{23}
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{26}
 }
 
 type ScrapeTargets struct {
@@ -1166,7 +1349,7 @@ type ScrapeTargets struct {
 
 func (x *ScrapeTargets) Reset() {
 	*x = ScrapeTargets{}
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[24]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1178,7 +1361,7 @@ func (x *ScrapeTargets) String() string {
 func (*ScrapeTargets) ProtoMessage() {}
 
 func (x *ScrapeTargets) ProtoReflect() protoreflect.Message {
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[24]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1191,7 +1374,7 @@ func (x *ScrapeTargets) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScrapeTargets.ProtoReflect.Descriptor instead.
 func (*ScrapeTargets) Descriptor() ([]byte, []int) {
-	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{24}
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{27}
 }
 
 var File_opsx_agent_v1_agent_proto protoreflect.FileDescriptor
@@ -1251,8 +1434,23 @@ const file_opsx_agent_v1_agent_proto_rawDesc = "" +
 	"\rRenewResponse\x12\x19\n" +
 	"\bcert_der\x18\x01 \x01(\fR\acertDer\"\x05\n" +
 	"\x03Ack\"\x0e\n" +
-	"\fFactsRequest\"\x0e\n" +
-	"\fMetricsBatch\"\v\n" +
+	"\fFactsRequest\"\x8a\x01\n" +
+	"\fMetricsBatch\x129\n" +
+	"\n" +
+	"timeseries\x18\x01 \x03(\v2\x19.opsx.agent.v1.TimeSeriesR\n" +
+	"timeseries\x12\x1b\n" +
+	"\twal_bytes\x18\x02 \x01(\x03R\bwalBytes\x12\"\n" +
+	"\rwal_oldest_ts\x18\x03 \x01(\x03R\vwalOldestTs\"k\n" +
+	"\n" +
+	"TimeSeries\x12,\n" +
+	"\x06labels\x18\x01 \x03(\v2\x14.opsx.agent.v1.LabelR\x06labels\x12/\n" +
+	"\asamples\x18\x02 \x03(\v2\x15.opsx.agent.v1.SampleR\asamples\"1\n" +
+	"\x05Label\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value\"<\n" +
+	"\x06Sample\x12\x14\n" +
+	"\x05value\x18\x01 \x01(\x01R\x05value\x12\x1c\n" +
+	"\ttimestamp\x18\x02 \x01(\x03R\ttimestamp\"\v\n" +
 	"\tTaskEvent\"\x12\n" +
 	"\x10LocalAuditRecord\"\x0e\n" +
 	"\fPolicyDenial\"\n" +
@@ -1298,7 +1496,7 @@ func file_opsx_agent_v1_agent_proto_rawDescGZIP() []byte {
 	return file_opsx_agent_v1_agent_proto_rawDescData
 }
 
-var file_opsx_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
+var file_opsx_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
 var file_opsx_agent_v1_agent_proto_goTypes = []any{
 	(*HelloRequest)(nil),          // 0: opsx.agent.v1.HelloRequest
 	(*PolicySummary)(nil),         // 1: opsx.agent.v1.PolicySummary
@@ -1313,61 +1511,67 @@ var file_opsx_agent_v1_agent_proto_goTypes = []any{
 	(*Ack)(nil),                   // 10: opsx.agent.v1.Ack
 	(*FactsRequest)(nil),          // 11: opsx.agent.v1.FactsRequest
 	(*MetricsBatch)(nil),          // 12: opsx.agent.v1.MetricsBatch
-	(*TaskEvent)(nil),             // 13: opsx.agent.v1.TaskEvent
-	(*LocalAuditRecord)(nil),      // 14: opsx.agent.v1.LocalAuditRecord
-	(*PolicyDenial)(nil),          // 15: opsx.agent.v1.PolicyDenial
-	(*TaskSpec)(nil),              // 16: opsx.agent.v1.TaskSpec
-	(*CancelRequest)(nil),         // 17: opsx.agent.v1.CancelRequest
-	(*LogRequest)(nil),            // 18: opsx.agent.v1.LogRequest
-	(*LogLine)(nil),               // 19: opsx.agent.v1.LogLine
-	(*TerminalInput)(nil),         // 20: opsx.agent.v1.TerminalInput
-	(*TerminalOutput)(nil),        // 21: opsx.agent.v1.TerminalOutput
-	(*ProbeRequest)(nil),          // 22: opsx.agent.v1.ProbeRequest
-	(*ProbeResult)(nil),           // 23: opsx.agent.v1.ProbeResult
-	(*ScrapeTargets)(nil),         // 24: opsx.agent.v1.ScrapeTargets
-	(*timestamppb.Timestamp)(nil), // 25: google.protobuf.Timestamp
+	(*TimeSeries)(nil),            // 13: opsx.agent.v1.TimeSeries
+	(*Label)(nil),                 // 14: opsx.agent.v1.Label
+	(*Sample)(nil),                // 15: opsx.agent.v1.Sample
+	(*TaskEvent)(nil),             // 16: opsx.agent.v1.TaskEvent
+	(*LocalAuditRecord)(nil),      // 17: opsx.agent.v1.LocalAuditRecord
+	(*PolicyDenial)(nil),          // 18: opsx.agent.v1.PolicyDenial
+	(*TaskSpec)(nil),              // 19: opsx.agent.v1.TaskSpec
+	(*CancelRequest)(nil),         // 20: opsx.agent.v1.CancelRequest
+	(*LogRequest)(nil),            // 21: opsx.agent.v1.LogRequest
+	(*LogLine)(nil),               // 22: opsx.agent.v1.LogLine
+	(*TerminalInput)(nil),         // 23: opsx.agent.v1.TerminalInput
+	(*TerminalOutput)(nil),        // 24: opsx.agent.v1.TerminalOutput
+	(*ProbeRequest)(nil),          // 25: opsx.agent.v1.ProbeRequest
+	(*ProbeResult)(nil),           // 26: opsx.agent.v1.ProbeResult
+	(*ScrapeTargets)(nil),         // 27: opsx.agent.v1.ScrapeTargets
+	(*timestamppb.Timestamp)(nil), // 28: google.protobuf.Timestamp
 }
 var file_opsx_agent_v1_agent_proto_depIdxs = []int32{
 	1,  // 0: opsx.agent.v1.HelloRequest.policy:type_name -> opsx.agent.v1.PolicySummary
-	25, // 1: opsx.agent.v1.HeartbeatRequest.agent_time:type_name -> google.protobuf.Timestamp
-	25, // 2: opsx.agent.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
+	28, // 1: opsx.agent.v1.HeartbeatRequest.agent_time:type_name -> google.protobuf.Timestamp
+	28, // 2: opsx.agent.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
 	6,  // 3: opsx.agent.v1.Facts.disks:type_name -> opsx.agent.v1.Disk
 	7,  // 4: opsx.agent.v1.Facts.nics:type_name -> opsx.agent.v1.Nic
-	0,  // 5: opsx.agent.v1.ControlService.Hello:input_type -> opsx.agent.v1.HelloRequest
-	3,  // 6: opsx.agent.v1.ControlService.Heartbeat:input_type -> opsx.agent.v1.HeartbeatRequest
-	5,  // 7: opsx.agent.v1.ControlService.ReportFacts:input_type -> opsx.agent.v1.Facts
-	12, // 8: opsx.agent.v1.ControlService.PushMetrics:input_type -> opsx.agent.v1.MetricsBatch
-	13, // 9: opsx.agent.v1.ControlService.ReportTaskEvents:input_type -> opsx.agent.v1.TaskEvent
-	14, // 10: opsx.agent.v1.ControlService.ReportAudit:input_type -> opsx.agent.v1.LocalAuditRecord
-	15, // 11: opsx.agent.v1.ControlService.ReportPolicyDenial:input_type -> opsx.agent.v1.PolicyDenial
-	8,  // 12: opsx.agent.v1.ControlService.RenewCertificate:input_type -> opsx.agent.v1.RenewRequest
-	16, // 13: opsx.agent.v1.AgentService.RunTask:input_type -> opsx.agent.v1.TaskSpec
-	17, // 14: opsx.agent.v1.AgentService.CancelTask:input_type -> opsx.agent.v1.CancelRequest
-	11, // 15: opsx.agent.v1.AgentService.GetFacts:input_type -> opsx.agent.v1.FactsRequest
-	18, // 16: opsx.agent.v1.AgentService.TailLogs:input_type -> opsx.agent.v1.LogRequest
-	20, // 17: opsx.agent.v1.AgentService.OpenTerminal:input_type -> opsx.agent.v1.TerminalInput
-	22, // 18: opsx.agent.v1.AgentService.Probe:input_type -> opsx.agent.v1.ProbeRequest
-	24, // 19: opsx.agent.v1.AgentService.ReloadScrapeTargets:input_type -> opsx.agent.v1.ScrapeTargets
-	2,  // 20: opsx.agent.v1.ControlService.Hello:output_type -> opsx.agent.v1.HelloResponse
-	4,  // 21: opsx.agent.v1.ControlService.Heartbeat:output_type -> opsx.agent.v1.HeartbeatResponse
-	10, // 22: opsx.agent.v1.ControlService.ReportFacts:output_type -> opsx.agent.v1.Ack
-	10, // 23: opsx.agent.v1.ControlService.PushMetrics:output_type -> opsx.agent.v1.Ack
-	10, // 24: opsx.agent.v1.ControlService.ReportTaskEvents:output_type -> opsx.agent.v1.Ack
-	10, // 25: opsx.agent.v1.ControlService.ReportAudit:output_type -> opsx.agent.v1.Ack
-	10, // 26: opsx.agent.v1.ControlService.ReportPolicyDenial:output_type -> opsx.agent.v1.Ack
-	9,  // 27: opsx.agent.v1.ControlService.RenewCertificate:output_type -> opsx.agent.v1.RenewResponse
-	13, // 28: opsx.agent.v1.AgentService.RunTask:output_type -> opsx.agent.v1.TaskEvent
-	10, // 29: opsx.agent.v1.AgentService.CancelTask:output_type -> opsx.agent.v1.Ack
-	5,  // 30: opsx.agent.v1.AgentService.GetFacts:output_type -> opsx.agent.v1.Facts
-	19, // 31: opsx.agent.v1.AgentService.TailLogs:output_type -> opsx.agent.v1.LogLine
-	21, // 32: opsx.agent.v1.AgentService.OpenTerminal:output_type -> opsx.agent.v1.TerminalOutput
-	23, // 33: opsx.agent.v1.AgentService.Probe:output_type -> opsx.agent.v1.ProbeResult
-	10, // 34: opsx.agent.v1.AgentService.ReloadScrapeTargets:output_type -> opsx.agent.v1.Ack
-	20, // [20:35] is the sub-list for method output_type
-	5,  // [5:20] is the sub-list for method input_type
-	5,  // [5:5] is the sub-list for extension type_name
-	5,  // [5:5] is the sub-list for extension extendee
-	0,  // [0:5] is the sub-list for field type_name
+	13, // 5: opsx.agent.v1.MetricsBatch.timeseries:type_name -> opsx.agent.v1.TimeSeries
+	14, // 6: opsx.agent.v1.TimeSeries.labels:type_name -> opsx.agent.v1.Label
+	15, // 7: opsx.agent.v1.TimeSeries.samples:type_name -> opsx.agent.v1.Sample
+	0,  // 8: opsx.agent.v1.ControlService.Hello:input_type -> opsx.agent.v1.HelloRequest
+	3,  // 9: opsx.agent.v1.ControlService.Heartbeat:input_type -> opsx.agent.v1.HeartbeatRequest
+	5,  // 10: opsx.agent.v1.ControlService.ReportFacts:input_type -> opsx.agent.v1.Facts
+	12, // 11: opsx.agent.v1.ControlService.PushMetrics:input_type -> opsx.agent.v1.MetricsBatch
+	16, // 12: opsx.agent.v1.ControlService.ReportTaskEvents:input_type -> opsx.agent.v1.TaskEvent
+	17, // 13: opsx.agent.v1.ControlService.ReportAudit:input_type -> opsx.agent.v1.LocalAuditRecord
+	18, // 14: opsx.agent.v1.ControlService.ReportPolicyDenial:input_type -> opsx.agent.v1.PolicyDenial
+	8,  // 15: opsx.agent.v1.ControlService.RenewCertificate:input_type -> opsx.agent.v1.RenewRequest
+	19, // 16: opsx.agent.v1.AgentService.RunTask:input_type -> opsx.agent.v1.TaskSpec
+	20, // 17: opsx.agent.v1.AgentService.CancelTask:input_type -> opsx.agent.v1.CancelRequest
+	11, // 18: opsx.agent.v1.AgentService.GetFacts:input_type -> opsx.agent.v1.FactsRequest
+	21, // 19: opsx.agent.v1.AgentService.TailLogs:input_type -> opsx.agent.v1.LogRequest
+	23, // 20: opsx.agent.v1.AgentService.OpenTerminal:input_type -> opsx.agent.v1.TerminalInput
+	25, // 21: opsx.agent.v1.AgentService.Probe:input_type -> opsx.agent.v1.ProbeRequest
+	27, // 22: opsx.agent.v1.AgentService.ReloadScrapeTargets:input_type -> opsx.agent.v1.ScrapeTargets
+	2,  // 23: opsx.agent.v1.ControlService.Hello:output_type -> opsx.agent.v1.HelloResponse
+	4,  // 24: opsx.agent.v1.ControlService.Heartbeat:output_type -> opsx.agent.v1.HeartbeatResponse
+	10, // 25: opsx.agent.v1.ControlService.ReportFacts:output_type -> opsx.agent.v1.Ack
+	10, // 26: opsx.agent.v1.ControlService.PushMetrics:output_type -> opsx.agent.v1.Ack
+	10, // 27: opsx.agent.v1.ControlService.ReportTaskEvents:output_type -> opsx.agent.v1.Ack
+	10, // 28: opsx.agent.v1.ControlService.ReportAudit:output_type -> opsx.agent.v1.Ack
+	10, // 29: opsx.agent.v1.ControlService.ReportPolicyDenial:output_type -> opsx.agent.v1.Ack
+	9,  // 30: opsx.agent.v1.ControlService.RenewCertificate:output_type -> opsx.agent.v1.RenewResponse
+	16, // 31: opsx.agent.v1.AgentService.RunTask:output_type -> opsx.agent.v1.TaskEvent
+	10, // 32: opsx.agent.v1.AgentService.CancelTask:output_type -> opsx.agent.v1.Ack
+	5,  // 33: opsx.agent.v1.AgentService.GetFacts:output_type -> opsx.agent.v1.Facts
+	22, // 34: opsx.agent.v1.AgentService.TailLogs:output_type -> opsx.agent.v1.LogLine
+	24, // 35: opsx.agent.v1.AgentService.OpenTerminal:output_type -> opsx.agent.v1.TerminalOutput
+	26, // 36: opsx.agent.v1.AgentService.Probe:output_type -> opsx.agent.v1.ProbeResult
+	10, // 37: opsx.agent.v1.AgentService.ReloadScrapeTargets:output_type -> opsx.agent.v1.Ack
+	23, // [23:38] is the sub-list for method output_type
+	8,  // [8:23] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_opsx_agent_v1_agent_proto_init() }
@@ -1381,7 +1585,7 @@ func file_opsx_agent_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_opsx_agent_v1_agent_proto_rawDesc), len(file_opsx_agent_v1_agent_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   25,
+			NumMessages:   28,
 			NumExtensions: 0,
 			NumServices:   2,
 		},
