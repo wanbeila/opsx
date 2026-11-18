@@ -32,6 +32,11 @@ import (
 // pkgsign's "signed" and "unsigned" trust levels.
 const TrustBuiltin = "builtin"
 
+// BaselinePackageID is the package ID of the embedded minimal server
+// baseline (metadata.name-version-revision of baseline.yaml). The
+// baseline apply API and CLI read the package by this ID.
+const BaselinePackageID = "server-baseline-1.0.0-1"
+
 //go:embed baseline.yaml
 var baselineYAML []byte
 

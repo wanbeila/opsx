@@ -77,7 +77,8 @@ type RouterOptions struct {
 // documentation is public. Token creation, metrics queries, task
 // management, package import and the artifact list additionally require
 // RouterOptions.Enroll, RouterOptions.TSDB, RouterOptions.Tasks,
-// RouterOptions.Packages and RouterOptions.Artifacts respectively.
+// RouterOptions.Packages and RouterOptions.Artifacts respectively; the
+// baseline endpoints also require RouterOptions.Tasks.
 func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 	idleTimeout := opts.SessionIdleTimeout
 	if idleTimeout <= 0 {
@@ -128,6 +129,9 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/tasks", listTasksHandler(opts.Tasks))
 		r.Get("/tasks/{id}", getTaskHandler(opts.Tasks))
 		r.Post("/tasks/{id}/cancel", cancelTaskHandler(opts.Tasks))
+
+		r.Post("/baseline/apply", baselineApplyHandler(opts.Tasks, st))
+		r.Get("/baseline/params", baselineParamsHandler(opts.Tasks, st))
 
 		r.Get("/packages", listPackagesHandler(st))
 		r.Get("/packages/{id}", getPackageHandler(st))

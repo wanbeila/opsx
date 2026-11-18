@@ -54,6 +54,7 @@ const openAPISpec = `{
     { "name": "nodes", "description": "被管节点" },
     { "name": "tokens", "description": "agent 接入令牌" },
     { "name": "tasks", "description": "任务编排" },
+    { "name": "baseline", "description": "服务器基线应用" },
     { "name": "packages", "description": "安装包导入与查询" },
     { "name": "artifacts", "description": "制品元数据（下载走 mTLS 端点）" },
     { "name": "trusted-keys", "description": "包签名受信公钥" },
@@ -492,6 +493,109 @@ const openAPISpec = `{
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "403": { "$ref": "#/components/responses/Forbidden" },
           "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置任务服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/baseline/apply": {
+      "post": {
+        "tags": ["baseline"],
+        "summary": "应用服务器基线",
+        "description": "读取内置基线包 server-baseline-1.0.0-1，将请求 params 合并到参数默认值后构造基线步骤序列（hostname.set → time.sync → user.create → sysctl.set ×N → ulimit.set soft/hard nofile → swap.off → firewall.open → selinux.check → disk.identify；dry_run=true 时只含 selinux.check 与 disk.identify 两个只读步骤），以固定 instance=baseline 创建任务并先执行包预检（时钟偏差等）。预检失败时任务记为 failed 并附 task_failed 事件，响应仍返回 task_id 与 error 供查询。同一节点已有活跃基线任务返回 409；节点不存在返回 404。未配置任务服务时返回 501。",
+        "operationId": "applyBaseline",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/BaselineApplyRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "基线任务已创建（预检失败时 status 为 failed 并附 error）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BaselineApplyResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": {
+            "description": "节点不存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "409": {
+            "description": "该节点已有活跃的基线任务（instance=baseline 锁）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置任务服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/baseline/params": {
+      "get": {
+        "tags": ["baseline"],
+        "summary": "基线参数与最近任务",
+        "description": "返回内置基线包的元数据、params schema 与默认值，以及该节点最近一个 instance=baseline 任务的状态摘要（无基线任务时为 null）。未配置任务服务时返回 501。",
+        "operationId": "getBaselineParams",
+        "parameters": [
+          {
+            "name": "node_id",
+            "in": "query",
+            "required": true,
+            "description": "节点 ID",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "基线参数 schema、默认值与最近基线任务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BaselineParamsResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": {
+            "description": "节点不存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
           "500": { "$ref": "#/components/responses/InternalError" },
           "501": {
             "description": "未配置任务服务",
@@ -1223,6 +1327,93 @@ const openAPISpec = `{
           "tasks": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/Task" }
+          }
+        }
+      },
+      "BaselineApplyRequest": {
+        "type": "object",
+        "required": ["node_id"],
+        "properties": {
+          "node_id": { "type": "string", "description": "目标节点 ID" },
+          "params": {
+            "type": "object",
+            "description": "覆盖内置基线包参数默认值；未声明的键会被拒绝（400）。缺省键使用包默认值",
+            "properties": {
+              "ntp_servers": {
+                "type": "array",
+                "items": { "type": "string" },
+                "default": [],
+                "description": "NTP 服务器列表；非空时 time.sync 以 client 模式配置 chrony"
+              },
+              "hostname": { "type": "string", "default": "", "description": "主机名；非空时执行 hostname.set" },
+              "ops_user": { "type": "string", "default": "ops", "description": "运维用户名（user.create，系统用户）" },
+              "swap_off": { "type": "boolean", "default": true, "description": "是否关闭 swap（swap.off）" },
+              "serve": { "type": "boolean", "default": false, "description": "本机作为站点 NTP 服务端（D-30，time.sync serve 模式）；需人工确认控制面所在机器" },
+              "allow_subnet": { "type": "string", "default": "10.0.0.0/8", "description": "serve 模式允许访问的站点内网段（CIDR）" },
+              "ports": {
+                "type": "array",
+                "default": [],
+                "description": "防火墙开放端口清单；非空时执行 firewall.open",
+                "items": {
+                  "type": "object",
+                  "required": ["port", "proto"],
+                  "properties": {
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "proto": { "type": "string", "enum": ["tcp", "udp"] }
+                  }
+                }
+              },
+              "dry_run": { "type": "boolean", "default": false, "description": "true 时只执行 selinux.check 与 disk.identify 两个只读步骤" },
+              "sysctl": {
+                "type": "object",
+                "default": { "vm.overcommit_memory": "1" },
+                "description": "sysctl 键值表；每个键生成一个 sysctl.set 步骤，值可为字符串/数字/布尔",
+                "additionalProperties": { "type": ["string", "number", "boolean"] }
+              },
+              "nofile": { "type": "integer", "default": 65536, "minimum": 1, "description": "* soft/hard nofile 限制值" }
+            }
+          }
+        }
+      },
+      "BaselineApplyResponse": {
+        "type": "object",
+        "required": ["task_id", "status"],
+        "properties": {
+          "task_id": { "type": "string", "description": "基线任务 ID（instance 固定为 baseline）" },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "running", "succeeded", "failed", "cancelled", "unknown"],
+            "description": "创建时的任务状态；预检失败时为 failed"
+          },
+          "error": { "type": "string", "description": "预检失败原因；仅预检失败时出现，详情见任务事件" }
+        }
+      },
+      "BaselineParamsResponse": {
+        "type": "object",
+        "required": ["package", "params", "defaults", "last_task"],
+        "properties": {
+          "package": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "description": "内置基线包 ID（server-baseline-1.0.0-1）" },
+              "name": { "type": "string" },
+              "version": { "type": "string" },
+              "revision": { "type": "integer" },
+              "trust": { "type": "string", "enum": ["builtin"], "description": "内置包信任级别" }
+            }
+          },
+          "params": { "type": "object", "description": "包 params schema（JSON Schema 子集，含 properties.*.default）" },
+          "defaults": { "type": "object", "description": "参数默认值表（properties.*.default）" },
+          "last_task": {
+            "type": "object",
+            "nullable": true,
+            "description": "该节点最近一个 instance=baseline 任务；无基线任务时为 null",
+            "properties": {
+              "id": { "type": "string" },
+              "status": { "type": "string" },
+              "created_at": { "type": "string", "format": "date-time" },
+              "updated_at": { "type": "string", "format": "date-time" }
+            }
           }
         }
       },

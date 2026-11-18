@@ -200,6 +200,18 @@ func Run(ctx context.Context, o Options) error {
 	reg.Register(task.NewHealthWait())
 	artifactCache := artifact.NewCache(o.ArtifactCacheDir, o.ArtifactCacheMaxBytes)
 	reg.Register(task.NewArtifactFetch(NewFetcher(o.Config.Servers, o.Config.PKIDir, artifactCache)))
+	// Baseline modules (M2-P3): the node-level system baseline steps
+	// used by the built-in server-baseline package. Like the other
+	// modules they are gated by mode=manage and Modules.Allow.
+	reg.Register(task.NewHostnameSet())
+	reg.Register(task.NewUserCreate())
+	reg.Register(task.NewSysctlSet())
+	reg.Register(task.NewUlimitSet())
+	reg.Register(task.NewTimeSync())
+	reg.Register(task.NewSwapOff())
+	reg.Register(task.NewFirewallOpen())
+	reg.Register(task.NewSelinuxCheck())
+	reg.Register(task.NewDiskIdentify())
 	maxConcurrent := p.MaxConcurrentTasks
 	if maxConcurrent <= 0 {
 		maxConcurrent = 2
