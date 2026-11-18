@@ -49,6 +49,10 @@ import (
 // docker-engine package (instance = package name, scope:node).
 const dockerRelease = "/opt/opsx/apps/docker-engine/releases/29.9.3-1"
 
+// dockerCurrent is the instance's current symlink, switched to the
+// release directory by release.switch before the units are installed.
+const dockerCurrent = "/opt/opsx/apps/docker-engine/current"
+
 // putDockerArtifacts simulates an offline bundle import of the
 // docker-engine artifacts: fake per-arch binaries are stored and the
 // built-in package's lock is replaced with entries keyed by the rendered
@@ -268,6 +272,7 @@ func TestBatchDeployCreatesPerNodeTasks(t *testing.T) {
 	wantModules := []string{
 		"artifact.fetch", "file.extract",
 		"file.write", "file.write", "file.write",
+		"release.switch",
 		"systemd.install", "systemd.install",
 		"systemd.start", "systemd.start",
 		"health.wait",
@@ -294,11 +299,18 @@ func TestBatchDeployCreatesPerNodeTasks(t *testing.T) {
 	daemonArgs := findWriteStep(t, steps1, "shared/daemon.json")
 	require.Contains(t, daemonArgs["content"], `"data-root": "/srv/docker"`)
 
+	// release.switch points current at the release before install.
+	require.Equal(t, "release.switch", steps1[5].GetId())
+	var swArgs map[string]any
+	require.NoError(t, json.Unmarshal(steps1[5].GetArgs(), &swArgs))
+	require.Equal(t, dockerRelease, swArgs["release"])
+	require.Equal(t, dockerCurrent, swArgs["current"])
+
 	// containerd is installed and started before dockerd.
-	require.Equal(t, "systemd.install:opsx-containerd.service", steps1[5].GetId())
-	require.Equal(t, "systemd.install:opsx-docker.service", steps1[6].GetId())
-	require.Equal(t, "systemd.start:opsx-containerd.service", steps1[7].GetId())
-	require.Equal(t, "systemd.start:opsx-docker.service", steps1[8].GetId())
+	require.Equal(t, "systemd.install:opsx-containerd.service", steps1[6].GetId())
+	require.Equal(t, "systemd.install:opsx-docker.service", steps1[7].GetId())
+	require.Equal(t, "systemd.start:opsx-containerd.service", steps1[8].GetId())
+	require.Equal(t, "systemd.start:opsx-docker.service", steps1[9].GetId())
 
 	// The package preflight (4 items) ran on each node before dispatch.
 	for _, c := range []*baselineAgentClient{c1, c2} {
@@ -552,12 +564,15 @@ func TestDeployPreviewRendersFiles(t *testing.T) {
 	body := decodeDeployPreview(t, w)
 
 	// Steps: the full rendered sequence, args as JSON objects.
-	require.Len(t, body.Steps, 10)
+	require.Len(t, body.Steps, 11)
 	require.Equal(t, "artifact.fetch", body.Steps[0].Module)
 	require.Equal(t, shas["amd64"], body.Steps[0].Args["sha256"])
 	require.Equal(t, dockerRelease+"/docker-29.9.3-amd64.tgz", body.Steps[0].Args["dest"])
 	require.Equal(t, "file.extract", body.Steps[1].Module)
-	require.Equal(t, "health.wait", body.Steps[9].Module)
+	require.Equal(t, "release.switch", body.Steps[5].Module)
+	require.Equal(t, dockerRelease, body.Steps[5].Args["release"])
+	require.Equal(t, dockerCurrent, body.Steps[5].Args["current"])
+	require.Equal(t, "health.wait", body.Steps[10].Module)
 
 	// Files: daemon.json, containerd unit, main unit — all rendered once.
 	require.Len(t, body.Files, 3)
@@ -578,10 +593,10 @@ func TestDeployPreviewRendersFiles(t *testing.T) {
 	require.Equal(t, "0644", daemon.mode)
 
 	containerd := byPath[dockerRelease+"/units/opsx-containerd.service"]
-	require.Contains(t, containerd.content, "ExecStart="+dockerRelease+"/bin/containerd")
+	require.Contains(t, containerd.content, "ExecStart="+dockerCurrent+"/bin/containerd")
 	mainUnit := byPath[dockerRelease+"/units/opsx-docker.service"]
 	require.Contains(t, mainUnit.content,
-		"ExecStart="+dockerRelease+"/bin/dockerd --config-file /opt/opsx/apps/docker-engine/shared/daemon.json")
+		"ExecStart="+dockerCurrent+"/bin/dockerd --config-file /opt/opsx/apps/docker-engine/shared/daemon.json")
 	require.Contains(t, mainUnit.content, "opsx-containerd.service", "After must declare the containerd dependency")
 
 	// Preflight: the package's four checks, rendered for the node.

@@ -31,11 +31,13 @@ type NodeInfo struct {
 }
 
 // InstanceInfo describes the target instance's identity and directories
-// (see docs/specs/01-architecture.md section 4).
+// (see docs/specs/01-architecture.md section 4). Current is the symlink
+// services reference; release.switch points it at Release.
 type InstanceInfo struct {
 	Name    string
 	Release string
 	Shared  string
+	Current string
 }
 
 // SiteInfo describes the site the node belongs to.
@@ -80,6 +82,7 @@ func NewValidateContext(p *pkgformat.Package, arch string) ValidateContext {
 			Name:    "validate",
 			Release: fmt.Sprintf("/opt/opsx/apps/validate/releases/%s-%d", p.Metadata.Version, p.Metadata.Revision),
 			Shared:  "/opt/opsx/apps/validate/shared",
+			Current: "/opt/opsx/apps/validate/current",
 		},
 		Site: SiteInfo{
 			Name:   "validate",

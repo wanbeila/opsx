@@ -161,13 +161,14 @@ func TestValidateTemplatesWithDefaults(t *testing.T) {
 	require.Equal(t, "arm64", ctx.Arch)
 	require.Equal(t, "arm64", ctx.Node.Arch)
 	require.Equal(t, "/opt/opsx/apps/validate/releases/1.2.3-2", ctx.Instance.Release)
+	require.Equal(t, "/opt/opsx/apps/validate/current", ctx.Instance.Current)
 
 	templates := map[string]string{
 		"templates/env.tmpl": `DATA_ROOT={{ .Params.data_root }}
 LOG_MAX_FILE={{ .Params.log_max_file }}
 MIRRORS={{ toJson .Params.mirrors }}
 VERSION={{ .Version }} ARCH={{ .Arch }}
-RELEASE={{ .Instance.Release }} SHARED={{ .Instance.Shared }}
+RELEASE={{ .Instance.Release }} SHARED={{ .Instance.Shared }} CURRENT={{ .Instance.Current }}
 NODE={{ hostport .Node.IP 9100 }}`,
 		"templates/required.tmpl": `{{ required "data_root must be set" .Params.data_root }}`,
 		"templates/default.tmpl":  `{{ default "fallback" .Params.data_root }}`,

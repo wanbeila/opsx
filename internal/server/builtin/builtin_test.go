@@ -199,12 +199,12 @@ func TestDockerTemplatesRender(t *testing.T) {
 	require.Equal(t, "100m", opts["max-size"])
 	require.Equal(t, "3", opts["max-file"])
 
-	// The containerd unit renders the release path and leaves no template
-	// syntax behind.
+	// The containerd unit renders the current-symlink path (M3: services
+	// reference Current, not the pinned release dir) and leaves no
+	// template syntax behind.
 	unit, err := render.Render(tmpls["templates/containerd.service.tmpl"], ctx)
 	require.NoError(t, err)
-	require.Contains(t, unit, "ExecStart=")
-	require.Contains(t, unit, "/bin/containerd")
+	require.Contains(t, unit, "ExecStart=/opt/opsx/apps/validate/current/bin/containerd")
 	require.Contains(t, unit, "Restart=on-failure")
 	require.NotContains(t, unit, "{{")
 }
@@ -265,20 +265,33 @@ func TestDockerBuildSteps(t *testing.T) {
 	require.NotEmpty(t, steps)
 	require.NotEmpty(t, files)
 
-	// Collect install/start order and the generated main docker unit.
+	// Collect install/start order, the generated units and the
+	// release.switch position relative to the first install.
 	var installs, starts []string
-	var mainUnit string
-	for _, s := range steps {
+	var mainUnit, containerdUnit string
+	var switchArgs map[string]any
+	switchIdx, firstInstall := -1, -1
+	for i, s := range steps {
 		var args map[string]any
 		require.NoError(t, json.Unmarshal(s.GetArgs(), &args))
 		switch s.GetModule() {
 		case "systemd.install":
 			installs = append(installs, args["name"].(string))
+			if firstInstall == -1 {
+				firstInstall = i
+			}
 		case "systemd.start":
 			starts = append(starts, args["unit"].(string))
+		case "release.switch":
+			switchIdx, switchArgs = i, args
 		case "file.write":
-			if path, _ := args["path"].(string); strings.HasSuffix(path, "/units/opsx-docker.service") {
-				mainUnit, _ = args["content"].(string)
+			path, _ := args["path"].(string)
+			content, _ := args["content"].(string)
+			if strings.HasSuffix(path, "/units/opsx-docker.service") {
+				mainUnit = content
+			}
+			if strings.HasSuffix(path, "/units/opsx-containerd.service") {
+				containerdUnit = content
 			}
 		}
 	}
@@ -290,4 +303,21 @@ func TestDockerBuildSteps(t *testing.T) {
 	// The docker unit declares the containerd dependency in After=.
 	require.NotEmpty(t, mainUnit)
 	require.Contains(t, mainUnit, "After=network-online.target opsx-containerd.service")
+
+	// M3 current references: both units' ExecStart go through the
+	// current symlink, never the pinned release directory.
+	const (
+		current = "/opt/opsx/apps/docker-engine/current"
+		release = "/opt/opsx/apps/docker-engine/releases/29.9.3-1"
+	)
+	require.Contains(t, mainUnit, "ExecStart="+current+"/bin/dockerd")
+	require.NotContains(t, mainUnit, release+"/bin/dockerd")
+	require.Contains(t, containerdUnit, "ExecStart="+current+"/bin/containerd")
+
+	// release.switch points current at this release and runs before the
+	// first install (the units reference Current on first install too).
+	require.NotEqual(t, -1, switchIdx, "builtin docker deploy must switch current")
+	require.Less(t, switchIdx, firstInstall)
+	require.Equal(t, release, switchArgs["release"])
+	require.Equal(t, current, switchArgs["current"])
 }

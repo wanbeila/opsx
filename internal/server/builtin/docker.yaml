@@ -31,7 +31,8 @@ runtimes:
         dest: units/opsx-containerd.service
     unit:
       name: opsx-docker
-      exec: "{{ .Instance.Release }}/bin/dockerd --config-file {{ .Instance.Shared }}/daemon.json"
+      # 引用 current 软链（M3）：升级/回滚切软链+重启即可，不重写 unit。
+      exec: "{{ .Instance.Current }}/bin/dockerd --config-file {{ .Instance.Shared }}/daemon.json"
       after: [opsx-containerd.service]
       restart: on-failure
 
@@ -42,7 +43,7 @@ preflight:
   - disk_free: { path: "{{ .Params.data_root }}", min: 30Gi }
 
 health:
-  readiness: { exec: { command: ["{{ .Instance.Release }}/bin/docker", "info"] }, period: 3s, failures: 20 }
+  readiness: { exec: { command: ["{{ .Instance.Current }}/bin/docker", "info"] }, period: 3s, failures: 20 }
 
 upgrade:
   rollback: switch

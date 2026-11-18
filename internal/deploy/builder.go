@@ -13,12 +13,15 @@
 // limitations under the License.
 
 // Package deploy turns package runtime declarations into agent task step
-// sequences. It covers the systemd runtime of docs/specs/03-package-format.md
-// sections 7.1 and 17.4: artifact fetch/extract, rendered configuration
-// files, unit generation, install/start and readiness probing, laid out
-// under the instance directory convention of docs/specs/01-architecture.md
-// section 4. The current symlink switch belongs to upgrade/rollback (M3);
-// units reference the release directory directly.
+// sequences. It covers the systemd and compose runtimes of
+// docs/specs/03-package-format.md sections 7.1-7.3 and 17.4: artifact
+// fetch/extract (docker load for compose images), rendered configuration
+// files, unit generation, install/start (compose up) and readiness
+// probing, laid out under the instance directory convention of
+// docs/specs/01-architecture.md section 4. Services reference the current
+// symlink (Instance.Current); release.switch points it at the release
+// directory before install/start — first install included — so upgrades
+// and rollbacks only switch the symlink and restart.
 package deploy
 
 import (
@@ -73,8 +76,9 @@ func NewLayout(pkg *pkgformat.Package, instance string) Layout {
 
 // BuildOptions carries the per-node inputs of a build.
 type BuildOptions struct {
-	Arch   string         // target architecture, e.g. amd64 (from linux/amd64)
-	Params map[string]any // params merged over the package defaults
+	Arch     string         // target architecture, e.g. amd64 (from linux/amd64)
+	Instance string         // instance name override; scope:node packages ignore it
+	Params   map[string]any // params merged over the package defaults
 }
 
 // RenderedFile is one rendered file of a build, for deployment preview.
@@ -145,10 +149,12 @@ type readinessSpec struct {
 //  2. file.write per rendered file (shared/ prefix → Shared dir; the
 //     unit's env_file is written 0600)
 //  3. file.write of the generated main unit (opsx- prefix enforced)
-//  4. systemd.install — extra units (files dest units/*.service, sorted
+//  4. release.switch — current → Release; units reference Current, so
+//     the symlink is switched before install, first install included
+//  5. systemd.install — extra units (files dest units/*.service, sorted
 //     by name) before the main unit
-//  5. systemd.start — same order
-//  6. health.wait from pkg.Health["readiness"], skipped when absent
+//  6. systemd.start — same order
+//  7. health.wait from pkg.Health["readiness"], skipped when absent
 //
 // templates holds the package's template contents keyed by package-relative
 // path (e.g. "templates/daemon.json.tmpl"); the caller supplies them from
@@ -175,52 +181,18 @@ func BuildSystemdSteps(pkg *pkgformat.Package, lock *pkgformat.Lock, templates m
 		}
 	}
 
-	layout := NewLayout(pkg, "")
+	layout := NewLayout(pkg, opts.Instance)
 	ctx := render.NewValidateContext(pkg, opts.Arch)
 	for k, v := range opts.Params {
 		ctx.Params[k] = v
 	}
-	ctx.Instance = render.InstanceInfo{Name: layout.Instance, Release: layout.Release, Shared: layout.Shared}
+	ctx.Instance = render.InstanceInfo{Name: layout.Instance, Release: layout.Release, Shared: layout.Shared, Current: layout.Current}
 
-	// Render every template exactly once, in sorted name order.
-	rendered := make(map[string]string, len(templates))
-	names := make([]string, 0, len(templates))
-	for name := range templates {
-		names = append(names, name)
+	rendered, err := renderTemplates(templates, ctx)
+	if err != nil {
+		return nil, nil, err
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		out, err := render.Render(templates[name], ctx)
-		if err != nil {
-			return nil, nil, fmt.Errorf("deploy: template %q: %w", name, err)
-		}
-		rendered[name] = out
-	}
-
-	var steps []*agentv1.Step
-	var files []RenderedFile
-	add := func(id, module string, args any) error {
-		blob, err := json.Marshal(args)
-		if err != nil {
-			return fmt.Errorf("deploy: marshal %s args: %w", module, err)
-		}
-		steps = append(steps, &agentv1.Step{
-			Id:             id,
-			IdempotencyKey: idempotencyKey(module, blob),
-			Module:         module,
-			Args:           blob,
-		})
-		return nil
-	}
-	writeFile := func(id, dest, content, mode string) error {
-		if err := add(id, "file.write", map[string]any{
-			"path": dest, "content": content, "mode": mode,
-		}); err != nil {
-			return err
-		}
-		files = append(files, RenderedFile{Path: dest, Content: content, Mode: mode})
-		return nil
-	}
+	sb := &stepSet{}
 
 	// 1. Artifacts: fetch (and extract). An extracted archive is fetched
 	// to Release/<rendered src> and unpacked into Release/<dest>; a plain
@@ -245,13 +217,13 @@ func BuildSystemdSteps(pkg *pkgformat.Package, lock *pkgformat.Lock, templates m
 		if a.Extract {
 			fetchDest = path.Join(layout.Release, src)
 		}
-		if err := add("artifact.fetch:"+src, "artifact.fetch", map[string]any{
+		if err := sb.add("artifact.fetch:"+src, "artifact.fetch", map[string]any{
 			"sha256": entry.SHA256, "size": entry.Size, "dest": fetchDest,
 		}); err != nil {
 			return nil, nil, err
 		}
 		if a.Extract {
-			if err := add("file.extract:"+src, "file.extract", map[string]any{
+			if err := sb.add("file.extract:"+src, "file.extract", map[string]any{
 				"src": fetchDest, "dest": path.Join(layout.Release, a.Dest),
 			}); err != nil {
 				return nil, nil, err
@@ -273,7 +245,7 @@ func BuildSystemdSteps(pkg *pkgformat.Package, lock *pkgformat.Lock, templates m
 		if rt.Unit.EnvFile != "" && f.Dest == rt.Unit.EnvFile {
 			mode = "0600" // env files may hold secrets (spec 7.1)
 		}
-		if err := writeFile("file.write:"+f.Dest, dest, content, mode); err != nil {
+		if err := sb.writeFile("file.write:"+f.Dest, dest, content, mode); err != nil {
 			return nil, nil, err
 		}
 		if strings.HasPrefix(f.Dest, "units/") && strings.HasSuffix(f.Dest, ".service") {
@@ -303,38 +275,100 @@ func BuildSystemdSteps(pkg *pkgformat.Package, lock *pkgformat.Lock, templates m
 	}
 	unitContent := buildUnitContent(pkg, rt.Unit, execStart, layout, res)
 	unitPath := path.Join(layout.Release, "units", unitName+".service")
-	if err := writeFile("file.write:units/"+unitName+".service", unitPath, unitContent, "0644"); err != nil {
+	if err := sb.writeFile("file.write:units/"+unitName+".service", unitPath, unitContent, "0644"); err != nil {
 		return nil, nil, err
 	}
 
-	// 4+5. Install then start; extra units (sorted) precede the main unit.
+	// 4. Point current at this release before installing: the units
+	// reference Current, so the symlink must exist on first install too.
+	if err := sb.add("release.switch", "release.switch", map[string]any{
+		"release": layout.Release, "current": layout.Current,
+	}); err != nil {
+		return nil, nil, err
+	}
+
+	// 5+6. Install then start; extra units (sorted) precede the main unit.
 	order := append(extras, extraUnit{name: unitName + ".service", src: unitPath})
 	for _, u := range order {
-		if err := add("systemd.install:"+u.name, "systemd.install", map[string]any{
+		if err := sb.add("systemd.install:"+u.name, "systemd.install", map[string]any{
 			"src": u.src, "name": u.name,
 		}); err != nil {
 			return nil, nil, err
 		}
 	}
 	for _, u := range order {
-		if err := add("systemd.start:"+u.name, "systemd.start", map[string]any{
+		if err := sb.add("systemd.start:"+u.name, "systemd.start", map[string]any{
 			"unit": u.name,
 		}); err != nil {
 			return nil, nil, err
 		}
 	}
 
-	// 6. Readiness probe, when declared.
+	// 7. Readiness probe, when declared.
 	if rn, ok := pkg.Health["readiness"]; ok {
 		args, err := readinessArgs(&rn, ctx)
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := add("health.wait", "health.wait", args); err != nil {
+		if err := sb.add("health.wait", "health.wait", args); err != nil {
 			return nil, nil, err
 		}
 	}
-	return steps, files, nil
+	return sb.steps, sb.files, nil
+}
+
+// stepSet accumulates the steps and preview files of one build.
+type stepSet struct {
+	steps []*agentv1.Step
+	files []RenderedFile
+}
+
+// add appends a step carrying the canonical idempotency key of its
+// module and JSON-marshaled args.
+func (s *stepSet) add(id, module string, args any) error {
+	blob, err := json.Marshal(args)
+	if err != nil {
+		return fmt.Errorf("deploy: marshal %s args: %w", module, err)
+	}
+	s.steps = append(s.steps, &agentv1.Step{
+		Id:             id,
+		IdempotencyKey: idempotencyKey(module, blob),
+		Module:         module,
+		Args:           blob,
+	})
+	return nil
+}
+
+// writeFile appends a file.write step and mirrors it into the preview
+// file list.
+func (s *stepSet) writeFile(id, dest, content, mode string) error {
+	if err := s.add(id, "file.write", map[string]any{
+		"path": dest, "content": content, "mode": mode,
+	}); err != nil {
+		return err
+	}
+	s.files = append(s.files, RenderedFile{Path: dest, Content: content, Mode: mode})
+	return nil
+}
+
+// renderTemplates renders every template exactly once, in sorted name
+// order, so parameter values containing template syntax are never
+// re-executed.
+func renderTemplates(templates map[string]string, ctx render.ValidateContext) (map[string]string, error) {
+	rendered := make(map[string]string, len(templates))
+	names := make([]string, 0, len(templates))
+	for name := range templates {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		out, err := render.Render(templates[name], ctx)
+		if err != nil {
+			return nil, fmt.Errorf("deploy: template %q: %w", name, err)
+		}
+		rendered[name] = out
+	}
+	return rendered, nil
 }
 
 // resolveDest maps a package-relative file dest to its on-node path:

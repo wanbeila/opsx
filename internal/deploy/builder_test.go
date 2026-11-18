@@ -54,13 +54,13 @@ runtimes:
         dest: units/opsx-containerd.service
     unit:
       name: opsx-docker
-      exec: "{{ .Instance.Release }}/bin/dockerd --config-file {{ .Instance.Shared }}/daemon.json"
+      exec: "{{ .Instance.Current }}/bin/dockerd --config-file {{ .Instance.Shared }}/daemon.json"
       after: [opsx-containerd.service]
 resources:
   memory: { request: 1Gi, limit: 2Gi }
   cpu:    { request: "0.5", limit: "2" }
 health:
-  readiness: { exec: { command: ["{{ .Instance.Release }}/bin/docker", "info"] }, period: 3s, failures: 20 }
+  readiness: { exec: { command: ["{{ .Instance.Current }}/bin/docker", "info"] }, period: 3s, failures: 20 }
 upgrade:
   rollback: switch
 `
@@ -72,7 +72,7 @@ Description=opsx containerd
 After=network-online.target
 
 [Service]
-ExecStart={{ .Instance.Release }}/bin/containerd
+ExecStart={{ .Instance.Current }}/bin/containerd
 Restart=on-failure
 
 [Install]
@@ -86,6 +86,7 @@ const shaA = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
 const (
 	dockerRelease = "/opt/opsx/apps/docker-engine/releases/29.9.3-1"
 	dockerShared  = "/opt/opsx/apps/docker-engine/shared"
+	dockerCurrent = "/opt/opsx/apps/docker-engine/current"
 )
 
 func parsePkg(t *testing.T, manifest string) *pkgformat.Package {
@@ -142,6 +143,7 @@ func TestBuildSystemdStepsDockerExample(t *testing.T) {
 	require.Equal(t, []string{
 		"artifact.fetch", "file.extract",
 		"file.write", "file.write", "file.write",
+		"release.switch",
 		"systemd.install", "systemd.install",
 		"systemd.start", "systemd.start",
 		"health.wait",
@@ -168,40 +170,46 @@ func TestBuildSystemdStepsDockerExample(t *testing.T) {
 	require.Contains(t, daemon["content"], `"max-size": "100m"`)
 	require.Contains(t, daemon["content"], `"max-file": "3"`)
 
-	// containerd extra unit file.
+	// containerd extra unit file, referencing the current symlink.
 	containerd := stepArgs(t, steps[3])
 	require.Equal(t, dockerRelease+"/units/opsx-containerd.service", containerd["path"])
-	require.Contains(t, containerd["content"], "ExecStart="+dockerRelease+"/bin/containerd")
+	require.Contains(t, containerd["content"], "ExecStart="+dockerCurrent+"/bin/containerd")
 
-	// Generated main unit.
+	// Generated main unit, referencing the current symlink.
 	unit := stepArgs(t, steps[4])
 	require.Equal(t, dockerRelease+"/units/opsx-docker.service", unit["path"])
 	require.Equal(t, "0644", unit["mode"])
 	content := unit["content"].(string)
 	require.Contains(t, content, "Description=opsx docker-engine")
 	require.Contains(t, content, "After=network-online.target opsx-containerd.service")
-	require.Contains(t, content, "ExecStart="+dockerRelease+"/bin/dockerd --config-file "+dockerShared+"/daemon.json")
+	require.Contains(t, content, "ExecStart="+dockerCurrent+"/bin/dockerd --config-file "+dockerShared+"/daemon.json")
 	require.Contains(t, content, "Restart=on-failure")
 	require.Contains(t, content, "MemoryMax=2Gi")
 	require.Contains(t, content, "CPUQuota=200%")
 	require.Contains(t, content, "WantedBy=multi-user.target")
 
+	// release.switch: current → this release, after the writes and
+	// before install (units reference Current, first install included).
+	sw := stepArgs(t, steps[5])
+	require.Equal(t, dockerRelease, sw["release"])
+	require.Equal(t, dockerCurrent, sw["current"])
+
 	// install: containerd before docker.
-	installC := stepArgs(t, steps[5])
+	installC := stepArgs(t, steps[6])
 	require.Equal(t, "opsx-containerd.service", installC["name"])
 	require.Equal(t, dockerRelease+"/units/opsx-containerd.service", installC["src"])
-	installD := stepArgs(t, steps[6])
+	installD := stepArgs(t, steps[7])
 	require.Equal(t, "opsx-docker.service", installD["name"])
 	require.Equal(t, dockerRelease+"/units/opsx-docker.service", installD["src"])
 
 	// start: containerd before docker.
-	require.Equal(t, "opsx-containerd.service", stepArgs(t, steps[7])["unit"])
-	require.Equal(t, "opsx-docker.service", stepArgs(t, steps[8])["unit"])
+	require.Equal(t, "opsx-containerd.service", stepArgs(t, steps[8])["unit"])
+	require.Equal(t, "opsx-docker.service", stepArgs(t, steps[9])["unit"])
 
-	// health.wait from readiness, command rendered.
-	health := stepArgs(t, steps[9])
+	// health.wait from readiness, command rendered through Current.
+	health := stepArgs(t, steps[10])
 	require.Equal(t, "exec", health["type"])
-	require.Equal(t, []any{dockerRelease + "/bin/docker", "info"}, health["command"])
+	require.Equal(t, []any{dockerCurrent + "/bin/docker", "info"}, health["command"])
 	require.Equal(t, "3s", health["period"])
 	require.Equal(t, float64(20), health["failures"])
 	require.NotContains(t, health, "timeout")
@@ -220,6 +228,86 @@ func TestBuildSystemdStepsDockerExample(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, steps, steps2)
 	require.Equal(t, files, files2)
+}
+
+// TestSystemdUnitUsesCurrent pins the M3 design decision: units and the
+// readiness probe reference the current symlink, and release.switch runs
+// after the file writes but before systemd.install — on first install
+// too, so the symlink exists before the units start.
+func TestSystemdUnitUsesCurrent(t *testing.T) {
+	pkg := parsePkg(t, dockerYAML)
+	steps, files, err := BuildSystemdSteps(pkg, dockerLock(), dockerTemplates, BuildOptions{Arch: "amd64"})
+	require.NoError(t, err)
+
+	// Every unit's ExecStart and the readiness command go through
+	// Current, never the pinned release directory.
+	for _, f := range files {
+		if strings.HasSuffix(f.Path, ".service") {
+			require.Contains(t, f.Content, dockerCurrent+"/bin/", "unit %s", f.Path)
+			require.NotContains(t, f.Content, "ExecStart="+dockerRelease, "unit %s", f.Path)
+		}
+	}
+	var health *agentv1.Step
+	lastWrite, firstInstall, switchIdx := -1, -1, -1
+	for i, s := range steps {
+		switch s.GetModule() {
+		case "file.write":
+			lastWrite = i
+		case "release.switch":
+			switchIdx = i
+		case "systemd.install":
+			if firstInstall == -1 {
+				firstInstall = i
+			}
+		case "health.wait":
+			health = s
+		}
+	}
+	require.NotNil(t, health)
+	require.Equal(t, []any{dockerCurrent + "/bin/docker", "info"}, stepArgs(t, health)["command"])
+
+	// release.switch sits between the writes and the install, pointing
+	// current at this release.
+	require.Greater(t, switchIdx, lastWrite)
+	require.Less(t, switchIdx, firstInstall)
+	sw := stepArgs(t, steps[switchIdx])
+	require.Equal(t, dockerRelease, sw["release"])
+	require.Equal(t, dockerCurrent, sw["current"])
+}
+
+// TestBuildStepsInstanceOption verifies BuildOptions.Instance flows into
+// the layout: scope:instance packages honor it, scope:node ignores it.
+func TestBuildStepsInstanceOption(t *testing.T) {
+	const manifest = `apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata: { name: demo, version: 1.0.0, revision: 2 }
+platforms: [linux/amd64]
+scope: %s
+runtimes:
+  systemd:
+    unit: { name: opsx-demo, exec: "{{ .Instance.Current }}/bin/demo" }
+health:
+  readiness: { exec: { command: ["true"] } }
+`
+	t.Run("instance override", func(t *testing.T) {
+		pkg := parsePkg(t, strings.Replace(manifest, "%s", "instance", 1))
+		steps, _, err := BuildSystemdSteps(pkg, nil, nil, BuildOptions{Arch: "amd64", Instance: "web-1"})
+		require.NoError(t, err)
+		sw := stepArgs(t, findStep(t, steps, "release.switch"))
+		require.Equal(t, "/opt/opsx/apps/web-1/releases/1.0.0-2", sw["release"])
+		require.Equal(t, "/opt/opsx/apps/web-1/current", sw["current"])
+		unit := stepArgs(t, findStep(t, steps, "systemd.install"))
+		require.Equal(t, "/opt/opsx/apps/web-1/releases/1.0.0-2/units/opsx-demo.service", unit["src"])
+	})
+
+	t.Run("scope node ignores override", func(t *testing.T) {
+		pkg := parsePkg(t, strings.Replace(manifest, "%s", "node", 1))
+		steps, _, err := BuildSystemdSteps(pkg, nil, nil, BuildOptions{Arch: "amd64", Instance: "ignored"})
+		require.NoError(t, err)
+		sw := stepArgs(t, findStep(t, steps, "release.switch"))
+		require.Equal(t, "/opt/opsx/apps/demo/releases/1.0.0-2", sw["release"])
+		require.Equal(t, "/opt/opsx/apps/demo/current", sw["current"])
+	})
 }
 
 func TestBuildStepsRendersOnce(t *testing.T) {

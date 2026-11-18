@@ -3,7 +3,7 @@ Description=opsx containerd
 After=network-online.target
 
 [Service]
-ExecStart={{ .Instance.Release }}/bin/containerd
+ExecStart={{ .Instance.Current }}/bin/containerd
 Restart=on-failure
 
 [Install]
