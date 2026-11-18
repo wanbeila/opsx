@@ -802,6 +802,96 @@ const openAPISpec = `{
         }
       }
     },
+    "/api/v1/packages/deploy": {
+      "post": {
+        "tags": ["packages"],
+        "summary": "批量部署安装包",
+        "description": "读取包清单/锁/模板（内置包用内嵌模板，导入包用导入时存储的模板），按 node_ids 或 group 展开目标节点，每节点按其平台架构构造 systemd 步骤序列并经 CreateWithPreflight 创建一个任务（instance 缺省为包名，scope:instance 包必须显式指定）。单节点失败（节点不存在、平台不支持、制品缺失、实例锁冲突、预检失败/离线）记录在该节点结果中并继续其余节点；预检失败仍创建 failed 任务并返回 task_id 与 error。节点平台取自最近 facts，缺失时默认 linux/amd64 并在 note 中记录。响应恒为 200 加每节点结果；请求级错误（参数无效、包不存在、无目标节点）返回 4xx。未配置任务服务时返回 501。",
+        "operationId": "deployPackage",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/DeployRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "每节点部署结果（含失败节点）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeployResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": {
+            "description": "包不存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置任务服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/packages/deploy/preview": {
+      "post": {
+        "tags": ["packages"],
+        "summary": "部署预览",
+        "description": "为单个节点渲染包的 systemd 部署步骤、文件内容与预检项（规格 6.6），不创建任务、不写任何状态。steps 为渲染后的步骤（args 为 JSON 对象），files 为渲染后的文件（path/content/mode），preflight 为按该节点渲染后的预检项。节点平台取自最近 facts，缺失时默认 linux/amd64 并在 note 中记录；平台不受包支持返回 400。包或节点不存在返回 404。",
+        "operationId": "previewPackageDeploy",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/DeployPreviewRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "渲染后的步骤、文件与预检项",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeployPreviewResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": {
+            "description": "包或节点不存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
     "/api/v1/artifacts": {
       "get": {
         "tags": ["artifacts"],
@@ -1555,6 +1645,104 @@ const openAPISpec = `{
           "package": { "$ref": "#/components/schemas/PackageSummary" },
           "manifest": { "type": "string", "description": "package.yaml 原文（YAML 文本）" },
           "lock": { "type": "string", "description": "artifacts.lock 原文（YAML 文本）" }
+        }
+      },
+      "DeployRequest": {
+        "type": "object",
+        "required": ["package_id"],
+        "properties": {
+          "package_id": { "type": "string", "description": "包 ID（name-version-revision）" },
+          "node_ids": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "目标节点 ID 列表；与 group 二选一。不存在的节点记录为该节点的错误，不影响其余节点"
+          },
+          "group": { "type": "string", "description": "目标分组（展开为该组全部节点）；与 node_ids 二选一" },
+          "params": { "type": "object", "description": "覆盖包参数默认值；缺省键使用包默认值" },
+          "instance": {
+            "type": "string",
+            "description": "任务实例名；缺省为包名。scope:instance 包必填"
+          }
+        }
+      },
+      "DeployNodeResult": {
+        "type": "object",
+        "required": ["node_id"],
+        "properties": {
+          "node_id": { "type": "string" },
+          "task_id": { "type": "string", "description": "创建的任务 ID；未创建任务时省略（预检失败仍创建 failed 任务）" },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "running", "succeeded", "failed", "cancelled", "unknown"],
+            "description": "创建时的任务状态；未创建任务时省略"
+          },
+          "error": { "type": "string", "description": "该节点的失败原因；成功时省略" },
+          "note": { "type": "string", "description": "补充说明；节点平台缺失默认 linux/amd64 时记录" }
+        }
+      },
+      "DeployResponse": {
+        "type": "object",
+        "required": ["tasks"],
+        "properties": {
+          "tasks": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DeployNodeResult" }
+          }
+        }
+      },
+      "DeployPreviewRequest": {
+        "type": "object",
+        "required": ["package_id", "node_id"],
+        "properties": {
+          "package_id": { "type": "string", "description": "包 ID（name-version-revision）" },
+          "node_id": { "type": "string", "description": "预览目标节点 ID" },
+          "params": { "type": "object", "description": "覆盖包参数默认值；缺省键使用包默认值" },
+          "instance": { "type": "string", "description": "实例名；缺省为包名。scope:instance 包必填" }
+        }
+      },
+      "DeployStep": {
+        "type": "object",
+        "required": ["id", "module", "args"],
+        "properties": {
+          "id": { "type": "string", "description": "步骤 ID" },
+          "module": { "type": "string", "description": "模块名，如 artifact.fetch、file.write、systemd.install" },
+          "args": { "type": "object", "description": "渲染后的模块参数 JSON 对象" }
+        }
+      },
+      "DeployFile": {
+        "type": "object",
+        "required": ["path", "content", "mode"],
+        "properties": {
+          "path": { "type": "string", "description": "节点上的目标路径（release/shared 目录内）" },
+          "content": { "type": "string", "description": "渲染后的文件内容（不含模板语法）" },
+          "mode": { "type": "string", "description": "八进制权限字符串，如 0644；env 文件为 0600" }
+        }
+      },
+      "DeployPreflightItem": {
+        "type": "object",
+        "required": ["type", "args"],
+        "properties": {
+          "type": { "type": "string", "description": "预检类型：kernel/cgroup/conflicts/disk_free/clock/port_free/http" },
+          "args": { "type": "object", "description": "按目标节点渲染后的预检参数 JSON 对象" }
+        }
+      },
+      "DeployPreviewResponse": {
+        "type": "object",
+        "required": ["steps", "files", "preflight"],
+        "properties": {
+          "steps": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DeployStep" }
+          },
+          "files": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DeployFile" }
+          },
+          "preflight": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DeployPreflightItem" }
+          },
+          "note": { "type": "string", "description": "补充说明；节点平台缺失默认 linux/amd64 时记录" }
         }
       },
       "ArtifactMeta": {

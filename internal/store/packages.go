@@ -26,9 +26,12 @@ import (
 )
 
 // PackageRecord is an imported installation package. Manifest and Lock
-// hold the original package.yaml and artifacts.lock bytes. Trust is
-// "signed" or "unsigned" (pkgsign.Trust); SignerKeyID is empty for
-// unsigned packages.
+// hold the original package.yaml and artifacts.lock bytes. Templates is
+// the JSON-encoded map of package-relative template paths (e.g.
+// "templates/daemon.json.tmpl") to their contents, collected from the
+// archive's templates/ entries at import; nil means no templates (stored
+// as the empty JSON object "{}"). Trust is "signed" or "unsigned"
+// (pkgsign.Trust); SignerKeyID is empty for unsigned packages.
 type PackageRecord struct {
 	ID          string // name-version-revision
 	Name        string
@@ -36,6 +39,7 @@ type PackageRecord struct {
 	Revision    int
 	Manifest    []byte
 	Lock        []byte
+	Templates   []byte
 	Trust       string
 	SignerKeyID string
 	CreatedAt   time.Time
@@ -52,18 +56,24 @@ type TrustedKey struct {
 
 // packageColumns is the canonical column list used by package queries;
 // it must stay in sync with scanPackage.
-const packageColumns = `id, name, version, revision, manifest, lock, trust, signer_key_id, created_at`
+const packageColumns = `id, name, version, revision, manifest, lock, templates, trust, signer_key_id, created_at`
 
 // trustedKeyColumns is the canonical column list used by trusted key
 // queries; it must stay in sync with scanTrustedKey.
 const trustedKeyColumns = `key_id, name, pubkey, created_at`
 
 // PutPackage inserts a package record, replacing any existing record
-// with the same id so re-importing a package is idempotent.
+// with the same id so re-importing a package is idempotent. A nil
+// Templates map is stored as the empty JSON object "{}", the column
+// default, so records without templates round-trip as nil.
 func (s *Store) PutPackage(ctx context.Context, p PackageRecord) error {
+	templates := p.Templates
+	if templates == nil {
+		templates = []byte("{}")
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT OR REPLACE INTO packages (`+packageColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		p.ID, p.Name, p.Version, p.Revision, p.Manifest, p.Lock, p.Trust, p.SignerKeyID, p.CreatedAt.UnixMilli())
+		`INSERT OR REPLACE INTO packages (`+packageColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		p.ID, p.Name, p.Version, p.Revision, p.Manifest, p.Lock, templates, p.Trust, p.SignerKeyID, p.CreatedAt.UnixMilli())
 	if err != nil {
 		return fmt.Errorf("store: put package %q: %w", p.ID, err)
 	}
@@ -171,13 +181,18 @@ func (s *Store) RemoveTrustedKey(ctx context.Context, keyID string) error {
 }
 
 // scanPackage decodes one packages row. It accepts both *sql.Row and
-// *sql.Rows.
+// *sql.Rows. The empty templates object "{}" (the column default, written
+// by PutPackage for nil Templates) decodes back to nil so records without
+// templates round-trip unchanged.
 func scanPackage(row interface{ Scan(dest ...any) error }) (PackageRecord, error) {
 	var p PackageRecord
 	var createdAt int64
-	err := row.Scan(&p.ID, &p.Name, &p.Version, &p.Revision, &p.Manifest, &p.Lock, &p.Trust, &p.SignerKeyID, &createdAt)
+	err := row.Scan(&p.ID, &p.Name, &p.Version, &p.Revision, &p.Manifest, &p.Lock, &p.Templates, &p.Trust, &p.SignerKeyID, &createdAt)
 	if err != nil {
 		return PackageRecord{}, err
+	}
+	if string(p.Templates) == "{}" {
+		p.Templates = nil
 	}
 	p.CreatedAt = time.UnixMilli(createdAt)
 	return p, nil

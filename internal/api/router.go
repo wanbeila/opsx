@@ -58,8 +58,9 @@ type RouterOptions struct {
 	// TSDB backs the metrics query endpoints. When nil, they return 501
 	// until the metrics storage is wired in.
 	TSDB *tsdb.DB
-	// Tasks backs the task management endpoints. When nil, they return
-	// 501 until the task service is wired in.
+	// Tasks backs the task management, baseline and package deploy
+	// endpoints. When nil, they return 501 until the task service is
+	// wired in. The deploy preview works without it (no task creation).
 	Tasks *task.Service
 	// Packages backs POST /api/v1/packages/import. When nil, that
 	// endpoint returns 501 until the package importer is wired in.
@@ -82,8 +83,9 @@ type RouterOptions struct {
 // management, package import and the artifact list additionally require
 // RouterOptions.Enroll, RouterOptions.TSDB, RouterOptions.Tasks,
 // RouterOptions.Packages and RouterOptions.Artifacts respectively; the
-// baseline endpoints also require RouterOptions.Tasks and the node log
-// stream requires RouterOptions.Sessions.
+// baseline endpoints and batch package deployment also require
+// RouterOptions.Tasks (the deploy preview only needs the store) and the
+// node log stream requires RouterOptions.Sessions.
 func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 	idleTimeout := opts.SessionIdleTimeout
 	if idleTimeout <= 0 {
@@ -144,6 +146,10 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/packages", listPackagesHandler(st))
 		r.Get("/packages/{id}", getPackageHandler(st))
 		r.Post("/packages/import", importPackageHandler(opts.Packages, st))
+		// Batch deployment creates one preflighted task per node; the
+		// preview renders steps/files/preflight without side effects.
+		r.Post("/packages/deploy", deployHandler(opts.Tasks, st))
+		r.Post("/packages/deploy/preview", deployPreviewHandler(st))
 		// Exact-path metadata list; artifact bytes are downloaded via
 		// the mTLS endpoint /api/v1/artifacts/{sha256} served elsewhere.
 		// The server's root mux must also register this exact path (see

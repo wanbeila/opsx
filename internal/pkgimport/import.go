@@ -97,8 +97,9 @@ func NewImporter(st *store.Store, arts *artifact.Service, allowUnsigned bool) *I
 // extracted safely, the signature (if any) is verified against the trusted
 // keys table, the manifest, lock and templates are validated, and every lock
 // artifact must already exist in the artifact store. On success the package
-// record (original manifest and lock bytes) is stored and the parsed package
-// returned. Re-importing the same package id replaces the previous record.
+// record (original manifest and lock bytes plus the templates/ contents as a
+// JSON map) is stored and the parsed package returned. Re-importing the same
+// package id replaces the previous record.
 func (im *Importer) ImportPackage(ctx context.Context, archive, sigFile []byte) (pkgformat.Package, error) {
 	p, rec, err := im.preparePackage(ctx, archive, sigFile)
 	if err != nil {
@@ -273,6 +274,14 @@ func (im *Importer) preparePackage(ctx context.Context, archive, sigFile []byte)
 	if err := render.ValidateTemplates(p, templates); err != nil {
 		return pkgformat.Package{}, store.PackageRecord{}, err
 	}
+	// Keep the template contents with the record: the deployment API
+	// renders them at deploy/preview time (the archive itself is not
+	// stored). An empty map encodes as "{}", the store's no-templates
+	// default.
+	templatesJSON, err := json.Marshal(templates)
+	if err != nil {
+		return pkgformat.Package{}, store.PackageRecord{}, fmt.Errorf("pkgimport: encode templates: %w", err)
+	}
 
 	// Every lock artifact must already be in the store; list all missing
 	// ones so the operator can supply them in one pass.
@@ -303,6 +312,7 @@ func (im *Importer) preparePackage(ctx context.Context, archive, sigFile []byte)
 		Revision:    p.Metadata.Revision,
 		Manifest:    manifest,
 		Lock:        lockBytes,
+		Templates:   templatesJSON,
 		Trust:       string(trust),
 		SignerKeyID: signerKeyID,
 		CreatedAt:   time.Now(),

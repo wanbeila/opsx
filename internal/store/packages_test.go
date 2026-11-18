@@ -114,6 +114,47 @@ func TestPackageCRUD(t *testing.T) {
 	require.Len(t, list, 2)
 }
 
+func TestPackageTemplatesRoundTrip(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	now := time.UnixMilli(1_700_000_000_000)
+
+	// Migration 0010 adds the templates column with the '{}' default.
+	cols := tableColumns(t, s, "packages")
+	require.Contains(t, cols, "templates")
+	require.Equal(t, "BLOB", cols["templates"].typ)
+	require.True(t, cols["templates"].notNull)
+	require.True(t, cols["templates"].dflt.Valid)
+	require.Equal(t, "'{}'", cols["templates"].dflt.String)
+
+	// nil Templates round-trips as nil (stored as the empty JSON object).
+	rec := PackageRecord{
+		ID:        "tmpl-1.0.0-1",
+		Name:      "tmpl",
+		Version:   "1.0.0",
+		Revision:  1,
+		Manifest:  []byte("kind: Package\n"),
+		Lock:      []byte("artifacts: {}\n"),
+		Trust:     string(pkgsign.TrustUnsigned),
+		CreatedAt: now,
+	}
+	require.NoError(t, s.PutPackage(ctx, rec))
+	got, err := s.GetPackage(ctx, rec.ID)
+	require.NoError(t, err)
+	require.Nil(t, got.Templates, "no templates must round-trip as nil")
+
+	// Template contents round-trip verbatim, in Get and List alike.
+	rec.Templates = []byte(`{"templates/app.conf.tmpl":"hello={{ .Params.x }}"}`)
+	require.NoError(t, s.PutPackage(ctx, rec))
+	got, err = s.GetPackage(ctx, rec.ID)
+	require.NoError(t, err)
+	require.Equal(t, rec.Templates, got.Templates)
+	list, err := s.ListPackages(ctx)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.Equal(t, rec.Templates, list[0].Templates)
+}
+
 func TestTrustedKeyCRUD(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()

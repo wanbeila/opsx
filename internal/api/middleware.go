@@ -131,6 +131,7 @@ var auditActions = map[string]string{
 	"POST /api/v1/tasks/{id}/cancel":       "task.cancel",
 	"POST /api/v1/baseline/apply":          "baseline.apply",
 	"POST /api/v1/packages/import":         "package.import",
+	"POST /api/v1/packages/deploy":         "package.deploy",
 	"POST /api/v1/trusted-keys":            "trustedkey.add",
 	"DELETE /api/v1/trusted-keys/{key_id}": "trustedkey.remove",
 }
