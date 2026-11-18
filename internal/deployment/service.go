@@ -132,13 +132,26 @@ func (s *Service) Create(ctx context.Context, dep store.DeploymentRecord) error 
 }
 
 // Get returns the deployment with the given id, or store.ErrNotFound.
+// Secret parameter values in Values are masked (write-only, spec 03 §5).
 func (s *Service) Get(ctx context.Context, id string) (store.DeploymentRecord, error) {
-	return s.store.GetDeployment(ctx, id)
+	rec, err := s.store.GetDeployment(ctx, id)
+	if err != nil {
+		return store.DeploymentRecord{}, err
+	}
+	return s.MaskSecrets(ctx, rec), nil
 }
 
-// List returns all deployments, newest first.
+// List returns all deployments, newest first, with secret parameter values
+// masked (write-only, spec 03 §5).
 func (s *Service) List(ctx context.Context) ([]store.DeploymentRecord, error) {
-	return s.store.ListDeployments(ctx)
+	records, err := s.store.ListDeployments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range records {
+		records[i] = s.MaskSecrets(ctx, records[i])
+	}
+	return records, nil
 }
 
 // Delete removes the deployment and its per-node state.
@@ -779,12 +792,30 @@ func (s *Service) Preview(ctx context.Context, depID, packageID string) (*Deploy
 		platform, _ = s.nodePlatform(ctx, targets[0])
 	}
 	arch := platformArch(platform)
-	values, err := parseValues(rec.Values)
-	if err != nil {
-		return nil, err
+
+	// Resolve the full rendering context (and the secret plaintexts used)
+	// for the first target node so the preview renders real dependency /
+	// config / secret values and can mask them. With no targets the legacy
+	// defaults-only context is used (nothing to resolve or mask).
+	var rctx render.ValidateContext
+	var secrets []string
+	if len(targets) > 0 {
+		node, nerr := s.store.GetNode(ctx, targets[0])
+		if nerr != nil {
+			return nil, nerr
+		}
+		rctx, secrets, err = s.resolveContext(ctx, rec, node, dp.pkg)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		values, verr := parseValues(rec.Values)
+		if verr != nil {
+			return nil, verr
+		}
+		rctx = renderContext(dp.pkg, arch, mergeParams(dp.pkg, arch, values), rec.Name)
 	}
-	params := mergeParams(dp.pkg, arch, values)
-	opts := deploy.BuildOptions{Arch: arch, Params: params, Instance: rec.Name}
+	opts := deploy.BuildOptions{Arch: arch, Instance: rec.Name, Context: &rctx}
 
 	var steps []*agentv1.Step
 	var files []deploy.RenderedFile
@@ -796,6 +827,12 @@ func (s *Service) Preview(ctx context.Context, depID, packageID string) (*Deploy
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	// Secret plaintexts never surface in a preview: mask every rendered
+	// file's content (spec 03 section 5, spec 04 section 8).
+	for i := range files {
+		files[i].Content = maskSecretStrings(files[i].Content, secrets)
 	}
 
 	// Compare against the first target node's current version (the plan
@@ -825,13 +862,12 @@ func (s *Service) Preview(ctx context.Context, depID, packageID string) (*Deploy
 		if perr != nil {
 			return nil, perr
 		}
-		ctxData := renderContext(dp.pkg, arch, params, rec.Name)
 		for _, img := range rt.Images {
-			ref, rerr := render.Render(img.Ref, ctxData)
+			ref, rerr := render.Render(img.Ref, rctx)
 			if rerr != nil {
 				return nil, fmt.Errorf("deployment: preview image ref: %w", rerr)
 			}
-			changes = append(changes, "新镜像: "+ref)
+			changes = append(changes, "新镜像: "+maskSecretStrings(ref, secrets))
 		}
 	}
 	for _, f := range files {
@@ -852,7 +888,11 @@ func (s *Service) Preview(ctx context.Context, depID, packageID string) (*Deploy
 
 	summaries := make([]StepSummary, 0, len(steps))
 	for _, st := range steps {
-		summaries = append(summaries, StepSummary{ID: st.GetId(), Module: st.GetModule(), Args: st.GetArgs()})
+		summaries = append(summaries, StepSummary{
+			ID:     st.GetId(),
+			Module: st.GetModule(),
+			Args:   maskStepArgs(st.GetArgs(), secrets),
+		})
 	}
 	return &DeployPlan{Steps: summaries, Files: files, Changes: changes, Preflight: dp.preflight}, nil
 }

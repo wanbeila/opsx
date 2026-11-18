@@ -213,11 +213,19 @@ func (s *Service) IngestEvents(nodeID string, evs []*agentv1.TaskEvent) error {
 				return fmt.Errorf("task: ingest events: %w", err)
 			}
 			tasks[taskID] = t
+			if isTerminal(t.Status) {
+				// A replayed terminal event: drop any lingering secrets.
+				s.clearTaskSecrets(taskID)
+			}
 		}
 		if t.NodeID != nodeID {
 			return fmt.Errorf("%w: task %s belongs to node %s, not %s", ErrForeignNode, taskID, t.NodeID, nodeID)
 		}
-		records = append(records, eventRecord(ev))
+		rec := eventRecord(ev)
+		// Mask known secret plaintexts out of the message before it is
+		// persisted (spec 04 section 8: 日志打码).
+		rec.Message = s.maskMessage(taskID, rec.Message)
+		records = append(records, rec)
 	}
 	if _, err := s.store.AppendTaskEvents(ctx, records); err != nil {
 		return fmt.Errorf("task: ingest events: %w", err)
@@ -239,6 +247,10 @@ func (s *Service) IngestEvents(nodeID string, evs []*agentv1.TaskEvent) error {
 		}
 		t.Status = status
 		tasks[t.ID] = t
+		if isTerminal(status) {
+			// The task is finished: bound the in-memory plaintext lifetime.
+			s.clearTaskSecrets(t.ID)
+		}
 	}
 	return nil
 }

@@ -81,3 +81,33 @@ func TestCreateWithPreflightSecretsRegistersBeforeDispatch(t *testing.T) {
 	mu.Unlock()
 	require.Equal(t, "leaked ******", got, "secrets must be registered before dispatch ingests events")
 }
+
+func TestIngestMasksSecrets(t *testing.T) {
+	svc, _ := newTestService(t, fakeSessions{}) // offline: no auto dispatch
+	ctx := context.Background()
+
+	tk, err := svc.Create(ctx, "n1", "app", testSteps())
+	require.NoError(t, err)
+	svc.RegisterTaskSecrets(tk.ID, []string{"s3cret-pw"})
+
+	require.NoError(t, svc.IngestEvents("n1", []*agentv1.TaskEvent{
+		taskEvent(tk.ID, EventTaskStarted, 1),
+		{TaskId: tk.ID, Seq: 2, Type: "log", Message: "connecting with password s3cret-pw ok", Timestamp: time.Now().UnixMilli()},
+		taskEvent(tk.ID, EventTaskSucceeded, 3),
+	}))
+
+	got, evs, err := svc.Get(ctx, tk.ID)
+	require.NoError(t, err)
+	require.Equal(t, store.TaskStatusSucceeded, got.Status)
+	var msg string
+	for _, e := range evs {
+		if e.Seq == 2 {
+			msg = e.Message
+		}
+	}
+	require.Equal(t, "connecting with password ****** ok", msg, "known secret must be masked in the stored message")
+	require.NotContains(t, msg, "s3cret-pw")
+
+	// Reaching a terminal status clears the in-memory secrets.
+	require.Equal(t, "s3cret-pw", svc.maskMessage(tk.ID, "s3cret-pw"), "terminal task must drop its registered secrets")
+}

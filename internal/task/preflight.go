@@ -170,7 +170,7 @@ func (s *Service) CreateWithPreflightSecrets(ctx context.Context, nodeID, instan
 			Seq:       1,
 			Type:      EventTaskFailed,
 			Timestamp: now,
-			Message:   err.Error(),
+			Message:   s.maskMessage(t.ID, err.Error()),
 		}}); aerr != nil {
 			s.log.Error("task: record preflight failure event", "task_id", t.ID, "err", aerr)
 		}

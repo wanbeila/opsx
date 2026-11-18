@@ -231,7 +231,8 @@ func createDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		writeJSON(w, http.StatusCreated, newDeploymentView(rec, nil))
+		// Secret params are write-only: never echo their plaintext back.
+		writeJSON(w, http.StatusCreated, newDeploymentView(svc.MaskSecrets(r.Context(), rec), nil))
 	}
 }
 

@@ -566,3 +566,60 @@ func TestDeploymentAPINotConfigured(t *testing.T) {
 		require.Equal(t, http.StatusNotImplemented, w.Code, "%s %s", rt.method, rt.path)
 	}
 }
+
+// TestDeploymentSecretValuesMaskedOverHTTP asserts the write-only secret
+// contract end to end: create/get/list responses never echo a secret
+// parameter's plaintext (spec 03 section 5, Review Focus 2).
+func TestDeploymentSecretValuesMaskedOverHTTP(t *testing.T) {
+	st := openTestStore(t)
+	h, _, _ := newDeploymentTestRouter(t, st, offlineSessions{})
+	sess := newSession(t, st)
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "prod"))
+
+	manifest := []byte(`apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata: { name: secretapp, version: 1.0.0, revision: 1 }
+platforms: [linux/amd64]
+scope: instance
+params:
+  type: object
+  properties:
+    greeting: { type: string, default: hello }
+    api_token: { type: string, secret: true }
+runtimes:
+  systemd:
+    unit:
+      exec: /bin/true
+`)
+	pkg, err := pkgformat.ParsePackage(manifest)
+	require.NoError(t, err)
+	lockBytes, err := yaml.Marshal(pkgformat.Lock{Artifacts: map[string]pkgformat.LockEntry{}})
+	require.NoError(t, err)
+	require.NoError(t, st.PutPackage(context.Background(), store.PackageRecord{
+		ID: pkg.ID(), Name: pkg.Metadata.Name, Version: pkg.Metadata.Version, Revision: pkg.Metadata.Revision,
+		Manifest: manifest, Lock: lockBytes, Templates: []byte(`{}`), Trust: "unsigned", CreatedAt: time.Now(),
+	}))
+
+	body := deploymentCreateBody("secretapp", pkg.ID(), map[string]any{"nodes": []string{"node-1"}})
+	body["values"] = map[string]any{"greeting": "howdy", "api_token": "http-secret-token"}
+	w := postTask(t, h, sess, "/api/v1/deployments", body)
+	require.Equal(t, http.StatusCreated, w.Code, "body: %s", w.Body.String())
+	require.NotContains(t, w.Body.String(), "http-secret-token", "create response must not echo the secret")
+	created := decodeDeploymentView(t, w)
+	var values map[string]any
+	require.NoError(t, json.Unmarshal(created.Values, &values))
+	require.Equal(t, "******", values["api_token"])
+	require.Equal(t, "howdy", values["greeting"])
+
+	w = getTask(t, h, sess, "/api/v1/deployments/"+created.ID)
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	require.NotContains(t, w.Body.String(), "http-secret-token", "get response must not echo the secret")
+	got := decodeDeploymentView(t, w)
+	require.NoError(t, json.Unmarshal(got.Values, &values))
+	require.Equal(t, "******", values["api_token"])
+	require.Equal(t, "howdy", values["greeting"])
+
+	w = getTask(t, h, sess, "/api/v1/deployments")
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	require.NotContains(t, w.Body.String(), "http-secret-token", "list response must not echo the secret")
+}
