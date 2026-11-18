@@ -106,6 +106,8 @@ func (r *Registry) Get(name string) (Module, error) {
 //   - a non-empty allowlist must contain name;
 //   - file.* targets (path/dest) and artifact.fetch dest must lie under
 //     a writable prefix;
+//   - systemd.install src must lie under a writable prefix and its
+//     name must carry the configured unit prefix;
 //   - systemd.* units must carry the configured unit prefix.
 func (r *Registry) CheckPolicy(name string, args json.RawMessage) error {
 	r.mu.RLock()
@@ -122,6 +124,8 @@ func (r *Registry) CheckPolicy(name string, args json.RawMessage) error {
 	switch {
 	case strings.HasPrefix(name, "file."), name == "artifact.fetch":
 		return r.checkFilePaths(args)
+	case name == "systemd.install":
+		return r.checkInstall(args)
 	case strings.HasPrefix(name, "systemd."):
 		return r.checkUnit(args)
 	}
@@ -181,6 +185,33 @@ func (r *Registry) checkUnit(args json.RawMessage) error {
 	}
 	if !strings.HasPrefix(a.Unit, r.unitPrefix) {
 		return fmt.Errorf("%w: unit %q lacks prefix %q", ErrPolicyDenied, a.Unit, r.unitPrefix)
+	}
+	return nil
+}
+
+// checkInstall verifies systemd.install args: src must lie under a
+// writable prefix (like the file.* write targets) and name must carry
+// the configured unit prefix. The full filename validation (no path
+// separators or "..") is enforced by the module itself.
+func (r *Registry) checkInstall(args json.RawMessage) error {
+	var a struct {
+		Src  string `json:"src"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil {
+		return fmt.Errorf("%w: parse systemd.install args: %v", ErrPolicyDenied, err)
+	}
+	if a.Src == "" {
+		return fmt.Errorf("%w: module requires src", ErrPolicyDenied)
+	}
+	if !r.writableContains(a.Src) {
+		return fmt.Errorf("%w: %q outside writable paths", ErrPolicyDenied, a.Src)
+	}
+	if r.unitPrefix == "" {
+		return fmt.Errorf("%w: no unit prefix configured", ErrPolicyDenied)
+	}
+	if !strings.HasPrefix(a.Name, r.unitPrefix) {
+		return fmt.Errorf("%w: unit %q lacks prefix %q", ErrPolicyDenied, a.Name, r.unitPrefix)
 	}
 	return nil
 }

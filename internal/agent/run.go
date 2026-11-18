@@ -197,6 +197,7 @@ func Run(ctx context.Context, o Options) error {
 	reg.Register(task.NewSystemd("start"))
 	reg.Register(task.NewSystemd("stop"))
 	reg.Register(task.NewSystemd("restart"))
+	reg.Register(task.NewSystemdInstall())
 	reg.Register(task.NewHealthWait())
 	artifactCache := artifact.NewCache(o.ArtifactCacheDir, o.ArtifactCacheMaxBytes)
 	reg.Register(task.NewArtifactFetch(NewFetcher(o.Config.Servers, o.Config.PKIDir, artifactCache)))
