@@ -21,8 +21,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -41,13 +43,14 @@ import (
 func newPkgCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pkg",
-		Short: "管理安装包（导入、查询、受信公钥）",
+		Short: "管理安装包（导入、查询、部署、受信公钥）",
 	}
 	cmd.AddCommand(
 		newPkgImportCommand(),
 		newPkgImportBundleCommand(),
 		newPkgListCommand(),
 		newPkgGetCommand(),
+		newPkgDeployCommand(),
 		newPkgTrustCommand(),
 	)
 	return cmd
@@ -549,4 +552,102 @@ func parseEd25519PubPEM(b []byte) (ed25519.PublicKey, error) {
 		return nil, errors.New("仅支持 ed25519 公钥")
 	}
 	return edPub, nil
+}
+
+// newPkgDeployCommand builds "opsx pkg deploy", submitting a batch
+// deployment to the management API with the saved login session.
+// Targets are either explicit node IDs (--nodes) or a group (--group).
+func newPkgDeployCommand() *cobra.Command {
+	var (
+		packageID  string
+		nodes      string
+		group      string
+		paramsFile string
+		instance   string
+		caFile     string
+	)
+	cmd := &cobra.Command{
+		Use:   "deploy",
+		Short: "批量部署安装包（经管理 API，需先 opsx login）",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if packageID == "" {
+				return fmt.Errorf("--package 必填")
+			}
+			if (nodes == "") == (group == "") {
+				return fmt.Errorf("--nodes 和 --group 必须二选一")
+			}
+			body := map[string]any{"package_id": packageID}
+			if nodes != "" {
+				ids := strings.Split(nodes, ",")
+				for i := range ids {
+					ids[i] = strings.TrimSpace(ids[i])
+				}
+				body["node_ids"] = ids
+			} else {
+				body["group"] = group
+			}
+			if instance != "" {
+				body["instance"] = instance
+			}
+			if paramsFile != "" {
+				blob, err := os.ReadFile(paramsFile)
+				if err != nil {
+					return fmt.Errorf("读取参数文件: %w", err)
+				}
+				var params map[string]any
+				if err := json.Unmarshal(blob, &params); err != nil {
+					return fmt.Errorf("参数文件必须是 JSON 对象: %w", err)
+				}
+				body["params"] = params
+			}
+			sess, err := loadCLISession()
+			if err != nil {
+				return err
+			}
+			client, err := newAPIClient(caFile)
+			if err != nil {
+				return err
+			}
+			resp, err := callAPI(client, sess, http.MethodPost, "/api/v1/packages/deploy", body)
+			if err != nil {
+				return err
+			}
+			if resp.Status != http.StatusOK {
+				return fmt.Errorf("部署失败: %s", apiError(resp))
+			}
+			var out struct {
+				Tasks []struct {
+					NodeID string `json:"node_id"`
+					TaskID string `json:"task_id"`
+					Status string `json:"status"`
+					Error  string `json:"error"`
+					Note   string `json:"note"`
+				} `json:"tasks"`
+			}
+			if err := json.Unmarshal(resp.Body, &out); err != nil {
+				return fmt.Errorf("解析响应: %w", err)
+			}
+			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 2, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "NODE\tTASK\tSTATUS\tERROR")
+			for _, t := range out.Tasks {
+				taskID := t.TaskID
+				if taskID == "" {
+					taskID = "-"
+				}
+				errMsg := t.Error
+				if errMsg == "" {
+					errMsg = "-"
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", t.NodeID, taskID, t.Status, errMsg)
+			}
+			return tw.Flush()
+		},
+	}
+	cmd.Flags().StringVar(&packageID, "package", "", "安装包 ID（如 docker-engine-29.9.3-1）")
+	cmd.Flags().StringVar(&nodes, "nodes", "", "目标节点 ID 列表（逗号分隔）")
+	cmd.Flags().StringVar(&group, "group", "", "目标分组")
+	cmd.Flags().StringVar(&paramsFile, "params", "", "部署参数 JSON 文件")
+	cmd.Flags().StringVar(&instance, "instance", "", "实例名（scope:instance 包必填）")
+	cmd.Flags().StringVar(&caFile, "ca-file", "", "站点 CA PEM 文件")
+	return cmd
 }

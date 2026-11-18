@@ -18,6 +18,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"os"
 	"text/tabwriter"
 	"time"
 
@@ -27,17 +29,15 @@ import (
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
-// newTaskCommand builds the "opsx task" subcommand group. Like "node
-// list" it reads the data directory directly, so tasks can be inspected
-// without a running control plane. Only list/get are provided here:
-// task run/cancel need a live agent session and API authentication, and
-// are deferred to M2-P4 where they will go through the REST API.
+// newTaskCommand builds the "opsx task" subcommand group. list/get
+// read the data directory directly; run/cancel go through the
+// management API using the session saved by "opsx login".
 func newTaskCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "task",
-		Short: "查询任务（下发与取消经管理 API）",
+		Short: "任务管理（list/get 直读数据目录，run/cancel 经管理 API）",
 	}
-	cmd.AddCommand(newTaskListCommand(), newTaskGetCommand())
+	cmd.AddCommand(newTaskListCommand(), newTaskGetCommand(), newTaskRunCommand(), newTaskCancelCommand())
 	return cmd
 }
 
@@ -269,5 +269,100 @@ func newTaskGetCommand() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "以 JSON 输出")
+	return cmd
+}
+
+// newTaskRunCommand builds "opsx task run", submitting a step list
+// (JSON file) to the management API with the saved login session.
+func newTaskRunCommand() *cobra.Command {
+	var (
+		nodeID   string
+		specFile string
+		instance string
+		caFile   string
+	)
+	cmd := &cobra.Command{
+		Use:   "run",
+		Short: "下发任务（经管理 API，需先 opsx login）",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if nodeID == "" || specFile == "" {
+				return fmt.Errorf("--node 和 --spec 必填")
+			}
+			blob, err := os.ReadFile(specFile)
+			if err != nil {
+				return fmt.Errorf("读取步骤文件: %w", err)
+			}
+			var steps []cliTaskStep
+			if err := json.Unmarshal(blob, &steps); err != nil {
+				return fmt.Errorf("步骤文件必须是步骤数组 JSON: %w", err)
+			}
+			if len(steps) == 0 {
+				return fmt.Errorf("步骤文件为空")
+			}
+			sess, err := loadCLISession()
+			if err != nil {
+				return err
+			}
+			client, err := newAPIClient(caFile)
+			if err != nil {
+				return err
+			}
+			resp, err := callAPI(client, sess, http.MethodPost, "/api/v1/tasks", map[string]any{
+				"node_id":  nodeID,
+				"instance": instance,
+				"steps":    steps,
+			})
+			if err != nil {
+				return err
+			}
+			if resp.Status != http.StatusCreated {
+				return fmt.Errorf("创建任务失败: %s", apiError(resp))
+			}
+			var out struct {
+				Task cliTaskView `json:"task"`
+			}
+			if err := json.Unmarshal(resp.Body, &out); err != nil {
+				return fmt.Errorf("解析响应: %w", err)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "任务已创建：%s（状态 %s）\n", out.Task.ID, out.Task.Status)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&nodeID, "node", "", "目标节点 ID")
+	cmd.Flags().StringVar(&specFile, "spec", "", "步骤数组 JSON 文件")
+	cmd.Flags().StringVar(&instance, "instance", "", "实例名（实例锁）")
+	cmd.Flags().StringVar(&caFile, "ca-file", "", "站点 CA PEM 文件")
+	return cmd
+}
+
+// newTaskCancelCommand builds "opsx task cancel <id>", cancelling a
+// task through the management API.
+func newTaskCancelCommand() *cobra.Command {
+	var caFile string
+	cmd := &cobra.Command{
+		Use:   "cancel <id>",
+		Short: "取消任务（经管理 API，需先 opsx login）",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			sess, err := loadCLISession()
+			if err != nil {
+				return err
+			}
+			client, err := newAPIClient(caFile)
+			if err != nil {
+				return err
+			}
+			resp, err := callAPI(client, sess, http.MethodPost, "/api/v1/tasks/"+args[0]+"/cancel", nil)
+			if err != nil {
+				return err
+			}
+			if resp.Status != http.StatusNoContent {
+				return fmt.Errorf("取消任务失败: %s", apiError(resp))
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "已取消任务 %s\n", args[0])
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&caFile, "ca-file", "", "站点 CA PEM 文件")
 	return cmd
 }

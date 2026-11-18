@@ -92,6 +92,7 @@ func NewServerCommand() *cobra.Command {
 		newPkgCommand(),
 		newArtifactCommand(),
 		newQueryCommand(),
+		newLoginCommand(),
 		newVersionCommand("opsx"),
 	)
 	return root
