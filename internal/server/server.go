@@ -220,7 +220,9 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.tasks = task.NewService(st, taskSessionLookup{srv: s}, o.Logger, task.WithReconcileWindow(o.ReconcileWindow))
-	s.deployments = deployment.NewService(st, s.tasks, taskSessionLookup{srv: s}, o.Logger)
+	// nil secrets/cfg/ext placeholders: real binding-resolution wiring lands
+	// in Task 8+9; resolveContext stays inert for packages without bindings.
+	s.deployments = deployment.NewService(st, s.tasks, taskSessionLookup{srv: s}, nil, nil, nil, o.Logger)
 	s.artifacts = artifact.NewService(filepath.Join(o.DataDir, "artifacts"), st)
 	s.importer = pkgimport.NewImporter(st, s.artifacts, o.AllowUnsignedPackages)
 	fail := func(err error) (*Server, error) {

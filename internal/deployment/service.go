@@ -46,10 +46,13 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/config"
 	"github.com/suaniao-tech/opsx/internal/deploy"
+	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
+	"github.com/suaniao-tech/opsx/internal/sitesecret"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 )
@@ -70,14 +73,25 @@ type Service struct {
 	sessions task.SessionLookup
 	log      *slog.Logger
 
+	// secrets, cfg and ext back binding resolution (resolveContext): site-
+	// and instance-level secret injection, referenced config groups and
+	// external-service / running-instance dependency outputs. They may be
+	// nil; resolveContext only touches the service a package actually needs
+	// (secret params, uses, requires) and fails closed when it is missing.
+	secrets *sitesecret.Service
+	cfg     *config.Service
+	ext     *external.Service
+
 	// PollInterval is the task-status polling cadence used by Deploy.
 	PollInterval time.Duration
 }
 
 // NewService creates a deployment service. A nil logger falls back to
 // slog.Default(). sessions is retained for node-session lookups; the
-// deploy/upgrade/rollback flows dispatch through the task service.
-func NewService(st *store.Store, tasks *task.Service, sessions task.SessionLookup, logger *slog.Logger) *Service {
+// deploy/upgrade/rollback flows dispatch through the task service. secrets,
+// cfg and ext enable binding resolution; passing nil keeps the legacy
+// behavior for packages that declare no secret params, uses or requires.
+func NewService(st *store.Store, tasks *task.Service, sessions task.SessionLookup, secrets *sitesecret.Service, cfg *config.Service, ext *external.Service, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -85,6 +99,9 @@ func NewService(st *store.Store, tasks *task.Service, sessions task.SessionLooku
 		store:        st,
 		tasks:        tasks,
 		sessions:     sessions,
+		secrets:      secrets,
+		cfg:          cfg,
+		ext:          ext,
 		log:          logger,
 		PollInterval: DefaultPollInterval,
 	}

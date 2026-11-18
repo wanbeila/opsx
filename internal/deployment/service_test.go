@@ -189,7 +189,7 @@ func discardLogger() *slog.Logger {
 func newTestService(t *testing.T, st *store.Store, sessions task.SessionLookup) (*Service, *task.Service) {
 	t.Helper()
 	tasks := task.NewService(st, sessions, discardLogger())
-	svc := NewService(st, tasks, sessions, discardLogger())
+	svc := NewService(st, tasks, sessions, nil, nil, nil, discardLogger())
 	svc.PollInterval = 5 * time.Millisecond
 	return svc, tasks
 }
