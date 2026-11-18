@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>配置组 · opsx</title>
+<style>
+:root{
+  --bg:#f7f8fa; --surface:#ffffff; --surface-2:#f3f4f6;
+  --border:#e5e7eb; --border-soft:#eef0f3;
+  --text-1:#18181b; --text-2:#6b7280; --text-3:#9ca3af;
+  --accent:#5e6ad2; --accent-soft:#eef0fb;
+  --success:#16a34a; --success-soft:#e9f7ef;
+  --warning:#d97706; --warning-soft:#fdf3e7;
+  --error:#dc2626; --error-soft:#fdecec;
+  --mono:'JetBrains Mono Variable',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text-1);
+  font-family:'Inter Variable',-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;font-size:14px}
+h1,h2,h3{letter-spacing:-.02em;margin:0}
+code,.mono,pre{font-family:var(--mono)}
+a{color:var(--accent);text-decoration:none}
+*{scrollbar-width:thin;scrollbar-color:#d1d5db transparent}
+*::-webkit-scrollbar{width:8px;height:8px}
+*::-webkit-scrollbar-thumb{background:#d1d5db;border-radius:8px}
+*::-webkit-scrollbar-track{background:transparent}
+.ico{display:inline-block;vertical-align:-3px;flex:none}
+
+/* layout */
+.layout{display:flex;height:100vh;overflow:hidden}
+.sidebar{width:220px;flex:none;background:var(--surface);border-right:1px solid var(--border-soft);overflow-y:auto;display:flex;flex-direction:column}
+.brand{padding:20px 20px 16px;display:flex;align-items:center;gap:10px}
+.brand .logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#5e6ad2,#8b5cf6);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:15px;box-shadow:0 2px 6px rgba(94,106,210,.35)}
+.brand .name{font-size:17px;font-weight:650;letter-spacing:-.02em}
+.brand .ver{margin-left:auto;font-size:11px;color:var(--text-3)}
+.nav{padding:4px 12px 20px}
+.nav-group{margin-bottom:14px}
+.nav-group-title{font-size:11px;color:var(--text-3);font-weight:600;letter-spacing:.04em;padding:6px 10px}
+.nav-item{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;color:var(--text-2);font-size:13px;font-weight:500;margin-bottom:1px;transition:.12s}
+.nav-item:hover{background:var(--surface-2);color:var(--text-1)}
+.nav-item.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.nav-item .badge{margin-left:auto;background:var(--error);color:#fff;font-size:10px;font-weight:600;border-radius:9px;padding:1px 6px}
+.main{flex:1;display:flex;flex-direction:column;min-width:0;height:100vh}
+.header{height:60px;flex:none;background:var(--surface);border-bottom:1px solid var(--border-soft);padding:0 24px;display:flex;align-items:center;justify-content:space-between}
+.header .title{font-size:16px;font-weight:600;letter-spacing:-.01em}
+.header-right{display:flex;align-items:center;gap:8px}
+.icon-btn{width:36px;height:36px;border-radius:8px;border:1px solid var(--border-soft);background:#fff;color:var(--text-2);cursor:pointer;display:flex;align-items:center;justify-content:center;position:relative}
+.icon-btn:hover{background:var(--surface-2)}
+.icon-btn .dot{position:absolute;top:8px;right:9px;width:6px;height:6px;border-radius:50%;background:var(--error)}
+.avatar{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,#5e6ad2,#8b5cf6);display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:600;color:#fff;cursor:pointer}
+.content{padding:24px;flex:1;min-height:0;overflow-y:auto}
+
+/* primitives */
+.page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:16px}
+.page-head h1{font-size:20px;font-weight:650}
+.page-head .sub{color:var(--text-2);font-size:13px;margin-top:5px}
+.card{background:var(--surface);border:1px solid var(--border-soft);border-radius:10px;box-shadow:0 1px 2px rgba(16,24,40,.04)}
+.card-pad{padding:16px}
+.mb-16{margin-bottom:16px}.mt-16{margin-top:16px}.mt-12{margin-top:12px}
+.row{display:flex;align-items:center;gap:10px}.row.wrap{flex-wrap:wrap}
+.row-between{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.spacer{flex:1}
+.dim{color:var(--text-2)}.small{font-size:12px}.muted{color:var(--text-3)}
+.btn{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 14px;border-radius:8px;border:1px solid var(--border);background:#fff;color:var(--text-1);font-size:13px;font-weight:500;cursor:pointer;font-family:inherit;transition:.12s;white-space:nowrap}
+.btn:hover{background:var(--surface-2)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn-primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn-primary:hover{background:#4f5bc4}
+.btn-danger{background:var(--error);border-color:var(--error);color:#fff}
+.btn-danger:hover{background:#b91c1c}
+.btn-sm{height:28px;padding:0 10px;font-size:12px}
+.btn-link{border:none;background:none;color:var(--accent);height:auto;padding:2px 6px;font-weight:500}
+.btn-link:hover{background:var(--accent-soft)}
+.btn-link.danger{color:var(--error)}.btn-link.danger:hover{background:var(--error-soft)}
+.btn-link:disabled{color:var(--text-3);background:none}
+.input{height:34px;padding:0 12px;border-radius:8px;border:1px solid var(--border);background:#fff;color:var(--text-1);font-size:13px;font-family:inherit;outline:none;transition:.12s;width:100%}
+.input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.input.err{border-color:var(--error);box-shadow:0 0 0 3px var(--error-soft)}
+textarea.input{height:auto;padding:10px 12px;line-height:1.6;resize:vertical}
+select.input{cursor:pointer}
+.field{margin-bottom:16px}
+.field label{display:block;font-size:13px;font-weight:500;margin-bottom:6px}
+.field .hint{font-size:12px;color:var(--text-3);margin-top:5px}
+.field .err-msg{font-size:12px;color:var(--error);margin-top:5px;display:flex;align-items:center;gap:5px}
+.req{color:var(--error)}
+.tag{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:500;border-radius:6px;padding:2px 8px;line-height:1.6;white-space:nowrap}
+.tag .dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.tag-green{background:var(--success-soft);color:var(--success)}
+.tag-blue{background:var(--accent-soft);color:var(--accent)}
+.tag-gray{background:var(--surface-2);color:var(--text-2)}
+.tag-amber{background:var(--warning-soft);color:var(--warning)}
+.tag-red{background:var(--error-soft);color:var(--error)}
+.tag-purple{background:#f3eefe;color:#7c3aed}
+.alert{display:flex;gap:10px;align-items:flex-start;border-radius:10px;padding:12px 14px;font-size:13px;line-height:1.6;border:1px solid}
+.alert .ico{margin-top:2px}
+.alert-info{background:var(--accent-soft);border-color:#dfe3f8;color:#3f4796}
+.alert-warn{background:var(--warning-soft);border-color:#f6e2c8;color:#92600a}
+.alert-success{background:var(--success-soft);border-color:#cdeed8;color:#15803d}
+.alert-error{background:var(--error-soft);border-color:#f6d5d5;color:#b91c1c}
+
+/* table */
+.table-wrap{overflow:auto}
+.tbl{width:100%;border-collapse:collapse;font-size:13px}
+.tbl thead th{text-align:left;font-size:12px;font-weight:600;color:var(--text-2);background:#fafbfc;padding:10px 16px;border-bottom:1px solid var(--border-soft);white-space:nowrap}
+.tbl tbody td{padding:12px 16px;border-bottom:1px solid var(--border-soft);vertical-align:middle}
+.tbl tbody tr:last-child td{border-bottom:none}
+.tbl tbody tr.clickable{cursor:pointer}
+.tbl tbody tr.clickable:hover{background:#fafbfc}
+.tbl .num{font-family:var(--mono);font-size:12.5px}
+.cell-sub{font-size:12px;color:var(--text-3);margin-top:3px}
+
+/* switch */
+.switch{width:38px;height:22px;border-radius:11px;background:#d1d5db;position:relative;cursor:pointer;transition:.15s;flex:none}
+.switch::after{content:'';position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:.15s;box-shadow:0 1px 2px rgba(0,0,0,.2)}
+.switch.on{background:var(--accent)}
+.switch.on::after{left:18px}
+
+/* modal */
+.modal-mask{position:fixed;inset:0;background:rgba(15,23,42,.4);display:none;align-items:center;justify-content:center;z-index:1000;padding:24px}
+.modal-mask.open{display:flex}
+.modal{background:#fff;border-radius:12px;width:560px;max-width:100%;max-height:88vh;display:flex;flex-direction:column;box-shadow:0 12px 40px rgba(16,24,40,.18)}
+.modal.wide{width:680px}
+.modal-head{padding:18px 22px;border-bottom:1px solid var(--border-soft);display:flex;align-items:center;justify-content:space-between}
+.modal-head h3{font-size:16px;font-weight:600}
+.modal-close{border:none;background:none;color:var(--text-3);cursor:pointer;width:30px;height:30px;border-radius:7px;display:flex;align-items:center;justify-content:center}
+.modal-close:hover{background:var(--surface-2);color:var(--text-1)}
+.modal-body{padding:22px;overflow-y:auto}
+.modal-foot{padding:16px 22px;border-top:1px solid var(--border-soft);display:flex;justify-content:flex-end;gap:10px}
+
+/* drawer */
+.drawer-mask{position:fixed;inset:0;background:rgba(15,23,42,.4);display:none;z-index:1000}
+.drawer-mask.open{display:block}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:640px;max-width:94vw;background:#fff;z-index:1001;display:flex;flex-direction:column;transform:translateX(100%);transition:transform .22s ease;box-shadow:0 12px 40px rgba(16,24,40,.18)}
+.drawer.open{transform:translateX(0)}
+.drawer-head{padding:18px 22px;border-bottom:1px solid var(--border-soft);display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.drawer-body{padding:22px;overflow-y:auto;flex:1}
+.drawer-foot{padding:16px 22px;border-top:1px solid var(--border-soft);display:flex;align-items:center;justify-content:space-between;gap:10px}
+
+/* tabs */
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--border-soft);margin-bottom:18px}
+.tab{padding:9px 14px;font-size:13px;font-weight:500;color:var(--text-2);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
+.tab:hover{color:var(--text-1)}
+.tab.active{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
+.tabpane{display:none}.tabpane.active{display:block}
+
+/* kv / list */
+.kv{display:flex;justify-content:space-between;gap:16px;padding:7px 0;font-size:13px;border-bottom:1px dashed var(--border-soft)}
+.kv:last-child{border-bottom:none}
+.kv .k{color:var(--text-2)}
+.kv .v{font-weight:500;text-align:right}
+.ref-item{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border:1px solid var(--border-soft);border-radius:9px;margin-bottom:10px}
+.ref-item .nm{font-weight:600;font-size:13px}
+
+/* popconfirm */
+.popconfirm{position:fixed;z-index:1200;background:#fff;border:1px solid var(--border-soft);border-radius:10px;box-shadow:0 8px 28px rgba(16,24,40,.16);width:300px;padding:14px}
+.pop-body{display:flex;gap:10px}
+.pop-ico{color:var(--warning);margin-top:1px}
+.pop-title{font-size:13px;font-weight:600;line-height:1.5}
+.pop-desc{font-size:12px;color:var(--text-2);margin-top:5px;line-height:1.6}
+.pop-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+
+/* toast */
+.toast{position:fixed;top:20px;left:50%;transform:translateX(-50%) translateY(-16px);z-index:1300;background:#fff;border:1px solid var(--border-soft);border-radius:10px;box-shadow:0 8px 28px rgba(16,24,40,.16);padding:11px 16px;display:flex;align-items:center;gap:9px;font-size:13px;font-weight:500;opacity:0;transition:.25s;max-width:90vw}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.toast-success .ico{color:var(--success)}
+.toast-error .ico{color:var(--error)}
+.toast-info .ico{color:var(--accent)}
+.code-note{font-size:12px;color:var(--text-3);margin-top:8px;line-height:1.6}
+</style>
+</head>
+<body data-page="config-groups" data-title="配置组">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>配置组</h1>
+      <div class="sub">共 4 个配置组 · 被 11 个部署引用 · 保存后需「应用到引用方」才会重新渲染生效</div>
+    </div>
+    <button class="btn btn-primary" onclick="openCreate()"><span data-ico="plus" data-size="16"></span>新建配置组</button>
+  </div>
+
+  <div class="alert alert-info mb-16">
+    <span data-ico="info" data-size="16"></span>
+    <div>配置组由站点管理员统一维护，安装包通过 <code>uses: [组名]</code> 引用，模板中写作 <code>{{ .Config.组名.键 }}</code>。组名仅允许字母、数字、下划线。修改并保存仅更新存储，点击「应用到引用方」才会向引用部署发起配置-only 重部署。</div>
+  </div>
+
+  <div class="card card-pad mb-16">
+    <div class="row wrap">
+      <div style="position:relative;width:260px">
+        <input class="input" id="cgSearch" placeholder="搜索配置组名" style="padding-left:34px" oninput="renderTable()">
+        <span data-ico="search" data-size="15" style="position:absolute;left:11px;top:9px;color:var(--text-3)"></span>
+      </div>
+      <div class="spacer"></div>
+      <span class="dim small">上次刷新 12:47:01</span>
+      <button class="btn btn-sm" onclick="toast('配置组列表已刷新','info')"><span data-ico="refresh-cw" data-size="14"></span>刷新</button>
+    </div>
+  </div>
+
+  <div class="card table-wrap">
+    <table class="tbl">
+      <thead><tr>
+        <th>名称</th><th>引用部署</th><th>字段数</th><th>更新时间</th><th style="width:200px">操作</th>
+      </tr></thead>
+      <tbody id="cgTbody"></tbody>
+    </table>
+  </div>
+
+  <div class="row-between mt-12">
+    <span class="dim small" id="cgCount"></span>
+    <a href="instances.html">查看实例 →</a>
+  </div>
+
+  <!-- 新建 Modal -->
+  <div class="modal-mask" id="createMask">
+    <div class="modal">
+      <div class="modal-head"><h3>新建配置组</h3><button class="modal-close" onclick="closeCreate()"><span data-ico="x" data-size="18"></span></button></div>
+      <div class="modal-body">
+        <div class="field">
+          <label>名称 <span class="req">*</span></label>
+          <input class="input mono" id="ncName" placeholder="例如 agora_web" oninput="validateName()">
+          <div class="hint">仅字母、数字、下划线（<code>^[A-Za-z0-9_]+$</code>），以便在模板中直接访问。</div>
+          <div class="err-msg" id="ncNameErr" style="display:none"><span data-ico="alert-circle" data-size="13"></span><span id="ncNameErrTxt"></span></div>
+        </div>
+        <div class="field">
+          <label>描述</label>
+          <input class="input" id="ncDesc" placeholder="用途说明（可选）">
+        </div>
+        <div class="field" style="margin-bottom:0">
+          <label>初始 Values（JSON）</label>
+          <textarea class="input mono" id="ncValues" rows="5">{}</textarea>
+          <div class="hint">创建后可在编辑抽屉中按 schema 表单补全字段。</div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeCreate()">取消</button>
+        <button class="btn btn-primary" onclick="doCreate()">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 编辑 Drawer -->
+  <div class="drawer-mask" id="editMask" onclick="closeEdit()"></div>
+  <div class="drawer" id="editDrawer">
+    <div class="drawer-head">
+      <div>
+        <div class="row"><strong id="edName" class="mono" style="font-size:16px"></strong><span class="tag tag-blue" id="edRefTag"></span></div>
+        <div class="dim small mt-12" id="edDesc" style="margin-top:6px"></div>
+      </div>
+      <button class="modal-close" onclick="closeEdit()"><span data-ico="x" data-size="18"></span></button>
+    </div>
+    <div class="drawer-body">
+      <div class="tabs">
+        <div class="tab active" data-tab="form" onclick="switchTab('form')">表单编辑</div>
+        <div class="tab" data-tab="json" onclick="switchTab('json')">Values JSON</div>
+        <div class="tab" data-tab="refs" onclick="switchTab('refs')">受影响部署</div>
+      </div>
+      <div class="tabpane active" id="pane-form"></div>
+      <div class="tabpane" id="pane-json">
+        <textarea class="input mono" id="edJson" rows="14" oninput="jsonDirty=true"></textarea>
+        <div class="code-note">与表单双向同步。未声明的键将被拒绝（防注入）；secret 字段值照常校验但保存后不可读。</div>
+      </div>
+      <div class="tabpane" id="pane-refs"></div>
+    </div>
+    <div class="drawer-foot">
+      <span class="dim small">保存不会立即生效</span>
+      <div class="row">
+        <button class="btn" onclick="closeEdit()">取消</button>
+        <button class="btn" onclick="saveEdit()">保存</button>
+        <button class="btn btn-primary" id="edApply" onclick="applyEdit(this)"><span data-ico="rocket" data-size="15"></span>应用到引用方</button>
+      </div>
+    </div>
+  </div>
+
+</main>
+
+<script>
+/* ===== 共享 shell：图标 / 侧边栏 / 顶栏 / 通用交互 ===== */
+const ICONS={
+server:'<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>',
+'key-round':'<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>',
+layers:'<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+'layout-dashboard':'<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>',
+'scroll-text':'<path d="M15 12h-5"/><path d="M15 8h-5"/><path d="M19 17V5a2 2 0 0 0-2-2H4"/><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"/>',
+activity:'<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+filter:'<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
+package:'<path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
+rocket:'<path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/>',
+box:'<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
+'list-checks':'<path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>',
+scan:'<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/>',
+'shield-check':'<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+'pen-line':'<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+users:'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+terminal:'<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
+database:'<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/>',
+settings:'<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+shield:'<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
+'sliders-horizontal':'<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
+plug:'<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>',
+lock:'<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+unlock:'<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>',
+plus:'<path d="M5 12h14"/><path d="M12 5v14"/>',
+search:'<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+'refresh-cw':'<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+x:'<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+check:'<path d="M20 6 9 17l-5-5"/>',
+'check-circle':'<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
+'alert-triangle':'<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+'alert-circle':'<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>',
+info:'<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+'rotate-cw':'<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
+'trash-2':'<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
+'eye-off':'<path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/>',
+copy:'<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+'chevron-right':'<path d="m9 18 6-6-6-6"/>',
+'external-link':'<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+'file-code':'<path d="M10 12.5 8 15l2 2.5"/><path d="m14 12.5 2 2.5-2 2.5"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/>',
+pencil:'<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
+clock:'<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+'arrow-right':'<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
+bell:'<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+'book-open':'<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>'
+};
+function ico(n,s=16,c=''){return '<svg class="ico '+c+'" width="'+s+'" height="'+s+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(ICONS[n]||'')+'</svg>';}
+function hydrateIcons(root){(root||document).querySelectorAll('[data-ico]').forEach(function(el){el.innerHTML=ico(el.getAttribute('data-ico'),+(el.getAttribute('data-size')||16));el.removeAttribute('data-ico');});}
+const NAV=[
+{group:'纳管',items:[{page:'nodes',icon:'server',label:'服务器',href:'nodes.html'},{page:'tokens',icon:'key-round',label:'加入令牌',href:'tokens.html'},{page:'baseline',icon:'layers',label:'服务器基线',href:'baseline.html'}]},
+{group:'监控',items:[{page:'dashboard',icon:'layout-dashboard',label:'主机看板',href:'dashboard.html'},{page:'logs',icon:'scroll-text',label:'实时日志',href:'logs.html'},{page:'alerts',icon:'activity',label:'告警中心',href:'alerts.html',badge:'3'},{page:'alert-rules',icon:'filter',label:'告警规则',href:'alert-rules.html'}]},
+{group:'交付',items:[{page:'packages',icon:'package',label:'安装包',href:'packages.html'},{page:'deployments',icon:'rocket',label:'部署编排',href:'deployments.html'},{page:'instances',icon:'box',label:'实例管理',href:'instances.html'},{page:'config-groups',icon:'sliders-horizontal',label:'配置组',href:'config-groups.html'},{page:'external-services',icon:'plug',label:'外部服务',href:'external-services.html'},{page:'site-secrets',icon:'lock',label:'站点密钥',href:'site-secrets.html'},{page:'tasks',icon:'list-checks',label:'任务',href:'tasks.html'},{page:'drift',icon:'scan',label:'配置漂移',href:'drift.html'}]},
+{group:'治理',items:[{page:'audit',icon:'shield-check',label:'审计日志',href:'audit.html'},{page:'approvals',icon:'pen-line',label:'审批中心',href:'approvals.html',badge:'2'},{page:'users',icon:'users',label:'用户与角色',href:'users.html'},{page:'terminal',icon:'terminal',label:'Web 终端',href:'terminal.html'}]},
+{group:'系统',items:[{page:'backup',icon:'database',label:'备份恢复',href:'backup.html'},{page:'settings',icon:'settings',label:'系统设置',href:'settings.html'},{page:'security',icon:'shield',label:'个人安全',href:'security.html'}]}
+];
+function buildShell(){
+  const page=document.body.dataset.page||'',title=document.body.dataset.title||'';
+  const content=document.querySelector('main.content');
+  const navHtml=NAV.map(g=>'<div class="nav-group"><div class="nav-group-title">'+g.group+'</div>'+g.items.map(it=>'<a class="nav-item '+(it.page===page?'active':'')+'" href="'+it.href+'">'+ico(it.icon,16)+'<span>'+it.label+'</span>'+(it.badge?'<span class="badge">'+it.badge+'</span>':'')+'</a>').join('')+'</div>').join('');
+  const sidebar=document.createElement('aside');sidebar.className='sidebar';
+  sidebar.innerHTML='<div class="brand"><div class="logo">o</div><div class="name">opsx</div><div class="ver">v0.2</div></div><nav class="nav">'+navHtml+'</nav>';
+  const header=document.createElement('header');header.className='header';
+  header.innerHTML='<div class="title">'+title+'</div><div class="header-right"><button class="icon-btn" title="告警">'+ico('bell',16)+'<span class="dot"></span></button><button class="icon-btn" title="文档">'+ico('book-open',16)+'</button><div class="avatar" title="admin">A</div></div>';
+  const main=document.createElement('div');main.className='main';
+  const layout=document.createElement('div');layout.className='layout';
+  document.body.innerHTML='';main.appendChild(header);if(content)main.appendChild(content);
+  layout.appendChild(sidebar);layout.appendChild(main);document.body.appendChild(layout);
+  hydrateIcons();
+}
+function toast(msg,type){type=type||'success';const t=document.createElement('div');t.className='toast toast-'+type;t.innerHTML=ico(type==='success'?'check-circle':type==='error'?'alert-circle':'info',16)+'<span>'+msg+'</span>';document.body.appendChild(t);requestAnimationFrame(()=>t.classList.add('show'));setTimeout(()=>{t.classList.remove('show');setTimeout(()=>t.remove(),300);},3400);}
+let popEl=null;
+function closePop(){if(popEl){popEl.remove();popEl=null;document.removeEventListener('click',outsidePop);}}
+function outsidePop(e){if(popEl&&!popEl.contains(e.target))closePop();}
+function popconfirm(anchor,o){
+  closePop();const r=anchor.getBoundingClientRect();
+  popEl=document.createElement('div');popEl.className='popconfirm';
+  popEl.innerHTML='<div class="pop-body">'+ico('alert-triangle',16,'pop-ico')+'<div><div class="pop-title">'+o.title+'</div>'+(o.description?'<div class="pop-desc">'+o.description+'</div>':'')+'</div></div><div class="pop-foot"><button class="btn btn-sm" data-act="cancel">取消</button><button class="btn btn-sm '+(o.danger?'btn-danger':'btn-primary')+'" data-act="ok">'+(o.okText||'确认')+'</button></div>';
+  document.body.appendChild(popEl);
+  const pw=popEl.offsetWidth,ph=popEl.offsetHeight;
+  let left=Math.max(12,Math.min(r.left+r.width/2-pw/2,innerWidth-pw-12));
+  let top=r.top-ph-10;if(top<12)top=r.bottom+10;
+  popEl.style.left=left+'px';popEl.style.top=top+'px';
+  popEl.querySelector('[data-act=cancel]').onclick=closePop;
+  popEl.querySelector('[data-act=ok]').onclick=function(){closePop();o.onOk&&o.onOk();};
+  setTimeout(()=>document.addEventListener('click',outsidePop),0);
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closePop();closeEdit();closeCreate();}});
+document.addEventListener('DOMContentLoaded',buildShell);
+
+/* ===== 页面数据与逻辑 ===== */
+const GROUPS={
+  agora_web:{desc:'站点 Web 公共配置（Cookie / CORS）',updated:'今天 11:20',
+    schema:[
+      {key:'cookie_domain',type:'string',title:'Cookie 域',desc:'统一登录 Cookie 的 Domain',required:true},
+      {key:'cookie_secure',type:'boolean',title:'Cookie Secure',desc:'仅允许 HTTPS 传输',def:true},
+      {key:'cors_allowed_origins',type:'string',title:'CORS 允许来源',desc:'逗号分隔的 Origin 列表'}
+    ],
+    values:{cookie_domain:'agora.example.gov.cn',cookie_secure:true,cors_allowed_origins:'https://agora.example.gov.cn'},
+    refs:[
+      {name:'system-server@agora-app-01',node:'agora-app-01',status:'运行中',cls:'tag-green',applied:'今天 11:24'},
+      {name:'agora-file-server@agora-app-02',node:'agora-app-02',status:'运行中',cls:'tag-green',applied:'今天 11:24'},
+      {name:'agora-meta-server@agora-app-01',node:'agora-app-01',status:'运行中',cls:'tag-green',applied:'今天 11:25'}
+    ]},
+  agora_db_pool:{desc:'数据库连接池公共参数（HikariCP）',updated:'11-16 16:42',
+    schema:[
+      {key:'max_pool_size',type:'integer',title:'最大连接数',desc:'每个实例的连接池上限',def:20,min:1,max:200},
+      {key:'min_idle',type:'integer',title:'最小空闲连接',def:5,min:0,max:100},
+      {key:'connection_timeout',type:'integer',title:'连接超时（ms）',def:30000,min:1000},
+      {key:'pool_mode',type:'enum',title:'池模式',desc:'事务级或会话级',options:['transaction','session'],def:'transaction'}
+    ],
+    values:{max_pool_size:20,min_idle:5,connection_timeout:30000,pool_mode:'transaction'},
+    refs:[
+      {name:'system-server@agora-app-01',node:'agora-app-01',status:'运行中',cls:'tag-green',applied:'11-16 16:50'},
+      {name:'agora-meta-server@agora-app-01',node:'agora-app-01',status:'运行中',cls:'tag-green',applied:'11-16 16:51'}
+    ]},
+  opsx_registry:{desc:'镜像仓库与拉取策略',updated:'11-12 09:15',
+    schema:[
+      {key:'registry_mirror',type:'string',title:'镜像加速器',desc:'内网 mirror 地址'},
+      {key:'insecure',type:'boolean',title:'允许非 TLS 仓库',def:false},
+      {key:'max_concurrent',type:'integer',title:'最大并发拉取',def:3,min:1,max:10}
+    ],
+    values:{registry_mirror:'https://mirror.opsx.internal',insecure:false,max_concurrent:3},
+    refs:[
+      {name:'docker-engine@web-01',node:'web-01',status:'运行中',cls:'tag-green',applied:'11-12 09:20'},
+      {name:'docker-engine@web-02',node:'web-02',status:'运行中',cls:'tag-green',applied:'11-12 09:20'},
+      {name:'docker-engine@web-03',node:'web-03',status:'部署中',cls:'tag-blue',applied:'—'},
+      {name:'docker-engine@web-04',node:'web-04',status:'运行中',cls:'tag-green',applied:'11-12 09:21'},
+      {name:'docker-engine@edge-sh-03',node:'edge-sh-03',status:'降级',cls:'tag-amber',applied:'11-12 09:22'}
+    ]},
+  smtp_relay:{desc:'邮件中继（通知 / 告警出口）',updated:'11-08 14:30',
+    schema:[
+      {key:'host',type:'string',title:'SMTP 主机',required:true},
+      {key:'port',type:'integer',title:'端口',def:465},
+      {key:'from',type:'string',title:'发件人地址'},
+      {key:'tls',type:'boolean',title:'启用 TLS',def:true}
+    ],
+    values:{host:'smtp.opsx.internal',port:465,from:'noreply@agora.example.gov.cn',tls:true},
+    refs:[
+      {name:'agora-meta-server@agora-app-01',node:'agora-app-01',status:'运行中',cls:'tag-green',applied:'11-08 14:35'}
+    ]}
+};
+let cur=null,working=null,jsonDirty=false;
+
+function renderTable(){
+  const q=(document.getElementById('cgSearch').value||'').trim().toLowerCase();
+  const names=Object.keys(GROUPS).filter(n=>!q||n.toLowerCase().includes(q));
+  document.getElementById('cgTbody').innerHTML=names.map(n=>{
+    const g=GROUPS[n];
+    return '<tr class="clickable" onclick="openEdit(\''+n+'\')">'
+      +'<td><strong class="mono">'+n+'</strong><div class="cell-sub">'+g.desc+'</div></td>'
+      +'<td><span class="tag tag-blue">'+g.refs.length+' 个部署</span></td>'
+      +'<td class="num">'+g.schema.length+'</td>'
+      +'<td class="dim small">'+g.updated+'</td>'
+      +'<td onclick="event.stopPropagation()">'
+        +'<button class="btn-link btn-sm" onclick="openEdit(\''+n+'\')">编辑</button>'
+        +'<button class="btn-link btn-sm" onclick="applyGroup(this,\''+n+'\')">应用</button>'
+        +'<button class="btn-link btn-sm danger" onclick="delGroup(this,\''+n+'\')">删除</button>'
+      +'</td></tr>';
+  }).join('');
+  document.getElementById('cgCount').textContent='显示 '+names.length+' 条，共 '+Object.keys(GROUPS).length+' 条 · 引用数按包 uses 声明统计';
+}
+function fieldHtml(f,val){
+  const v=val===undefined?f.def:val;
+  let ctrl;
+  if(f.type==='boolean'){
+    ctrl='<div class="switch '+(v?'on':'')+'" onclick="this.classList.toggle(\'on\');setVal(\''+f.key+'\',this.classList.contains(\'on\'))"></div>';
+  }else if(f.type==='enum'){
+    ctrl='<select class="input" onchange="setVal(\''+f.key+'\',this.value)">'+f.options.map(o=>'<option '+(o===v?'selected':'')+'>'+o+'</option>').join('')+'</select>';
+  }else if(f.type==='integer'){
+    ctrl='<input class="input mono" type="number" value="'+(v===undefined?'':v)+'" '+(f.min!==undefined?'min="'+f.min+'"':'')+' '+(f.max!==undefined?'max="'+f.max+'"':'')+' oninput="setVal(\''+f.key+'\',this.value===\'\'?undefined:+this.value)">';
+  }else{
+    ctrl='<input class="input" value="'+(v===undefined?'':String(v).replace(/"/g,'&quot;'))+'" oninput="setVal(\''+f.key+'\',this.value)">';
+  }
+  return '<div class="field"><label>'+f.title+' <span class="muted small mono">'+f.key+'</span> '+(f.required?'<span class="req">*</span>':'')
+    +'<span class="tag tag-gray" style="margin-left:6px">'+f.type+'</span></label>'
+    +ctrl+(f.desc?'<div class="hint">'+f.desc+'</div>':'')+'</div>';
+}
+function renderForm(){
+  document.getElementById('pane-form').innerHTML=working.schema.map(f=>fieldHtml(f,working.values[f.key])).join('');
+}
+function setVal(k,v){if(v===undefined)delete working.values[k];else working.values[k]=v;jsonDirty=false;document.getElementById('edJson').value=JSON.stringify(working.values,null,2);}
+function renderRefs(){
+  document.getElementById('pane-refs').innerHTML=
+    '<div class="alert alert-info mb-16">'+ico('info',16)+'<div>以下部署的包声明了 <code>uses: ['+cur+']</code>。应用后将逐个发起配置-only 重部署（异步任务），可在「任务」页跟踪。</div></div>'
+    +working.refs.map(r=>'<div class="ref-item"><div><div class="nm mono">'+r.name+'</div><div class="cell-sub">'+r.node+' · 最近应用 '+r.applied+'</div></div><span class="tag '+r.cls+'"><span class="dot"></span>'+r.status+'</span></div>').join('');
+}
+function switchTab(t){
+  document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab===t));
+  document.querySelectorAll('.tabpane').forEach(x=>x.classList.remove('active'));
+  document.getElementById('pane-'+t).classList.add('active');
+  if(t==='json'){document.getElementById('edJson').value=JSON.stringify(working.values,null,2);jsonDirty=false;}
+  if(t==='form'){
+    if(jsonDirty){try{working.values=JSON.parse(document.getElementById('edJson').value||'{}');}catch(e){toast('Values JSON 格式错误，已保留表单值','error');}}
+    renderForm();
+  }
+  if(t==='refs')renderRefs();
+}
+function openEdit(n){
+  cur=n;const g=GROUPS[n];
+  working={schema:g.schema,values:JSON.parse(JSON.stringify(g.values)),refs:g.refs};
+  document.getElementById('edName').textContent=n;
+  document.getElementById('edRefTag').textContent='被 '+g.refs.length+' 个部署引用';
+  document.getElementById('edDesc').textContent=g.desc+' · 更新于 '+g.updated;
+  switchTab('form');
+  document.getElementById('editMask').classList.add('open');
+  document.getElementById('editDrawer').classList.add('open');
+}
+function closeEdit(){document.getElementById('editMask').classList.remove('open');document.getElementById('editDrawer').classList.remove('open');}
+function saveEdit(){
+  if(jsonDirty){try{working.values=JSON.parse(document.getElementById('edJson').value||'{}');}catch(e){toast('Values JSON 格式错误','error');return;}}
+  GROUPS[cur].values=JSON.parse(JSON.stringify(working.values));
+  GROUPS[cur].updated='今天 12:48';
+  toast('配置组 '+cur+' 已保存（未生效，需应用到引用方）');
+  renderTable();
+}
+function applyEdit(btn){
+  popconfirm(btn,{title:'应用到 '+working.refs.length+' 个引用部署？',description:'将逐个发起配置-only 重部署（异步 202），重新渲染配置并下发。运行中的实例将滚动更新。',okText:'确认应用',onOk:function(){
+    GROUPS[cur].values=JSON.parse(JSON.stringify(working.values));GROUPS[cur].updated='今天 12:48';
+    toast('已提交应用任务 t-20261118-0102，'+working.refs.length+' 个部署将重新渲染');
+    closeEdit();renderTable();
+  }});
+}
+function applyGroup(btn,n){
+  popconfirm(btn,{title:'应用配置组 '+n+'？',description:'向 '+GROUPS[n].refs.length+' 个引用部署发起配置-only 重部署。',okText:'确认应用',onOk:function(){toast('已提交应用任务，'+GROUPS[n].refs.length+' 个部署将重新渲染');}});
+}
+function delGroup(btn,n){
+  popconfirm(btn,{title:'删除配置组 '+n+'？',description:'删除后 '+GROUPS[n].refs.length+' 个引用方将因缺少配置组而渲染失败。此操作不可撤销。',okText:'删除',danger:true,onOk:function(){delete GROUPS[n];toast('配置组 '+n+' 已删除','info');renderTable();}});
+}
+function openCreate(){document.getElementById('ncName').value='';document.getElementById('ncDesc').value='';document.getElementById('ncValues').value='{}';validateName();document.getElementById('createMask').classList.add('open');}
+function closeCreate(){document.getElementById('createMask').classList.remove('open');}
+function validateName(){
+  const inp=document.getElementById('ncName'),v=inp.value,err=document.getElementById('ncNameErr'),txt=document.getElementById('ncNameErrTxt');
+  if(!v){inp.classList.remove('err');err.style.display='none';return false;}
+  if(!/^[A-Za-z0-9_]+$/.test(v)){inp.classList.add('err');err.style.display='flex';txt.textContent='名称仅允许字母、数字、下划线，不能包含连字符或空格。';return false;}
+  if(GROUPS[v]){inp.classList.add('err');err.style.display='flex';txt.textContent='配置组 '+v+' 已存在。';return false;}
+  inp.classList.remove('err');err.style.display='none';return true;
+}
+function doCreate(){
+  const v=document.getElementById('ncName').value;
+  if(!v){document.getElementById('ncName').classList.add('err');document.getElementById('ncNameErr').style.display='flex';document.getElementById('ncNameErrTxt').textContent='请输入配置组名称。';return;}
+  if(!validateName())return;
+  let vals;try{vals=JSON.parse(document.getElementById('ncValues').value||'{}');}catch(e){toast('初始 Values JSON 格式错误','error');return;}
+  GROUPS[v]={desc:document.getElementById('ncDesc').value||'（暂无描述）',updated:'今天 12:48',schema:[],values:vals,refs:[]};
+  closeCreate();toast('配置组 '+v+' 已创建');renderTable();
+}
+document.addEventListener('DOMContentLoaded',renderTable);
+</script>
+</body>
+</html>

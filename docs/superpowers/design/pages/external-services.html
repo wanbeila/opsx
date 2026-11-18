@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>外部服务 · opsx</title>
+<style>
+:root{
+  --bg:#f7f8fa; --surface:#ffffff; --surface-2:#f3f4f6;
+  --border:#e5e7eb; --border-soft:#eef0f3;
+  --text-1:#18181b; --text-2:#6b7280; --text-3:#9ca3af;
+  --accent:#5e6ad2; --accent-soft:#eef0fb;
+  --success:#16a34a; --success-soft:#e9f7ef;
+  --warning:#d97706; --warning-soft:#fdf3e7;
+  --error:#dc2626; --error-soft:#fdecec;
+  --mono:'JetBrains Mono Variable',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text-1);
+  font-family:'Inter Variable',-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;font-size:14px}
+h1,h2,h3{letter-spacing:-.02em;margin:0}
+code,.mono,pre{font-family:var(--mono)}
+a{color:var(--accent);text-decoration:none}
+*{scrollbar-width:thin;scrollbar-color:#d1d5db transparent}
+*::-webkit-scrollbar{width:8px;height:8px}
+*::-webkit-scrollbar-thumb{background:#d1d5db;border-radius:8px}
+*::-webkit-scrollbar-track{background:transparent}
+.ico{display:inline-block;vertical-align:-3px;flex:none}
+.layout{display:flex;height:100vh;overflow:hidden}
+.sidebar{width:220px;flex:none;background:var(--surface);border-right:1px solid var(--border-soft);overflow-y:auto;display:flex;flex-direction:column}
+.brand{padding:20px 20px 16px;display:flex;align-items:center;gap:10px}
+.brand .logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#5e6ad2,#8b5cf6);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:15px;box-shadow:0 2px 6px rgba(94,106,210,.35)}
+.brand .name{font-size:17px;font-weight:650;letter-spacing:-.02em}
+.brand .ver{margin-left:auto;font-size:11px;color:var(--text-3)}
+.nav{padding:4px 12px 20px}
+.nav-group{margin-bottom:14px}
+.nav-group-title{font-size:11px;color:var(--text-3);font-weight:600;letter-spacing:.04em;padding:6px 10px}
+.nav-item{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;color:var(--text-2);font-size:13px;font-weight:500;margin-bottom:1px;transition:.12s}
+.nav-item:hover{background:var(--surface-2);color:var(--text-1)}
+.nav-item.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.nav-item .badge{margin-left:auto;background:var(--error);color:#fff;font-size:10px;font-weight:600;border-radius:9px;padding:1px 6px}
+.main{flex:1;display:flex;flex-direction:column;min-width:0;height:100vh}
+.header{height:60px;flex:none;background:var(--surface);border-bottom:1px solid var(--border-soft);padding:0 24px;display:flex;align-items:center;justify-content:space-between}
+.header .title{font-size:16px;font-weight:600;letter-spacing:-.01em}
+.header-right{display:flex;align-items:center;gap:8px}
+.icon-btn{width:36px;height:36px;border-radius:8px;border:1px solid var(--border-soft);background:#fff;color:var(--text-2);cursor:pointer;display:flex;align-items:center;justify-content:center;position:relative}
+.icon-btn:hover{background:var(--surface-2)}
+.icon-btn .dot{position:absolute;top:8px;right:9px;width:6px;height:6px;border-radius:50%;background:var(--error)}
+.avatar{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,#5e6ad2,#8b5cf6);display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:600;color:#fff;cursor:pointer}
+.content{padding:24px;flex:1;min-height:0;overflow-y:auto}
+.page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:16px}
+.page-head h1{font-size:20px;font-weight:650}
+.page-head .sub{color:var(--text-2);font-size:13px;margin-top:5px}
+.card{background:var(--surface);border:1px solid var(--border-soft);border-radius:10px;box-shadow:0 1px 2px rgba(16,24,40,.04)}
+.card-pad{padding:16px}
+.mb-16{margin-bottom:16px}.mt-16{margin-top:16px}.mt-12{margin-top:12px}
+.row{display:flex;align-items:center;gap:10px}.row.wrap{flex-wrap:wrap}
+.row-between{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.spacer{flex:1}
+.dim{color:var(--text-2)}.small{font-size:12px}.muted{color:var(--text-3)}
+.btn{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 14px;border-radius:8px;border:1px solid var(--border);background:#fff;color:var(--text-1);font-size:13px;font-weight:500;cursor:pointer;font-family:inherit;transition:.12s;white-space:nowrap}
+.btn:hover{background:var(--surface-2)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn-primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn-primary:hover{background:#4f5bc4}
+.btn-danger{background:var(--error);border-color:var(--error);color:#fff}
+.btn-danger:hover{background:#b91c1c}
+.btn-sm{height:28px;padding:0 10px;font-size:12px}
+.btn-link{border:none;background:none;color:var(--accent);height:auto;padding:2px 6px;font-weight:500}
+.btn-link:hover{background:var(--accent-soft)}
+.btn-link.danger{color:var(--error)}.btn-link.danger:hover{background:var(--error-soft)}
+.btn-link:disabled{color:var(--text-3);background:none}
+.input{height:34px;padding:0 12px;border-radius:8px;border:1px solid var(--border);background:#fff;color:var(--text-1);font-size:13px;font-family:inherit;outline:none;transition:.12s;width:100%}
+.input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.input.err{border-color:var(--error);box-shadow:0 0 0 3px var(--error-soft)}
+textarea.input{height:auto;padding:10px 12px;line-height:1.6;resize:vertical}
+select.input{cursor:pointer}
+.field{margin-bottom:16px}
+.field label{display:block;font-size:13px;font-weight:500;margin-bottom:6px}
+.field .hint{font-size:12px;color:var(--text-3);margin-top:5px}
+.field .err-msg{font-size:12px;color:var(--error);margin-top:5px;display:flex;align-items:center;gap:5px}
+.req{color:var(--error)}
+.tag{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:500;border-radius:6px;padding:2px 8px;line-height:1.6;white-space:nowrap}
+.tag .dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.tag-green{background:var(--success-soft);color:var(--success)}
+.tag-blue{background:var(--accent-soft);color:var(--accent)}
+.tag-gray{background:var(--surface-2);color:var(--text-2)}
+.tag-amber{background:var(--warning-soft);color:var(--warning)}
+.tag-red{background:var(--error-soft);color:var(--error)}
+.tag-purple{background:#f3eefe;color:#7c3aed}
+.alert{display:flex;gap:10px;align-items:flex-start;border-radius:10px;padding:12px 14px;font-size:13px;line-height:1.6;border:1px solid}
+.alert .ico{margin-top:2px}
+.alert-info{background:var(--accent-soft);border-color:#dfe3f8;color:#3f4796}
+.alert-warn{background:var(--warning-soft);border-color:#f6e2c8;color:#92600a}
+.alert-success{background:var(--success-soft);border-color:#cdeed8;color:#15803d}
+.alert-error{background:var(--error-soft);border-color:#f6d5d5;color:#b91c1c}
+.table-wrap{overflow:auto}
+.tbl{width:100%;border-collapse:collapse;font-size:13px}
+.tbl thead th{text-align:left;font-size:12px;font-weight:600;color:var(--text-2);background:#fafbfc;padding:10px 16px;border-bottom:1px solid var(--border-soft);white-space:nowrap}
+.tbl tbody td{padding:12px 16px;border-bottom:1px solid var(--border-soft);vertical-align:middle}
+.tbl tbody tr:last-child td{border-bottom:none}
+.tbl tbody tr.clickable{cursor:pointer}
+.tbl tbody tr.clickable:hover{background:#fafbfc}
+.tbl .num{font-family:var(--mono);font-size:12.5px}
+.cell-sub{font-size:12px;color:var(--text-3);margin-top:3px}
+.modal-mask{position:fixed;inset:0;background:rgba(15,23,42,.4);display:none;align-items:center;justify-content:center;z-index:1000;padding:24px}
+.modal-mask.open{display:flex}
+.modal{background:#fff;border-radius:12px;width:560px;max-width:100%;max-height:88vh;display:flex;flex-direction:column;box-shadow:0 12px 40px rgba(16,24,40,.18)}
+.modal.wide{width:700px}
+.modal-head{padding:18px 22px;border-bottom:1px solid var(--border-soft);display:flex;align-items:center;justify-content:space-between}
+.modal-head h3{font-size:16px;font-weight:600}
+.modal-close{border:none;background:none;color:var(--text-3);cursor:pointer;width:30px;height:30px;border-radius:7px;display:flex;align-items:center;justify-content:center}
+.modal-close:hover{background:var(--surface-2);color:var(--text-1)}
+.modal-body{padding:22px;overflow-y:auto}
+.modal-foot{padding:16px 22px;border-top:1px solid var(--border-soft);display:flex;justify-content:flex-end;gap:10px}
+.popconfirm{position:fixed;z-index:1200;background:#fff;border:1px solid var(--border-soft);border-radius:10px;box-shadow:0 8px 28px rgba(16,24,40,.16);width:300px;padding:14px}
+.pop-body{display:flex;gap:10px}
+.pop-ico{color:var(--warning);margin-top:1px}
+.pop-title{font-size:13px;font-weight:600;line-height:1.5}
+.pop-desc{font-size:12px;color:var(--text-2);margin-top:5px;line-height:1.6}
+.pop-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+.toast{position:fixed;top:20px;left:50%;transform:translateX(-50%) translateY(-16px);z-index:1300;background:#fff;border:1px solid var(--border-soft);border-radius:10px;box-shadow:0 8px 28px rgba(16,24,40,.16);padding:11px 16px;display:flex;align-items:center;gap:9px;font-size:13px;font-weight:500;opacity:0;transition:.25s;max-width:90vw}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.toast-success .ico{color:var(--success)}
+.toast-error .ico{color:var(--error)}
+.toast-info .ico{color:var(--accent)}
+/* page-specific */
+.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.kv-row{display:flex;gap:8px;margin-bottom:8px;align-items:center}
+.kv-row .input{flex:1}
+.kv-row .k{flex:0 0 40%}
+.secret-box{border:1px solid var(--border-soft);border-radius:9px;padding:12px 14px;background:#fafbfc}
+.secret-box .sb-head{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:600;margin-bottom:8px}
+.secret-box .sb-head .ico{color:var(--warning)}
+.pw-wrap{position:relative}
+.pw-wrap .input{padding-right:38px}
+.pw-wrap .pw-ico{position:absolute;right:11px;top:9px;color:var(--text-3)}
+.check-row{display:flex;align-items:flex-start;gap:11px;padding:13px 0;border-bottom:1px dashed var(--border-soft)}
+.check-row:last-child{border-bottom:none}
+.check-row .ci{margin-top:1px}
+.check-row .ci.ok{color:var(--success)}.check-row .ci.bad{color:var(--error)}.check-row .ci.warn{color:var(--warning)}.check-row .ci.na{color:var(--text-3)}
+.check-row .ct{font-size:13px;font-weight:600}
+.check-row .cd{font-size:12px;color:var(--text-2);margin-top:3px;line-height:1.6}
+.priv-list{margin:6px 0 0;padding-left:18px;font-size:12px;color:var(--warning);line-height:1.8}
+.codeblock{background:#0d1117;color:#e6edf3;border-radius:10px;padding:16px 18px;font-family:var(--mono);font-size:12.5px;line-height:1.75;overflow:auto;white-space:pre;max-height:340px}
+.codeblock .cm{color:#8b949e}
+.codeblock .kw{color:#79c0ff}
+.codeblock .st{color:#a5d6ff}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:8px;padding:5px 11px;font-size:12.5px;cursor:pointer;color:var(--text-2);background:#fff;transition:.12s}
+.chip.on{border-color:var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600}
+.chip .ico{width:14px;height:14px}
+.code-note{font-size:12px;color:var(--text-3);margin-top:10px;line-height:1.6}
+.spin{width:16px;height:16px;border:2px solid var(--accent-soft);border-top-color:var(--accent);border-radius:50%;animation:sp .7s linear infinite;display:inline-block}
+@keyframes sp{to{transform:rotate(360deg)}}
+</style>
+</head>
+<body data-page="external-services" data-title="外部服务">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>外部服务</h1>
+      <div class="sub">共 4 个外部服务 · 健康 2 · 权限不足 1 · 不可达 1 · 平台不安装 / 不升级 / 不备份外部服务</div>
+    </div>
+    <button class="btn btn-primary" onclick="openReg()"><span data-ico="plus" data-size="16"></span>登记外部服务</button>
+  </div>
+
+  <div class="alert alert-info mb-16">
+    <span data-ico="info" data-size="16"></span>
+    <div>外部服务可被实例绑定、被健康检查。登记时平台立即校验连通性、库是否存在、账号权限是否满足，不满足将<strong>拒绝登记</strong>并列出缺少的权限。库与账号需由客户 DBA 预先创建（D-26），平台不接触外部数据库管理员账号。</div>
+  </div>
+
+  <div class="card table-wrap">
+    <table class="tbl">
+      <thead><tr>
+        <th>名称</th><th>provides</th><th>版本</th><th>地址</th><th>健康状态</th><th style="width:230px">操作</th>
+      </tr></thead>
+      <tbody id="esTbody"></tbody>
+    </table>
+  </div>
+
+  <div class="row-between mt-12">
+    <span class="dim small" id="esCount"></span>
+    <a href="instances.html">查看实例绑定 →</a>
+  </div>
+
+  <!-- 登记 Modal -->
+  <div class="modal-mask" id="regMask">
+    <div class="modal wide">
+      <div class="modal-head"><h3>登记外部服务</h3><button class="modal-close" onclick="closeReg()"><span data-ico="x" data-size="18"></span></button></div>
+      <div class="modal-body">
+        <div id="regForm">
+          <div class="grid-2">
+            <div class="field"><label>名称 <span class="req">*</span></label><input class="input mono" id="rgName" placeholder="customer-pg"><div class="err-msg" id="rgNameErr" style="display:none"><span data-ico="alert-circle" data-size="13"></span>名称已存在或为空。</div></div>
+            <div class="field"><label>provides <span class="req">*</span></label>
+              <select class="input" id="rgProvides" onchange="onProvides()"><option value="postgres">postgres</option><option value="mysql">mysql</option><option value="redis">redis</option><option value="http">http</option></select>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>版本</label><input class="input mono" id="rgVersion" placeholder="16.4"></div>
+            <div class="field"><label>health · TCP</label>
+              <div class="row"><input class="input mono" id="rgHealthHost" placeholder="host" style="flex:2"><input class="input mono" id="rgHealthPort" type="number" placeholder="port" style="flex:1"></div>
+            </div>
+          </div>
+          <div class="field">
+            <label>outputs（键值）</label>
+            <div id="rgOutputs"></div>
+            <button class="btn btn-sm" onclick="addOut()"><span data-ico="plus" data-size="14"></span>添加输出</button>
+            <div class="hint">至少包含 host。password 等密钥请用下方 secret 字段，不要写明文输出。</div>
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <div class="secret-box">
+              <div class="sb-head"><span data-ico="lock" data-size="15"></span>password（secret · 只写）</div>
+              <div class="pw-wrap"><input class="input mono" id="rgPassword" type="password" placeholder="账号口令"><span class="pw-ico" data-ico="eye-off" data-size="16"></span></div>
+              <div class="hint" style="margin-top:8px">保存后不可读：平台以主密钥加密存储，outputs 中仅保留 <code>secretRef</code> 引用，API 响应掩码为 <code>******</code>。</div>
+            </div>
+          </div>
+        </div>
+        <div id="regResult" style="display:none"></div>
+      </div>
+      <div class="modal-foot" id="regFoot">
+        <button class="btn" onclick="closeReg()">取消</button>
+        <button class="btn btn-primary" onclick="doRegister()"><span data-ico="shield-check" data-size="15"></span>登记并校验</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 校验结果 Modal -->
+  <div class="modal-mask" id="checkMask">
+    <div class="modal">
+      <div class="modal-head"><h3 id="ckTitle">校验结果</h3><button class="modal-close" onclick="closeCheck()"><span data-ico="x" data-size="18"></span></button></div>
+      <div class="modal-body" id="ckBody"></div>
+      <div class="modal-foot">
+        <button class="btn" onclick="recheck()"><span data-ico="refresh-cw" data-size="14"></span>重新校验</button>
+        <button class="btn btn-primary" onclick="closeCheck()">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- SQL 脚本 Modal -->
+  <div class="modal-mask" id="sqlMask">
+    <div class="modal wide">
+      <div class="modal-head"><h3 id="sqlTitle">建库脚本</h3><button class="modal-close" onclick="closeSql()"><span data-ico="x" data-size="18"></span></button></div>
+      <div class="modal-body">
+        <div class="dim small mb-16" style="margin-bottom:12px">选择消费方（对应 <code>?consumers=a,b</code>），脚本按数据库类型生成。口令占位 <code>:password</code> 由 DBA 执行时替换。</div>
+        <div class="chips" id="sqlChips"></div>
+        <div class="codeblock" id="sqlCode"></div>
+        <div class="code-note">平台只生成脚本，不执行建库（bind.provision 执行留 P3/P6）。第一版支持 PostgreSQL 与 MySQL；MySQL 仅 TCP 校验（驱动许可限制）。</div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="copySql()"><span data-ico="copy" data-size="14"></span>复制脚本</button>
+        <button class="btn btn-primary" onclick="closeSql()">关闭</button>
+      </div>
+    </div>
+  </div>
+
+</main>
+
+<script>
+/* ===== 共享 shell ===== */
+const ICONS={
+server:'<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>',
+'key-round':'<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>',
+layers:'<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+'layout-dashboard':'<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>',
+'scroll-text':'<path d="M15 12h-5"/><path d="M15 8h-5"/><path d="M19 17V5a2 2 0 0 0-2-2H4"/><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"/>',
+activity:'<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+filter:'<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
+package:'<path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
+rocket:'<path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/>',
+box:'<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
+'list-checks':'<path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>',
+scan:'<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/>',
+'shield-check':'<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+'pen-line':'<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+users:'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+terminal:'<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
+database:'<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/>',
+settings:'<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+shield:'<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
+'sliders-horizontal':'<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
+plug:'<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>',
+lock:'<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+unlock:'<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>',
+plus:'<path d="M5 12h14"/><path d="M12 5v14"/>',
+search:'<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+'refresh-cw':'<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+x:'<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+check:'<path d="M20 6 9 17l-5-5"/>',
+'check-circle':'<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
+'alert-triangle':'<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+'alert-circle':'<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>',
+info:'<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+'rotate-cw':'<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
+'trash-2':'<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
+'eye-off':'<path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/>',
+copy:'<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+'chevron-right':'<path d="m9 18 6-6-6-6"/>',
+'external-link':'<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+'file-code':'<path d="M10 12.5 8 15l2 2.5"/><path d="m14 12.5 2 2.5-2 2.5"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/>',
+pencil:'<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
+clock:'<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+'arrow-right':'<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
+bell:'<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+'book-open':'<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>'
+};
+function ico(n,s=16,c=''){return '<svg class="ico '+c+'" width="'+s+'" height="'+s+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(ICONS[n]||'')+'</svg>';}
+function hydrateIcons(root){(root||document).querySelectorAll('[data-ico]').forEach(function(el){el.innerHTML=ico(el.getAttribute('data-ico'),+(el.getAttribute('data-size')||16));el.removeAttribute('data-ico');});}
+const NAV=[
+{group:'纳管',items:[{page:'nodes',icon:'server',label:'服务器',href:'nodes.html'},{page:'tokens',icon:'key-round',label:'加入令牌',href:'tokens.html'},{page:'baseline',icon:'layers',label:'服务器基线',href:'baseline.html'}]},
+{group:'监控',items:[{page:'dashboard',icon:'layout-dashboard',label:'主机看板',href:'dashboard.html'},{page:'logs',icon:'scroll-text',label:'实时日志',href:'logs.html'},{page:'alerts',icon:'activity',label:'告警中心',href:'alerts.html',badge:'3'},{page:'alert-rules',icon:'filter',label:'告警规则',href:'alert-rules.html'}]},
+{group:'交付',items:[{page:'packages',icon:'package',label:'安装包',href:'packages.html'},{page:'deployments',icon:'rocket',label:'部署编排',href:'deployments.html'},{page:'instances',icon:'box',label:'实例管理',href:'instances.html'},{page:'config-groups',icon:'sliders-horizontal',label:'配置组',href:'config-groups.html'},{page:'external-services',icon:'plug',label:'外部服务',href:'external-services.html'},{page:'site-secrets',icon:'lock',label:'站点密钥',href:'site-secrets.html'},{page:'tasks',icon:'list-checks',label:'任务',href:'tasks.html'},{page:'drift',icon:'scan',label:'配置漂移',href:'drift.html'}]},
+{group:'治理',items:[{page:'audit',icon:'shield-check',label:'审计日志',href:'audit.html'},{page:'approvals',icon:'pen-line',label:'审批中心',href:'approvals.html',badge:'2'},{page:'users',icon:'users',label:'用户与角色',href:'users.html'},{page:'terminal',icon:'terminal',label:'Web 终端',href:'terminal.html'}]},
+{group:'系统',items:[{page:'backup',icon:'database',label:'备份恢复',href:'backup.html'},{page:'settings',icon:'settings',label:'系统设置',href:'settings.html'},{page:'security',icon:'shield',label:'个人安全',href:'security.html'}]}
+];
+function buildShell(){
+  const page=document.body.dataset.page||'',title=document.body.dataset.title||'';
+  const content=document.querySelector('main.content');
+  const navHtml=NAV.map(g=>'<div class="nav-group"><div class="nav-group-title">'+g.group+'</div>'+g.items.map(it=>'<a class="nav-item '+(it.page===page?'active':'')+'" href="'+it.href+'">'+ico(it.icon,16)+'<span>'+it.label+'</span>'+(it.badge?'<span class="badge">'+it.badge+'</span>':'')+'</a>').join('')+'</div>').join('');
+  const sidebar=document.createElement('aside');sidebar.className='sidebar';
+  sidebar.innerHTML='<div class="brand"><div class="logo">o</div><div class="name">opsx</div><div class="ver">v0.2</div></div><nav class="nav">'+navHtml+'</nav>';
+  const header=document.createElement('header');header.className='header';
+  header.innerHTML='<div class="title">'+title+'</div><div class="header-right"><button class="icon-btn" title="告警">'+ico('bell',16)+'<span class="dot"></span></button><button class="icon-btn" title="文档">'+ico('book-open',16)+'</button><div class="avatar" title="admin">A</div></div>';
+  const main=document.createElement('div');main.className='main';
+  const layout=document.createElement('div');layout.className='layout';
+  document.body.innerHTML='';main.appendChild(header);if(content)main.appendChild(content);
+  layout.appendChild(sidebar);layout.appendChild(main);document.body.appendChild(layout);
+  hydrateIcons();
+}
+function toast(msg,type){type=type||'success';const t=document.createElement('div');t.className='toast toast-'+type;t.innerHTML=ico(type==='success'?'check-circle':type==='error'?'alert-circle':'info',16)+'<span>'+msg+'</span>';document.body.appendChild(t);requestAnimationFrame(()=>t.classList.add('show'));setTimeout(()=>{t.classList.remove('show');setTimeout(()=>t.remove(),300);},3400);}
+let popEl=null;
+function closePop(){if(popEl){popEl.remove();popEl=null;document.removeEventListener('click',outsidePop);}}
+function outsidePop(e){if(popEl&&!popEl.contains(e.target))closePop();}
+function popconfirm(anchor,o){
+  closePop();const r=anchor.getBoundingClientRect();
+  popEl=document.createElement('div');popEl.className='popconfirm';
+  popEl.innerHTML='<div class="pop-body">'+ico('alert-triangle',16,'pop-ico')+'<div><div class="pop-title">'+o.title+'</div>'+(o.description?'<div class="pop-desc">'+o.description+'</div>':'')+'</div></div><div class="pop-foot"><button class="btn btn-sm" data-act="cancel">取消</button><button class="btn btn-sm '+(o.danger?'btn-danger':'btn-primary')+'" data-act="ok">'+(o.okText||'确认')+'</button></div>';
+  document.body.appendChild(popEl);
+  const pw=popEl.offsetWidth,ph=popEl.offsetHeight;
+  let left=Math.max(12,Math.min(r.left+r.width/2-pw/2,innerWidth-pw-12));
+  let top=r.top-ph-10;if(top<12)top=r.bottom+10;
+  popEl.style.left=left+'px';popEl.style.top=top+'px';
+  popEl.querySelector('[data-act=cancel]').onclick=closePop;
+  popEl.querySelector('[data-act=ok]').onclick=function(){closePop();o.onOk&&o.onOk();};
+  setTimeout(()=>document.addEventListener('click',outsidePop),0);
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closePop();closeReg();closeCheck();closeSql();}});
+document.addEventListener('DOMContentLoaded',buildShell);
+
+/* ===== 页面数据与逻辑 ===== */
+const PROVIDES_TAG={postgres:'tag-blue',mysql:'tag-amber',redis:'tag-purple',http:'tag-gray'};
+const HEALTH={ok:{cls:'tag-green',label:'健康'},priv:{cls:'tag-amber',label:'权限不足'},down:{cls:'tag-red',label:'不可达'}};
+const SERVICES={
+  'customer-pg':{provides:'postgres',version:'16.4',host:'10.20.0.15',port:5432,health:'ok',
+    outputs:{host:'10.20.0.15',port:5432,database:'agora',username:'agora_app',password:'secretRef:customer-pg-password'},
+    consumers:['system-server','agora-file-server','agora-meta-server'],
+    check:{reachable:true,db:true,privs:[],error:''}},
+  'customer-redis':{provides:'redis',version:'7.2.5',host:'10.20.0.22',port:6379,health:'ok',
+    outputs:{host:'10.20.0.22',port:6379,password:'secretRef:customer-redis-password'},
+    consumers:['system-server'],
+    check:{reachable:true,db:null,privs:[],error:''}},
+  'staging-pg':{provides:'postgres',version:'15.8',host:'10.20.0.40',port:5432,health:'priv',
+    outputs:{host:'10.20.0.40',port:5432,database:'agora_staging',username:'agora_stg',password:'secretRef:staging-pg-password'},
+    consumers:['system-server'],
+    check:{reachable:true,db:true,privs:['CREATE ON SCHEMA public','CONNECT ON DATABASE agora_staging'],error:''}},
+  'legacy-mysql':{provides:'mysql',version:'8.0.36',host:'10.20.0.31',port:3306,health:'down',
+    outputs:{host:'10.20.0.31',port:3306,database:'legacy',username:'legacy_app',password:'secretRef:legacy-mysql-password'},
+    consumers:['agora-meta-server'],
+    check:{reachable:false,db:false,privs:[],error:'dial tcp 10.20.0.31:3306: i/o timeout（5s 超时）'}}
+};
+function renderTable(){
+  const names=Object.keys(SERVICES);
+  document.getElementById('esTbody').innerHTML=names.map(n=>{
+    const s=SERVICES[n],h=HEALTH[s.health];
+    const sqlBtn=(s.provides==='postgres'||s.provides==='mysql')
+      ?'<button class="btn-link btn-sm" onclick="openSql(\''+n+'\')">建库脚本</button>'
+      :'<button class="btn-link btn-sm" disabled title="该类型无建库脚本">建库脚本</button>';
+    return '<tr class="clickable" onclick="openCheck(\''+n+'\')">'
+      +'<td><strong class="mono">'+n+'</strong><div class="cell-sub">'+Object.keys(s.outputs).length+' 个输出 · '+s.consumers.length+' 个消费方</div></td>'
+      +'<td><span class="tag '+PROVIDES_TAG[s.provides]+'">'+s.provides+'</span></td>'
+      +'<td class="num">'+s.version+'</td>'
+      +'<td class="num">'+s.host+':'+s.port+'</td>'
+      +'<td><span class="tag '+h.cls+'"><span class="dot"></span>'+h.label+'</span>'+(s.health==='down'?'<div class="cell-sub">TCP 连接超时</div>':s.health==='priv'?'<div class="cell-sub">缺少 2 项权限</div>':'')+'</td>'
+      +'<td onclick="event.stopPropagation()">'
+        +'<button class="btn-link btn-sm" onclick="openCheck(\''+n+'\')">校验</button>'
+        +sqlBtn
+        +'<button class="btn-link btn-sm danger" onclick="delService(this,\''+n+'\')">删除</button>'
+      +'</td></tr>';
+  }).join('');
+  document.getElementById('esCount').textContent='显示 '+names.length+' 条，共 '+names.length+' 条 · 健康状态为登记时校验结果，可按需复检';
+}
+function delService(btn,n){
+  popconfirm(btn,{title:'删除外部服务 '+n+'？',description:'删除后绑定该服务的实例将无法解析依赖。平台不会删除外部数据库本身。',okText:'删除',danger:true,onOk:function(){delete SERVICES[n];toast('外部服务 '+n+' 已删除','info');renderTable();}});
+}
+
+/* ---- 校验结果面板 ---- */
+let ckCur=null;
+function checkRows(s){
+  const c=s.check;
+  const conn=c.reachable
+    ?{cls:'ok',icon:'check-circle',t:'连通性 · 通过',d:'TCP '+s.host+':'+s.port+' 可达（5s 超时内握手成功）'}
+    :{cls:'bad',icon:'alert-circle',t:'连通性 · 失败',d:c.error};
+  let db;
+  if(s.provides==='postgres'){db=c.db?{cls:'ok',icon:'check-circle',t:'库存在 · 通过',d:'数据库 '+s.outputs.database+' 已存在'}:{cls:'bad',icon:'alert-circle',t:'库存在 · 失败',d:'数据库 '+s.outputs.database+' 不存在，请由 DBA 先建库'};}
+  else{db={cls:'na',icon:'info',t:'库存在 · 不适用',d:s.provides==='mysql'?'MySQL 仅做 TCP 校验（驱动许可限制），库存在由 DBA 保证':'该类型不做库存在校验'};}
+  const priv=c.privs.length
+    ?{cls:'warn',icon:'alert-triangle',t:'账号权限 · 不足',d:'缺少以下权限，需由 DBA 授予后重试：<ul class="priv-list">'+c.privs.map(p=>'<li><code>'+p+'</code></li>').join('')+'</ul>'}
+    :{cls:'ok',icon:'check-circle',t:'账号权限 · 满足',d:'CONNECT / CREATE 等所需权限均已具备'};
+  return [conn,db,priv].map(r=>'<div class="check-row"><span class="ci '+r.cls+'">'+ico(r.icon,18)+'</span><div><div class="ct">'+r.t+'</div><div class="cd">'+r.d+'</div></div></div>').join('');
+}
+function checkSummary(s){
+  const c=s.check;
+  if(!c.reachable)return '<div class="alert alert-error mt-16">'+ico('alert-circle',16)+'<div><strong>校验失败，拒绝登记。</strong>无法连通外部服务，请确认地址、端口与网络可达性后重试。</div></div>';
+  if(c.privs.length)return '<div class="alert alert-warn mt-16">'+ico('alert-triangle',16)+'<div><strong>权限不足，拒绝登记。</strong>账号缺少 '+c.privs.length+' 项权限。请由客户 DBA 授予后重新校验；平台不接触管理员账号。</div></div>';
+  return '<div class="alert alert-success mt-16">'+ico('check-circle',16)+'<div><strong>校验通过。</strong>连通性、库存在与账号权限均满足，可登记并被实例绑定。</div></div>';
+}
+function openCheck(n){
+  ckCur=n;const s=SERVICES[n];
+  document.getElementById('ckTitle').innerHTML='校验结果 · <span class="mono">'+n+'</span>';
+  document.getElementById('ckBody').innerHTML='<div class="dim small mb-16" style="margin-bottom:6px">'+s.provides+' '+s.version+' · '+s.host+':'+s.port+' · 最近校验 今天 12:46</div>'+checkRows(s)+checkSummary(s);
+  document.getElementById('checkMask').classList.add('open');
+}
+function closeCheck(){document.getElementById('checkMask').classList.remove('open');}
+function recheck(){toast('已对 '+ckCur+' 重新发起校验','info');}
+
+/* ---- SQL 脚本 ---- */
+let sqlCur=null,sqlSel=[];
+function openSql(n){
+  sqlCur=n;const s=SERVICES[n];sqlSel=s.consumers.slice(0,2);
+  document.getElementById('sqlTitle').innerHTML='建库脚本 · <span class="mono">'+n+'</span>';
+  renderChips();renderSql();
+  document.getElementById('sqlMask').classList.add('open');
+}
+function closeSql(){document.getElementById('sqlMask').classList.remove('open');}
+function renderChips(){
+  const s=SERVICES[sqlCur];
+  document.getElementById('sqlChips').innerHTML=s.consumers.map(c=>'<span class="chip '+(sqlSel.includes(c)?'on':'')+'" onclick="toggleConsumer(\''+c+'\')">'+ico(sqlSel.includes(c)?'check':'plus',14)+c+'</span>').join('');
+}
+function toggleConsumer(c){const i=sqlSel.indexOf(c);if(i>=0)sqlSel.splice(i,1);else sqlSel.push(c);renderChips();renderSql();}
+function esc(t){return t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function buildScript(){
+  const s=SERVICES[sqlCur];
+  if(sqlSel.length===0)return '-- 请至少选择一个消费方';
+  const head='-- opsx 建库清单 · '+(s.provides==='postgres'?'PostgreSQL':'MySQL')+'\n-- 服务: '+sqlCur+' ('+s.host+':'+s.port+')\n-- 消费方: '+sqlSel.join(', ')+'\n-- 口令占位 :password 由 DBA 执行时替换；平台不接触管理员账号\n\n';
+  let body='';
+  if(s.provides==='postgres'){
+    body=sqlSel.map(c=>{const d=c.replace(/-/g,'_');return 'CREATE DATABASE '+d+';\nCREATE USER '+d+" WITH PASSWORD ':password';\nGRANT ALL PRIVILEGES ON DATABASE "+d+' TO '+d+';';}).join('\n\n');
+  }else{
+    body=sqlSel.map(c=>{const d=c.replace(/-/g,'_');return 'CREATE DATABASE `'+d+'` CHARACTER SET utf8mb4;\nCREATE USER \''+d+'\'@\'%\' IDENTIFIED BY \':password\';\nGRANT ALL PRIVILEGES ON `'+d+'`.* TO \''+d+'\'@\'%\';';}).join('\n\n')+'\n\nFLUSH PRIVILEGES;';
+  }
+  return head+body;
+}
+function highlight(t){
+  return esc(t).split('\n').map(line=>{
+    if(line.trim().startsWith('--'))return '<span class="cm">'+line+'</span>';
+    return line.replace(/\b(CREATE DATABASE|CREATE USER|GRANT ALL PRIVILEGES|GRANT|ON DATABASE|ON|TO|WITH PASSWORD|IDENTIFIED BY|CHARACTER SET|FLUSH PRIVILEGES)\b/g,'<span class="kw">$1</span>').replace(/':password'/g,'<span class="st">\':password\'</span>');
+  }).join('\n');
+}
+function renderSql(){document.getElementById('sqlCode').innerHTML=highlight(buildScript());}
+function copySql(){
+  const txt=buildScript();
+  function ok(){toast('建库脚本已复制到剪贴板');}
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).then(ok).catch(()=>fallback());}else fallback();
+  function fallback(){const ta=document.createElement('textarea');ta.value=txt;document.body.appendChild(ta);ta.select();try{document.execCommand('copy');ok();}catch(e){toast('复制失败，请手动选择代码','error');}ta.remove();}
+}
+
+/* ---- 登记 ---- */
+function outRow(k,v){return '<div class="kv-row"><input class="input mono k" placeholder="键" value="'+(k||'')+'"><input class="input mono v" placeholder="值" value="'+(v||'')+'"><button class="btn btn-sm" onclick="this.parentNode.remove()" title="移除">'+ico('trash-2',14)+'</button></div>';}
+function addOut(){document.getElementById('rgOutputs').insertAdjacentHTML('beforeend',outRow('',''));}
+function onProvides(){
+  const p=document.getElementById('rgProvides').value;
+  const port={postgres:5432,mysql:3306,redis:6379,http:80}[p];
+  document.getElementById('rgHealthPort').value=port;
+}
+function openReg(){
+  document.getElementById('regForm').style.display='';document.getElementById('regResult').style.display='none';
+  document.getElementById('regFoot').style.display='';
+  document.getElementById('rgName').value='';document.getElementById('rgName').classList.remove('err');document.getElementById('rgNameErr').style.display='none';
+  document.getElementById('rgProvides').value='postgres';document.getElementById('rgVersion').value='';
+  document.getElementById('rgHealthHost').value='';document.getElementById('rgHealthPort').value='5432';
+  document.getElementById('rgPassword').value='';
+  document.getElementById('rgOutputs').innerHTML=outRow('host','')+outRow('port','5432')+outRow('database','')+outRow('username','');
+  document.getElementById('regMask').classList.add('open');
+}
+function closeReg(){document.getElementById('regMask').classList.remove('open');}
+function doRegister(){
+  const name=document.getElementById('rgName').value.trim();
+  if(!name||SERVICES[name]){document.getElementById('rgName').classList.add('err');document.getElementById('rgNameErr').style.display='flex';return;}
+  const provides=document.getElementById('rgProvides').value;
+  const host=document.getElementById('rgHealthHost').value.trim()||'10.20.0.50';
+  const port=+document.getElementById('rgHealthPort').value||5432;
+  const version=document.getElementById('rgVersion').value.trim()||'—';
+  // 模拟登记即校验：此处演示通过路径；失败拒绝示例见列表「校验」（legacy-mysql / staging-pg）。
+  document.getElementById('regForm').style.display='none';
+  document.getElementById('regFoot').style.display='none';
+  const res=document.getElementById('regResult');res.style.display='';
+  res.innerHTML='<div class="row mb-16" style="margin-bottom:14px"><span class="spin"></span><span class="dim">正在校验连通性 / 库存在 / 账号权限…</span></div>';
+  setTimeout(function(){
+    const fake={provides:provides,host:host,port:port,outputs:{database:document.querySelector('#rgOutputs .kv-row:nth-child(3) .v').value||'app'},check:{reachable:true,db:provides==='postgres'?true:null,privs:[],error:''}};
+    res.innerHTML='<div class="alert alert-success mb-16">'+ico('check-circle',16)+'<div><strong>校验通过，已登记。</strong>secret 已密封存储，outputs 中 password 仅保留 secretRef 引用。</div></div>'+checkRows(fake)
+      +'<div class="modal-foot" style="padding:16px 0 0;border-top:1px solid var(--border-soft);margin-top:16px"><button class="btn btn-primary" onclick="finishReg(\''+name+'\',\''+provides+'\',\''+version+'\',\''+host+'\','+port+')">完成</button></div>';
+  },700);
+}
+function finishReg(name,provides,version,host,port){
+  SERVICES[name]={provides:provides,version:version,host:host,port:port,health:'ok',outputs:{host:host,port:port},consumers:[],check:{reachable:true,db:provides==='postgres'?true:null,privs:[],error:''}};
+  closeReg();toast('外部服务 '+name+' 已登记');renderTable();
+}
+document.addEventListener('DOMContentLoaded',renderTable);
+</script>
+</body>
+</html>
