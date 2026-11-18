@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { Badge, Button, Popconfirm, Select, Space, Table, Tag, message } from 'antd'
 import type { TableProps } from 'antd'
 import { apiErrorMessage, deleteNode, listNodes, type NodeView } from '../api/client'
+import { TABLE_SCROLL_Y } from '../layout'
 
 // relativeTime renders last_seen the way the prototype does ("2 分钟前").
 function relativeTime(iso: string | null): string {
@@ -180,7 +181,7 @@ export default function Nodes() {
         dataSource={filtered}
         loading={loading}
         pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 台` }}
-        scroll={{ x: 900 }}
+        scroll={{ x: 900, y: TABLE_SCROLL_Y }}
       />
     </div>
   )

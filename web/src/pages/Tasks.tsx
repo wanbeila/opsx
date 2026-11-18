@@ -22,6 +22,7 @@ import {
   type TaskEventView,
   type TaskView,
 } from '../api/client'
+import { TABLE_SCROLL_Y } from '../layout'
 
 const statusColors: Record<string, string> = {
   pending: 'default',
@@ -171,6 +172,7 @@ export default function Tasks() {
         columns={columns}
         dataSource={tasks}
         onRow={(t) => ({ onClick: () => openDetail(t.id), style: { cursor: 'pointer' } })}
+        scroll={{ y: TABLE_SCROLL_Y }}
         pagination={{ pageSize: 20, showSizeChanger: false }}
       />
       <Drawer

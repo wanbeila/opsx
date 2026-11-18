@@ -38,10 +38,10 @@ export default function AppLayout() {
     '/nodes'
 
   return (
-    <Layout style={{ minHeight: '100vh' }}>
+    <Layout style={{ height: '100vh', overflow: 'hidden' }}>
       <Sider
         width={200}
-        style={{ background: '#1e293b', borderRight: '1px solid #334155' }}
+        style={{ background: '#1e293b', borderRight: '1px solid #334155', overflowY: 'auto', height: '100vh' }}
       >
         <div
           style={{
@@ -61,10 +61,11 @@ export default function AppLayout() {
           style={{ background: 'transparent', borderInlineEnd: 'none' }}
         />
       </Sider>
-      <Layout>
+      <Layout style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
         <Header
           style={{
             height: 60,
+            flexShrink: 0,
             background: '#1e293b',
             borderBottom: '1px solid #334155',
             padding: '0 24px',
@@ -93,7 +94,7 @@ export default function AppLayout() {
             A
           </div>
         </Header>
-        <Content style={{ padding: 24 }}>
+        <Content style={{ padding: 24, flex: 1, minHeight: 0, overflowY: 'auto' }}>
           <Outlet />
         </Content>
       </Layout>

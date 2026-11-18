@@ -23,6 +23,7 @@ import {
   type CreateTokenResponse,
   type TokenView,
 } from '../api/client'
+import { TABLE_SCROLL_Y } from '../layout'
 
 const TTL_OPTIONS = [
   { value: '1h', label: '1 小时' },
@@ -258,7 +259,7 @@ export default function Tokens() {
         dataSource={tokens}
         loading={loading}
         pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 个` }}
-        scroll={{ x: 730 }}
+        scroll={{ x: 730, y: TABLE_SCROLL_Y }}
       />
 
       <Modal

@@ -19,6 +19,7 @@ import {
   verifyAuditChain,
   type AuditLogView,
 } from '../api/client'
+import { TABLE_SCROLL_Y_TALL } from '../layout'
 
 // Action names mirror internal/api/middleware.go auditActions plus the
 // handlers that write their own entries (auth, init, policy denial).
@@ -306,6 +307,7 @@ export default function Audit() {
         loading={loading}
         columns={columns}
         dataSource={filtered}
+        scroll={{ y: TABLE_SCROLL_Y_TALL }}
         pagination={{
           pageSize: 20,
           showSizeChanger: true,

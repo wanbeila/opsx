@@ -25,6 +25,7 @@ import {
   type NodeView,
   type PackageView,
 } from '../api/client'
+import { TABLE_SCROLL_Y } from '../layout'
 
 const trustColors: Record<string, string> = {
   builtin: 'blue',
@@ -164,7 +165,7 @@ export default function Packages() {
       <Space style={{ marginBottom: 16 }}>
         <Button onClick={refresh}>刷新</Button>
       </Space>
-      <Table rowKey="id" size="small" loading={loading} columns={columns} dataSource={packages} pagination={false} />
+      <Table rowKey="id" size="small" loading={loading} columns={columns} dataSource={packages} pagination={false} scroll={{ y: TABLE_SCROLL_Y }} />
       <Modal
         title={deployPkg ? `部署 ${deployPkg.id}` : '部署'}
         open={deployPkg !== null}
