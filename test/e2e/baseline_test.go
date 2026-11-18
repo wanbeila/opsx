@@ -21,21 +21,15 @@ package e2e
 // port_free / disk_free / clock items.
 //
 // Platform note: on Linux the dry-run task executes the two read-only
-// modules for real and must succeed (plan Task 9). On non-Linux the
-// baseline modules return ErrUnsupportedPlatform per the Task 4/5
-// interface contract ("非 Linux Execute 返回 ErrUnsupportedPlatform"),
-// so the dry-run task fails at selinux.check; the non-Linux branch
-// below pins that documented behavior end to end (preflight passes,
-// dispatch, failure events, terminal lock release, re-apply). If the
-// read-only modules ever gain non-Linux stub-ok results (the plan's
-// Task 9 expectation for development machines), the non-Linux branch
-// must be updated to assert success like the Linux branch.
+// modules for real. On non-Linux they report "not applicable" stub
+// results (SELinux disabled, empty disk list) so dry-run inspection
+// works on development machines; mutating baseline modules still
+// refuse non-Linux platforms. Both paths must succeed end to end.
 
 import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"runtime"
 	"testing"
 	"time"
 
@@ -126,46 +120,14 @@ func requireBaselineReadOnlyEvents(t *testing.T, events []e2eTaskEvent) map[stri
 	return results
 }
 
-// requireBaselineUnsupportedEvents checks the event stream of a dry-run
-// baseline task on a non-Linux agent: the preflight passed and the task
-// was dispatched, but selinux.check fails with ErrUnsupportedPlatform
-// before disk.identify starts, and the task ends failed. It returns the
-// step_failed message so callers can compare repeated applies.
-func requireBaselineUnsupportedEvents(t *testing.T, events []e2eTaskEvent) string {
-	t.Helper()
-	requireSeqUnbroken(t, events)
-	require.Equal(t, "task_started", events[0].Type)
-	require.Equal(t, "task_failed", events[len(events)-1].Type)
-
-	var failedMsg string
-	var diskStarted bool
-	for _, ev := range events {
-		switch {
-		case ev.StepID == "selinux.check" && ev.Type == "step_failed":
-			failedMsg = ev.Message
-		case ev.StepID == "disk.identify" && ev.Type == "step_started":
-			diskStarted = true
-		}
-	}
-	require.NotEmpty(t, failedMsg, "selinux.check must have a step_failed event")
-	require.Contains(t, failedMsg, "not supported on this platform",
-		"non-Linux baseline modules must fail with ErrUnsupportedPlatform")
-	require.False(t, diskStarted, "execution must stop at the failed selinux.check step")
-	require.Empty(t, baselineStepResults(t, events), "no step may succeed on a non-Linux agent")
-	return failedMsg
-}
-
 // TestBaselineEndToEnd walks the baseline application loop over the
 // management API against a real control plane and a manage-mode agent:
 // dry-run apply → preflight clock passes → the task (exactly the
-// read-only selinux.check + disk.identify steps) reaches its terminal
-// state within 5s → a second apply after the first task went terminal
-// (instance lock released) is accepted and settles the same way.
-//
-// On Linux both tasks succeed with complete read-only results and
-// identical results across applies (idempotent re-execution). On
-// non-Linux both tasks fail at selinux.check with the documented
-// unsupported-platform error (see the platform note above).
+// read-only selinux.check + disk.identify steps) succeeds within 5s →
+// a second apply after the first task went terminal (instance lock
+// released) is accepted and succeeds with identical results
+// (idempotent re-execution). Works on Linux (real read-only execution)
+// and non-Linux (stub "not applicable" results) alike.
 func TestBaselineEndToEnd(t *testing.T) {
 	e := startTaskEnv(t)
 	workDir := t.TempDir()
@@ -177,50 +139,29 @@ func TestBaselineEndToEnd(t *testing.T) {
 	require.Empty(t, applyErr, "preflight must pass on a healthy agent")
 	require.NotEqual(t, "failed", status, "preflight failure must not happen on a healthy agent")
 
-	if runtime.GOOS == "linux" {
-		// 2. The task succeeds within 5 seconds; events carry the
-		// SELinux state and the disk identification result.
-		task, events := taskWaitStatus(t, e, firstID, "succeeded", 5*time.Second)
-		require.Equal(t, e.nodeID, task.NodeID)
-		require.Equal(t, "baseline", task.Instance)
-		firstResults := requireBaselineReadOnlyEvents(t, events)
-
-		// 3. Repeat apply: the first task is terminal, so the
-		// "baseline" instance lock is released and the second task is
-		// accepted (no 409) and succeeds as well.
-		secondID, status, applyErr := baselineApply(t, e, map[string]any{"dry_run": true})
-		require.Empty(t, applyErr, "second preflight must pass")
-		require.NotEqual(t, "failed", status)
-		require.NotEqual(t, firstID, secondID, "each apply creates a new task")
-		_, secondEvents := taskWaitStatus(t, e, secondID, "succeeded", 5*time.Second)
-		secondResults := requireBaselineReadOnlyEvents(t, secondEvents)
-
-		// The read-only modules are idempotent: re-applying the same
-		// params yields identical step results (nothing changed).
-		require.Equal(t, firstResults["selinux.check"], secondResults["selinux.check"],
-			"selinux.check result must be stable across applies")
-		require.Equal(t, firstResults["disk.identify"], secondResults["disk.identify"],
-			"disk.identify result must be stable across applies")
-		return
-	}
-
-	// Non-Linux: the read-only modules return ErrUnsupportedPlatform
-	// (Task 4/5 contract), so the dispatched task fails at selinux.check.
-	task, events := taskWaitStatus(t, e, firstID, "failed", 5*time.Second)
+	// 2. The task succeeds within 5 seconds; events carry the
+	// SELinux state and the disk identification result.
+	task, events := taskWaitStatus(t, e, firstID, "succeeded", 5*time.Second)
 	require.Equal(t, e.nodeID, task.NodeID)
 	require.Equal(t, "baseline", task.Instance)
-	firstMsg := requireBaselineUnsupportedEvents(t, events)
+	firstResults := requireBaselineReadOnlyEvents(t, events)
 
-	// Repeat apply: the failed task is terminal, so the "baseline"
-	// instance lock is released and the second task is accepted (no
-	// 409) and fails the same way.
+	// 3. Repeat apply: the first task is terminal, so the
+	// "baseline" instance lock is released and the second task is
+	// accepted (no 409) and succeeds as well.
 	secondID, status, applyErr := baselineApply(t, e, map[string]any{"dry_run": true})
 	require.Empty(t, applyErr, "second preflight must pass")
 	require.NotEqual(t, "failed", status)
 	require.NotEqual(t, firstID, secondID, "each apply creates a new task")
-	_, secondEvents := taskWaitStatus(t, e, secondID, "failed", 5*time.Second)
-	secondMsg := requireBaselineUnsupportedEvents(t, secondEvents)
-	require.Equal(t, firstMsg, secondMsg, "repeated apply must fail identically")
+	_, secondEvents := taskWaitStatus(t, e, secondID, "succeeded", 5*time.Second)
+	secondResults := requireBaselineReadOnlyEvents(t, secondEvents)
+
+	// The read-only modules are idempotent: re-applying the same
+	// params yields identical step results (nothing changed).
+	require.Equal(t, firstResults["selinux.check"], secondResults["selinux.check"],
+		"selinux.check result must be stable across applies")
+	require.Equal(t, firstResults["disk.identify"], secondResults["disk.identify"],
+		"disk.identify result must be stable across applies")
 }
 
 // TestProbeEndToEnd exercises the Probe RPC directly over the live

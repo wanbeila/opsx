@@ -414,13 +414,50 @@ func TestBaselineTimeNetUnsupportedPlatform(t *testing.T) {
 		{NewTimeSync(), map[string]any{"servers": []string{"ntp.example.com"}}},
 		{NewSwapOff(), map[string]any{}},
 		{NewFirewallOpen(), map[string]any{"ports": []map[string]any{{"port": 8080, "proto": "tcp"}}}},
-		{NewSelinuxCheck(), map[string]any{}},
-		{NewDiskIdentify(), map[string]any{}},
 	}
 	for _, tc := range cases {
 		_, err := tc.m.Execute(context.Background(), mustArgs(t, tc.args), nil)
 		if !errors.Is(err, ErrUnsupportedPlatform) {
 			t.Errorf("%s Execute = %v, want ErrUnsupportedPlatform", tc.m.Name(), err)
 		}
+	}
+}
+
+// The two read-only modules report "not applicable" on non-Linux instead
+// of failing, so dry-run baseline tasks work on development machines.
+func TestBaselineReadOnlyNonLinuxStub(t *testing.T) {
+	if runtime.GOOS == "linux" {
+		t.Skip("stub path only exists on non-linux")
+	}
+	raw, err := NewSelinuxCheck().Execute(context.Background(), mustArgs(t, map[string]any{}), nil)
+	if err != nil {
+		t.Fatalf("selinux.check Execute: %v", err)
+	}
+	var sel struct {
+		Status  string `json:"status"`
+		Warning bool   `json:"warning"`
+	}
+	if err := json.Unmarshal(raw, &sel); err != nil {
+		t.Fatalf("unmarshal selinux result: %v", err)
+	}
+	if sel.Status != "disabled" || sel.Warning {
+		t.Errorf("selinux.check stub = %+v, want disabled/no warning", sel)
+	}
+
+	raw, err = NewDiskIdentify().Execute(context.Background(), mustArgs(t, map[string]any{}), nil)
+	if err != nil {
+		t.Fatalf("disk.identify Execute: %v", err)
+	}
+	var disks struct {
+		EmptyDisks []struct {
+			Name      string `json:"name"`
+			SizeBytes int64  `json:"size_bytes"`
+		} `json:"empty_disks"`
+	}
+	if err := json.Unmarshal(raw, &disks); err != nil {
+		t.Fatalf("unmarshal disk result: %v", err)
+	}
+	if disks.EmptyDisks == nil || len(disks.EmptyDisks) != 0 {
+		t.Errorf("disk.identify stub = %+v, want empty non-nil list", disks)
 	}
 }

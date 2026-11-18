@@ -153,7 +153,16 @@ func (selinuxCheck) DefaultTimeout() time.Duration { return 30 * time.Second }
 
 func (selinuxCheck) Execute(ctx context.Context, args json.RawMessage, emit func(line string)) (json.RawMessage, error) {
 	if baselineGOOS != "linux" {
-		return nil, ErrUnsupportedPlatform
+		// Read-only probe: report "not applicable" instead of failing, so
+		// dry-run baseline tasks work on development machines (matches the
+		// probe package's non-Linux behavior). Mutating modules still refuse.
+		if emit != nil {
+			emit("SELinux status: disabled (non-Linux platform, check skipped)")
+		}
+		return json.Marshal(struct {
+			Status  string `json:"status"`
+			Warning bool   `json:"warning"`
+		}{Status: "disabled", Warning: false})
 	}
 	var a struct{}
 	if err := json.Unmarshal(args, &a); err != nil {
@@ -234,7 +243,21 @@ func (diskIdentify) DefaultTimeout() time.Duration { return 30 * time.Second }
 
 func (diskIdentify) Execute(ctx context.Context, args json.RawMessage, emit func(line string)) (json.RawMessage, error) {
 	if baselineGOOS != "linux" {
-		return nil, ErrUnsupportedPlatform
+		// Read-only probe: report an empty list instead of failing, so
+		// dry-run baseline tasks work on development machines (matches the
+		// probe package's non-Linux behavior). Mutating modules still refuse.
+		if emit != nil {
+			emit("disk.identify: 0 empty disk(s) found (non-Linux platform, scan skipped)")
+		}
+		return json.Marshal(struct {
+			EmptyDisks []struct {
+				Name      string `json:"name"`
+				SizeBytes int64  `json:"size_bytes"`
+			} `json:"empty_disks"`
+		}{EmptyDisks: make([]struct {
+			Name      string `json:"name"`
+			SizeBytes int64  `json:"size_bytes"`
+		}, 0)})
 	}
 	var a struct{}
 	if err := json.Unmarshal(args, &a); err != nil {
