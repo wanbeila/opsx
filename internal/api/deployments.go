@@ -19,8 +19,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -28,6 +30,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/suaniao-tech/opsx/internal/deployment"
+	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -37,7 +40,9 @@ const defaultDeploymentRollout = `{"batch":1,"max_failures":0}`
 
 // createDeploymentRequest is the body of POST /api/v1/deployments.
 // Targets selects the nodes ({"group":...} or {"nodes":[...]}); Values,
-// Rollout and Replicas are optional. The JSON sections are stored
+// Bind, Rollout and Replicas are optional. Bind maps dependency names to
+// target names (a registered external service or another deployment);
+// every target must exist at create time. The JSON sections are stored
 // verbatim and rendered back as parsed objects in responses.
 type createDeploymentRequest struct {
 	Name      string          `json:"name"`
@@ -45,6 +50,7 @@ type createDeploymentRequest struct {
 	Runtime   string          `json:"runtime"`
 	Targets   json.RawMessage `json:"targets"`
 	Values    json.RawMessage `json:"values"`
+	Bind      json.RawMessage `json:"bind"`
 	Rollout   json.RawMessage `json:"rollout"`
 	Replicas  int             `json:"replicas"`
 }
@@ -69,8 +75,8 @@ type deploymentNodeView struct {
 // deploymentView is the JSON representation of a deployment instance,
 // returned bare (no wrapper) by create/get and inside {"deployments":...}
 // by list, per the UI contract (web/src/api/client.ts DeploymentView).
-// Targets/Values/Rollout are the stored JSON sections rendered as parsed
-// objects; Nodes carries the per-node rollout state.
+// Targets/Values/Bind/Rollout are the stored JSON sections rendered as
+// parsed objects; Nodes carries the per-node rollout state.
 type deploymentView struct {
 	ID        string               `json:"id"`
 	Name      string               `json:"name"`
@@ -78,6 +84,7 @@ type deploymentView struct {
 	Runtime   string               `json:"runtime"`
 	Targets   json.RawMessage      `json:"targets"`
 	Values    json.RawMessage      `json:"values"`
+	Bind      json.RawMessage      `json:"bind"`
 	Rollout   json.RawMessage      `json:"rollout"`
 	Replicas  int                  `json:"replicas"`
 	CreatedAt time.Time            `json:"created_at"`
@@ -108,6 +115,7 @@ func newDeploymentView(rec store.DeploymentRecord, nodes []store.DeploymentNode)
 		Runtime:   rec.Runtime,
 		Targets:   deploymentSection(rec.Targets, "{}"),
 		Values:    deploymentSection(rec.Values, "{}"),
+		Bind:      deploymentSection(rec.Bind, "{}"),
 		Rollout:   deploymentSection(rec.Rollout, defaultDeploymentRollout),
 		Replicas:  rec.Replicas,
 		CreatedAt: rec.CreatedAt,
@@ -137,15 +145,98 @@ func deploymentObjectValid(raw json.RawMessage) bool {
 	return trimmed[0] == '{' && json.Valid(trimmed)
 }
 
+// errBindTargetNotFound marks a bind target that names neither a
+// registered external service nor an existing deployment instance; the
+// handlers map it to 400.
+var errBindTargetNotFound = errors.New("bind target does not exist")
+
+// parseDeploymentBind decodes the bind section (a JSON object mapping
+// dependency names to target names) into its stored string form and map.
+// An absent or null section yields "" and an empty map. Non-object
+// sections, non-string targets and empty targets are request errors.
+func parseDeploymentBind(raw json.RawMessage) (string, map[string]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", map[string]string{}, nil
+	}
+	if trimmed[0] != '{' || !json.Valid(trimmed) {
+		return "", nil, errors.New("bind must be a JSON object")
+	}
+	bind := map[string]string{}
+	if err := json.Unmarshal(trimmed, &bind); err != nil {
+		return "", nil, errors.New("invalid bind: " + err.Error())
+	}
+	for _, name := range sortedBindKeys(bind) {
+		if strings.TrimSpace(bind[name]) == "" {
+			return "", nil, fmt.Errorf("bind %q: target must not be empty", name)
+		}
+	}
+	return string(trimmed), bind, nil
+}
+
+// validateBindTargets checks that every bind target names a registered
+// external service or an existing deployment instance. A missing target
+// wraps errBindTargetNotFound (400); lookup failures pass through (500).
+// Targets are checked in sorted dependency order for deterministic errors.
+func validateBindTargets(ctx context.Context, svc *deployment.Service, ext *external.Service, bind map[string]string) error {
+	for _, name := range sortedBindKeys(bind) {
+		target := strings.TrimSpace(bind[name])
+		found, err := bindTargetExists(ctx, svc, ext, target)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: bind %q target %q (want an external service or deployment name)", errBindTargetNotFound, name, target)
+		}
+	}
+	return nil
+}
+
+// bindTargetExists reports whether target names a registered external
+// service (checked first, matching resolveDepTarget's precedence) or an
+// existing deployment instance.
+func bindTargetExists(ctx context.Context, svc *deployment.Service, ext *external.Service, target string) (bool, error) {
+	if ext != nil {
+		switch _, err := ext.Get(ctx, target); {
+		case err == nil:
+			return true, nil
+		case !errors.Is(err, store.ErrNotFound):
+			return false, err
+		}
+	}
+	deps, err := svc.List(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, dep := range deps {
+		if dep.Name == target {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// sortedBindKeys returns the bind dependency names in sorted order.
+func sortedBindKeys(bind map[string]string) []string {
+	keys := make([]string, 0, len(bind))
+	for k := range bind {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 // createDeploymentHandler serves POST /api/v1/deployments: it validates
 // the instance definition and persists it through the deployment
 // service. Success yields 201 with the bare record object (nodes empty);
-// a duplicate name yields 409 and invalid input 400. When no deployment
-// service is configured the endpoint reports 501.
+// a duplicate name yields 409 and invalid input 400. Bind targets must
+// name a registered external service or an existing deployment, otherwise
+// the request is rejected with 400. When no deployment service is
+// configured the endpoint reports 501.
 //
 // The AuditLog middleware already records deployment.create for this
 // route; the handler must not write an audit entry itself.
-func createDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
+func createDeploymentHandler(svc *deployment.Service, ext *external.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
@@ -195,6 +286,20 @@ func createDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "values must be a JSON object")
 			return
 		}
+		bindRaw, bind, err := parseDeploymentBind(req.Bind)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := validateBindTargets(r.Context(), svc, ext, bind); err != nil {
+			if errors.Is(err, errBindTargetNotFound) {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			slog.Error("api: validate deployment bind", "name", req.Name, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
 		if !deploymentObjectValid(req.Rollout) {
 			writeError(w, http.StatusBadRequest, "rollout must be a JSON object")
 			return
@@ -217,6 +322,7 @@ func createDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
 			Runtime:   req.Runtime,
 			Targets:   string(targets),
 			Values:    string(bytes.TrimSpace(req.Values)),
+			Bind:      bindRaw,
 			Rollout:   string(bytes.TrimSpace(req.Rollout)),
 			Replicas:  req.Replicas,
 			CreatedAt: now,
@@ -361,13 +467,15 @@ func deployDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
 // upgradeDeploymentHandler serves POST
 // /api/v1/deployments/{id}/upgrade {package_id}: it starts the upgrade
 // rollout asynchronously and answers 202 {"status":"upgrading"}. A
-// missing package_id yields 400, unknown ids 404. Rollout errors
+// missing package_id yields 400, unknown ids 404. The instance's stored
+// bind is revalidated first: a target that no longer names a registered
+// external service or an existing deployment yields 400. Rollout errors
 // (including automatic rollback outcomes) are logged, not returned. When
 // no deployment service is configured the endpoint reports 501.
 //
 // The AuditLog middleware already records deployment.upgrade for this
 // route; the handler must not write an audit entry itself.
-func upgradeDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
+func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
@@ -384,12 +492,27 @@ func upgradeDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
 			return
 		}
 		id := chi.URLParam(r, "id")
-		if _, err := svc.Get(r.Context(), id); err != nil {
+		rec, err := svc.Get(r.Context(), id)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "deployment not found")
 				return
 			}
 			slog.Error("api: get deployment for upgrade", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		_, bind, err := parseDeploymentBind(json.RawMessage(rec.Bind))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid stored bind: "+err.Error())
+			return
+		}
+		if err := validateBindTargets(r.Context(), svc, ext, bind); err != nil {
+			if errors.Is(err, errBindTargetNotFound) {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			slog.Error("api: validate deployment bind for upgrade", "id", id, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}

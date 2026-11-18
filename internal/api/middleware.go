@@ -124,24 +124,32 @@ func CSRF(enabled bool) func(http.Handler) http.Handler {
 // those routes to avoid double records. Handlers for the routes listed
 // here must NOT write audit entries themselves.
 var auditActions = map[string]string{
-	"POST /api/v1/tokens":                    "token.create",
-	"DELETE /api/v1/tokens/{id}":             "token.delete",
-	"DELETE /api/v1/nodes/{id}":              "node.delete",
-	"POST /api/v1/tasks":                     "task.create",
-	"POST /api/v1/tasks/{id}/cancel":         "task.cancel",
-	"POST /api/v1/baseline/apply":            "baseline.apply",
-	"POST /api/v1/packages/import":           "package.import",
-	"POST /api/v1/packages/deploy":           "package.deploy",
-	"POST /api/v1/deployments":               "deployment.create",
-	"DELETE /api/v1/deployments/{id}":        "deployment.delete",
-	"POST /api/v1/deployments/{id}/deploy":   "deployment.deploy",
-	"POST /api/v1/deployments/{id}/upgrade":  "deployment.upgrade",
-	"POST /api/v1/deployments/{id}/rollback": "deployment.rollback",
-	"POST /api/v1/trusted-keys":              "trustedkey.add",
-	"DELETE /api/v1/trusted-keys/{key_id}":   "trustedkey.remove",
-	"POST /api/v1/backup":                    "backup.create",
-	"PUT /api/v1/settings":                   "settings.update",
-	"POST /api/v1/audit/verify":              "audit.verify",
+	"POST /api/v1/tokens":                            "token.create",
+	"DELETE /api/v1/tokens/{id}":                     "token.delete",
+	"DELETE /api/v1/nodes/{id}":                      "node.delete",
+	"POST /api/v1/tasks":                             "task.create",
+	"POST /api/v1/tasks/{id}/cancel":                 "task.cancel",
+	"POST /api/v1/baseline/apply":                    "baseline.apply",
+	"POST /api/v1/packages/import":                   "package.import",
+	"POST /api/v1/packages/deploy":                   "package.deploy",
+	"POST /api/v1/deployments":                       "deployment.create",
+	"DELETE /api/v1/deployments/{id}":                "deployment.delete",
+	"POST /api/v1/deployments/{id}/deploy":           "deployment.deploy",
+	"POST /api/v1/deployments/{id}/upgrade":          "deployment.upgrade",
+	"POST /api/v1/deployments/{id}/rollback":         "deployment.rollback",
+	"POST /api/v1/config-groups":                     "configgroup.create",
+	"PUT /api/v1/config-groups/{name}":               "configgroup.update",
+	"DELETE /api/v1/config-groups/{name}":            "configgroup.delete",
+	"POST /api/v1/config-groups/{name}/apply":        "configgroup.apply",
+	"POST /api/v1/external-services":                 "externalservice.register",
+	"DELETE /api/v1/external-services/{name}":        "externalservice.delete",
+	"POST /api/v1/site-secrets/{key}/rotate":         "sitesecret.rotate",
+	"POST /api/v1/site-secrets/{key}/clear-previous": "sitesecret.clear_previous",
+	"POST /api/v1/trusted-keys":                      "trustedkey.add",
+	"DELETE /api/v1/trusted-keys/{key_id}":           "trustedkey.remove",
+	"POST /api/v1/backup":                            "backup.create",
+	"PUT /api/v1/settings":                           "settings.update",
+	"POST /api/v1/audit/verify":                      "audit.verify",
 }
 
 // AuditLog appends an audit record after each mutating request completes
@@ -188,7 +196,7 @@ func AuditLog(st *store.Store) func(http.Handler) http.Handler {
 				SourceIP:   sourceIP(r),
 				Action:     action,
 				TargetType: targetType(action),
-				TargetID:   chi.URLParam(r, "id"),
+				TargetID:   auditTargetID(r),
 				Params:     maskSecrets(paramsBody),
 				Result:     auditResult(rec.status),
 			}
@@ -251,6 +259,19 @@ func auditAction(r *http.Request) string {
 		return action
 	}
 	return strings.ToLower(key)
+}
+
+// auditTargetID picks the resource identifier from the matched route:
+// most routes use {id}, config groups and external services use {name},
+// and site secrets use {key}. Routes without any of them (e.g. collection
+// creates) record an empty target.
+func auditTargetID(r *http.Request) string {
+	for _, param := range []string{"id", "name", "key"} {
+		if v := chi.URLParam(r, param); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // targetType derives the audit target type from the action's resource

@@ -57,6 +57,9 @@ const openAPISpec = `{
     { "name": "baseline", "description": "服务器基线应用" },
     { "name": "packages", "description": "安装包导入与查询" },
     { "name": "deployments", "description": "部署实例管理（创建/部署/升级/回滚/预览）" },
+    { "name": "config-groups", "description": "共享配置组（CRUD + 应用重部署）" },
+    { "name": "external-services", "description": "外部服务（登记校验/健康复查/建库脚本）" },
+    { "name": "site-secrets", "description": "站点密钥元数据与轮换（永不返回值）" },
     { "name": "artifacts", "description": "制品元数据（下载走 mTLS 端点）" },
     { "name": "trusted-keys", "description": "包签名受信公钥" },
     { "name": "metrics", "description": "PromQL 指标查询" },
@@ -897,7 +900,7 @@ const openAPISpec = `{
       "post": {
         "tags": ["deployments"],
         "summary": "创建部署实例",
-        "description": "创建一个部署实例：把一个安装包绑定到一组目标节点（targets 为 {\"group\":...} 或 {\"nodes\":[...]}），runtime 为 systemd 或 compose，values 覆盖包参数默认值，rollout 控制分批与失败容忍（缺省 batch=1、max_failures=0）。targets/values/rollout 以 JSON 对象提交并原样存储，响应中渲染为解析后的 JSON 对象。重名返回 409，参数无效返回 400。未配置部署服务时返回 501。",
+        "description": "创建一个部署实例：把一个安装包绑定到一组目标节点（targets 为 {\"group\":...} 或 {\"nodes\":[...]}），runtime 为 systemd 或 compose，values 覆盖包参数默认值（secret 参数只写，响应掩码），bind 把包 requires 的依赖名绑定到已登记外部服务或已有部署实例（目标不存在返回 400），rollout 控制分批与失败容忍（缺省 batch=1、max_failures=0）。targets/values/bind/rollout 以 JSON 对象提交并原样存储，响应中渲染为解析后的 JSON 对象。重名返回 409，参数无效返回 400。未配置部署服务时返回 501。",
         "operationId": "createDeployment",
         "security": [
           { "sessionCookie": [], "csrfToken": [] }
@@ -1076,7 +1079,7 @@ const openAPISpec = `{
       "post": {
         "tags": ["deployments"],
         "summary": "升级部署实例",
-        "description": "异步把实例升级到 package_id 指定的新包版本：每节点须已有运行中的 release，其当前版本/目录成为 previous；成功后节点运行新版本并记住旧版本供回滚，实例记录改绑新包。任务失败时按新包的 upgrade.rollback 策略处理：switch（缺省）自动切回 previous 并重启（节点 rolled_back），restore_required/none 停止待人工处理（节点 failed）。立即返回 202 {\"status\":\"upgrading\"}；缺少 package_id 返回 400，未知 ID 返回 404。未配置部署服务时返回 501。",
+        "description": "异步把实例升级到 package_id 指定的新包版本：每节点须已有运行中的 release，其当前版本/目录成为 previous；成功后节点运行新版本并记住旧版本供回滚，实例记录改绑新包。任务失败时按新包的 upgrade.rollback 策略处理：switch（缺省）自动切回 previous 并重启（节点 rolled_back），restore_required/none 停止待人工处理（节点 failed）。升级前先复核实例存储的 bind：目标不再是已登记外部服务或已有部署时同步返回 400。立即返回 202 {\"status\":\"upgrading\"}；缺少 package_id 返回 400，未知 ID 返回 404。未配置部署服务时返回 501。",
         "operationId": "upgradeDeployment",
         "security": [
           { "sessionCookie": [], "csrfToken": [] }
@@ -1217,6 +1220,556 @@ const openAPISpec = `{
           "500": { "$ref": "#/components/responses/InternalError" },
           "501": {
             "description": "未配置部署服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config-groups": {
+      "get": {
+        "tags": ["config-groups"],
+        "summary": "配置组列表",
+        "description": "返回全部共享配置组（按名称排序），schema（存储为 YAML）与 values（存储为 JSON）渲染为解析后的 JSON 对象。未配置配置服务时返回 501。",
+        "operationId": "listConfigGroups",
+        "responses": {
+          "200": {
+            "description": "配置组列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ConfigGroupList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置配置服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": ["config-groups"],
+        "summary": "创建配置组",
+        "description": "创建共享配置组：name 仅限字母/数字/下划线（模板以 {{ .Config.<name>.<key> }} 引用），schema 为 JSON Schema 子集（YAML 字符串或 JSON 对象），values 须通过 schema 校验（未声明的键被拒绝）。重名返回 409，校验失败返回 400。未配置配置服务时返回 501。",
+        "operationId": "createConfigGroup",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SaveConfigGroupRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "配置组已创建（裸对象）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ConfigGroup" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": {
+            "description": "同名配置组已存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置配置服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config-groups/{name}": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "配置组名",
+          "schema": { "type": "string" }
+        }
+      ],
+      "get": {
+        "tags": ["config-groups"],
+        "summary": "配置组详情",
+        "description": "返回裸配置组对象（schema/values 为解析后的 JSON 对象）。未知名称返回 404。未配置配置服务时返回 501。",
+        "operationId": "getConfigGroup",
+        "responses": {
+          "200": {
+            "description": "配置组详情",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ConfigGroup" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置配置服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": ["config-groups"],
+        "summary": "更新配置组",
+        "description": "原地更新配置组的 schema/values（保留 created_at）；body 的 name 若存在必须与路径一致。更新后需调用 apply 才会重部署受影响的实例。未知名称返回 404，校验失败返回 400。未配置配置服务时返回 501。",
+        "operationId": "updateConfigGroup",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SaveConfigGroupRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "配置组已更新（裸对象）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ConfigGroup" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置配置服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": ["config-groups"],
+        "summary": "删除配置组",
+        "description": "删除配置组；引用它的部署在下次部署时因缺少配置组而失败（fail closed）。未知名称返回 404。未配置配置服务时返回 501。",
+        "operationId": "deleteConfigGroup",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "responses": {
+          "204": { "description": "配置组已删除" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置配置服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config-groups/{name}/apply": {
+      "post": {
+        "tags": ["config-groups"],
+        "summary": "应用配置组",
+        "description": "把配置组的当前 values 应用到所有引用它（包 uses）的部署：逐个异步重部署（配置-only 滚动），立即返回 202 {\"status\":\"applying\",\"affected\":[部署名]}，客户端轮询各实例 nodes 状态；滚动错误只记日志。未知名称返回 404。未配置配置服务或部署服务时返回 501。",
+        "operationId": "applyConfigGroup",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "配置组名",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "应用已开始（异步重部署受影响实例）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ConfigGroupApplyAccepted" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置配置服务或部署服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/external-services": {
+      "get": {
+        "tags": ["external-services"],
+        "summary": "外部服务列表",
+        "description": "返回全部已登记外部服务（按名称排序）；outputs 中 secretRef 输出以 ****** 掩码，永不返回明文。未配置外部服务时返回 501。",
+        "operationId": "listExternalServices",
+        "responses": {
+          "200": {
+            "description": "外部服务列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExternalServiceList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置外部服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": ["external-services"],
+        "summary": "登记外部服务",
+        "description": "登记外部服务（平台不安装/升级/备份外部服务，D-26）：manifest 为 ExternalService YAML 原文，secrets 按输出名提供 secretRef 明文（只写）。先用明文校验（health.tcp TCP 探测；postgres 且声明 username/password/database 时另查库存在与 CONNECT/CREATE 权限），校验失败返回 400 {\"error\":...,\"check\":CheckResult} 且不封存不存储；通过后封存密钥（dep:ext:<name>:<output>）并仅以 secretRef 引用存储。重名返回 409。成功返回 201 裸记录（secret 输出掩码）。未配置外部服务时返回 501。",
+        "operationId": "registerExternalService",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RegisterExternalServiceRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "外部服务已登记（裸记录，secret 输出掩码）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExternalService" }
+              }
+            }
+          },
+          "400": {
+            "description": "清单解析或登记校验失败（附 CheckResult，不存储）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExternalServiceRegisterError" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": {
+            "description": "同名外部服务已存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置外部服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/external-services/{name}": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "外部服务名",
+          "schema": { "type": "string" }
+        }
+      ],
+      "get": {
+        "tags": ["external-services"],
+        "summary": "外部服务详情",
+        "description": "返回裸记录对象；outputs 中 secretRef 输出以 ****** 掩码。未知名称返回 404。未配置外部服务时返回 501。",
+        "operationId": "getExternalService",
+        "responses": {
+          "200": {
+            "description": "外部服务详情（secret 输出掩码）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExternalService" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置外部服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": ["external-services"],
+        "summary": "删除外部服务",
+        "description": "删除外部服务记录；已封存的密钥（dep:ext:<name>:*）保留。绑定它的部署在下次部署时因目标缺失而失败。未知名称返回 404。未配置外部服务时返回 501。",
+        "operationId": "deleteExternalService",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "responses": {
+          "204": { "description": "外部服务已删除" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置外部服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/external-services/{name}/check": {
+      "post": {
+        "tags": ["external-services"],
+        "summary": "复查外部服务连通性",
+        "description": "按需重新校验已登记外部服务（先解密 secretRef 输出）：TCP 探测，postgres 且凭据齐全时另查库存在与 CONNECT/CREATE 权限；不修改存储记录。探测失败仍以 200 返回 CheckResult（reachable=false、error 携带原因）。未知名称返回 404。未配置外部服务时返回 501。",
+        "operationId": "checkExternalService",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "外部服务名",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "校验结果（失败时 reachable=false 且 error 非空）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExternalServiceCheckResult" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置外部服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/external-services/{name}/sql-script": {
+      "get": {
+        "tags": ["external-services"],
+        "summary": "生成建库脚本",
+        "description": "按消费方生成建库清单（每个消费方一个独立库与账号 <consumer>/<consumer>_app 及所需授权），由客户 DBA 使用管理员账号执行——平台不接触外部数据库管理员账号（D-26）。consumers 为必填逗号分隔列表；脚本中的 :password 占位符须在执行前替换为交付口令。仅支持 postgres/mysql。缺少/非法 consumers 或不支持的 provides 返回 400，未知名称返回 404。GET 请求豁免 CSRF。未配置外部服务时返回 501。",
+        "operationId": "externalServiceSQLScript",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "外部服务名",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "consumers",
+            "in": "query",
+            "required": true,
+            "description": "消费方名列表（逗号分隔；字母/数字开头，可含下划线与短横线）",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "建库脚本",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ExternalServiceSQLScript" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置外部服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/site-secrets": {
+      "get": {
+        "tags": ["site-secrets"],
+        "summary": "站点密钥元数据列表",
+        "description": "返回全部站点级（site:<siteKey>）与实例级（dep:<deploymentID>:<param>）密钥的元数据：名称/生成方式/immutable/rotate:dual/是否有 previous/创建与轮换时间。永不返回值。未配置站点密钥服务时返回 501。",
+        "operationId": "listSiteSecrets",
+        "responses": {
+          "200": {
+            "description": "密钥元数据列表（无值）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SiteSecretList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置站点密钥服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/site-secrets/{key}/rotate": {
+      "post": {
+        "tags": ["site-secrets"],
+        "summary": "轮换站点密钥",
+        "description": "为 rotate:dual 站点密钥生成新值，旧 current 降为 previous（保留至 clear-previous）。immutable、非 dual 或用户自供值（无生成器）的密钥拒绝轮换（400）；未知 key 返回 404。成功返回 204。未配置站点密钥服务时返回 501。",
+        "operationId": "rotateSiteSecret",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "description": "站点密钥 siteKey（存储名 site:<key>）",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": { "description": "密钥已轮换（previous 保留）" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置站点密钥服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/site-secrets/{key}/clear-previous": {
+      "post": {
+        "tags": ["site-secrets"],
+        "summary": "清除站点密钥 previous 值",
+        "description": "在所有消费方确认轮换完成后丢弃 previous 值；幂等。未知 key 返回 404。成功返回 204。未配置站点密钥服务时返回 501。",
+        "operationId": "clearPreviousSiteSecret",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "description": "站点密钥 siteKey（存储名 site:<key>）",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": { "description": "previous 值已清除" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置站点密钥服务",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/Error" }
@@ -2256,7 +2809,12 @@ const openAPISpec = `{
           "package_id": { "type": "string", "description": "包 ID（name-version-revision）" },
           "runtime": { "type": "string", "enum": ["systemd", "compose"], "description": "运行时" },
           "targets": { "$ref": "#/components/schemas/DeploymentTargets" },
-          "values": { "type": "object", "description": "覆盖包参数默认值的模板参数 JSON 对象" },
+          "values": { "type": "object", "description": "覆盖包参数默认值的模板参数 JSON 对象；secret 参数只写，响应中以 ****** 掩码" },
+          "bind": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "依赖绑定：包 requires 的依赖名 → 目标名（已登记外部服务或已有部署实例）；每个目标必须存在，否则 400"
+          },
           "rollout": { "$ref": "#/components/schemas/DeploymentRollout" },
           "replicas": { "type": "integer", "description": "副本数（P1 仅记录，不参与滚动）", "default": 0 }
         }
@@ -2292,7 +2850,12 @@ const openAPISpec = `{
           "package_id": { "type": "string", "description": "当前绑定的包；升级成功后改绑新包" },
           "runtime": { "type": "string", "enum": ["systemd", "compose"] },
           "targets": { "$ref": "#/components/schemas/DeploymentTargets" },
-          "values": { "type": "object", "description": "模板参数 JSON 对象；缺省为空对象" },
+          "values": { "type": "object", "description": "模板参数 JSON 对象；缺省为空对象；secret 参数以 ****** 掩码（只写）" },
+          "bind": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "依赖绑定 JSON 对象（依赖名 → 外部服务/部署名）；缺省为 {}"
+          },
           "rollout": { "$ref": "#/components/schemas/DeploymentRollout" },
           "replicas": { "type": "integer" },
           "created_at": { "type": "string", "format": "date-time" },
@@ -2347,6 +2910,147 @@ const openAPISpec = `{
             "type": "array",
             "items": { "$ref": "#/components/schemas/DeployPreflightItem" },
             "description": "包声明的预检项（规范化参数，模板字符串保留原样）"
+          }
+        }
+      },
+      "SaveConfigGroupRequest": {
+        "type": "object",
+        "required": ["name"],
+        "description": "创建/更新配置组请求；更新（PUT /{name}）时 name 可省略，若存在必须与路径一致",
+        "properties": {
+          "name": { "type": "string", "description": "配置组名（仅限字母/数字/下划线）" },
+          "schema": {
+            "description": "JSON Schema 子集：YAML 字符串或 JSON 对象；缺省为空 schema（values 必须为空）",
+            "oneOf": [
+              { "type": "string" },
+              { "type": "object" }
+            ]
+          },
+          "values": { "type": "object", "description": "用户值 JSON 对象，须通过 schema 校验（未声明的键被拒绝）" }
+        }
+      },
+      "ConfigGroup": {
+        "type": "object",
+        "description": "共享配置组（create/get/update 裸对象返回，list 包装在 config_groups 数组内）",
+        "properties": {
+          "name": { "type": "string" },
+          "schema": { "type": "object", "description": "JSON Schema 子集（存储为 YAML，响应渲染为解析后的 JSON 对象）；空 schema 为 {}" },
+          "values": { "type": "object", "description": "用户值 JSON 对象；缺省为 {}" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ConfigGroupList": {
+        "type": "object",
+        "required": ["config_groups"],
+        "properties": {
+          "config_groups": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ConfigGroup" }
+          }
+        }
+      },
+      "ConfigGroupApplyAccepted": {
+        "type": "object",
+        "required": ["status", "affected"],
+        "properties": {
+          "status": { "type": "string", "enum": ["applying"], "description": "应用已受理；受影响实例异步重部署" },
+          "affected": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "受影响部署名列表（包 uses 引用该配置组）；无引用时为空数组"
+          }
+        }
+      },
+      "RegisterExternalServiceRequest": {
+        "type": "object",
+        "required": ["manifest"],
+        "properties": {
+          "manifest": { "type": "string", "description": "ExternalService 清单 YAML 原文（kind: ExternalService）" },
+          "secrets": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "secretRef 输出名 → 明文值（只写：校验后封存，永不回显或写入审计）"
+          }
+        }
+      },
+      "ExternalService": {
+        "type": "object",
+        "description": "已登记外部服务（register/get 裸对象返回，list 包装在 external_services 数组内）",
+        "properties": {
+          "name": { "type": "string" },
+          "provides": { "type": "string", "description": "提供的服务类型（如 postgres/mysql）" },
+          "version": { "type": "string" },
+          "outputs": {
+            "type": "object",
+            "description": "输出映射：字面量原样返回，secretRef 输出以 ****** 掩码"
+          },
+          "health": { "type": "object", "description": "探测配置（tcp/http），解析后的 JSON 对象" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ExternalServiceList": {
+        "type": "object",
+        "required": ["external_services"],
+        "properties": {
+          "external_services": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ExternalService" }
+          }
+        }
+      },
+      "ExternalServiceCheckResult": {
+        "type": "object",
+        "description": "连通性校验结果：reachable 为 TCP 探测结果；database_exists/missing_privileges 仅对声明完整凭据的 postgres 评估",
+        "required": ["reachable", "database_exists", "missing_privileges", "error"],
+        "properties": {
+          "reachable": { "type": "boolean" },
+          "database_exists": { "type": "boolean" },
+          "missing_privileges": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "缺失的库级权限（CONNECT/CREATE）；无缺失时为空数组"
+          },
+          "error": { "type": "string", "description": "失败原因；成功时为空" }
+        }
+      },
+      "ExternalServiceRegisterError": {
+        "type": "object",
+        "required": ["error", "check"],
+        "description": "登记失败响应（400）：清单解析失败时 check 为零值",
+        "properties": {
+          "error": { "type": "string" },
+          "check": { "$ref": "#/components/schemas/ExternalServiceCheckResult" }
+        }
+      },
+      "ExternalServiceSQLScript": {
+        "type": "object",
+        "required": ["script"],
+        "properties": {
+          "script": { "type": "string", "description": "建库脚本（:password 占位符须由 DBA 替换后执行）" }
+        }
+      },
+      "SiteSecretMeta": {
+        "type": "object",
+        "description": "密钥元数据（永不包含值）",
+        "properties": {
+          "name": { "type": "string", "description": "存储名：site:<siteKey> 或 dep:<deploymentID>:<param>" },
+          "generate": { "type": "string", "description": "生成方式（random32/hex64/tls-cert/pkcs12 等）；用户自供值为空" },
+          "immutable": { "type": "boolean" },
+          "dual": { "type": "boolean", "description": "rotate:dual（轮换保留 previous）" },
+          "has_previous": { "type": "boolean" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "rotated_at": { "type": "string", "format": "date-time", "nullable": true, "description": "最近轮换时间；从未轮换为 null" }
+        }
+      },
+      "SiteSecretList": {
+        "type": "object",
+        "required": ["secrets"],
+        "properties": {
+          "secrets": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/SiteSecretMeta" }
           }
         }
       },

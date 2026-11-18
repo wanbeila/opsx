@@ -28,9 +28,12 @@ import (
 
 	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/auth"
+	"github.com/suaniao-tech/opsx/internal/config"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/enroll"
+	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
+	"github.com/suaniao-tech/opsx/internal/sitesecret"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
@@ -67,6 +70,19 @@ type RouterOptions struct {
 	// (create/list/get/delete, deploy/upgrade/rollback, preview). When
 	// nil, they return 501 until the deployment service is wired in.
 	Deployments *deployment.Service
+	// ConfigGroups backs the config group endpoints (CRUD plus apply).
+	// When nil, they return 501 until the config service is wired in;
+	// apply additionally requires Deployments.
+	ConfigGroups *config.Service
+	// ExternalServices backs the external service endpoints (register/
+	// list/get/delete, check, sql-script) and deployment bind-target
+	// validation. When nil, they return 501 until the external service
+	// is wired in.
+	ExternalServices *external.Service
+	// SiteSecrets backs the site secret endpoints (metadata list, rotate,
+	// clear-previous). When nil, they return 501 until the sitesecret
+	// service is wired in.
+	SiteSecrets *sitesecret.Service
 	// Packages backs POST /api/v1/packages/import. When nil, that
 	// endpoint returns 501 until the package importer is wired in.
 	Packages *pkgimport.Importer
@@ -98,7 +114,11 @@ type RouterOptions struct {
 // baseline endpoints and batch package deployment also require
 // RouterOptions.Tasks (the deploy preview only needs the store), the
 // deployment instance endpoints require RouterOptions.Deployments and
-// the node log stream requires RouterOptions.Sessions.
+// the node log stream requires RouterOptions.Sessions. The config group,
+// external service and site secret endpoints require
+// RouterOptions.ConfigGroups, RouterOptions.ExternalServices and
+// RouterOptions.SiteSecrets respectively (config group apply additionally
+// requires RouterOptions.Deployments).
 func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 	idleTimeout := opts.SessionIdleTimeout
 	if idleTimeout <= 0 {
@@ -169,14 +189,37 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		// Deployment instances bind one package to a set of targets;
 		// deploy/upgrade/rollback run asynchronously (202) and the UI
 		// polls the per-node state. Preview projects the plan read-only.
-		r.Post("/deployments", createDeploymentHandler(opts.Deployments))
+		r.Post("/deployments", createDeploymentHandler(opts.Deployments, opts.ExternalServices))
 		r.Get("/deployments", listDeploymentsHandler(opts.Deployments))
 		r.Get("/deployments/{id}", getDeploymentHandler(opts.Deployments))
 		r.Delete("/deployments/{id}", deleteDeploymentHandler(opts.Deployments))
 		r.Post("/deployments/{id}/deploy", deployDeploymentHandler(opts.Deployments))
-		r.Post("/deployments/{id}/upgrade", upgradeDeploymentHandler(opts.Deployments))
+		r.Post("/deployments/{id}/upgrade", upgradeDeploymentHandler(opts.Deployments, opts.ExternalServices))
 		r.Post("/deployments/{id}/rollback", rollbackDeploymentHandler(opts.Deployments))
 		r.Get("/deployments/{id}/preview", deploymentPreviewHandler(opts.Deployments))
+		// Shared configuration groups: CRUD plus apply, which redeploys
+		// every affected deployment asynchronously (202).
+		r.Get("/config-groups", listConfigGroupsHandler(opts.ConfigGroups))
+		r.Post("/config-groups", createConfigGroupHandler(opts.ConfigGroups))
+		r.Get("/config-groups/{name}", getConfigGroupHandler(opts.ConfigGroups))
+		r.Put("/config-groups/{name}", updateConfigGroupHandler(opts.ConfigGroups))
+		r.Delete("/config-groups/{name}", deleteConfigGroupHandler(opts.ConfigGroups))
+		r.Post("/config-groups/{name}/apply", applyConfigGroupHandler(opts.ConfigGroups, opts.Deployments))
+		// External services: register validates with plaintext secrets
+		// before sealing; outputs are masked in every response. Check
+		// revalidates on demand; sql-script generates the DBA provisioning
+		// script per consumer.
+		r.Get("/external-services", listExternalServicesHandler(opts.ExternalServices))
+		r.Post("/external-services", registerExternalServiceHandler(opts.ExternalServices))
+		r.Get("/external-services/{name}", getExternalServiceHandler(opts.ExternalServices))
+		r.Delete("/external-services/{name}", deleteExternalServiceHandler(opts.ExternalServices))
+		r.Post("/external-services/{name}/check", checkExternalServiceHandler(opts.ExternalServices))
+		r.Get("/external-services/{name}/sql-script", externalServiceSQLScriptHandler(opts.ExternalServices))
+		// Site secrets: metadata only (never values), rotate:dual rotation
+		// and explicit previous-value cleanup, keyed by siteKey.
+		r.Get("/site-secrets", listSiteSecretsHandler(opts.SiteSecrets))
+		r.Post("/site-secrets/{key}/rotate", rotateSiteSecretHandler(opts.SiteSecrets))
+		r.Post("/site-secrets/{key}/clear-previous", clearPreviousSiteSecretHandler(opts.SiteSecrets))
 		// Exact-path metadata list; artifact bytes are downloaded via
 		// the mTLS endpoint /api/v1/artifacts/{sha256} served elsewhere.
 		// The server's root mux must also register this exact path (see
