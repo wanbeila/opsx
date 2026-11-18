@@ -37,30 +37,87 @@ const TrustBuiltin = "builtin"
 // baseline apply API and CLI read the package by this ID.
 const BaselinePackageID = "server-baseline-1.0.0-1"
 
+// DockerPackageID is the package ID of the embedded docker-engine package
+// (metadata.name-version-revision of docker.yaml). The deploy API reads
+// the package by this ID.
+const DockerPackageID = "docker-engine-29.9.3-1"
+
 //go:embed baseline.yaml
 var baselineYAML []byte
+
+//go:embed docker.yaml
+var dockerYAML []byte
+
+//go:embed templates/daemon.json.tmpl
+var daemonJSONTemplate []byte
+
+//go:embed templates/containerd.service.tmpl
+var containerdServiceTemplate []byte
 
 // baselineLockYAML is the empty artifact lock of the built-in baseline:
 // it ships no runtime artifacts (steps run through agent baseline modules).
 var baselineLockYAML = []byte("artifacts: {}\n")
 
-// Register parses, validates and stores the embedded built-in packages.
-// A package whose ID already exists is skipped, so Register is idempotent
-// and safe to call on every control-plane startup after store migrations.
-func Register(ctx context.Context, st *store.Store) error {
-	p, err := pkgformat.ParsePackage(baselineYAML)
-	if err != nil {
-		return fmt.Errorf("builtin: parse baseline package: %w", err)
+// dockerLockYAML is the empty artifact lock shipped with docker-engine:
+// the static-binary artifacts are not embedded in the control plane but
+// arrive via offline bundle import. Registration is decoupled from the
+// artifacts; deployment validates the lock at deploy time.
+var dockerLockYAML = []byte("artifacts: {}\n")
+
+// dockerTemplates holds the docker-engine template contents keyed by
+// package-relative path, for deploy.BuildSystemdSteps.
+var dockerTemplates = map[string]string{
+	"templates/daemon.json.tmpl":        string(daemonJSONTemplate),
+	"templates/containerd.service.tmpl": string(containerdServiceTemplate),
+}
+
+// DockerTemplates returns a copy of the docker-engine package's template
+// contents keyed by package-relative path (e.g. "templates/daemon.json.tmpl"),
+// for constructing deployment steps.
+func DockerTemplates() map[string]string {
+	out := make(map[string]string, len(dockerTemplates))
+	for k, v := range dockerTemplates {
+		out[k] = v
 	}
-	l, err := pkgformat.ParseLock(baselineLockYAML)
+	return out
+}
+
+// Register parses, validates and stores the embedded built-in packages
+// (the server baseline and docker-engine). A package whose ID already
+// exists is skipped, so Register is idempotent and safe to call on every
+// control-plane startup after store migrations.
+func Register(ctx context.Context, st *store.Store) error {
+	pkgs := []struct {
+		manifest []byte
+		lock     []byte
+	}{
+		{baselineYAML, baselineLockYAML},
+		{dockerYAML, dockerLockYAML},
+	}
+	for _, pkg := range pkgs {
+		if err := registerOne(ctx, st, pkg.manifest, pkg.lock); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// registerOne parses, validates and stores a single built-in package,
+// skipping it when its ID is already present.
+func registerOne(ctx context.Context, st *store.Store, manifest, lock []byte) error {
+	p, err := pkgformat.ParsePackage(manifest)
 	if err != nil {
-		return fmt.Errorf("builtin: parse baseline lock: %w", err)
+		return fmt.Errorf("builtin: parse package: %w", err)
+	}
+	l, err := pkgformat.ParseLock(lock)
+	if err != nil {
+		return fmt.Errorf("builtin: parse lock: %w", err)
 	}
 	if err := pkgformat.Validate(p, l); err != nil {
-		return fmt.Errorf("builtin: validate baseline package: %w", err)
+		return fmt.Errorf("builtin: validate package %q: %w", p.ID(), err)
 	}
 	if _, err := pkgformat.ParsePreflight(p.Preflight); err != nil {
-		return fmt.Errorf("builtin: baseline preflight: %w", err)
+		return fmt.Errorf("builtin: preflight %q: %w", p.ID(), err)
 	}
 
 	if _, err := st.GetPackage(ctx, p.ID()); err == nil {
@@ -74,8 +131,8 @@ func Register(ctx context.Context, st *store.Store) error {
 		Name:        p.Metadata.Name,
 		Version:     p.Metadata.Version,
 		Revision:    p.Metadata.Revision,
-		Manifest:    baselineYAML,
-		Lock:        baselineLockYAML,
+		Manifest:    manifest,
+		Lock:        lock,
 		Trust:       TrustBuiltin,
 		SignerKeyID: TrustBuiltin,
 		CreatedAt:   time.Now(),

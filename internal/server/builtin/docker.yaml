@@ -1,0 +1,48 @@
+# 内置 docker-engine 包（M2-P4，规格 03 第 17.4 节适配）。
+# 制品（静态二进制 tgz）不内置，经离线 bundle 导入；包定义与制品解耦，
+# 注册时不校验制品，部署时才校验 lock 制品存在。
+# dockerd 依赖 containerd 先启动：containerd unit 经 files 的 units/ 走
+# 构造器 extra_units 机制，在主 unit 之前 install+start；unit.after 声明依赖。
+apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata: { name: docker-engine, version: 29.9.3, revision: 1 }
+platforms: [linux/amd64, linux/arm64, linux/loong64]
+scope: node
+provides: [docker, container-runtime]
+
+params:
+  type: object
+  properties:
+    data_root:        { type: string, default: /data/docker }
+    registry_mirrors: { type: array, items: { type: string }, default: [] }
+    log_max_size:     { type: string, default: 100m }
+    log_max_file:     { type: integer, default: 3 }
+
+runtimes:
+  systemd:
+    artifacts:
+      - src: "docker-{{ .Version }}-{{ .Arch }}.tgz"
+        dest: bin/
+        extract: true
+    files:
+      - template: templates/daemon.json.tmpl
+        dest: shared/daemon.json           # 不写 /etc/docker，留在本地策略允许的目录内
+      - template: templates/containerd.service.tmpl
+        dest: units/opsx-containerd.service
+    unit:
+      name: opsx-docker
+      exec: "{{ .Instance.Release }}/bin/dockerd --config-file {{ .Instance.Shared }}/daemon.json"
+      after: [opsx-containerd.service]
+      restart: on-failure
+
+preflight:
+  - kernel: ">=4.18"
+  - cgroup: v2_or_v1
+  - conflicts: [docker-ce, podman-docker]     # 已存在系统包时停止并提示
+  - disk_free: { path: "{{ .Params.data_root }}", min: 30Gi }
+
+health:
+  readiness: { exec: { command: ["{{ .Instance.Release }}/bin/docker", "info"] }, period: 3s, failures: 20 }
+
+upgrade:
+  rollback: switch
