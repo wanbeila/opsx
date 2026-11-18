@@ -246,6 +246,19 @@ func listPkgs(t *testing.T, serverDir string) []pkgListView {
 	return pkgs
 }
 
+// nonBuiltinPkgs drops the platform-embedded baseline package that the
+// server auto-registers at startup, so import assertions only see packages
+// registered by the test itself.
+func nonBuiltinPkgs(pkgs []pkgListView) []pkgListView {
+	var out []pkgListView
+	for _, p := range pkgs {
+		if p.Trust != "builtin" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // listPkgArtifacts runs "opsx artifact list --json" and decodes the
 // sha256/size of every stored artifact.
 func listPkgArtifacts(t *testing.T, serverDir string) []struct {
@@ -439,7 +452,7 @@ func TestPackageImportAndFetch(t *testing.T) {
 		"--data-dir", serverDir))
 	require.Contains(t, importOut.String(), "e2e-demo-1.0.0-1")
 
-	pkgs := listPkgs(t, serverDir)
+	pkgs := nonBuiltinPkgs(listPkgs(t, serverDir))
 	require.Len(t, pkgs, 1)
 	require.Equal(t, "e2e-demo-1.0.0-1", pkgs[0].ID)
 	require.Equal(t, string(pkgsign.TrustSigned), pkgs[0].Trust)
@@ -525,6 +538,6 @@ func TestImportRejectsTamperedBundleE2E(t *testing.T) {
 	require.Error(t, err, "tampered bundle must be rejected")
 	require.ErrorContains(t, err, "checksum mismatch")
 
-	require.Empty(t, listPkgs(t, serverDir), "rejected bundle must not register packages")
+	require.Empty(t, nonBuiltinPkgs(listPkgs(t, serverDir)), "rejected bundle must not register packages")
 	require.Empty(t, listPkgArtifacts(t, serverDir), "verification precedes storage: no artifact residue")
 }
