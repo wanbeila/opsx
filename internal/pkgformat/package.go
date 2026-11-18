@@ -32,8 +32,8 @@ const (
 	APIVersion = "v1alpha1"
 )
 
-// Package is the M2 subset of a package.yaml manifest. Unmodeled fields
-// (requires, uses, outputs, jobs, gateway, hooks, ...) are ignored on parse.
+// Package is the modeled subset of a package.yaml manifest. Unmodeled
+// fields (jobs, gateway, hooks, ...) are ignored on parse.
 type Package struct {
 	APIVersion string `yaml:"apiVersion"`
 	Kind       string `yaml:"kind"`
@@ -43,14 +43,17 @@ type Package struct {
 		Revision int               `yaml:"revision"`
 		Title    map[string]string `yaml:"title"`
 	} `yaml:"metadata"`
-	Platforms []string             `yaml:"platforms"`
-	Scope     string               `yaml:"scope"` // instance (default) or node
-	Provides  []string             `yaml:"provides"`
-	Params    yaml.Node            `yaml:"params"`   // JSON Schema subset; stored, not deep-validated in M2
-	Runtimes  map[string]yaml.Node `yaml:"runtimes"` // systemd/compose/static; at least one required
-	Resources yaml.Node            `yaml:"resources"` // memory/cpu request+limit (spec 7.3); stored, not validated in M2
-	Preflight []yaml.Node          `yaml:"preflight"`
-	Health    map[string]yaml.Node `yaml:"health"`
+	Platforms []string               `yaml:"platforms"`
+	Scope     string                 `yaml:"scope"`     // instance (default) or node
+	Provides  StringList             `yaml:"provides"`  // capability names; empty defaults to the package name at consumption
+	Requires  map[string]RequireSpec `yaml:"requires"`  // dependencies bound at deploy time (spec 9.1)
+	Uses      []string               `yaml:"uses"`      // referenced config groups (spec 8)
+	Params    yaml.Node              `yaml:"params"`    // JSON Schema subset; extension keywords parsed by ParseParamSpecs
+	Outputs   map[string]string      `yaml:"outputs"`   // template values exposed to dependents (spec 4)
+	Runtimes  map[string]yaml.Node   `yaml:"runtimes"`  // systemd/compose/static; at least one required
+	Resources yaml.Node              `yaml:"resources"` // memory/cpu request+limit (spec 7.3); stored, not validated in M2
+	Preflight []yaml.Node            `yaml:"preflight"`
+	Health    map[string]yaml.Node   `yaml:"health"`
 	Upgrade   struct {
 		From     string `yaml:"from"`
 		Rollback string `yaml:"rollback"`

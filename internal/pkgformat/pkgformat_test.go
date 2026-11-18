@@ -102,7 +102,7 @@ func TestParseSpecExample(t *testing.T) {
 	require.Equal(t, "docker-engine-29.9.3-1", p.ID())
 	require.Equal(t, []string{"linux/amd64", "linux/arm64", "linux/loong64"}, p.Platforms)
 	require.Equal(t, "node", p.Scope)
-	require.Equal(t, []string{"docker", "container-runtime"}, p.Provides)
+	require.Equal(t, StringList{"docker", "container-runtime"}, p.Provides)
 
 	// params/runtimes/preflight/health are kept as raw yaml.Node for later
 	// stages (render, deploy); they must survive parsing intact.

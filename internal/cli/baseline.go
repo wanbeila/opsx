@@ -105,7 +105,7 @@ func newBaselineShowCommand() *cobra.Command {
 			fmt.Fprintf(out, "Revision: %d\n", rec.Revision)
 			fmt.Fprintf(out, "Trust:    %s\n", rec.Trust)
 			fmt.Fprintf(out, "Scope:    %s\n", p.Scope)
-			fmt.Fprintf(out, "Provides: %s\n", strings.Join(p.Provides, ", "))
+			fmt.Fprintf(out, "Provides: %s\n", strings.Join([]string(p.Provides), ", "))
 			fmt.Fprintln(out, "\n参数默认值:")
 			tw := tabwriter.NewWriter(out, 2, 4, 2, ' ', 0)
 			fmt.Fprintln(tw, "PARAM\tTYPE\tDEFAULT")

@@ -27,7 +27,9 @@ var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // Validate performs structural checks on a parsed package and its artifact
 // lock: apiVersion group/version, kind, metadata, platforms, scope, at least
-// one runtime, health.readiness, rollback strategy and lock entry integrity.
+// one runtime, health.readiness, rollback strategy, parameter extension
+// rules (spec 03 section 20.3/20.4: scope:site requires siteKey, immutable
+// forbids rotate), requires.provides presence and lock entry integrity.
 // It does not render templates (internal/render does that). A nil lock is
 // treated as having no artifact entries.
 func Validate(p *Package, l *Lock) error {
@@ -77,6 +79,23 @@ func Validate(p *Package, l *Lock) error {
 	case "", "switch", "restore_required", "none":
 	default:
 		return fmt.Errorf("pkgformat: upgrade.rollback must be switch, restore_required or none, got %q", p.Upgrade.Rollback)
+	}
+	specs, err := ParseParamSpecs(p.Params)
+	if err != nil {
+		return err
+	}
+	for name, spec := range specs {
+		if spec.Scope == "site" && spec.SiteKey == "" {
+			return fmt.Errorf("pkgformat: param %q: scope: site requires siteKey", name)
+		}
+		if spec.Immutable && spec.Rotate != "" {
+			return fmt.Errorf("pkgformat: param %q: immutable parameters must not declare rotate", name)
+		}
+	}
+	for name, req := range p.Requires {
+		if req.Provides == "" {
+			return fmt.Errorf("pkgformat: requires.%s: provides is required", name)
+		}
 	}
 	if l != nil {
 		for name, entry := range l.Artifacts {
