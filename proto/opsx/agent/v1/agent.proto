@@ -167,6 +167,29 @@ message LocalAuditRecord {
   string detail = 3;
 }
 
+// ===== 预检（M2-P3） =====
+
+message ProbeRequest {
+  repeated ProbeItem items = 1;
+}
+
+message ProbeItem {
+  string id = 1;
+  string type = 2;    // port_free|disk_free|kernel|cgroup|conflicts|clock|http
+  bytes args = 3;     // JSON
+}
+
+message ProbeResult {
+  repeated ProbeOutcome outcomes = 1;
+  int64 agent_time = 2;   // Unix 毫秒，时钟偏差用
+}
+
+message ProbeOutcome {
+  string id = 1;
+  bool ok = 2;
+  string message = 3;
+}
+
 // ===== 其他消息（本计划定义为空，后续计划补字段） =====
 
 message LogRequest {}
@@ -176,9 +199,5 @@ message LogLine {}
 message TerminalInput {}
 
 message TerminalOutput {}
-
-message ProbeRequest {}
-
-message ProbeResult {}
 
 message ScrapeTargets {}
