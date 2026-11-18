@@ -90,7 +90,7 @@ func healthWaitFalse(spec *agentv1.TaskSpec) bool {
 func newDeploymentTestRouter(t *testing.T, st *store.Store, sessions task.SessionLookup) (http.Handler, *deployment.Service, *task.Service) {
 	t.Helper()
 	tasks := task.NewService(st, sessions, nil)
-	svc := deployment.NewService(st, tasks, sessions, nil)
+	svc := deployment.NewService(st, tasks, sessions, nil, nil, nil, nil)
 	svc.PollInterval = 5 * time.Millisecond
 	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Tasks: tasks, Deployments: svc})
 	return h, svc, tasks

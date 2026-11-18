@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -70,6 +71,13 @@ type Service struct {
 	log                *slog.Logger
 	reconcileWindow    time.Duration
 	clockSkewThreshold time.Duration
+
+	// secretsMu guards taskSecrets, the known secret plaintexts of
+	// in-flight tasks used to mask event messages (spec 04 section 8).
+	// Entries are registered before dispatch (CreateWithPreflightSecrets)
+	// and removed once a task reaches a terminal status.
+	secretsMu   sync.Mutex
+	taskSecrets map[string][]string
 }
 
 // NewService creates a task service. A nil logger falls back to
@@ -85,6 +93,7 @@ func NewService(st *store.Store, sessions SessionLookup, logger *slog.Logger, op
 		log:                logger,
 		reconcileWindow:    DefaultReconcileWindow,
 		clockSkewThreshold: DefaultClockSkewThreshold,
+		taskSecrets:        make(map[string][]string),
 	}
 	for _, opt := range opts {
 		opt(s)

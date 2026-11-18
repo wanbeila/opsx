@@ -141,12 +141,25 @@ func renderPreflightArgs(args json.RawMessage, ctxData any) ([]byte, error) {
 // and only dispatches when they pass. A failed preflight marks the task
 // failed with a task_failed event carrying the reason (releasing the
 // instance lock) and returns the task together with the preflight error.
-// An empty item list behaves like Create.
+// An empty item list behaves like Create. It is CreateWithPreflightSecrets
+// with no secrets to mask.
 func (s *Service) CreateWithPreflight(ctx context.Context, nodeID, instance string, steps []*agentv1.Step, items []pkgformat.PreflightItem, ctxData any) (store.Task, error) {
+	return s.CreateWithPreflightSecrets(ctx, nodeID, instance, steps, items, ctxData, nil)
+}
+
+// CreateWithPreflightSecrets is CreateWithPreflight plus secret masking:
+// the given secret plaintexts are registered for the task right after the
+// record is created and before preflight/dispatch, so every event ingested
+// for the task (including the preflight failure reason) is masked against
+// them. The registration precedes the dispatch goroutine, eliminating the
+// race where an early event could be stored before its secrets are known.
+// The secrets are cleared when the task reaches a terminal status.
+func (s *Service) CreateWithPreflightSecrets(ctx context.Context, nodeID, instance string, steps []*agentv1.Step, items []pkgformat.PreflightItem, ctxData any, secrets []string) (store.Task, error) {
 	t, err := s.createRecord(ctx, nodeID, instance, steps)
 	if err != nil {
 		return store.Task{}, err
 	}
+	s.RegisterTaskSecrets(t.ID, secrets)
 	if err := s.RunPreflight(ctx, nodeID, items, ctxData); err != nil {
 		now := time.Now()
 		if uerr := s.store.UpdateTaskStatus(ctx, t.ID, store.TaskStatusFailed, now); uerr != nil {
@@ -161,6 +174,7 @@ func (s *Service) CreateWithPreflight(ctx context.Context, nodeID, instance stri
 		}}); aerr != nil {
 			s.log.Error("task: record preflight failure event", "task_id", t.ID, "err", aerr)
 		}
+		s.clearTaskSecrets(t.ID)
 		t.Status = store.TaskStatusFailed
 		t.UpdatedAt = now
 		return t, err

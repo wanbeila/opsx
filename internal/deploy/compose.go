@@ -93,11 +93,7 @@ func BuildComposeSteps(pkg *pkgformat.Package, lock *pkgformat.Lock, templates m
 	}
 
 	layout := NewLayout(pkg, opts.Instance)
-	ctx := render.NewValidateContext(pkg, opts.Arch)
-	for k, v := range opts.Params {
-		ctx.Params[k] = v
-	}
-	ctx.Instance = render.InstanceInfo{Name: layout.Instance, Release: layout.Release, Shared: layout.Shared, Current: layout.Current}
+	ctx := buildContext(pkg, layout, opts)
 
 	rendered, err := renderTemplates(templates, ctx)
 	if err != nil {

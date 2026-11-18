@@ -36,6 +36,7 @@ package deployment
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -242,17 +243,23 @@ func (s *Service) Deploy(ctx context.Context, depID string) error {
 }
 
 // nodeBuild holds the per-node inputs of one release task: the instance
-// layout, the built step sequence and the template context shared with the
-// package preflight.
+// layout, the built step sequence, the fully resolved template context
+// shared with the package preflight, and the secret plaintexts used while
+// rendering (registered with the task for log masking).
 type nodeBuild struct {
 	layout  deploy.Layout
 	steps   []*agentv1.Step
 	ctxData render.ValidateContext
+	secrets []string
 }
 
-// buildNode resolves the node platform, merges the deployment values over
-// the package defaults and builds the step sequence for the deployment's
-// runtime. It is shared by Deploy and Upgrade; it settles no node state.
+// buildNode resolves the node platform and the full rendering context
+// (secret params, config groups, dependency outputs and needs), checks the
+// health of bound external services, then builds the step sequence for the
+// deployment's runtime against that context. It is shared by Deploy and
+// Upgrade; it settles no node state. A resolution or dependency-health
+// failure returns an error so the caller marks the node failed without
+// dispatching anything.
 func (s *Service) buildNode(ctx context.Context, rec store.DeploymentRecord, dp *deployPackage, nodeID string, values map[string]any) (*nodeBuild, error) {
 	layout := deploy.NewLayout(dp.pkg, rec.Name)
 
@@ -264,11 +271,20 @@ func (s *Service) buildNode(ctx context.Context, rec store.DeploymentRecord, dp 
 		return nil, fmt.Errorf("package %s does not support platform %s", dp.pkg.ID(), platform)
 	}
 
-	arch := platformArch(platform)
-	params := mergeParams(dp.pkg, arch, values)
-	opts := deploy.BuildOptions{Arch: arch, Params: params, Instance: rec.Name}
+	node, err := s.store.GetNode(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	rctx, secrets, err := s.resolveContext(ctx, rec, node, dp.pkg)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkDependencyHealth(ctx, rec, dp.pkg); err != nil {
+		return nil, err
+	}
+
+	opts := deploy.BuildOptions{Arch: rctx.Arch, Instance: rec.Name, Context: &rctx}
 	var steps []*agentv1.Step
-	var err error
 	switch rec.Runtime {
 	case "compose":
 		steps, _, err = deploy.BuildComposeSteps(dp.pkg, dp.lock, dp.templates, opts)
@@ -278,7 +294,48 @@ func (s *Service) buildNode(ctx context.Context, rec store.DeploymentRecord, dp 
 	if err != nil {
 		return nil, err
 	}
-	return &nodeBuild{layout: layout, steps: steps, ctxData: renderContext(dp.pkg, arch, params, rec.Name)}, nil
+	return &nodeBuild{layout: layout, steps: steps, ctxData: rctx, secrets: secrets}, nil
+}
+
+// checkDependencyHealth revalidates the connectivity of every bound
+// external service before a release is dispatched. A service that fails
+// its probe (unreachable, or a postgres database/privilege check failure)
+// rejects the build so the node is marked failed without dispatching.
+// Deployment targets are not probed here — resolveContext already requires
+// a running node for them. Packages without requires, or a nil external
+// service, skip the check.
+func (s *Service) checkDependencyHealth(ctx context.Context, rec store.DeploymentRecord, pkg *pkgformat.Package) error {
+	if s.ext == nil || len(pkg.Requires) == 0 {
+		return nil
+	}
+	bind, err := parseBind(rec.Bind)
+	if err != nil {
+		return fmt.Errorf("deployment %s: %w", rec.Name, err)
+	}
+	for _, name := range sortedMapKeys(pkg.Requires) {
+		target := strings.TrimSpace(bind[name])
+		if target == "" {
+			continue
+		}
+		if _, err := s.ext.Get(ctx, target); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				continue // a deployment target, validated by resolveContext
+			}
+			return fmt.Errorf("deployment %s: dependency %q (target %q): %w", rec.Name, name, target, err)
+		}
+		res, err := s.ext.Check(ctx, target)
+		if err != nil {
+			return fmt.Errorf("deployment %s: dependency %q health check (external %q): %w", rec.Name, name, target, err)
+		}
+		if !res.Reachable {
+			reason := res.Error
+			if reason == "" {
+				reason = "unreachable"
+			}
+			return fmt.Errorf("deployment %s: dependency %q (external %q) unhealthy: %s", rec.Name, name, target, reason)
+		}
+	}
+	return nil
 }
 
 // deployNode builds and runs the deployment task of one node, settling its
@@ -298,7 +355,7 @@ func (s *Service) deployNode(ctx context.Context, rec store.DeploymentRecord, dp
 		return err
 	}
 
-	t, err := s.tasks.CreateWithPreflight(ctx, nodeID, rec.Name, nb.steps, dp.preflight, nb.ctxData)
+	t, err := s.tasks.CreateWithPreflightSecrets(ctx, nodeID, rec.Name, nb.steps, dp.preflight, nb.ctxData, nb.secrets)
 	if err != nil {
 		// A failed preflight still creates a failed task; a lock conflict does
 		// not. Either way the node is failed.
@@ -466,7 +523,7 @@ func (s *Service) upgradeNode(ctx context.Context, rec store.DeploymentRecord, n
 		return err
 	}
 
-	t, err := s.tasks.CreateWithPreflight(ctx, nodeID, rec.Name, nb.steps, newDP.preflight, nb.ctxData)
+	t, err := s.tasks.CreateWithPreflightSecrets(ctx, nodeID, rec.Name, nb.steps, newDP.preflight, nb.ctxData, nb.secrets)
 	if err != nil {
 		// Preflight failed before dispatch: the node is untouched.
 		if uerr := settleUndispatched(); uerr != nil {

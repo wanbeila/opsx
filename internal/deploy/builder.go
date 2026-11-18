@@ -79,6 +79,28 @@ type BuildOptions struct {
 	Arch     string         // target architecture, e.g. amd64 (from linux/amd64)
 	Instance string         // instance name override; scope:node packages ignore it
 	Params   map[string]any // params merged over the package defaults
+
+	// Context, when non-nil, is used verbatim as the template rendering
+	// context, overriding Arch/Params (the caller has already resolved the
+	// full context — secret params, config groups, dependency outputs and
+	// needs). Instance still drives the on-node layout. A nil Context keeps
+	// the legacy behavior of building a context from Arch/Params/Instance.
+	Context *render.ValidateContext
+}
+
+// buildContext resolves the template rendering context of a build: the
+// caller-supplied Context when present, otherwise a fresh validation
+// context overlaid with opts.Params and the instance layout.
+func buildContext(pkg *pkgformat.Package, layout Layout, opts BuildOptions) render.ValidateContext {
+	if opts.Context != nil {
+		return *opts.Context
+	}
+	ctx := render.NewValidateContext(pkg, opts.Arch)
+	for k, v := range opts.Params {
+		ctx.Params[k] = v
+	}
+	ctx.Instance = render.InstanceInfo{Name: layout.Instance, Release: layout.Release, Shared: layout.Shared, Current: layout.Current}
+	return ctx
 }
 
 // RenderedFile is one rendered file of a build, for deployment preview.
@@ -182,11 +204,7 @@ func BuildSystemdSteps(pkg *pkgformat.Package, lock *pkgformat.Lock, templates m
 	}
 
 	layout := NewLayout(pkg, opts.Instance)
-	ctx := render.NewValidateContext(pkg, opts.Arch)
-	for k, v := range opts.Params {
-		ctx.Params[k] = v
-	}
-	ctx.Instance = render.InstanceInfo{Name: layout.Instance, Release: layout.Release, Shared: layout.Shared, Current: layout.Current}
+	ctx := buildContext(pkg, layout, opts)
 
 	rendered, err := renderTemplates(templates, ctx)
 	if err != nil {

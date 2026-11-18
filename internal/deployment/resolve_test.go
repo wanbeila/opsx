@@ -41,8 +41,16 @@ import (
 
 // newResolveFixture wires a deployment service over a fresh store with real
 // sitesecret/config/external services and a temporary master key, so binding
-// resolution exercises the actual sealing and registration paths.
+// resolution exercises the actual sealing and registration paths. Nodes are
+// offline (no sessions); use newResolveFixtureSessions to dispatch tasks.
 func newResolveFixture(t *testing.T) (*Service, *store.Store, *sitesecret.Service, *config.Service, *external.Service) {
+	t.Helper()
+	return newResolveFixtureSessions(t, fakeSessions{})
+}
+
+// newResolveFixtureSessions is newResolveFixture with an explicit node →
+// session map so deploy/upgrade tests can reach a live fake agent.
+func newResolveFixtureSessions(t *testing.T, sessions fakeSessions) (*Service, *store.Store, *sitesecret.Service, *config.Service, *external.Service) {
 	t.Helper()
 	st := openStore(t)
 	key, err := seal.LoadOrCreateKey(filepath.Join(t.TempDir(), "master.key"), true)
@@ -50,7 +58,6 @@ func newResolveFixture(t *testing.T) (*Service, *store.Store, *sitesecret.Servic
 	secrets := sitesecret.NewService(st, key)
 	cfg := config.NewService(st)
 	ext := external.NewService(st, secrets)
-	sessions := fakeSessions{}
 	tasks := task.NewService(st, sessions, discardLogger())
 	svc := NewService(st, tasks, sessions, secrets, cfg, ext, discardLogger())
 	svc.PollInterval = 5 * time.Millisecond

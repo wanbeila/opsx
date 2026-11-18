@@ -37,12 +37,15 @@ import (
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/api"
 	"github.com/suaniao-tech/opsx/internal/artifact"
+	"github.com/suaniao-tech/opsx/internal/config"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/enroll"
+	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
+	"github.com/suaniao-tech/opsx/internal/sitesecret"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
@@ -220,9 +223,6 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.tasks = task.NewService(st, taskSessionLookup{srv: s}, o.Logger, task.WithReconcileWindow(o.ReconcileWindow))
-	// nil secrets/cfg/ext placeholders: real binding-resolution wiring lands
-	// in Task 8+9; resolveContext stays inert for packages without bindings.
-	s.deployments = deployment.NewService(st, s.tasks, taskSessionLookup{srv: s}, nil, nil, nil, o.Logger)
 	s.artifacts = artifact.NewService(filepath.Join(o.DataDir, "artifacts"), st)
 	s.importer = pkgimport.NewImporter(st, s.artifacts, o.AllowUnsignedPackages)
 	fail := func(err error) (*Server, error) {
@@ -237,6 +237,15 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		return fail(err)
 	}
 	s.masterKey = key
+
+	// Binding-resolution services share the master key: sitesecret seals
+	// site/instance secrets, config serves referenced config groups and
+	// external registers/rechecks bound external services. The deployment
+	// service resolves them into the full rendering context at deploy time.
+	secrets := sitesecret.NewService(st, key)
+	cfgSvc := config.NewService(st)
+	extSvc := external.NewService(st, secrets)
+	s.deployments = deployment.NewService(st, s.tasks, taskSessionLookup{srv: s}, secrets, cfgSvc, extSvc, o.Logger)
 
 	ca, err := loadOrCreateCA(ctx, st, key)
 	if err != nil {

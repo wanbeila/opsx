@@ -20,7 +20,9 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -33,7 +35,9 @@ import (
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/artifact"
+	"github.com/suaniao-tech/opsx/internal/config"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
+	"github.com/suaniao-tech/opsx/internal/sitesecret"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 )
@@ -953,4 +957,139 @@ func TestUpgradeComposeAutoRollback(t *testing.T) {
 	up := specStepArgs(t, rb, "compose.up")
 	require.Equal(t, "cache", up["project"])
 	require.Equal(t, "/opt/opsx/apps/cache/current/docker-compose.yml", up["file"])
+}
+
+// fileWriteContent returns the content of the file.write step targeting
+// path, or "" when absent.
+func fileWriteContent(steps []*agentv1.Step, path string) string {
+	for _, s := range steps {
+		if s.GetModule() != "file.write" {
+			continue
+		}
+		var args map[string]any
+		if json.Unmarshal(s.GetArgs(), &args) != nil {
+			continue
+		}
+		if p, _ := args["path"].(string); p == path {
+			c, _ := args["content"].(string)
+			return c
+		}
+	}
+	return ""
+}
+
+// resolveConsumerManifest is a scope:instance systemd consumer that binds a
+// mysql dependency, uses the agora_web config group and injects a site
+// secret, rendering all of them into one config file.
+const resolveConsumerManifest = `apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata: { name: webapp, version: 1.0.0, revision: 1 }
+platforms: [linux/amd64]
+scope: instance
+requires:
+  db: { provides: mysql, version: ">=15" }
+uses: [agora_web]
+params:
+  type: object
+  properties:
+    jwt_keystore_password:
+      type: string
+      secret: true
+      scope: site
+      siteKey: agora-jwt-keystore-password
+      generate: random32
+      immutable: true
+runtimes:
+  systemd:
+    files:
+      - template: templates/app.conf.tmpl
+        dest: shared/app.conf
+    unit:
+      exec: /bin/true
+`
+
+var resolveConsumerTemplates = map[string]string{
+	"templates/app.conf.tmpl": "db={{ .Deps.db.host }}:{{ .Deps.db.port }}/{{ .Deps.db.database }}\n" +
+		"pw={{ .Deps.db.password }}\n" +
+		"cookie={{ .Config.agora_web.cookie_domain }}\n" +
+		"secret={{ .Params.jwt_keystore_password }}\n",
+}
+
+// saveAgoraWebConfig stores the agora_web config group with a cookie_domain.
+func saveAgoraWebConfig(t *testing.T, cfg *config.Service) {
+	t.Helper()
+	var schema yaml.Node
+	require.NoError(t, yaml.Unmarshal([]byte("type: object\nproperties:\n  cookie_domain: { type: string }\n"), &schema))
+	require.NoError(t, cfg.Save(context.Background(), "agora_web", schema, map[string]any{"cookie_domain": "agora.example.com"}))
+}
+
+func TestDeployResolvesDeps(t *testing.T) {
+	agent := &fakeAgent{}
+	svc, st, secrets, cfg, ext := newResolveFixtureSessions(t, fakeSessions{"n1": agent})
+	ctx := context.Background()
+	host, port := resolveTCPListener(t)
+	registerExternal(t, ext, "mysql", "16.4", host, port)
+	saveAgoraWebConfig(t, cfg)
+
+	createNode(t, st, "n1", "g1")
+	saveFactsIP(t, st, "n1", "10.0.0.9")
+	pkgID := putManifestPackage(t, st, resolveConsumerManifest, resolveConsumerTemplates)
+
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-web", Name: "web", PackageID: pkgID, Runtime: "systemd",
+		Targets: `{"nodes":["n1"]}`, Bind: `{"db":"customer-pg"}`,
+	}))
+	require.NoError(t, svc.Deploy(ctx, "dep-web"))
+	require.Equal(t, store.DeploymentNodeStatusRunning, nodeState(t, st, "dep-web", "n1").Status)
+
+	// The dispatched config file carries the real dependency outputs, the
+	// config group value and the injected site secret (deploy sends real
+	// plaintext over mTLS; masking applies only to preview/logs/API).
+	list, err := svc.tasks.List(ctx, "n1", "")
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	conf := fileWriteContent(taskSteps(t, st, list[0].ID), "/opt/opsx/apps/web/shared/app.conf")
+	require.Contains(t, conf, "db="+host+":"+strconv.Itoa(port)+"/agora")
+	require.Contains(t, conf, "pw=s3cret-pw")
+	require.Contains(t, conf, "cookie=agora.example.com")
+
+	pw, err := secrets.Get(ctx, sitesecret.Scope{SiteKey: "agora-jwt-keystore-password"})
+	require.NoError(t, err)
+	pwStr, ok := pw.(string)
+	require.True(t, ok)
+	require.NotEmpty(t, pwStr)
+	require.Contains(t, conf, "secret="+pwStr)
+	require.NotContains(t, conf, "{{", "templates must be fully rendered")
+}
+
+func TestDepHealthPreflight(t *testing.T) {
+	agent := &fakeAgent{}
+	svc, st, _, cfg, ext := newResolveFixtureSessions(t, fakeSessions{"n1": agent})
+	ctx := context.Background()
+
+	// Register against a reachable listener, then close it so the deploy
+	// health recheck finds the external service unreachable.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := l.Addr().(*net.TCPAddr)
+	registerExternal(t, ext, "mysql", "16.4", addr.IP.String(), addr.Port)
+	saveAgoraWebConfig(t, cfg)
+	require.NoError(t, l.Close())
+
+	createNode(t, st, "n1", "g1")
+	saveFactsIP(t, st, "n1", "10.0.0.9")
+	pkgID := putManifestPackage(t, st, resolveConsumerManifest, resolveConsumerTemplates)
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-web", Name: "web", PackageID: pkgID, Runtime: "systemd",
+		Targets: `{"nodes":["n1"]}`, Bind: `{"db":"customer-pg"}`,
+	}))
+
+	require.Error(t, svc.Deploy(ctx, "dep-web"), "an unreachable bound dependency must fail the deploy")
+	require.Equal(t, store.DeploymentNodeStatusFailed, nodeState(t, st, "dep-web", "n1").Status)
+
+	// Nothing was dispatched: the health preflight rejected the build.
+	require.Nil(t, agent.lastSpec(), "no task may be dispatched when a dependency is unhealthy")
+	list, err := svc.tasks.List(ctx, "n1", "")
+	require.NoError(t, err)
+	require.Empty(t, list)
 }
