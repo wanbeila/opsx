@@ -1,0 +1,503 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+
+	"github.com/suaniao-tech/opsx/internal/deployment"
+	"github.com/suaniao-tech/opsx/internal/store"
+)
+
+// defaultDeploymentRollout is the rollout section reported when a
+// deployment stores none, matching deployment.parseRollout's defaults.
+const defaultDeploymentRollout = `{"batch":1,"max_failures":0}`
+
+// createDeploymentRequest is the body of POST /api/v1/deployments.
+// Targets selects the nodes ({"group":...} or {"nodes":[...]}); Values,
+// Rollout and Replicas are optional. The JSON sections are stored
+// verbatim and rendered back as parsed objects in responses.
+type createDeploymentRequest struct {
+	Name      string          `json:"name"`
+	PackageID string          `json:"package_id"`
+	Runtime   string          `json:"runtime"`
+	Targets   json.RawMessage `json:"targets"`
+	Values    json.RawMessage `json:"values"`
+	Rollout   json.RawMessage `json:"rollout"`
+	Replicas  int             `json:"replicas"`
+}
+
+// upgradeDeploymentRequest is the body of POST
+// /api/v1/deployments/{id}/upgrade.
+type upgradeDeploymentRequest struct {
+	PackageID string `json:"package_id"`
+}
+
+// deploymentNodeView is the JSON representation of one node's rollout
+// state. Times are RFC3339, matching the other management API views.
+type deploymentNodeView struct {
+	NodeID          string    `json:"node_id"`
+	CurrentVersion  string    `json:"current_version"`
+	PreviousVersion string    `json:"previous_version"`
+	Status          string    `json:"status"`
+	ReleaseDir      string    `json:"release_dir"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// deploymentView is the JSON representation of a deployment instance,
+// returned bare (no wrapper) by create/get and inside {"deployments":...}
+// by list, per the UI contract (web/src/api/client.ts DeploymentView).
+// Targets/Values/Rollout are the stored JSON sections rendered as parsed
+// objects; Nodes carries the per-node rollout state.
+type deploymentView struct {
+	ID        string               `json:"id"`
+	Name      string               `json:"name"`
+	PackageID string               `json:"package_id"`
+	Runtime   string               `json:"runtime"`
+	Targets   json.RawMessage      `json:"targets"`
+	Values    json.RawMessage      `json:"values"`
+	Rollout   json.RawMessage      `json:"rollout"`
+	Replicas  int                  `json:"replicas"`
+	CreatedAt time.Time            `json:"created_at"`
+	UpdatedAt time.Time            `json:"updated_at"`
+	Nodes     []deploymentNodeView `json:"nodes"`
+}
+
+// newDeploymentView converts a stored deployment and its node states to
+// the API representation. Empty or corrupt JSON sections fall back to
+// empty objects (rollout to its defaults) so responses always carry
+// parsed objects.
+func newDeploymentView(rec store.DeploymentRecord, nodes []store.DeploymentNode) deploymentView {
+	nodeViews := make([]deploymentNodeView, 0, len(nodes))
+	for _, n := range nodes {
+		nodeViews = append(nodeViews, deploymentNodeView{
+			NodeID:          n.NodeID,
+			CurrentVersion:  n.CurrentVersion,
+			PreviousVersion: n.PreviousVersion,
+			Status:          n.Status,
+			ReleaseDir:      n.ReleaseDir,
+			UpdatedAt:       n.UpdatedAt,
+		})
+	}
+	return deploymentView{
+		ID:        rec.ID,
+		Name:      rec.Name,
+		PackageID: rec.PackageID,
+		Runtime:   rec.Runtime,
+		Targets:   deploymentSection(rec.Targets, "{}"),
+		Values:    deploymentSection(rec.Values, "{}"),
+		Rollout:   deploymentSection(rec.Rollout, defaultDeploymentRollout),
+		Replicas:  rec.Replicas,
+		CreatedAt: rec.CreatedAt,
+		UpdatedAt: rec.UpdatedAt,
+		Nodes:     nodeViews,
+	}
+}
+
+// deploymentSection renders a stored JSON section as a JSON object,
+// substituting fallback when the stored value is empty or not a JSON
+// object.
+func deploymentSection(raw, fallback string) json.RawMessage {
+	trimmed := bytes.TrimSpace([]byte(raw))
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return json.RawMessage(fallback)
+	}
+	return json.RawMessage(trimmed)
+}
+
+// deploymentObjectValid reports whether raw is absent (empty or null) or
+// a JSON object, the shape the values/rollout sections must have.
+func deploymentObjectValid(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	return trimmed[0] == '{' && json.Valid(trimmed)
+}
+
+// createDeploymentHandler serves POST /api/v1/deployments: it validates
+// the instance definition and persists it through the deployment
+// service. Success yields 201 with the bare record object (nodes empty);
+// a duplicate name yields 409 and invalid input 400. When no deployment
+// service is configured the endpoint reports 501.
+//
+// The AuditLog middleware already records deployment.create for this
+// route; the handler must not write an audit entry itself.
+func createDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "deployment service not configured")
+			return
+		}
+		var req createDeploymentRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		req.Name = strings.TrimSpace(req.Name)
+		req.PackageID = strings.TrimSpace(req.PackageID)
+		if req.Name == "" {
+			writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		if req.PackageID == "" {
+			writeError(w, http.StatusBadRequest, "package_id is required")
+			return
+		}
+		if req.Runtime != "systemd" && req.Runtime != "compose" {
+			writeError(w, http.StatusBadRequest, "runtime must be systemd or compose")
+			return
+		}
+		targets := bytes.TrimSpace(req.Targets)
+		if len(targets) == 0 {
+			writeError(w, http.StatusBadRequest, "targets is required")
+			return
+		}
+		if targets[0] != '{' || !json.Valid(targets) {
+			writeError(w, http.StatusBadRequest, "targets must be a JSON object")
+			return
+		}
+		var sel struct {
+			Group string   `json:"group"`
+			Nodes []string `json:"nodes"`
+		}
+		if err := json.Unmarshal(targets, &sel); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid targets: "+err.Error())
+			return
+		}
+		if strings.TrimSpace(sel.Group) == "" && len(sel.Nodes) == 0 {
+			writeError(w, http.StatusBadRequest, "targets must specify a group or nodes")
+			return
+		}
+		if !deploymentObjectValid(req.Values) {
+			writeError(w, http.StatusBadRequest, "values must be a JSON object")
+			return
+		}
+		if !deploymentObjectValid(req.Rollout) {
+			writeError(w, http.StatusBadRequest, "rollout must be a JSON object")
+			return
+		}
+		if req.Replicas < 0 {
+			writeError(w, http.StatusBadRequest, "replicas must not be negative")
+			return
+		}
+		u, err := uuid.NewV7()
+		if err != nil {
+			slog.Error("api: generate deployment id", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		now := time.Now()
+		rec := store.DeploymentRecord{
+			ID:        u.String(),
+			Name:      req.Name,
+			PackageID: req.PackageID,
+			Runtime:   req.Runtime,
+			Targets:   string(targets),
+			Values:    string(bytes.TrimSpace(req.Values)),
+			Rollout:   string(bytes.TrimSpace(req.Rollout)),
+			Replicas:  req.Replicas,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		if err := svc.Create(r.Context(), rec); err != nil {
+			if errors.Is(err, store.ErrDeploymentExists) {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
+			slog.Error("api: create deployment", "name", req.Name, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusCreated, newDeploymentView(rec, nil))
+	}
+}
+
+// listDeploymentsHandler serves GET /api/v1/deployments: every deployment
+// (newest first) with its per-node rollout state, wrapped as
+// {"deployments": [...]}. When no deployment service is configured the
+// endpoint reports 501.
+func listDeploymentsHandler(svc *deployment.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "deployment service not configured")
+			return
+		}
+		records, err := svc.List(r.Context())
+		if err != nil {
+			slog.Error("api: list deployments", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		views := make([]deploymentView, 0, len(records))
+		for _, rec := range records {
+			nodes, err := svc.Nodes(r.Context(), rec.ID)
+			if err != nil {
+				slog.Error("api: list deployment nodes", "deployment_id", rec.ID, "error", err)
+				writeError(w, http.StatusInternalServerError, "internal error")
+				return
+			}
+			views = append(views, newDeploymentView(rec, nodes))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deployments": views})
+	}
+}
+
+// getDeploymentHandler serves GET /api/v1/deployments/{id}: the bare
+// record object including its per-node rollout state (same shape as
+// create). Unknown ids yield 404. When no deployment service is
+// configured the endpoint reports 501.
+func getDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "deployment service not configured")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		rec, err := svc.Get(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "deployment not found")
+			return
+		}
+		if err != nil {
+			slog.Error("api: get deployment", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		nodes, err := svc.Nodes(r.Context(), id)
+		if err != nil {
+			slog.Error("api: list deployment nodes", "deployment_id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, newDeploymentView(rec, nodes))
+	}
+}
+
+// deleteDeploymentHandler serves DELETE /api/v1/deployments/{id}: it
+// removes the instance and its per-node state. Success yields 204,
+// unknown ids 404. When no deployment service is configured the endpoint
+// reports 501.
+//
+// The AuditLog middleware already records deployment.delete for this
+// route; the handler must not write an audit entry itself.
+func deleteDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "deployment service not configured")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		if err := svc.Delete(r.Context(), id); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "deployment not found")
+				return
+			}
+			slog.Error("api: delete deployment", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// deployDeploymentHandler serves POST /api/v1/deployments/{id}/deploy: it
+// starts the initial rollout asynchronously and answers 202
+// {"status":"deploying"}; the UI polls the deployment's node state until
+// the rollout settles. Rollout errors are logged, not returned. Unknown
+// ids yield 404. When no deployment service is configured the endpoint
+// reports 501.
+//
+// The AuditLog middleware already records deployment.deploy for this
+// route; the handler must not write an audit entry itself.
+func deployDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "deployment service not configured")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		if _, err := svc.Get(r.Context(), id); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "deployment not found")
+				return
+			}
+			slog.Error("api: get deployment for deploy", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		go func() {
+			if err := svc.Deploy(context.WithoutCancel(r.Context()), id); err != nil {
+				slog.Error("api: deployment rollout failed", "deployment_id", id, "error", err)
+			}
+		}()
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "deploying"})
+	}
+}
+
+// upgradeDeploymentHandler serves POST
+// /api/v1/deployments/{id}/upgrade {package_id}: it starts the upgrade
+// rollout asynchronously and answers 202 {"status":"upgrading"}. A
+// missing package_id yields 400, unknown ids 404. Rollout errors
+// (including automatic rollback outcomes) are logged, not returned. When
+// no deployment service is configured the endpoint reports 501.
+//
+// The AuditLog middleware already records deployment.upgrade for this
+// route; the handler must not write an audit entry itself.
+func upgradeDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "deployment service not configured")
+			return
+		}
+		var req upgradeDeploymentRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		req.PackageID = strings.TrimSpace(req.PackageID)
+		if req.PackageID == "" {
+			writeError(w, http.StatusBadRequest, "package_id is required")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		if _, err := svc.Get(r.Context(), id); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "deployment not found")
+				return
+			}
+			slog.Error("api: get deployment for upgrade", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		go func() {
+			if err := svc.Upgrade(context.WithoutCancel(r.Context()), id, req.PackageID); err != nil {
+				slog.Error("api: deployment upgrade failed", "deployment_id", id, "package_id", req.PackageID, "error", err)
+			}
+		}()
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "upgrading"})
+	}
+}
+
+// rollbackDeploymentHandler serves POST
+// /api/v1/deployments/{id}/rollback: it switches every target node back
+// to its previous release asynchronously and answers 202
+// {"status":"rolling_back"}. When no target node remembers a previous
+// release the request fails synchronously with 409; unknown ids yield
+// 404. Rollout errors are logged, not returned. When no deployment
+// service is configured the endpoint reports 501.
+//
+// The AuditLog middleware already records deployment.rollback for this
+// route; the handler must not write an audit entry itself.
+func rollbackDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "deployment service not configured")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		if _, err := svc.Get(r.Context(), id); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "deployment not found")
+				return
+			}
+			slog.Error("api: get deployment for rollback", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		nodes, err := svc.Nodes(r.Context(), id)
+		if err != nil {
+			slog.Error("api: list deployment nodes for rollback", "deployment_id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		hasPrevious := false
+		for _, n := range nodes {
+			if n.PreviousVersion != "" && n.PreviousReleaseDir != "" {
+				hasPrevious = true
+				break
+			}
+		}
+		if !hasPrevious {
+			writeError(w, http.StatusConflict, "no previous version to roll back to")
+			return
+		}
+		go func() {
+			if err := svc.Rollback(context.WithoutCancel(r.Context()), id); err != nil {
+				slog.Error("api: deployment rollback failed", "deployment_id", id, "error", err)
+			}
+		}()
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "rolling_back"})
+	}
+}
+
+// deploymentPreviewHandler serves GET
+// /api/v1/deployments/{id}/preview?package_id=: it projects the package's
+// deployment plan (steps, rendered files, changes relative to the nodes'
+// current version, preflight) without dispatching anything. A missing
+// package_id yields 400, an unknown deployment or package 404 and an
+// unsuitable package 400. When no deployment service is configured the
+// endpoint reports 501.
+func deploymentPreviewHandler(svc *deployment.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "deployment service not configured")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		packageID := strings.TrimSpace(r.URL.Query().Get("package_id"))
+		if packageID == "" {
+			writeError(w, http.StatusBadRequest, "package_id is required")
+			return
+		}
+		plan, err := svc.Preview(r.Context(), id, packageID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "deployment or package not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		steps := make([]deployStepView, 0, len(plan.Steps))
+		for _, s := range plan.Steps {
+			steps = append(steps, deployStepView{ID: s.ID, Module: s.Module, Args: s.Args})
+		}
+		files := make([]deployFileView, 0, len(plan.Files))
+		for _, f := range plan.Files {
+			files = append(files, deployFileView{Path: f.Path, Content: f.Content, Mode: f.Mode})
+		}
+		preflight := make([]deployPreflightView, 0, len(plan.Preflight))
+		for _, item := range plan.Preflight {
+			preflight = append(preflight, deployPreflightView{Type: item.Type, Args: item.Args})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"steps":     steps,
+			"files":     files,
+			"changes":   plan.Changes,
+			"preflight": preflight,
+		})
+	}
+}

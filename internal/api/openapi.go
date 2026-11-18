@@ -56,6 +56,7 @@ const openAPISpec = `{
     { "name": "tasks", "description": "任务编排" },
     { "name": "baseline", "description": "服务器基线应用" },
     { "name": "packages", "description": "安装包导入与查询" },
+    { "name": "deployments", "description": "部署实例管理（创建/部署/升级/回滚/预览）" },
     { "name": "artifacts", "description": "制品元数据（下载走 mTLS 端点）" },
     { "name": "trusted-keys", "description": "包签名受信公钥" },
     { "name": "metrics", "description": "PromQL 指标查询" },
@@ -889,6 +890,339 @@ const openAPISpec = `{
             }
           },
           "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/deployments": {
+      "post": {
+        "tags": ["deployments"],
+        "summary": "创建部署实例",
+        "description": "创建一个部署实例：把一个安装包绑定到一组目标节点（targets 为 {\"group\":...} 或 {\"nodes\":[...]}），runtime 为 systemd 或 compose，values 覆盖包参数默认值，rollout 控制分批与失败容忍（缺省 batch=1、max_failures=0）。targets/values/rollout 以 JSON 对象提交并原样存储，响应中渲染为解析后的 JSON 对象。重名返回 409，参数无效返回 400。未配置部署服务时返回 501。",
+        "operationId": "createDeployment",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateDeploymentRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "实例已创建（裸 record 对象，nodes 为空数组）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Deployment" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": {
+            "description": "同名部署实例已存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置部署服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": ["deployments"],
+        "summary": "部署实例列表",
+        "description": "返回全部部署实例（最新优先），每条含解析后的 targets/values/rollout JSON 对象与每节点滚动状态 nodes。未配置部署服务时返回 501。",
+        "operationId": "listDeployments",
+        "responses": {
+          "200": {
+            "description": "部署实例列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeploymentList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置部署服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/deployments/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "部署实例 ID",
+          "schema": { "type": "string" }
+        }
+      ],
+      "get": {
+        "tags": ["deployments"],
+        "summary": "部署实例详情",
+        "description": "返回裸 record 对象（无包装），含解析后的 targets/values/rollout 与每节点滚动状态 nodes（节点/当前版本/上一版本/状态/release 目录）。未知 ID 返回 404。未配置部署服务时返回 501。",
+        "operationId": "getDeployment",
+        "responses": {
+          "200": {
+            "description": "部署实例详情（含 nodes）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Deployment" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置部署服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": ["deployments"],
+        "summary": "删除部署实例",
+        "description": "删除部署实例及其每节点状态；不触碰节点上已部署的 release。未知 ID 返回 404。未配置部署服务时返回 501。",
+        "operationId": "deleteDeployment",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "responses": {
+          "204": { "description": "实例已删除" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置部署服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/deployments/{id}/deploy": {
+      "post": {
+        "tags": ["deployments"],
+        "summary": "初次部署",
+        "description": "异步展开目标节点并按 rollout.batch 分批部署：每节点构造步骤序列、经包预检创建任务并轮询至终态，节点状态置为 running（记录包版本与 release 目录）或 failed；批内失败数超过 max_failures 时停止后续批次，剩余节点保持 pending。立即返回 202 {\"status\":\"deploying\"}，客户端轮询实例详情的 nodes 状态直至终态；滚动错误只记日志。未知 ID 返回 404。未配置部署服务时返回 501。",
+        "operationId": "deployDeployment",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "部署实例 ID",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "部署已开始（异步）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeploymentAccepted" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置部署服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/deployments/{id}/upgrade": {
+      "post": {
+        "tags": ["deployments"],
+        "summary": "升级部署实例",
+        "description": "异步把实例升级到 package_id 指定的新包版本：每节点须已有运行中的 release，其当前版本/目录成为 previous；成功后节点运行新版本并记住旧版本供回滚，实例记录改绑新包。任务失败时按新包的 upgrade.rollback 策略处理：switch（缺省）自动切回 previous 并重启（节点 rolled_back），restore_required/none 停止待人工处理（节点 failed）。立即返回 202 {\"status\":\"upgrading\"}；缺少 package_id 返回 400，未知 ID 返回 404。未配置部署服务时返回 501。",
+        "operationId": "upgradeDeployment",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "部署实例 ID",
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpgradeDeploymentRequest" }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "升级已开始（异步）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeploymentAccepted" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置部署服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/deployments/{id}/rollback": {
+      "post": {
+        "tags": ["deployments"],
+        "summary": "回滚部署实例",
+        "description": "异步把每个目标节点切回其 previous release（release.switch + 重启 + 就绪等待），成功后节点 rolled_back，previous 提升为 current 并清空 previous 字段。没有任何节点记住 previous 版本/目录时同步返回 409；未知 ID 返回 404。立即返回 202 {\"status\":\"rolling_back\"}，客户端轮询 nodes 状态。P1 以实例当前包构造回滚步骤（跨包回滚边界留待 P3）。未配置部署服务时返回 501。",
+        "operationId": "rollbackDeployment",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "部署实例 ID",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "回滚已开始（异步）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeploymentAccepted" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "没有可回滚的 previous 版本",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置部署服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/deployments/{id}/preview": {
+      "get": {
+        "tags": ["deployments"],
+        "summary": "部署计划预览",
+        "description": "只读投影把 package_id 部署到实例目标的计划：steps 为渲染后的步骤（args 为 JSON 对象），files 为渲染后的文件（path/content/mode），changes 为相对首个目标节点当前版本的变化描述（首次部署/升级/仅配置变更、新镜像、新文件/变更文件），preflight 为包声明的预检项。同版本预览跳过制品下发步骤（artifact.fetch/file.extract/docker.load）。不创建任务、不写任何状态。缺少 package_id 返回 400，实例或包不存在返回 404，包内容不适合部署返回 400。GET 请求豁免 CSRF。未配置部署服务时返回 501。",
+        "operationId": "previewDeployment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "部署实例 ID",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "package_id",
+            "in": "query",
+            "required": true,
+            "description": "预览目标包 ID（name-version-revision）",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "部署计划：步骤、渲染文件、变更列表与预检项",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DeploymentPreviewResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": {
+            "description": "部署实例或包不存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置部署服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
         }
       }
     },
@@ -1892,6 +2226,128 @@ const openAPISpec = `{
             "items": { "$ref": "#/components/schemas/DeployPreflightItem" }
           },
           "note": { "type": "string", "description": "补充说明；节点平台缺失默认 linux/amd64 时记录" }
+        }
+      },
+      "DeploymentTargets": {
+        "type": "object",
+        "description": "目标选择器：group 选中该分组全部节点，nodes 显式指定节点 ID 列表；至少提供其一（同时提供时 group 优先）",
+        "properties": {
+          "group": { "type": "string", "description": "节点分组名" },
+          "nodes": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "显式目标节点 ID 列表"
+          }
+        }
+      },
+      "DeploymentRollout": {
+        "type": "object",
+        "description": "分批滚动策略；缺省 batch=1、max_failures=0",
+        "properties": {
+          "batch": { "type": "integer", "description": "每批节点数（非正数按 1 处理）", "default": 1 },
+          "max_failures": { "type": "integer", "description": "批内允许的最大失败数，超过即停止后续批次", "default": 0 }
+        }
+      },
+      "CreateDeploymentRequest": {
+        "type": "object",
+        "required": ["name", "package_id", "runtime", "targets"],
+        "properties": {
+          "name": { "type": "string", "description": "实例名（唯一，同时作为任务 instance 与节点上的应用目录名）" },
+          "package_id": { "type": "string", "description": "包 ID（name-version-revision）" },
+          "runtime": { "type": "string", "enum": ["systemd", "compose"], "description": "运行时" },
+          "targets": { "$ref": "#/components/schemas/DeploymentTargets" },
+          "values": { "type": "object", "description": "覆盖包参数默认值的模板参数 JSON 对象" },
+          "rollout": { "$ref": "#/components/schemas/DeploymentRollout" },
+          "replicas": { "type": "integer", "description": "副本数（P1 仅记录，不参与滚动）", "default": 0 }
+        }
+      },
+      "UpgradeDeploymentRequest": {
+        "type": "object",
+        "required": ["package_id"],
+        "properties": {
+          "package_id": { "type": "string", "description": "升级目标包 ID（name-version-revision）" }
+        }
+      },
+      "DeploymentNode": {
+        "type": "object",
+        "description": "实例内一个节点的滚动状态",
+        "properties": {
+          "node_id": { "type": "string" },
+          "current_version": { "type": "string", "description": "节点当前运行的包版本；未部署时为空" },
+          "previous_version": { "type": "string", "description": "上一版本（回滚目标）；无则为空" },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "deploying", "running", "failed", "rolled_back"]
+          },
+          "release_dir": { "type": "string", "description": "当前 release 目录" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "Deployment": {
+        "type": "object",
+        "description": "部署实例（create/get 裸对象返回，list 包装在 deployments 数组内）",
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "package_id": { "type": "string", "description": "当前绑定的包；升级成功后改绑新包" },
+          "runtime": { "type": "string", "enum": ["systemd", "compose"] },
+          "targets": { "$ref": "#/components/schemas/DeploymentTargets" },
+          "values": { "type": "object", "description": "模板参数 JSON 对象；缺省为空对象" },
+          "rollout": { "$ref": "#/components/schemas/DeploymentRollout" },
+          "replicas": { "type": "integer" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" },
+          "nodes": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DeploymentNode" },
+            "description": "每节点滚动状态（按 node_id 排序）；未部署时为空数组"
+          }
+        }
+      },
+      "DeploymentList": {
+        "type": "object",
+        "required": ["deployments"],
+        "properties": {
+          "deployments": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Deployment" }
+          }
+        }
+      },
+      "DeploymentAccepted": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["deploying", "upgrading", "rolling_back"],
+            "description": "异步操作已受理；客户端轮询实例详情的 nodes 状态直至终态"
+          }
+        }
+      },
+      "DeploymentPreviewResponse": {
+        "type": "object",
+        "required": ["steps", "files", "changes", "preflight"],
+        "properties": {
+          "steps": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DeployStep" },
+            "description": "渲染后的步骤序列；同版本预览跳过制品下发步骤"
+          },
+          "files": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DeployFile" }
+          },
+          "changes": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "相对首个目标节点当前版本的变化描述（首次部署/升级/仅配置变更、新镜像、新文件/变更文件）"
+          },
+          "preflight": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/DeployPreflightItem" },
+            "description": "包声明的预检项（规范化参数，模板字符串保留原样）"
+          }
         }
       },
       "ArtifactMeta": {

@@ -437,7 +437,7 @@ func deployRenderContext(p *pkgformat.Package, arch string, merged map[string]an
 	layout := deploy.NewLayout(p, instance)
 	ctx := render.NewValidateContext(p, arch)
 	ctx.Params = merged
-	ctx.Instance = render.InstanceInfo{Name: layout.Instance, Release: layout.Release, Shared: layout.Shared}
+	ctx.Instance = render.InstanceInfo{Name: layout.Instance, Release: layout.Release, Shared: layout.Shared, Current: layout.Current}
 	return ctx
 }
 

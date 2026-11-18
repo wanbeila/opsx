@@ -39,6 +39,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
+	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
@@ -142,20 +143,21 @@ func (o Options) withDefaults() Options {
 // Server is the assembled control plane. Create it with New, begin serving
 // with Start and tear everything down with Close.
 type Server struct {
-	opts      Options
-	store     *store.Store
-	masterKey seal.Key
-	ca        *pki.CA
-	tlsCfg    *tls.Config
-	handler   http.Handler
-	logger    *slog.Logger
-	sessions  *registry
-	tasks     *task.Service
-	artifacts *artifact.Service
-	importer  *pkgimport.Importer
-	tsdb      *tsdb.DB
-	limiter   *tsdb.SeriesLimiter
-	initToken string // pending initialization token, empty once initialized
+	opts        Options
+	store       *store.Store
+	masterKey   seal.Key
+	ca          *pki.CA
+	tlsCfg      *tls.Config
+	handler     http.Handler
+	logger      *slog.Logger
+	sessions    *registry
+	tasks       *task.Service
+	deployments *deployment.Service
+	artifacts   *artifact.Service
+	importer    *pkgimport.Importer
+	tsdb        *tsdb.DB
+	limiter     *tsdb.SeriesLimiter
+	initToken   string // pending initialization token, empty once initialized
 
 	walMu      sync.Mutex // guards walBacklog
 	walBacklog map[string]WALBacklog
@@ -218,6 +220,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.tasks = task.NewService(st, taskSessionLookup{srv: s}, o.Logger, task.WithReconcileWindow(o.ReconcileWindow))
+	s.deployments = deployment.NewService(st, s.tasks, taskSessionLookup{srv: s}, o.Logger)
 	s.artifacts = artifact.NewService(filepath.Join(o.DataDir, "artifacts"), st)
 	s.importer = pkgimport.NewImporter(st, s.artifacts, o.AllowUnsignedPackages)
 	fail := func(err error) (*Server, error) {
@@ -296,6 +299,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		Enroll:        enrollSvc,
 		TSDB:          db,
 		Tasks:         s.tasks,
+		Deployments:   s.deployments,
 		Packages:      s.importer,
 		Artifacts:     s.artifacts,
 		Sessions:      taskSessionLookup{srv: s},

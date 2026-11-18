@@ -124,19 +124,24 @@ func CSRF(enabled bool) func(http.Handler) http.Handler {
 // those routes to avoid double records. Handlers for the routes listed
 // here must NOT write audit entries themselves.
 var auditActions = map[string]string{
-	"POST /api/v1/tokens":                  "token.create",
-	"DELETE /api/v1/tokens/{id}":           "token.delete",
-	"DELETE /api/v1/nodes/{id}":            "node.delete",
-	"POST /api/v1/tasks":                   "task.create",
-	"POST /api/v1/tasks/{id}/cancel":       "task.cancel",
-	"POST /api/v1/baseline/apply":          "baseline.apply",
-	"POST /api/v1/packages/import":         "package.import",
-	"POST /api/v1/packages/deploy":         "package.deploy",
-	"POST /api/v1/trusted-keys":            "trustedkey.add",
-	"DELETE /api/v1/trusted-keys/{key_id}": "trustedkey.remove",
-	"POST /api/v1/backup":                  "backup.create",
-	"PUT /api/v1/settings":                 "settings.update",
-	"POST /api/v1/audit/verify":            "audit.verify",
+	"POST /api/v1/tokens":                    "token.create",
+	"DELETE /api/v1/tokens/{id}":             "token.delete",
+	"DELETE /api/v1/nodes/{id}":              "node.delete",
+	"POST /api/v1/tasks":                     "task.create",
+	"POST /api/v1/tasks/{id}/cancel":         "task.cancel",
+	"POST /api/v1/baseline/apply":            "baseline.apply",
+	"POST /api/v1/packages/import":           "package.import",
+	"POST /api/v1/packages/deploy":           "package.deploy",
+	"POST /api/v1/deployments":               "deployment.create",
+	"DELETE /api/v1/deployments/{id}":        "deployment.delete",
+	"POST /api/v1/deployments/{id}/deploy":   "deployment.deploy",
+	"POST /api/v1/deployments/{id}/upgrade":  "deployment.upgrade",
+	"POST /api/v1/deployments/{id}/rollback": "deployment.rollback",
+	"POST /api/v1/trusted-keys":              "trustedkey.add",
+	"DELETE /api/v1/trusted-keys/{key_id}":   "trustedkey.remove",
+	"POST /api/v1/backup":                    "backup.create",
+	"PUT /api/v1/settings":                   "settings.update",
+	"POST /api/v1/audit/verify":              "audit.verify",
 }
 
 // AuditLog appends an audit record after each mutating request completes
