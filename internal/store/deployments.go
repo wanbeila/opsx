@@ -1,0 +1,253 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// ErrDeploymentExists is returned when creating a deployment whose name
+// is already taken by another deployment.
+var ErrDeploymentExists = errors.New("deployment name already exists")
+
+// Deployment node status values.
+const (
+	DeploymentNodeStatusPending    = "pending"
+	DeploymentNodeStatusDeploying  = "deploying"
+	DeploymentNodeStatusRunning    = "running"
+	DeploymentNodeStatusFailed     = "failed"
+	DeploymentNodeStatusRolledBack = "rolled_back"
+)
+
+// DeploymentRecord is a deployment instance binding one package to a set
+// of target nodes. Targets, Values, Bind and Rollout hold the JSON
+// sections of the Deployment manifest verbatim. Runtime is "systemd" or
+// "compose".
+type DeploymentRecord struct {
+	ID        string
+	Name      string
+	PackageID string
+	Runtime   string
+	Targets   string // JSON {"group":...,"nodes":[...]}
+	Values    string // JSON template values
+	Bind      string // JSON port bindings
+	Rollout   string // JSON {"batch":...,"max_failures":...}
+	Replicas  int
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// DeploymentNode is the rollout state of one node within a deployment.
+// CurrentVersion/PreviousVersion track the release the node runs and the
+// one it ran before; Status is pending|deploying|running|failed|rolled_back.
+type DeploymentNode struct {
+	DeploymentID    string
+	NodeID          string
+	CurrentVersion  string
+	PreviousVersion string
+	Status          string
+	ReleaseDir      string
+	UpdatedAt       time.Time
+}
+
+// deploymentColumns is the canonical column list used by deployment
+// queries; it must stay in sync with scanDeployment. "values" is quoted
+// because it is a SQLite reserved word.
+const deploymentColumns = `id, name, package_id, runtime, targets, "values", bind, rollout, replicas, created_at, updated_at`
+
+// deploymentNodeColumns is the canonical column list used by deployment
+// node queries; it must stay in sync with scanDeploymentNode.
+const deploymentNodeColumns = `deployment_id, node_id, current_version, previous_version, status, release_dir, updated_at`
+
+// CreateDeployment inserts a new deployment after checking name
+// uniqueness inside the same transaction: if another deployment already
+// uses the name, it returns ErrDeploymentExists.
+func (s *Store) CreateDeployment(ctx context.Context, d DeploymentRecord) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: create deployment %q: %w", d.ID, err)
+	}
+	defer tx.Rollback()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM deployments WHERE name = ?`, d.Name).Scan(&exists); err != nil {
+		return fmt.Errorf("store: create deployment %q: %w", d.ID, err)
+	}
+	if exists > 0 {
+		return ErrDeploymentExists
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO deployments (`+deploymentColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.Name, d.PackageID, d.Runtime, d.Targets, d.Values, d.Bind, d.Rollout, d.Replicas, d.CreatedAt.UnixMilli(), d.UpdatedAt.UnixMilli()); err != nil {
+		return fmt.Errorf("store: create deployment %q: %w", d.ID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: create deployment %q: %w", d.ID, err)
+	}
+	return nil
+}
+
+// GetDeployment returns the deployment with the given id, or ErrNotFound.
+func (s *Store) GetDeployment(ctx context.Context, id string) (DeploymentRecord, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+deploymentColumns+` FROM deployments WHERE id = ?`, id)
+	d, err := scanDeployment(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeploymentRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return DeploymentRecord{}, fmt.Errorf("store: get deployment %q: %w", id, err)
+	}
+	return d, nil
+}
+
+// ListDeployments returns all deployments ordered newest first (ties
+// broken by id).
+func (s *Store) ListDeployments(ctx context.Context) ([]DeploymentRecord, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+deploymentColumns+` FROM deployments ORDER BY created_at DESC, id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list deployments: %w", err)
+	}
+	defer rows.Close()
+	deployments := make([]DeploymentRecord, 0)
+	for rows.Next() {
+		d, err := scanDeployment(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: list deployments: %w", err)
+		}
+		deployments = append(deployments, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list deployments: %w", err)
+	}
+	return deployments, nil
+}
+
+// DeleteDeployment removes the deployment and its per-node state in one
+// transaction. It returns ErrNotFound when no deployment has the given id.
+func (s *Store) DeleteDeployment(ctx context.Context, id string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: delete deployment %q: %w", id, err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM deployments WHERE id = ?`, id)
+	if err := checkUpdated(res, err, "delete deployment", id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM deployment_nodes WHERE deployment_id = ?`, id); err != nil {
+		return fmt.Errorf("store: delete deployment %q: %w", id, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: delete deployment %q: %w", id, err)
+	}
+	return nil
+}
+
+// UpsertDeploymentNode inserts or replaces the rollout state of one node
+// within a deployment, keyed by (deployment_id, node_id). An empty Status
+// defaults to pending.
+func (s *Store) UpsertDeploymentNode(ctx context.Context, n DeploymentNode) error {
+	if n.Status == "" {
+		n.Status = DeploymentNodeStatusPending
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO deployment_nodes (`+deploymentNodeColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(deployment_id, node_id) DO UPDATE SET
+		   current_version = excluded.current_version,
+		   previous_version = excluded.previous_version,
+		   status = excluded.status,
+		   release_dir = excluded.release_dir,
+		   updated_at = excluded.updated_at`,
+		n.DeploymentID, n.NodeID, n.CurrentVersion, n.PreviousVersion, n.Status, n.ReleaseDir, n.UpdatedAt.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("store: upsert deployment node %q/%q: %w", n.DeploymentID, n.NodeID, err)
+	}
+	return nil
+}
+
+// GetDeploymentNode returns the rollout state of one node within a
+// deployment, or ErrNotFound.
+func (s *Store) GetDeploymentNode(ctx context.Context, deploymentID, nodeID string) (DeploymentNode, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+deploymentNodeColumns+` FROM deployment_nodes WHERE deployment_id = ? AND node_id = ?`,
+		deploymentID, nodeID)
+	n, err := scanDeploymentNode(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeploymentNode{}, ErrNotFound
+	}
+	if err != nil {
+		return DeploymentNode{}, fmt.Errorf("store: get deployment node %q/%q: %w", deploymentID, nodeID, err)
+	}
+	return n, nil
+}
+
+// ListDeploymentNodes returns the per-node state of a deployment ordered
+// by node id.
+func (s *Store) ListDeploymentNodes(ctx context.Context, deploymentID string) ([]DeploymentNode, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+deploymentNodeColumns+` FROM deployment_nodes WHERE deployment_id = ? ORDER BY node_id`,
+		deploymentID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list deployment nodes %q: %w", deploymentID, err)
+	}
+	defer rows.Close()
+	nodes := make([]DeploymentNode, 0)
+	for rows.Next() {
+		n, err := scanDeploymentNode(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: list deployment nodes %q: %w", deploymentID, err)
+		}
+		nodes = append(nodes, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list deployment nodes %q: %w", deploymentID, err)
+	}
+	return nodes, nil
+}
+
+// scanDeployment decodes one deployments row. It accepts both *sql.Row
+// and *sql.Rows.
+func scanDeployment(row interface{ Scan(dest ...any) error }) (DeploymentRecord, error) {
+	var d DeploymentRecord
+	var createdAt, updatedAt int64
+	err := row.Scan(&d.ID, &d.Name, &d.PackageID, &d.Runtime, &d.Targets, &d.Values, &d.Bind, &d.Rollout, &d.Replicas, &createdAt, &updatedAt)
+	if err != nil {
+		return DeploymentRecord{}, err
+	}
+	d.CreatedAt = time.UnixMilli(createdAt)
+	d.UpdatedAt = time.UnixMilli(updatedAt)
+	return d, nil
+}
+
+// scanDeploymentNode decodes one deployment_nodes row. It accepts both
+// *sql.Row and *sql.Rows.
+func scanDeploymentNode(row interface{ Scan(dest ...any) error }) (DeploymentNode, error) {
+	var n DeploymentNode
+	var updatedAt int64
+	err := row.Scan(&n.DeploymentID, &n.NodeID, &n.CurrentVersion, &n.PreviousVersion, &n.Status, &n.ReleaseDir, &updatedAt)
+	if err != nil {
+		return DeploymentNode{}, err
+	}
+	n.UpdatedAt = time.UnixMilli(updatedAt)
+	return n, nil
+}
