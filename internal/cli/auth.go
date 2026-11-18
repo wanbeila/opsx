@@ -151,6 +151,9 @@ func callAPI(client *http.Client, sess *cliSession, method, path string, body an
 	req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: sess.SessionCookie})
 	if method != http.MethodGet && sess.CSRFToken != "" {
 		req.Header.Set(auth.CSRFHeaderName, sess.CSRFToken)
+		// Double-submit cookie CSRF: the backend compares the header
+		// against the _csrf cookie, so both must travel together.
+		req.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: sess.CSRFToken})
 	}
 	resp, err := client.Do(req)
 	if err != nil {
