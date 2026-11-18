@@ -96,3 +96,17 @@ func listAuditLogsHandler(st *store.Store) http.HandlerFunc {
 		writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
 	}
 }
+
+// verifyAuditChainHandler serves POST /api/v1/audit/verify: it recomputes
+// the audit hash chain and reports whether it is intact. A broken chain
+// returns valid=false with the verification error message.
+func verifyAuditChainHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		err := audit.VerifyChain(r.Context(), st)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"valid": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"valid": true})
+	}
+}

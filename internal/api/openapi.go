@@ -1152,6 +1152,155 @@ const openAPISpec = `{
         }
       }
     },
+    "/api/v1/audit/verify": {
+      "post": {
+        "tags": ["audit"],
+        "summary": "校验审计哈希链",
+        "description": "重算审计日志哈希链，返回是否完整。损坏时 valid=false 并附错误信息。",
+        "operationId": "verifyAuditChain",
+        "responses": {
+          "200": {
+            "description": "校验结果",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "valid": { "type": "boolean" },
+                    "error": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/v1/nodes/{id}/facts": {
+      "get": {
+        "tags": ["nodes"],
+        "summary": "节点主机信息",
+        "description": "返回节点最近上报的主机 facts（操作系统/内核/磁盘/网卡等）。尚未上报时 404。",
+        "operationId": "getNodeFacts",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "主机 facts（JSON 对象）" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/v1/nodes/{id}/facts-history": {
+      "get": {
+        "tags": ["nodes"],
+        "summary": "节点主机信息变更历史",
+        "description": "返回节点 facts 的历史快照（最新优先），用于变更历史展示。",
+        "operationId": "getNodeFactsHistory",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "{ history: [{ changed_at, facts }] }" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/v1/backup": {
+      "post": {
+        "tags": ["backup"],
+        "summary": "创建备份",
+        "description": "快照控制面数据（SQLite VACUUM INTO + TSDB 文件）为 tar.gz，存于 <DataDir>/backups。不含主密钥。恢复须停服务走 CLI（opsx restore）。",
+        "operationId": "createBackup",
+        "responses": {
+          "201": { "description": "备份元数据 { name, size, created_at }" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "501": { "description": "未配置数据目录" }
+        }
+      }
+    },
+    "/api/v1/backups": {
+      "get": {
+        "tags": ["backup"],
+        "summary": "备份列表",
+        "description": "列出 <DataDir>/backups 下的备份归档（最新优先）。",
+        "operationId": "listBackups",
+        "responses": {
+          "200": { "description": "{ backups: [{ name, size, created_at }] }" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "501": { "description": "未配置数据目录" }
+        }
+      }
+    },
+    "/api/v1/backups/{name}/download": {
+      "get": {
+        "tags": ["backup"],
+        "summary": "下载备份",
+        "description": "流式下载指定备份归档。name 校验为纯文件名，防路径穿越。",
+        "operationId": "downloadBackup",
+        "parameters": [
+          { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "tar.gz 二进制流" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/v1/key-escrow/status": {
+      "get": {
+        "tags": ["backup"],
+        "summary": "主密钥托管状态",
+        "description": "返回主密钥文件是否存在。导出/导入须走 CLI（opsx key-export / key-import，需交互口令）。",
+        "operationId": "keyEscrowStatus",
+        "responses": {
+          "200": { "description": "{ master_key_present, master_key_file }" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "501": { "description": "未配置主密钥路径" }
+        }
+      }
+    },
+    "/api/v1/settings": {
+      "get": {
+        "tags": ["settings"],
+        "summary": "读取系统设置",
+        "description": "返回各配置项当前值（存储值或默认值）与默认值。服务端选项（TSDB/心跳/证书）修改后需重启生效。",
+        "operationId": "getSettings",
+        "responses": {
+          "200": { "description": "{ settings: {key:value}, defaults: {key:value} }" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      },
+      "put": {
+        "tags": ["settings"],
+        "summary": "更新系统设置",
+        "description": "校验并持久化设置。仅接受已知键，值不可为空，未知键 400。",
+        "operationId": "putSettings",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "settings": { "type": "object", "additionalProperties": { "type": "string" } }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "更新后的 { settings, defaults }" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
     "/api/v1/init": {
       "post": {
         "tags": ["init"],

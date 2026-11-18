@@ -134,6 +134,9 @@ var auditActions = map[string]string{
 	"POST /api/v1/packages/deploy":         "package.deploy",
 	"POST /api/v1/trusted-keys":            "trustedkey.add",
 	"DELETE /api/v1/trusted-keys/{key_id}": "trustedkey.remove",
+	"POST /api/v1/backup":                  "backup.create",
+	"PUT /api/v1/settings":                 "settings.update",
+	"POST /api/v1/audit/verify":            "audit.verify",
 }
 
 // AuditLog appends an audit record after each mutating request completes

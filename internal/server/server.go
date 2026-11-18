@@ -292,13 +292,15 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	// exact patterns, so ServeMux routes them ahead of this subtree; the
 	// SPA fallback below never sees /api/ paths.
 	mux.Handle("/api/v1/", api.NewRouter(st, api.RouterOptions{
-		CSRFEnabled: true,
-		Enroll:      enrollSvc,
-		TSDB:        db,
-		Tasks:       s.tasks,
-		Packages:    s.importer,
-		Artifacts:   s.artifacts,
-		Sessions:    taskSessionLookup{srv: s},
+		CSRFEnabled:   true,
+		Enroll:        enrollSvc,
+		TSDB:          db,
+		Tasks:         s.tasks,
+		Packages:      s.importer,
+		Artifacts:     s.artifacts,
+		Sessions:      taskSessionLookup{srv: s},
+		DataDir:       o.DataDir,
+		MasterKeyFile: o.MasterKeyFile,
 	}))
 
 	if *o.UIEnabled {

@@ -72,6 +72,13 @@ type RouterOptions struct {
 	// lookup for the TailLogs SSE stream). When nil, that endpoint
 	// returns 501 until the session registry is wired in.
 	Sessions task.SessionLookup
+	// DataDir is the control-plane data directory, used by the backup
+	// endpoints to locate opsx.db/tsdb and store backup archives. When
+	// empty, the backup endpoints return 501.
+	DataDir string
+	// MasterKeyFile is the master key path, used by the key-escrow status
+	// endpoint. When empty, that endpoint returns 501.
+	MasterKeyFile string
 }
 
 // NewRouter assembles the management REST API. The middleware chain is
@@ -123,6 +130,8 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/nodes", listNodesHandler(st))
 		r.Get("/nodes/{id}", getNodeHandler(st))
 		r.Delete("/nodes/{id}", deleteNodeHandler(st))
+		r.Get("/nodes/{id}/facts", nodeFactsHandler(st))
+		r.Get("/nodes/{id}/facts-history", nodeFactsHistoryHandler(st))
 		// SSE log stream: GET is CSRF-exempt; the handler forwards the
 		// node's TailLogs stream and stores nothing.
 		r.Get("/nodes/{id}/logs", logsHandler(opts.Sessions))
@@ -134,6 +143,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/metrics/query", metricsQueryHandler(opts.TSDB))
 		r.Get("/metrics/query_range", metricsQueryRangeHandler(opts.TSDB))
 		r.Get("/audit/logs", listAuditLogsHandler(st))
+		r.Post("/audit/verify", verifyAuditChainHandler(st))
 
 		r.Post("/tasks", createTaskHandler(opts.Tasks, st))
 		r.Get("/tasks", listTasksHandler(opts.Tasks))
@@ -158,6 +168,14 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/trusted-keys", listTrustedKeysHandler(st))
 		r.Post("/trusted-keys", addTrustedKeyHandler(st))
 		r.Delete("/trusted-keys/{key_id}", removeTrustedKeyHandler(st))
+
+		r.Post("/backup", createBackupHandler(opts.DataDir))
+		r.Get("/backups", listBackupsHandler(opts.DataDir))
+		r.Get("/backups/{name}/download", downloadBackupHandler(opts.DataDir))
+		r.Get("/key-escrow/status", keyEscrowStatusHandler(opts.MasterKeyFile))
+
+		r.Get("/settings", getSettingsHandler(st))
+		r.Put("/settings", putSettingsHandler(st))
 	})
 	return r
 }
