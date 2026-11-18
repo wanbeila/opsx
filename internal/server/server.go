@@ -41,6 +41,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
+	"github.com/suaniao-tech/opsx/internal/server/builtin"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
@@ -193,6 +194,12 @@ func New(ctx context.Context, o Options) (*Server, error) {
 
 	st, err := store.Open(filepath.Join(o.DataDir, "opsx.db"))
 	if err != nil {
+		return nil, err
+	}
+	// Register embedded built-in packages (trust "builtin") right after
+	// migrations; idempotent across restarts.
+	if err := builtin.Register(ctx, st); err != nil {
+		st.Close()
 		return nil, err
 	}
 	db, err := tsdb.Open(o.TSDBDir, o.TSDBRetention, o.OOOWindow)

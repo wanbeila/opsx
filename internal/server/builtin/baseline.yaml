@@ -1,0 +1,32 @@
+# 内置最小服务器基线包（M2-P3）。
+# 包只声明元数据、参数与预检；基线步骤由基线应用 API 按 params 构造。
+# 无 runtime 制品：static 占位满足 Validate 的“至少一种 runtime”要求。
+apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata: { name: server-baseline, version: 1.0.0, revision: 1 }
+platforms: [linux/amd64, linux/arm64, linux/loong64]
+scope: node
+provides: [baseline]
+
+params:
+  type: object
+  properties:
+    ntp_servers:  { type: array, items: { type: string }, default: [] }
+    hostname:     { type: string, default: "" }
+    ops_user:     { type: string, default: ops }
+    swap_off:     { type: boolean, default: true }
+    serve:        { type: boolean, default: false }
+    allow_subnet: { type: string, default: "10.0.0.0/8" }
+    ports:        { type: array, default: [] }
+    dry_run:      { type: boolean, default: false }
+    sysctl:       { type: object, default: { vm.overcommit_memory: "1" } }
+    nofile:       { type: integer, default: 65536 }
+
+runtimes:
+  static: {}
+
+preflight:
+  - clock: {}
+
+health:
+  readiness: { exec: { command: ["hostname"] }, period: 5s, failures: 3 }
