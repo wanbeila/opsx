@@ -47,16 +47,24 @@ export default function Login() {
         alignItems: 'center',
         justifyContent: 'center',
         padding: 16,
+        background: 'linear-gradient(180deg, #f1f3f8 0%, #f7f8fa 360px)',
       }}
     >
       {contextHolder}
       <Card
-        style={{ width: '100%', maxWidth: 400, boxShadow: '0 4px 6px rgba(0, 0, 0, 0.3)' }}
+        style={{
+          width: '100%',
+          maxWidth: 400,
+          borderRadius: 12,
+          border: '1px solid #eef0f3',
+          background: '#ffffff',
+          boxShadow: '0 4px 24px rgba(16, 24, 40, 0.08)',
+        }}
         styles={{ body: { padding: 40 } }}
       >
         <div style={{ textAlign: 'center', marginBottom: 32 }}>
-          <h1 style={{ margin: 0, fontSize: 28, fontWeight: 600, color: '#f1f5f9' }}>opsx</h1>
-          <p style={{ margin: '8px 0 0', fontSize: 14, color: '#94a3b8' }}>服务器管理系统</p>
+          <h1 style={{ margin: 0, fontSize: 28, fontWeight: 600, color: '#18181b' }}>opsx</h1>
+          <p style={{ margin: '8px 0 0', fontSize: 14, color: '#6b7280' }}>服务器管理系统</p>
         </div>
         <Form<LoginForm> layout="vertical" onFinish={onFinish} requiredMark={false} size="large">
           <Form.Item label="用户名" name="username" rules={[{ required: true, message: '请输入用户名' }]}>

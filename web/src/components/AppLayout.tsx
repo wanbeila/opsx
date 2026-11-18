@@ -1,20 +1,35 @@
 import { Layout, Menu } from 'antd'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
+import {
+  Server,
+  KeyRound,
+  Layers,
+  LayoutDashboard,
+  ListChecks,
+  ScrollText,
+  Package,
+  ShieldCheck,
+  DatabaseBackup,
+  Settings,
+  Bell,
+  BookOpen,
+} from 'lucide-react'
 
 const { Sider, Header, Content } = Layout
 
-// Sidebar entries follow docs/superpowers/design/index.html.
+// Sidebar entries follow docs/superpowers/design/index.html, with lucide
+// line icons for a refined, professional look (no emoji).
 const menuItems = [
-  { key: '/nodes', label: '服务器' },
-  { key: '/tokens', label: '令牌' },
-  { key: '/baseline', label: '基线' },
-  { key: '/dashboard', label: '看板' },
-  { key: '/tasks', label: '任务' },
-  { key: '/logs', label: '日志' },
-  { key: '/packages', label: '安装包' },
-  { key: '/audit', label: '审计' },
-  { key: '/backup', label: '备份' },
-  { key: '/settings', label: '设置' },
+  { key: '/nodes', label: '服务器', icon: <Server size={16} /> },
+  { key: '/tokens', label: '令牌', icon: <KeyRound size={16} /> },
+  { key: '/baseline', label: '基线', icon: <Layers size={16} /> },
+  { key: '/dashboard', label: '看板', icon: <LayoutDashboard size={16} /> },
+  { key: '/tasks', label: '任务', icon: <ListChecks size={16} /> },
+  { key: '/logs', label: '日志', icon: <ScrollText size={16} /> },
+  { key: '/packages', label: '安装包', icon: <Package size={16} /> },
+  { key: '/audit', label: '审计', icon: <ShieldCheck size={16} /> },
+  { key: '/backup', label: '备份', icon: <DatabaseBackup size={16} /> },
+  { key: '/settings', label: '设置', icon: <Settings size={16} /> },
 ]
 
 const pageTitles: Record<string, string> = {
@@ -40,25 +55,50 @@ export default function AppLayout() {
   return (
     <Layout style={{ height: '100vh', overflow: 'hidden' }}>
       <Sider
-        width={200}
-        style={{ background: '#1e293b', borderRight: '1px solid #334155', overflowY: 'auto', height: '100vh' }}
+        width={220}
+        style={{
+          background: '#ffffff',
+          borderRight: '1px solid #eef0f3',
+          overflowY: 'auto',
+          height: '100vh',
+        }}
       >
         <div
           style={{
-            padding: '0 20px 20px',
-            paddingTop: 20,
-            borderBottom: '1px solid #334155',
-            marginBottom: 16,
+            padding: '20px 20px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
           }}
         >
-          <h2 style={{ margin: 0, fontSize: 20, fontWeight: 600, color: '#f1f5f9' }}>opsx</h2>
+          <div
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 8,
+              background: 'linear-gradient(135deg, #5e6ad2, #8b5cf6)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              color: '#fff',
+              fontWeight: 700,
+              fontSize: 15,
+              boxShadow: '0 2px 6px rgba(94,106,210,0.35)',
+            }}
+          >
+            o
+          </div>
+          <span style={{ fontSize: 17, fontWeight: 650, letterSpacing: '-0.02em', color: '#18181b' }}>
+            opsx
+          </span>
+          <span style={{ marginLeft: 'auto', fontSize: 11, color: '#9ca3af' }}>v0.2</span>
         </div>
         <Menu
           mode="inline"
           selectedKeys={[selectedKey]}
           items={menuItems}
           onClick={({ key }) => navigate(key)}
-          style={{ background: 'transparent', borderInlineEnd: 'none' }}
+          style={{ background: 'transparent', borderInlineEnd: 'none', padding: '0 12px' }}
         />
       </Sider>
       <Layout style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
@@ -66,32 +106,50 @@ export default function AppLayout() {
           style={{
             height: 60,
             flexShrink: 0,
-            background: '#1e293b',
-            borderBottom: '1px solid #334155',
+            background: '#ffffff',
+            borderBottom: '1px solid #eef0f3',
             padding: '0 24px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
           }}
         >
-          <span style={{ fontSize: 16, fontWeight: 500, color: '#f1f5f9' }}>
+          <span style={{ fontSize: 16, fontWeight: 600, letterSpacing: '-0.01em', color: '#18181b' }}>
             {pageTitles[selectedKey]}
           </span>
-          <div
-            style={{
-              width: 36,
-              height: 36,
-              borderRadius: '50%',
-              background: '#3b82f6',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontSize: 14,
-              fontWeight: 500,
-              color: '#fff',
-            }}
-          >
-            A
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              style={{
+                width: 36, height: 36, borderRadius: 8, border: '1px solid #eef0f3',
+                background: '#fff', color: '#6b7280', cursor: 'pointer',
+                display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative',
+              }}
+              title="告警"
+            >
+              <Bell size={16} />
+              <span style={{ position: 'absolute', top: 8, right: 9, width: 6, height: 6, borderRadius: '50%', background: '#dc2626' }} />
+            </button>
+            <button
+              style={{
+                width: 36, height: 36, borderRadius: 8, border: '1px solid #eef0f3',
+                background: '#fff', color: '#6b7280', cursor: 'pointer',
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+              }}
+              title="文档"
+            >
+              <BookOpen size={16} />
+            </button>
+            <div
+              style={{
+                width: 36, height: 36, borderRadius: '50%',
+                background: 'linear-gradient(135deg, #5e6ad2, #8b5cf6)',
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                fontSize: 14, fontWeight: 600, color: '#fff', cursor: 'pointer',
+              }}
+              title="admin"
+            >
+              A
+            </div>
           </div>
         </Header>
         <Content style={{ padding: 24, flex: 1, minHeight: 0, overflowY: 'auto' }}>

@@ -207,7 +207,7 @@ export default function Tasks() {
                           fontSize: 12,
                           whiteSpace: 'pre-wrap',
                           wordBreak: 'break-all',
-                          color: ev.type === 'step_failed' || ev.type === 'task_failed' ? '#ef4444' : undefined,
+                          color: ev.type === 'step_failed' || ev.type === 'task_failed' ? '#dc2626' : undefined,
                         }}
                       >
                         {ev.message}

@@ -36,9 +36,9 @@ function passwordStrength(pw: string): 'weak' | 'medium' | 'strong' {
 }
 
 const strengthStyle: Record<'weak' | 'medium' | 'strong', { width: string; background: string }> = {
-  weak: { width: '33%', background: '#ef4444' },
-  medium: { width: '66%', background: '#f59e0b' },
-  strong: { width: '100%', background: '#10b981' },
+  weak: { width: '33%', background: '#dc2626' },
+  medium: { width: '66%', background: '#d97706' },
+  strong: { width: '100%', background: '#16a34a' },
 }
 
 // Maps backend error responses ({"error": msg}) to user-facing text.
@@ -86,16 +86,24 @@ export default function Init() {
         alignItems: 'center',
         justifyContent: 'center',
         padding: 16,
+        background: 'linear-gradient(180deg, #f1f3f8 0%, #f7f8fa 360px)',
       }}
     >
       {contextHolder}
       <Card
-        style={{ width: '100%', maxWidth: 480, boxShadow: '0 4px 6px rgba(0, 0, 0, 0.3)' }}
+        style={{
+          width: '100%',
+          maxWidth: 480,
+          borderRadius: 12,
+          border: '1px solid #eef0f3',
+          background: '#ffffff',
+          boxShadow: '0 4px 24px rgba(16, 24, 40, 0.08)',
+        }}
         styles={{ body: { padding: 40 } }}
       >
         <div style={{ textAlign: 'center', marginBottom: 32 }}>
-          <h1 style={{ margin: 0, fontSize: 28, fontWeight: 600, color: '#f1f5f9' }}>opsx 初始化向导</h1>
-          <p style={{ margin: '8px 0 0', fontSize: 14, color: '#94a3b8' }}>首次启动，请完成以下设置</p>
+          <h1 style={{ margin: 0, fontSize: 28, fontWeight: 600, color: '#18181b' }}>opsx 初始化向导</h1>
+          <p style={{ margin: '8px 0 0', fontSize: 14, color: '#6b7280' }}>首次启动，请完成以下设置</p>
         </div>
 
         {done ? (
@@ -105,19 +113,19 @@ export default function Init() {
                 width: 64,
                 height: 64,
                 borderRadius: '50%',
-                background: 'rgba(16, 185, 129, 0.1)',
+                background: 'rgba(22, 163, 74, 0.1)',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
                 margin: '0 auto 24px',
                 fontSize: 32,
-                color: '#10b981',
+                color: '#16a34a',
               }}
             >
               ✓
             </div>
             <h2 style={{ fontSize: 20, marginBottom: 8 }}>初始化完成</h2>
-            <p style={{ color: '#94a3b8', fontSize: 14, marginBottom: 24 }}>
+            <p style={{ color: '#6b7280', fontSize: 14, marginBottom: 24 }}>
               管理员账号 admin 已创建，请使用刚设置的密码登录
             </p>
             <Button type="primary" block size="large" onClick={() => navigate('/login', { replace: true })}>
@@ -155,7 +163,7 @@ export default function Init() {
               />
             </Form.Item>
             {password && (
-              <div style={{ height: 4, background: '#334155', borderRadius: 2, overflow: 'hidden', marginTop: -16, marginBottom: 16 }}>
+              <div style={{ height: 4, background: '#e5e7eb', borderRadius: 2, overflow: 'hidden', marginTop: -16, marginBottom: 16 }}>
                 <div
                   style={{
                     height: '100%',

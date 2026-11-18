@@ -30,8 +30,8 @@ interface EscrowStatus {
   master_key_file: string
 }
 
-const STAT_VALUE_STYLE = { color: '#f1f5f9', fontSize: 28, fontWeight: 600 }
-const SUB_STYLE = { marginTop: 8, fontSize: 12, color: '#94a3b8' }
+const STAT_VALUE_STYLE = { color: '#18181b', fontSize: 28, fontWeight: 600 }
+const SUB_STYLE = { marginTop: 8, fontSize: 12, color: '#6b7280' }
 
 function formatTime(iso: string): string {
   if (!iso) return '-'
@@ -148,7 +148,7 @@ export default function Backup() {
       >
         <div>
           <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>备份恢复</h1>
-          <div style={{ marginTop: 4, fontSize: 12, color: '#94a3b8' }}>
+          <div style={{ marginTop: 4, fontSize: 12, color: '#6b7280' }}>
             备份归档存放于数据目录 backups 下 · 恢复需停止服务后通过 CLI 执行
           </div>
         </div>
@@ -197,7 +197,7 @@ export default function Backup() {
               value={escrow ? (escrow.master_key_present ? '已配置' : '缺失') : '--'}
               valueStyle={{
                 ...STAT_VALUE_STYLE,
-                color: escrow ? (escrow.master_key_present ? '#10b981' : '#f59e0b') : '#f1f5f9',
+                color: escrow ? (escrow.master_key_present ? '#16a34a' : '#d97706') : '#18181b',
               }}
             />
             <div style={SUB_STYLE}>
@@ -296,7 +296,7 @@ export default function Backup() {
             emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无备份" />,
           }}
         />
-        <div style={{ marginTop: 12, fontSize: 12, color: '#64748b' }}>
+        <div style={{ marginTop: 12, fontSize: 12, color: '#9ca3af' }}>
           备份归档不含主密钥 · 恢复须停止服务后通过 CLI 执行，平台不提供在线恢复
         </div>
       </Card>
@@ -323,12 +323,12 @@ export default function Backup() {
               <Typography.Text code copyable={{ text: restoreTarget.name }}>
                 {restoreTarget.name}
               </Typography.Text>
-              <div style={{ marginTop: 4, fontSize: 12, color: '#94a3b8' }}>
+              <div style={{ marginTop: 4, fontSize: 12, color: '#6b7280' }}>
                 {formatSize(restoreTarget.size)} · {formatTime(restoreTarget.created_at)}
               </div>
             </div>
             <div>
-              <div style={{ marginBottom: 8, fontSize: 12, color: '#94a3b8' }}>
+              <div style={{ marginBottom: 8, fontSize: 12, color: '#6b7280' }}>
                 {'恢复命令（将 <dir> 替换为实际数据目录，如 /var/lib/opsx/server）：'}
               </div>
               <Typography.Text

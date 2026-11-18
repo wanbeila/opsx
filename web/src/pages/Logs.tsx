@@ -157,8 +157,8 @@ export default function Logs() {
       <div
         ref={viewRef}
         style={{
-          background: '#0f172a',
-          border: '1px solid #334155',
+          background: '#0d1117',
+          border: '1px solid #30363d',
           borderRadius: 8,
           padding: 12,
           height: 'calc(100vh - 240px)',
@@ -168,10 +168,10 @@ export default function Logs() {
           lineHeight: 1.6,
         }}
       >
-        {lines.length === 0 && <span style={{ color: '#64748b' }}>（无日志，点击「连接」开始实时查看）</span>}
+        {lines.length === 0 && <span style={{ color: '#7d8590' }}>（无日志，点击「连接」开始实时查看）</span>}
         {lines.map((l) => (
-          <div key={l.id} style={{ color: l.stream === 'stderr' ? '#ef4444' : '#e2e8f0', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
-            <span style={{ color: '#64748b' }}>
+          <div key={l.id} style={{ color: l.stream === 'stderr' ? '#ff7b72' : '#e6edf3', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+            <span style={{ color: '#7d8590' }}>
               {new Date(l.timestamp).toLocaleTimeString('zh-CN', { hour12: false })}{' '}
             </span>
             {l.message}

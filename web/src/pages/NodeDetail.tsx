@@ -50,7 +50,7 @@ interface HistoryEntry {
 const HOUR_MS = 3_600_000
 const DAY_MS = 86_400_000
 
-const subTextStyle: React.CSSProperties = { marginTop: 8, fontSize: 12, color: '#94a3b8' }
+const subTextStyle: React.CSSProperties = { marginTop: 8, fontSize: 12, color: '#6b7280' }
 
 function formatTime(iso: string | null): string {
   if (!iso) return '-'
@@ -108,31 +108,31 @@ function lastValue(pts: ChartPoint[]): number | null {
   return pts.length > 0 ? pts[pts.length - 1][1] : null
 }
 
-// trendOption builds a dark-themed percentage line chart (transparent
-// background, muted #94a3b8 text, series color passed by the caller).
+// trendOption builds a light-themed percentage line chart (transparent
+// background, muted #6b7280 text, series color passed by the caller).
 function trendOption(data: ChartPoint[], color: string, name: string): EChartsOption {
   return {
     backgroundColor: 'transparent',
-    textStyle: { color: '#94a3b8' },
+    textStyle: { color: '#6b7280' },
     grid: { left: 48, right: 16, top: 20, bottom: 32 },
     tooltip: {
       trigger: 'axis',
-      backgroundColor: '#1e293b',
-      borderColor: '#334155',
-      textStyle: { color: '#f1f5f9', fontSize: 12 },
+      backgroundColor: '#ffffff',
+      borderColor: '#e5e7eb',
+      textStyle: { color: '#18181b', fontSize: 12 },
     },
     xAxis: {
       type: 'time',
-      axisLine: { lineStyle: { color: '#334155' } },
-      axisLabel: { color: '#94a3b8', hideOverlap: true },
+      axisLine: { lineStyle: { color: '#e5e7eb' } },
+      axisLabel: { color: '#6b7280', hideOverlap: true },
       splitLine: { show: false },
     },
     yAxis: {
       type: 'value',
       min: 0,
       max: 100,
-      axisLabel: { color: '#94a3b8', formatter: '{value}%' },
-      splitLine: { lineStyle: { color: '#293548' } },
+      axisLabel: { color: '#6b7280', formatter: '{value}%' },
+      splitLine: { lineStyle: { color: '#eef0f3' } },
     },
     series: [
       {
@@ -206,7 +206,7 @@ function OverviewTab({
               value={cpuLatest ?? '--'}
               precision={1}
               suffix={cpuLatest == null ? '' : '%'}
-              valueStyle={{ color: '#3b82f6', fontSize: 28, fontWeight: 600 }}
+              valueStyle={{ color: '#5e6ad2', fontSize: 28, fontWeight: 600 }}
             />
             <div style={subTextStyle}>{facts ? `${facts.cpu_cores} 核` : '等待主机信息上报'}</div>
           </Card>
@@ -218,7 +218,7 @@ function OverviewTab({
               value={memLatest ?? '--'}
               precision={1}
               suffix={memLatest == null ? '' : '%'}
-              valueStyle={{ color: '#10b981', fontSize: 28, fontWeight: 600 }}
+              valueStyle={{ color: '#16a34a', fontSize: 28, fontWeight: 600 }}
             />
             <div style={subTextStyle}>{memSubtitle}</div>
           </Card>
@@ -228,7 +228,7 @@ function OverviewTab({
             <Statistic
               title={biggestDisk ? `磁盘 ${biggestDisk.mountpoint}` : '磁盘容量'}
               value={biggestDisk ? formatBytes(biggestDisk.total_bytes) : '--'}
-              valueStyle={{ color: '#06b6d4', fontSize: 28, fontWeight: 600 }}
+              valueStyle={{ color: '#0891b2', fontSize: 28, fontWeight: 600 }}
             />
             <div style={subTextStyle}>
               {biggestDisk ? `${biggestDisk.device} · ${biggestDisk.fstype}` : '等待主机信息上报'}
@@ -241,7 +241,7 @@ function OverviewTab({
               title="负载（1 分钟）"
               value={loadLatest ?? '--'}
               precision={2}
-              valueStyle={{ color: '#f59e0b', fontSize: 28, fontWeight: 600 }}
+              valueStyle={{ color: '#d97706', fontSize: 28, fontWeight: 600 }}
             />
             <div style={subTextStyle}>1 分钟平均负载</div>
           </Card>
@@ -253,7 +253,7 @@ function OverviewTab({
           <Card title="CPU 趋势（近 1 小时）">
             {cpuPoints.length > 0 ? (
               <ReactECharts
-                option={trendOption(cpuPoints, '#3b82f6', 'CPU 使用率')}
+                option={trendOption(cpuPoints, '#5e6ad2', 'CPU 使用率')}
                 style={{ height: 260 }}
                 notMerge
                 lazyUpdate
@@ -270,7 +270,7 @@ function OverviewTab({
           <Card title="内存趋势（近 1 小时）">
             {memPoints.length > 0 ? (
               <ReactECharts
-                option={trendOption(memPoints, '#10b981', '内存使用率')}
+                option={trendOption(memPoints, '#16a34a', '内存使用率')}
                 style={{ height: 260 }}
                 notMerge
                 lazyUpdate
@@ -332,7 +332,7 @@ function OverviewTab({
               children: (
                 <Space size={4}>
                   <span>{formatTime(node.last_seen)}</span>
-                  <span style={{ fontSize: 12, color: '#94a3b8' }}>
+                  <span style={{ fontSize: 12, color: '#6b7280' }}>
                     （{relativeTime(node.last_seen)}）
                   </span>
                 </Space>
@@ -342,7 +342,7 @@ function OverviewTab({
               key: 'skew',
               label: '时钟偏差',
               children: (
-                <span style={{ color: Math.abs(node.clock_skew_ms) > 1000 ? '#f59e0b' : undefined }}>
+                <span style={{ color: Math.abs(node.clock_skew_ms) > 1000 ? '#d97706' : undefined }}>
                   {node.clock_skew_ms} ms
                 </span>
               ),
@@ -476,12 +476,12 @@ function CertTab({ node }: { node: NodeDetailType }) {
     : 0
   const strokeColor =
     remainDays == null
-      ? '#3b82f6'
+      ? '#5e6ad2'
       : remainDays <= 7
-        ? '#ef4444'
+        ? '#dc2626'
         : remainDays <= 30
-          ? '#f59e0b'
-          : '#10b981'
+          ? '#d97706'
+          : '#16a34a'
 
   return (
     <div>
@@ -536,14 +536,14 @@ function CertTab({ node }: { node: NodeDetailType }) {
               display: 'flex',
               justifyContent: 'space-between',
               fontSize: 12,
-              color: '#94a3b8',
+              color: '#6b7280',
               marginBottom: 8,
             }}
           >
             <span>证书生命周期</span>
             <span>{hasDates ? `已使用 ${usedDays} / ${totalDays} 天` : ''}</span>
           </div>
-          <Progress percent={Math.round(percent)} strokeColor={strokeColor} trailColor="#334155" />
+          <Progress percent={Math.round(percent)} strokeColor={strokeColor} trailColor="#e5e7eb" />
         </div>
       </Card>
     </div>
@@ -709,16 +709,16 @@ function HistoryTab({ history }: { history: HistoryEntry[] | null }) {
             </Space>
             {older ? (
               changes.length > 0 ? (
-                <ul style={{ margin: '4px 0 0', paddingLeft: 20, fontSize: 12, color: '#94a3b8' }}>
+                <ul style={{ margin: '4px 0 0', paddingLeft: 20, fontSize: 12, color: '#6b7280' }}>
                   {changes.map((c) => (
                     <li key={c}>{c}</li>
                   ))}
                 </ul>
               ) : (
-                <div style={{ fontSize: 12, color: '#94a3b8' }}>主机信息快照</div>
+                <div style={{ fontSize: 12, color: '#6b7280' }}>主机信息快照</div>
               )
             ) : (
-              <div style={{ fontSize: 12, color: '#94a3b8' }}>
+              <div style={{ fontSize: 12, color: '#6b7280' }}>
                 {entry.facts.hostname} · {entry.facts.os} {entry.facts.os_version} ·{' '}
                 {entry.facts.arch} · {entry.facts.cpu_cores} 核 · {formatBytes(entry.facts.memory_bytes)}
               </div>
@@ -888,7 +888,7 @@ export default function NodeDetail() {
             {node.outdated && <Tag color="warning">版本过旧</Tag>}
             {node.suspected_copy && <Tag color="error">疑似克隆</Tag>}
           </Space>
-          <div style={{ marginTop: 4, fontSize: 12, color: '#94a3b8', fontFamily: 'monospace' }}>
+          <div style={{ marginTop: 4, fontSize: 12, color: '#6b7280', fontFamily: 'monospace' }}>
             {node.id} · {node.last_addr || '-'} · agent {node.agent_version || '-'}
           </div>
         </div>

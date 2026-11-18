@@ -1,3 +1,21 @@
+:root {
+  /* Light palette — Linear / Vercel Geist / Stripe inspired. */
+  --bg: #f7f8fa;
+  --surface: #ffffff;
+  --surface-2: #f3f4f6;
+  --border: #e5e7eb;
+  --border-soft: #eef0f3;
+  --text-1: #18181b;
+  --text-2: #6b7280;
+  --text-3: #9ca3af;
+  --accent: #5e6ad2;
+  --accent-soft: #eef0fb;
+  --success: #16a34a;
+  --warning: #d97706;
+  --error: #dc2626;
+  --mono: 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 html,
 body,
 #root {
@@ -6,7 +24,49 @@ body,
 
 body {
   margin: 0;
-  background: #0f172a;
-  color: #f1f5f9;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text-1);
+  font-family: 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI',
+    'PingFang SC', 'Microsoft YaHei', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+/* Tighter, expressive headings like Linear's Inter Display usage. */
+h1, h2, h3 {
+  letter-spacing: -0.02em;
+}
+
+code, .mono, pre {
+  font-family: var(--mono);
+}
+
+/* Refined, unobtrusive scrollbars confined to scroll regions. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #d1d5db transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: #d1d5db;
+  border-radius: 8px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: #b6bcc4;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Soft elevation for floating surfaces on the light canvas. */
+.ant-card {
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+}
+.ant-modal-content,
+.ant-drawer-content {
+  box-shadow: 0 12px 40px rgba(16, 24, 40, 0.12);
 }

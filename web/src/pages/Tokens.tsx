@@ -68,8 +68,8 @@ async function copyText(text: string): Promise<boolean> {
 }
 
 const monoBlockStyle: CSSProperties = {
-  background: '#0f172a',
-  border: '1px solid #334155',
+  background: '#f7f8fa',
+  border: '1px solid #e5e7eb',
   borderRadius: 6,
   padding: 12,
   fontFamily: "'Courier New', monospace",
@@ -81,7 +81,7 @@ const monoBlockStyle: CSSProperties = {
 const sectionLabelStyle: CSSProperties = {
   display: 'block',
   fontSize: 12,
-  color: '#94a3b8',
+  color: '#6b7280',
   marginBottom: 8,
   textTransform: 'uppercase',
   letterSpacing: 0.5,
@@ -303,14 +303,14 @@ export default function Tokens() {
             />
             <div style={{ marginBottom: 20 }}>
               <label style={sectionLabelStyle}>令牌</label>
-              <div style={{ ...monoBlockStyle, color: '#f1f5f9' }}>{result.token}</div>
+              <div style={{ ...monoBlockStyle, color: '#18181b' }}>{result.token}</div>
               <Button size="small" onClick={() => void copy(result.token)}>
                 复制令牌
               </Button>
             </div>
             <div>
               <label style={sectionLabelStyle}>加入命令</label>
-              <div style={{ ...monoBlockStyle, color: '#10b981', fontSize: 12, lineHeight: 1.6 }}>
+              <div style={{ ...monoBlockStyle, color: '#16a34a', fontSize: 12, lineHeight: 1.6 }}>
                 {joinCommand}
               </div>
               <Button size="small" onClick={() => void copy(joinCommand)}>

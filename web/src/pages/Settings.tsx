@@ -162,8 +162,8 @@ export default function Settings() {
         <span
           style={{
             fontSize: 12,
-            color: '#94a3b8',
-            border: '1px solid #334155',
+            color: '#6b7280',
+            border: '1px solid #e5e7eb',
             borderRadius: 4,
             padding: '2px 8px',
           }}
@@ -298,7 +298,7 @@ export default function Settings() {
           flexWrap: 'wrap',
         }}
       >
-        <span style={{ fontSize: 12, color: '#94a3b8' }}>
+        <span style={{ fontSize: 12, color: '#6b7280' }}>
           「恢复默认」仅重置表单，需点击「保存」后生效。
         </span>
         <Space>

@@ -22,15 +22,15 @@ const QUERIES = {
 
 // Trend chart definitions: each panel runs one or more range queries.
 const TRENDS = [
-  { title: 'CPU 使用率趋势', unit: '%', max: 100, series: [{ name: 'CPU', query: QUERIES.cpu, color: '#3b82f6' }] },
-  { title: '内存使用率趋势', unit: '%', max: 100, series: [{ name: '内存', query: QUERIES.mem, color: '#8b5cf6' }] },
-  { title: '磁盘使用率趋势', unit: '%', max: 100, series: [{ name: '磁盘', query: QUERIES.disk, color: '#06b6d4' }] },
+  { title: 'CPU 使用率趋势', unit: '%', max: 100, series: [{ name: 'CPU', query: QUERIES.cpu, color: '#5e6ad2' }] },
+  { title: '内存使用率趋势', unit: '%', max: 100, series: [{ name: '内存', query: QUERIES.mem, color: '#7c3aed' }] },
+  { title: '磁盘使用率趋势', unit: '%', max: 100, series: [{ name: '磁盘', query: QUERIES.disk, color: '#0891b2' }] },
   {
     title: '网络流量趋势',
     unit: 'B/s',
     series: [
-      { name: '入站', query: 'sum(rate(net_bytes_recv_total[5m]))', color: '#3b82f6' },
-      { name: '出站', query: 'sum(rate(net_bytes_sent_total[5m]))', color: '#10b981' },
+      { name: '入站', query: 'sum(rate(net_bytes_recv_total[5m]))', color: '#5e6ad2' },
+      { name: '出站', query: 'sum(rate(net_bytes_sent_total[5m]))', color: '#16a34a' },
     ],
   },
 ] as const
@@ -60,10 +60,10 @@ function firstScalar(res: QueryResponse): number | null {
 }
 
 function usageColor(v: number | null): string {
-  if (v == null) return '#334155'
-  if (v >= 85) return '#ef4444'
-  if (v >= 60) return '#f59e0b'
-  return '#3b82f6'
+  if (v == null) return '#e5e7eb'
+  if (v >= 85) return '#dc2626'
+  if (v >= 60) return '#d97706'
+  return '#5e6ad2'
 }
 
 function UsageCard({ title, value }: { title: string; value: number | null }) {
@@ -74,13 +74,13 @@ function UsageCard({ title, value }: { title: string; value: number | null }) {
         value={value ?? '--'}
         precision={1}
         suffix={value == null ? '' : '%'}
-        valueStyle={{ color: '#f1f5f9', fontSize: 28, fontWeight: 600 }}
+        valueStyle={{ color: '#18181b', fontSize: 28, fontWeight: 600 }}
       />
       <Progress
         percent={value ?? 0}
         showInfo={false}
         strokeColor={usageColor(value)}
-        trailColor="#334155"
+        trailColor="#eef0f3"
         style={{ marginTop: 8 }}
       />
     </Card>
@@ -145,16 +145,16 @@ function TrendChart({
 
   const option = {
     backgroundColor: 'transparent',
-    textStyle: { color: '#94a3b8' },
-    tooltip: { trigger: 'axis', backgroundColor: '#1e293b', borderColor: '#334155', textStyle: { color: '#f1f5f9' } },
-    legend: { data: series.map((s) => s.name), textStyle: { color: '#94a3b8' }, top: 0 },
+    textStyle: { color: '#6b7280' },
+    tooltip: { trigger: 'axis', backgroundColor: '#ffffff', borderColor: '#e5e7eb', textStyle: { color: '#18181b' } },
+    legend: { data: series.map((s) => s.name), textStyle: { color: '#6b7280' }, top: 0 },
     grid: { left: 48, right: 16, top: 36, bottom: 28 },
-    xAxis: { type: 'time', axisLine: { lineStyle: { color: '#334155' } }, axisLabel: { color: '#64748b' } },
+    xAxis: { type: 'time', axisLine: { lineStyle: { color: '#e5e7eb' } }, axisLabel: { color: '#9ca3af' } },
     yAxis: {
       type: 'value',
       max,
-      axisLabel: { color: '#64748b', formatter: unit === '%' ? '{value}%' : '{value}' },
-      splitLine: { lineStyle: { color: '#1e293b' } },
+      axisLabel: { color: '#9ca3af', formatter: unit === '%' ? '{value}%' : '{value}' },
+      splitLine: { lineStyle: { color: '#eef0f3' } },
     },
     series: series.map((s) => ({
       name: s.name,
@@ -171,7 +171,7 @@ function TrendChart({
   return (
     <Card title={title} styles={{ body: { padding: 12 } }}>
       {empty ? (
-        <div style={{ height: 220, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b' }}>
+        <div style={{ height: 220, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#9ca3af' }}>
           暂无趋势数据
         </div>
       ) : (
@@ -267,7 +267,7 @@ export default function Dashboard() {
             value={RANGES[rangeIdx].label}
             onChange={(v) => setRangeIdx(RANGES.findIndex((r) => r.label === v))}
           />
-          <span style={{ fontSize: 12, color: '#94a3b8' }}>
+          <span style={{ fontSize: 12, color: '#6b7280' }}>
             {updatedAt ? `最后更新 ${updatedAt.toLocaleTimeString('zh-CN', { hour12: false })}` : ''}
             {' · 每 15 秒自动刷新'}
           </span>
@@ -293,9 +293,9 @@ export default function Dashboard() {
               title="在线服务器"
               value={stats.online}
               suffix={`/ ${stats.total}`}
-              valueStyle={{ color: '#f1f5f9', fontSize: 28, fontWeight: 600 }}
+              valueStyle={{ color: '#18181b', fontSize: 28, fontWeight: 600 }}
             />
-            <div style={{ marginTop: 8, fontSize: 12, color: '#94a3b8' }}>
+            <div style={{ marginTop: 8, fontSize: 12, color: '#6b7280' }}>
               共 {stats.total} 台服务器
             </div>
           </Card>
