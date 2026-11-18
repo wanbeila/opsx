@@ -58,14 +58,14 @@ func TestMigrationsCreateDeploymentsTables(t *testing.T) {
 	nodeCols := tableColumns(t, s, "deployment_nodes")
 	for _, name := range []string{
 		"deployment_id", "node_id", "current_version", "previous_version",
-		"status", "release_dir", "updated_at",
+		"status", "release_dir", "previous_release_dir", "updated_at",
 	} {
 		require.Contains(t, nodeCols, name, "deployment_nodes must have column %s", name)
 	}
 	require.Equal(t, 1, nodeCols["deployment_id"].pk, "deployment_id must be part of the composite primary key")
 	require.Equal(t, 2, nodeCols["node_id"].pk, "node_id must be part of the composite primary key")
 	require.Equal(t, "INTEGER", nodeCols["updated_at"].typ, "updated_at must store Unix milliseconds")
-	for _, name := range []string{"deployment_id", "node_id", "current_version", "previous_version", "status", "release_dir", "updated_at"} {
+	for _, name := range []string{"deployment_id", "node_id", "current_version", "previous_version", "status", "release_dir", "previous_release_dir", "updated_at"} {
 		require.True(t, nodeCols[name].notNull, "deployment_nodes.%s must be NOT NULL", name)
 	}
 }
@@ -225,6 +225,7 @@ func TestDeploymentNodeUpsert(t *testing.T) {
 
 	n.Status = DeploymentNodeStatusRunning
 	n.PreviousVersion = "1.3.0-1"
+	n.PreviousReleaseDir = "/opt/opsx/apps/web/releases/1.3.0-1"
 	n.UpdatedAt = now.Add(2 * time.Second)
 	require.NoError(t, s.UpsertDeploymentNode(ctx, n))
 	got, err = s.GetDeploymentNode(ctx, "dep-1", "n1")
@@ -232,16 +233,29 @@ func TestDeploymentNodeUpsert(t *testing.T) {
 	require.Equal(t, DeploymentNodeStatusRunning, got.Status)
 	require.Equal(t, "1.4.0-1", got.CurrentVersion)
 	require.Equal(t, "1.3.0-1", got.PreviousVersion)
+	require.Equal(t, "/opt/opsx/apps/web/releases/1.3.0-1", got.PreviousReleaseDir, "previous_release_dir must round-trip")
 
 	// Rollback swaps current/previous again without creating a new row.
 	n.Status = DeploymentNodeStatusRolledBack
 	n.CurrentVersion = "1.3.0-1"
 	n.PreviousVersion = "1.4.0-1"
+	n.ReleaseDir = "/opt/opsx/apps/web/releases/1.3.0-1"
+	n.PreviousReleaseDir = "/opt/opsx/apps/web/releases/1.4.0-1"
 	n.UpdatedAt = now.Add(3 * time.Second)
 	require.NoError(t, s.UpsertDeploymentNode(ctx, n))
 	got, err = s.GetDeploymentNode(ctx, "dep-1", "n1")
 	require.NoError(t, err)
 	require.Equal(t, n, got)
+
+	// Clearing the previous release (after a settled rollback) persists too.
+	n.PreviousVersion = ""
+	n.PreviousReleaseDir = ""
+	n.UpdatedAt = now.Add(4 * time.Second)
+	require.NoError(t, s.UpsertDeploymentNode(ctx, n))
+	got, err = s.GetDeploymentNode(ctx, "dep-1", "n1")
+	require.NoError(t, err)
+	require.Empty(t, got.PreviousVersion)
+	require.Empty(t, got.PreviousReleaseDir)
 
 	// A second node is independent; listing is per deployment, by node id.
 	require.NoError(t, s.UpsertDeploymentNode(ctx, DeploymentNode{
@@ -260,4 +274,33 @@ func TestDeploymentNodeUpsert(t *testing.T) {
 	nodes, err = s.ListDeploymentNodes(ctx, "missing")
 	require.NoError(t, err)
 	require.Empty(t, nodes)
+}
+
+func TestUpdateDeploymentPackage(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	now := time.UnixMilli(1_700_000_000_000)
+
+	require.NoError(t, s.CreateDeployment(ctx, DeploymentRecord{
+		ID:        "dep-1",
+		Name:      "web",
+		PackageID: "nginx-1.4.0-1",
+		Runtime:   "systemd",
+		Targets:   `{}`,
+		Values:    `{}`,
+		Bind:      `{}`,
+		Rollout:   `{}`,
+		Replicas:  1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}))
+
+	require.NoError(t, s.UpdateDeploymentPackage(ctx, "dep-1", "nginx-1.5.0-1"))
+	got, err := s.GetDeployment(ctx, "dep-1")
+	require.NoError(t, err)
+	require.Equal(t, "nginx-1.5.0-1", got.PackageID)
+	require.Equal(t, "web", got.Name, "other fields must be untouched")
+	require.True(t, got.UpdatedAt.After(now), "updated_at must be refreshed")
+
+	require.ErrorIs(t, s.UpdateDeploymentPackage(ctx, "missing", "nginx-1.5.0-1"), ErrNotFound)
 }

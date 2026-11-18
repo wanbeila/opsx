@@ -66,20 +66,25 @@ func (f *fakeStream) RecvMsg(any) error            { return nil }
 
 // fakeAgent is a fake agentv1.AgentServiceClient. RunTask records the spec
 // and streams task_started plus a terminal event (succeeded, or failed when
-// failTask is set). Probe reports every item ok with a current agent clock so
-// the package preflight passes. The remaining methods are unused stubs.
+// failTask is set or the optional failIf predicate matches the spec). Probe
+// reports every item ok with a current agent clock so the package preflight
+// passes. The remaining methods are unused stubs.
 type fakeAgent struct {
 	mu       sync.Mutex
 	spec     *agentv1.TaskSpec
+	specs    []*agentv1.TaskSpec
 	failTask bool
+	failIf   func(*agentv1.TaskSpec) bool
 }
 
 func (f *fakeAgent) RunTask(ctx context.Context, in *agentv1.TaskSpec, _ ...grpc.CallOption) (grpc.ServerStreamingClient[agentv1.TaskEvent], error) {
 	f.mu.Lock()
 	f.spec = in
+	f.specs = append(f.specs, in)
+	fail := f.failTask || (f.failIf != nil && f.failIf(in))
 	f.mu.Unlock()
 	terminal := task.EventTaskSucceeded
-	if f.failTask {
+	if fail {
 		terminal = task.EventTaskFailed
 	}
 	now := time.Now().UnixMilli()
@@ -121,6 +126,32 @@ func (f *fakeAgent) lastSpec() *agentv1.TaskSpec {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.spec
+}
+
+// allSpecs returns every dispatched spec in dispatch order.
+func (f *fakeAgent) allSpecs() []*agentv1.TaskSpec {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*agentv1.TaskSpec{}, f.specs...)
+}
+
+// healthFalseSpec reports whether the spec's health.wait step runs the
+// "false" command — the must-fail readiness of bad upgrade packages. It
+// lets one fake agent fail the upgrade task while the rollback task
+// (old package, "true" readiness) succeeds.
+func healthFalseSpec(spec *agentv1.TaskSpec) bool {
+	for _, s := range spec.GetSteps() {
+		if s.GetModule() != "health.wait" {
+			continue
+		}
+		var args struct {
+			Command []string `json:"command"`
+		}
+		if json.Unmarshal(s.GetArgs(), &args) == nil && len(args.Command) > 0 && args.Command[0] == "false" {
+			return true
+		}
+	}
+	return false
 }
 
 // fakeSession adapts a fake client to task.AgentSession.
@@ -184,17 +215,30 @@ func saveFacts(t *testing.T, st *store.Store, nodeID, osName, arch string) {
 // returns its package ID.
 func putSystemdPackage(t *testing.T, st *store.Store, arts *artifact.Service, name string) string {
 	t.Helper()
-	meta, err := arts.Put(context.Background(), "app-1.0.0.tgz", bytes.NewReader([]byte("fake app binaries")))
+	return putSystemdPackageOpts(t, st, arts, name, "1.0.0", "", "true")
+}
+
+// putSystemdPackageOpts stores a systemd package variant with the given
+// version, upgrade.rollback strategy ("" omits the upgrade section, which
+// behaves as switch) and readiness exec command ("false" must fail).
+func putSystemdPackageOpts(t *testing.T, st *store.Store, arts *artifact.Service, name, version, rollback, readyCmd string) string {
+	t.Helper()
+	artName := "app-" + version + ".tgz"
+	meta, err := arts.Put(context.Background(), artName, bytes.NewReader([]byte("fake app binaries "+version)))
 	require.NoError(t, err)
 	lockBytes, err := yaml.Marshal(pkgformat.Lock{Artifacts: map[string]pkgformat.LockEntry{
-		"app-1.0.0.tgz": {SHA256: meta.SHA256, Size: meta.Size, Arch: "amd64"},
+		artName: {SHA256: meta.SHA256, Size: meta.Size, Arch: "amd64"},
 	}})
 	require.NoError(t, err)
+	upgrade := ""
+	if rollback != "" {
+		upgrade = "upgrade:\n  rollback: " + rollback + "\n"
+	}
 	manifest := []byte(`apiVersion: opsx.suaniao.tech/v1alpha1
 kind: Package
 metadata:
   name: ` + name + `
-  version: 1.0.0
+  version: ` + version + `
   revision: 1
 platforms: [linux/amd64, linux/arm64]
 scope: instance
@@ -219,15 +263,15 @@ preflight:
 health:
   readiness:
     exec:
-      command: ["true"]
-`)
+      command: ["` + readyCmd + `"]
+` + upgrade)
 	templates, err := json.Marshal(map[string]string{
 		"templates/app.conf.tmpl": "greeting={{ .Params.greeting }}\nversion={{ .Version }}\n",
 	})
 	require.NoError(t, err)
-	id := name + "-1.0.0-1"
+	id := name + "-" + version + "-1"
 	require.NoError(t, st.PutPackage(context.Background(), store.PackageRecord{
-		ID: id, Name: name, Version: "1.0.0", Revision: 1,
+		ID: id, Name: name, Version: version, Revision: 1,
 		Manifest: manifest, Lock: lockBytes, Templates: templates,
 		Trust: "unsigned", CreatedAt: time.Now(),
 	}))
@@ -238,17 +282,28 @@ health:
 // image tar loaded via docker load, one compose file) and returns its ID.
 func putComposePackage(t *testing.T, st *store.Store, arts *artifact.Service, name string) string {
 	t.Helper()
+	return putComposePackageOpts(t, st, arts, name, "1.0.0", "", "true")
+}
+
+// putComposePackageOpts stores a compose package variant with the given
+// version, upgrade.rollback strategy and readiness exec command.
+func putComposePackageOpts(t *testing.T, st *store.Store, arts *artifact.Service, name, version, rollback, readyCmd string) string {
+	t.Helper()
 	meta, err := arts.Put(context.Background(), "redis-7.tar", bytes.NewReader([]byte("fake image tar")))
 	require.NoError(t, err)
 	lockBytes, err := yaml.Marshal(pkgformat.Lock{Artifacts: map[string]pkgformat.LockEntry{
 		"redis-7.tar": {SHA256: meta.SHA256, Size: meta.Size, Arch: "amd64"},
 	}})
 	require.NoError(t, err)
+	upgrade := ""
+	if rollback != "" {
+		upgrade = "upgrade:\n  rollback: " + rollback + "\n"
+	}
 	manifest := []byte(`apiVersion: opsx.suaniao.tech/v1alpha1
 kind: Package
 metadata:
   name: ` + name + `
-  version: 1.0.0
+  version: ` + version + `
   revision: 1
 platforms: [linux/amd64]
 scope: instance
@@ -265,15 +320,15 @@ preflight:
 health:
   readiness:
     exec:
-      command: ["true"]
-`)
+      command: ["` + readyCmd + `"]
+` + upgrade)
 	templates, err := json.Marshal(map[string]string{
 		"templates/docker-compose.yml.tmpl": "services:\n  redis:\n    image: redis:7\n",
 	})
 	require.NoError(t, err)
-	id := name + "-1.0.0-1"
+	id := name + "-" + version + "-1"
 	require.NoError(t, st.PutPackage(context.Background(), store.PackageRecord{
-		ID: id, Name: name, Version: "1.0.0", Revision: 1,
+		ID: id, Name: name, Version: version, Revision: 1,
 		Manifest: manifest, Lock: lockBytes, Templates: templates,
 		Trust: "unsigned", CreatedAt: time.Now(),
 	}))
@@ -553,4 +608,349 @@ func TestDeployUnsupportedPlatformFailsNode(t *testing.T) {
 	list, err := tasks.List(ctx, "node-riscv", "")
 	require.NoError(t, err)
 	require.Empty(t, list, "unsupported platform must not create a task")
+}
+
+// --- upgrade / rollback ---
+
+const (
+	oldRelease = "/opt/opsx/apps/myapp/releases/1.0.0-1"
+	newRelease = "/opt/opsx/apps/myapp/releases/2.0.0-1"
+	appCurrent = "/opt/opsx/apps/myapp/current"
+)
+
+// specStepArgs decodes the args of the first step of module in a spec.
+func specStepArgs(t *testing.T, spec *agentv1.TaskSpec, module string) map[string]any {
+	t.Helper()
+	for _, s := range spec.GetSteps() {
+		if s.GetModule() == module {
+			var m map[string]any
+			require.NoError(t, json.Unmarshal(s.GetArgs(), &m))
+			return m
+		}
+	}
+	t.Fatalf("no %s step in spec", module)
+	return nil
+}
+
+// deployTestApp creates a one-node systemd deployment of testapp 1.0.0 and
+// rolls it out to running, returning the service and the node's agent.
+func deployTestApp(t *testing.T, st *store.Store, arts *artifact.Service, agent *fakeAgent) (*Service, *task.Service, string) {
+	t.Helper()
+	pkgID := putSystemdPackage(t, st, arts, "testapp")
+	svc, tasks := newTestService(t, st, fakeSessions{"node-1": agent})
+	ctx := context.Background()
+	createNode(t, st, "node-1", "prod")
+	saveFacts(t, st, "node-1", "linux", "amd64")
+	dep := store.DeploymentRecord{
+		ID: "dep-1", Name: "myapp", PackageID: pkgID, Runtime: "systemd",
+		Targets: `{"nodes":["node-1"]}`,
+		Values:  `{"greeting":"howdy"}`,
+	}
+	require.NoError(t, svc.Create(ctx, dep))
+	require.NoError(t, svc.Deploy(ctx, "dep-1"))
+	return svc, tasks, pkgID
+}
+
+func TestUpgradeSuccess(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	agent := &fakeAgent{}
+	svc, tasks, v1 := deployTestApp(t, st, arts, agent)
+	ctx := context.Background()
+	v2 := putSystemdPackageOpts(t, st, arts, "testapp", "2.0.0", "switch", "true")
+
+	require.NoError(t, svc.Upgrade(ctx, "dep-1", v2))
+
+	n := nodeState(t, st, "dep-1", "node-1")
+	require.Equal(t, store.DeploymentNodeStatusRunning, n.Status)
+	require.Equal(t, "2.0.0", n.CurrentVersion)
+	require.Equal(t, "1.0.0", n.PreviousVersion)
+	require.Equal(t, newRelease, n.ReleaseDir)
+	require.Equal(t, oldRelease, n.PreviousReleaseDir)
+
+	// The deployment record is rebound to the new package.
+	rec, err := svc.Get(ctx, "dep-1")
+	require.NoError(t, err)
+	require.Equal(t, v2, rec.PackageID)
+	require.NotEqual(t, v1, rec.PackageID)
+
+	// Two tasks: the initial deploy and the upgrade; the upgrade switches
+	// current to the new release and renders the new version's config.
+	list, err := tasks.List(ctx, "node-1", "")
+	require.NoError(t, err)
+	require.Len(t, list, 2)
+	specs := agent.allSpecs()
+	require.Len(t, specs, 2)
+	require.Equal(t, newRelease, specStepArgs(t, specs[1], "release.switch")["release"])
+	var conf string
+	for _, s := range specs[1].GetSteps() {
+		if s.GetModule() != "file.write" {
+			continue
+		}
+		var args map[string]any
+		require.NoError(t, json.Unmarshal(s.GetArgs(), &args))
+		if path, _ := args["path"].(string); path == "/opt/opsx/apps/myapp/shared/app.conf" {
+			conf, _ = args["content"].(string)
+		}
+	}
+	require.Equal(t, "greeting=howdy\nversion=2.0.0\n", conf)
+}
+
+func TestUpgradeFailureAutoRollback(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	// The agent fails any task whose readiness runs "false": the v2
+	// upgrade fails its health check, the rollback (v1 readiness "true")
+	// succeeds.
+	agent := &fakeAgent{failIf: healthFalseSpec}
+	svc, tasks, v1 := deployTestApp(t, st, arts, agent)
+	ctx := context.Background()
+	v2 := putSystemdPackageOpts(t, st, arts, "testapp", "2.0.0", "switch", "false")
+
+	err := svc.Upgrade(ctx, "dep-1", v2)
+	require.Error(t, err, "a failed upgrade must surface an error even when rolled back")
+
+	// current stays on the old version; previous is cleared after the
+	// settled rollback.
+	n := nodeState(t, st, "dep-1", "node-1")
+	require.Equal(t, store.DeploymentNodeStatusRolledBack, n.Status)
+	require.Equal(t, "1.0.0", n.CurrentVersion)
+	require.Equal(t, oldRelease, n.ReleaseDir)
+	require.Empty(t, n.PreviousVersion)
+	require.Empty(t, n.PreviousReleaseDir)
+
+	// No node reached the new version: the record keeps the old package.
+	rec, err := svc.Get(ctx, "dep-1")
+	require.NoError(t, err)
+	require.Equal(t, v1, rec.PackageID)
+
+	// Three tasks: deploy, failed upgrade, successful rollback. The
+	// rollback switches current back to the old release and restarts the
+	// unit, probing the old package's readiness.
+	list, err := tasks.List(ctx, "node-1", "")
+	require.NoError(t, err)
+	require.Len(t, list, 3)
+	specs := agent.allSpecs()
+	require.Len(t, specs, 3)
+	require.Equal(t, newRelease, specStepArgs(t, specs[1], "release.switch")["release"])
+	rb := specs[2]
+	require.Equal(t, []string{"release.switch", "systemd.restart", "health.wait"}, stepModules(rb.GetSteps()))
+	sw := specStepArgs(t, rb, "release.switch")
+	require.Equal(t, oldRelease, sw["release"])
+	require.Equal(t, appCurrent, sw["current"])
+	require.Equal(t, "opsx-testapp.service", specStepArgs(t, rb, "systemd.restart")["unit"])
+	require.Equal(t, []any{"true"}, specStepArgs(t, rb, "health.wait")["command"])
+}
+
+func TestUpgradeRestoreRequiredStops(t *testing.T) {
+	for _, strategy := range []string{"restore_required", "none"} {
+		t.Run(strategy, func(t *testing.T) {
+			st := openStore(t)
+			arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+			agent := &fakeAgent{failIf: healthFalseSpec}
+			svc, tasks, v1 := deployTestApp(t, st, arts, agent)
+			ctx := context.Background()
+			v2 := putSystemdPackageOpts(t, st, arts, "testapp", "2.0.0", strategy, "false")
+
+			require.Error(t, svc.Upgrade(ctx, "dep-1", v2))
+
+			// failed, no rollback dispatched; the previous release is kept
+			// for manual recovery.
+			n := nodeState(t, st, "dep-1", "node-1")
+			require.Equal(t, store.DeploymentNodeStatusFailed, n.Status)
+			require.Equal(t, "2.0.0", n.CurrentVersion)
+			require.Equal(t, newRelease, n.ReleaseDir)
+			require.Equal(t, "1.0.0", n.PreviousVersion)
+			require.Equal(t, oldRelease, n.PreviousReleaseDir)
+
+			list, err := tasks.List(ctx, "node-1", "")
+			require.NoError(t, err)
+			require.Len(t, list, 2, "no rollback task may be dispatched")
+			require.Len(t, agent.allSpecs(), 2)
+
+			rec, err := svc.Get(ctx, "dep-1")
+			require.NoError(t, err)
+			require.Equal(t, v1, rec.PackageID)
+		})
+	}
+}
+
+func TestUpgradeRollbackFailureMarksFailed(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	sessions := fakeSessions{"node-1": &fakeAgent{}}
+	pkgID := putSystemdPackage(t, st, arts, "testapp")
+	svc, tasks := newTestService(t, st, sessions)
+	ctx := context.Background()
+	createNode(t, st, "node-1", "prod")
+	saveFacts(t, st, "node-1", "linux", "amd64")
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-1", Name: "myapp", PackageID: pkgID, Runtime: "systemd",
+		Targets: `{"nodes":["node-1"]}`,
+	}))
+	require.NoError(t, svc.Deploy(ctx, "dep-1"))
+
+	// From now on every task fails: the upgrade and its auto rollback.
+	sessions["node-1"] = &fakeAgent{failTask: true}
+	v2 := putSystemdPackageOpts(t, st, arts, "testapp", "2.0.0", "switch", "true")
+	require.Error(t, svc.Upgrade(ctx, "dep-1", v2))
+
+	n := nodeState(t, st, "dep-1", "node-1")
+	require.Equal(t, store.DeploymentNodeStatusFailed, n.Status)
+	require.Equal(t, "2.0.0", n.CurrentVersion, "the attempted release is recorded")
+	require.Equal(t, newRelease, n.ReleaseDir)
+	require.Equal(t, "1.0.0", n.PreviousVersion, "previous kept for a manual retry")
+	require.Equal(t, oldRelease, n.PreviousReleaseDir)
+
+	list, err := tasks.List(ctx, "node-1", "")
+	require.NoError(t, err)
+	require.Len(t, list, 3, "deploy + failed upgrade + failed rollback")
+}
+
+func TestUpgradeBatchStopsOnFailure(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	v1 := putSystemdPackage(t, st, arts, "testapp")
+	v2 := putSystemdPackageOpts(t, st, arts, "testapp", "2.0.0", "switch", "false")
+	bad, ok := &fakeAgent{failIf: healthFalseSpec}, &fakeAgent{}
+	svc, _ := newTestService(t, st, fakeSessions{"node-1": bad, "node-2": ok})
+	ctx := context.Background()
+	createNode(t, st, "node-1", "prod")
+	createNode(t, st, "node-2", "prod")
+	saveFacts(t, st, "node-1", "linux", "amd64")
+	saveFacts(t, st, "node-2", "linux", "amd64")
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-1", Name: "myapp", PackageID: v1, Runtime: "systemd",
+		Targets: `{"nodes":["node-1","node-2"]}`,
+		Rollout: `{"batch":1,"max_failures":0}`,
+	}))
+	require.NoError(t, svc.Deploy(ctx, "dep-1"))
+
+	require.Error(t, svc.Upgrade(ctx, "dep-1", v2))
+
+	// node-1 failed the upgrade and rolled back — still a batch failure,
+	// so node-2 is never upgraded.
+	n1 := nodeState(t, st, "dep-1", "node-1")
+	require.Equal(t, store.DeploymentNodeStatusRolledBack, n1.Status)
+	n2 := nodeState(t, st, "dep-1", "node-2")
+	require.Equal(t, store.DeploymentNodeStatusRunning, n2.Status)
+	require.Equal(t, "1.0.0", n2.CurrentVersion)
+	require.Equal(t, oldRelease, n2.ReleaseDir)
+	require.Empty(t, n2.PreviousVersion)
+	require.Len(t, ok.allSpecs(), 1, "second node must not be upgraded")
+}
+
+func TestUpgradeNeverDeployedNodeFails(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	v1 := putSystemdPackage(t, st, arts, "testapp")
+	v2 := putSystemdPackageOpts(t, st, arts, "testapp", "2.0.0", "switch", "true")
+	agent := &fakeAgent{}
+	svc, _ := newTestService(t, st, fakeSessions{"node-1": agent})
+	ctx := context.Background()
+	createNode(t, st, "node-1", "prod")
+	saveFacts(t, st, "node-1", "linux", "amd64")
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-1", Name: "myapp", PackageID: v1, Runtime: "systemd",
+		Targets: `{"nodes":["node-1"]}`,
+	}))
+
+	require.Error(t, svc.Upgrade(ctx, "dep-1", v2), "upgrading a never-deployed node must fail")
+	n := nodeState(t, st, "dep-1", "node-1")
+	require.Equal(t, store.DeploymentNodeStatusFailed, n.Status)
+	require.Empty(t, agent.allSpecs(), "no task may be dispatched")
+}
+
+func TestRollbackNoPrevious(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	agent := &fakeAgent{}
+	svc, tasks, _ := deployTestApp(t, st, arts, agent)
+	ctx := context.Background()
+
+	err := svc.Rollback(ctx, "dep-1")
+	require.Error(t, err, "rollback without a previous version must fail")
+	require.Contains(t, err.Error(), "previous")
+
+	// The node keeps running its current version; nothing was dispatched.
+	n := nodeState(t, st, "dep-1", "node-1")
+	require.Equal(t, store.DeploymentNodeStatusRunning, n.Status)
+	require.Equal(t, "1.0.0", n.CurrentVersion)
+	list, err := tasks.List(ctx, "node-1", "")
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+}
+
+func TestRollbackSuccess(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	agent := &fakeAgent{}
+	svc, tasks, _ := deployTestApp(t, st, arts, agent)
+	ctx := context.Background()
+	v2 := putSystemdPackageOpts(t, st, arts, "testapp", "2.0.0", "switch", "true")
+	require.NoError(t, svc.Upgrade(ctx, "dep-1", v2))
+
+	require.NoError(t, svc.Rollback(ctx, "dep-1"))
+
+	n := nodeState(t, st, "dep-1", "node-1")
+	require.Equal(t, store.DeploymentNodeStatusRolledBack, n.Status)
+	require.Equal(t, "1.0.0", n.CurrentVersion)
+	require.Equal(t, oldRelease, n.ReleaseDir)
+	require.Empty(t, n.PreviousVersion)
+	require.Empty(t, n.PreviousReleaseDir)
+
+	// The rollback task switches current back to the previous release and
+	// restarts the unit (P1: steps built from the record's current package,
+	// whose unit name matches the old release here).
+	list, err := tasks.List(ctx, "node-1", "")
+	require.NoError(t, err)
+	require.Len(t, list, 3)
+	specs := agent.allSpecs()
+	require.Len(t, specs, 3)
+	rb := specs[2]
+	require.Equal(t, []string{"release.switch", "systemd.restart", "health.wait"}, stepModules(rb.GetSteps()))
+	sw := specStepArgs(t, rb, "release.switch")
+	require.Equal(t, oldRelease, sw["release"])
+	require.Equal(t, appCurrent, sw["current"])
+	require.Equal(t, "opsx-testapp.service", specStepArgs(t, rb, "systemd.restart")["unit"])
+
+	// A second manual rollback has no previous version left.
+	require.Error(t, svc.Rollback(ctx, "dep-1"))
+}
+
+func TestUpgradeComposeAutoRollback(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	v1 := putComposePackage(t, st, arts, "testcache")
+	v2 := putComposePackageOpts(t, st, arts, "testcache", "2.0.0", "switch", "false")
+	agent := &fakeAgent{failIf: healthFalseSpec}
+	svc, tasks := newTestService(t, st, fakeSessions{"node-1": agent})
+	ctx := context.Background()
+	createNode(t, st, "node-1", "prod")
+	saveFacts(t, st, "node-1", "linux", "amd64")
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-1", Name: "cache", PackageID: v1, Runtime: "compose",
+		Targets: `{"nodes":["node-1"]}`,
+	}))
+	require.NoError(t, svc.Deploy(ctx, "dep-1"))
+
+	require.Error(t, svc.Upgrade(ctx, "dep-1", v2))
+
+	n := nodeState(t, st, "dep-1", "node-1")
+	require.Equal(t, store.DeploymentNodeStatusRolledBack, n.Status)
+	require.Equal(t, "1.0.0", n.CurrentVersion)
+	require.Equal(t, "/opt/opsx/apps/cache/releases/1.0.0-1", n.ReleaseDir)
+	require.Empty(t, n.PreviousReleaseDir)
+
+	// The compose rollback brings the project up through the current
+	// symlink instead of restarting a unit.
+	list, err := tasks.List(ctx, "node-1", "")
+	require.NoError(t, err)
+	require.Len(t, list, 3)
+	rb := agent.allSpecs()[2]
+	require.Equal(t, []string{"release.switch", "compose.up", "health.wait"}, stepModules(rb.GetSteps()))
+	require.Equal(t, "/opt/opsx/apps/cache/releases/1.0.0-1", specStepArgs(t, rb, "release.switch")["release"])
+	up := specStepArgs(t, rb, "compose.up")
+	require.Equal(t, "cache", up["project"])
+	require.Equal(t, "/opt/opsx/apps/cache/current/docker-compose.yml", up["file"])
 }

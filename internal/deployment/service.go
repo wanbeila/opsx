@@ -20,6 +20,12 @@
 // through internal/task with the package preflight, then polls the task to a
 // terminal status to settle the node state. Batch rollout stops once a batch
 // exceeds its max_failures tolerance, leaving the remaining nodes pending.
+// Upgrade reuses the same flow per node and, on failure, applies the new
+// package's rollback strategy: switch (the default) automatically points
+// the current symlink back at the previous release and restarts the
+// service; restore_required/none stop for manual handling. Rollback
+// performs that switch manually for nodes that remember a previous
+// release.
 //
 // The package deliberately does not import internal/api: the package loading,
 // platform resolution and parameter merging helpers mirror the deploy API's
@@ -35,6 +41,7 @@ import (
 	"strings"
 	"time"
 
+	"go.yaml.in/yaml/v3"
 	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
@@ -67,8 +74,8 @@ type Service struct {
 }
 
 // NewService creates a deployment service. A nil logger falls back to
-// slog.Default(). sessions is retained for node-session lookups used by the
-// upgrade/rollback flows; Deploy itself dispatches through the task service.
+// slog.Default(). sessions is retained for node-session lookups; the
+// deploy/upgrade/rollback flows dispatch through the task service.
 func NewService(st *store.Store, tasks *task.Service, sessions task.SessionLookup, logger *slog.Logger) *Service {
 	if logger == nil {
 		logger = slog.Default()
@@ -216,11 +223,19 @@ func (s *Service) Deploy(ctx context.Context, depID string) error {
 	return nil
 }
 
-// deployNode builds and runs the deployment task of one node, settling its
-// DeploymentNode state. It returns nil when the node reaches running, or an
-// error describing the failure (unsupported platform, build error, preflight
-// failure, or a non-succeeded terminal task status).
-func (s *Service) deployNode(ctx context.Context, rec store.DeploymentRecord, dp *deployPackage, nodeID string, values map[string]any) error {
+// nodeBuild holds the per-node inputs of one release task: the instance
+// layout, the built step sequence and the template context shared with the
+// package preflight.
+type nodeBuild struct {
+	layout  deploy.Layout
+	steps   []*agentv1.Step
+	ctxData render.ValidateContext
+}
+
+// buildNode resolves the node platform, merges the deployment values over
+// the package defaults and builds the step sequence for the deployment's
+// runtime. It is shared by Deploy and Upgrade; it settles no node state.
+func (s *Service) buildNode(ctx context.Context, rec store.DeploymentRecord, dp *deployPackage, nodeID string, values map[string]any) (*nodeBuild, error) {
 	layout := deploy.NewLayout(dp.pkg, rec.Name)
 
 	platform, fallback := s.nodePlatform(ctx, nodeID)
@@ -228,10 +243,7 @@ func (s *Service) deployNode(ctx context.Context, rec store.DeploymentRecord, dp
 		s.log.Warn("deployment: node platform unknown, using fallback", "node_id", nodeID, "platform", platform)
 	}
 	if !slices.Contains(dp.pkg.Platforms, platform) {
-		if err := s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusFailed, "", ""); err != nil {
-			return err
-		}
-		return fmt.Errorf("package %s does not support platform %s", dp.pkg.ID(), platform)
+		return nil, fmt.Errorf("package %s does not support platform %s", dp.pkg.ID(), platform)
 	}
 
 	arch := platformArch(platform)
@@ -246,22 +258,33 @@ func (s *Service) deployNode(ctx context.Context, rec store.DeploymentRecord, dp
 		steps, _, err = deploy.BuildSystemdSteps(dp.pkg, dp.lock, dp.templates, opts)
 	}
 	if err != nil {
+		return nil, err
+	}
+	return &nodeBuild{layout: layout, steps: steps, ctxData: renderContext(dp.pkg, arch, params, rec.Name)}, nil
+}
+
+// deployNode builds and runs the deployment task of one node, settling its
+// DeploymentNode state. It returns nil when the node reaches running, or an
+// error describing the failure (unsupported platform, build error, preflight
+// failure, or a non-succeeded terminal task status).
+func (s *Service) deployNode(ctx context.Context, rec store.DeploymentRecord, dp *deployPackage, nodeID string, values map[string]any) error {
+	nb, err := s.buildNode(ctx, rec, dp, nodeID, values)
+	if err != nil {
 		if uerr := s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusFailed, "", ""); uerr != nil {
 			return uerr
 		}
 		return err
 	}
 
-	if err := s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusDeploying, "", layout.Release); err != nil {
+	if err := s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusDeploying, "", nb.layout.Release); err != nil {
 		return err
 	}
 
-	ctxData := renderContext(dp.pkg, arch, params, rec.Name)
-	t, err := s.tasks.CreateWithPreflight(ctx, nodeID, rec.Name, steps, dp.preflight, ctxData)
+	t, err := s.tasks.CreateWithPreflight(ctx, nodeID, rec.Name, nb.steps, dp.preflight, nb.ctxData)
 	if err != nil {
 		// A failed preflight still creates a failed task; a lock conflict does
 		// not. Either way the node is failed.
-		if uerr := s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusFailed, "", layout.Release); uerr != nil {
+		if uerr := s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusFailed, "", nb.layout.Release); uerr != nil {
 			return uerr
 		}
 		return err
@@ -272,12 +295,362 @@ func (s *Service) deployNode(ctx context.Context, rec store.DeploymentRecord, dp
 		return err
 	}
 	if final.Status == store.TaskStatusSucceeded {
-		return s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusRunning, dp.pkg.Metadata.Version, layout.Release)
+		return s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusRunning, dp.pkg.Metadata.Version, nb.layout.Release)
 	}
-	if err := s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusFailed, "", layout.Release); err != nil {
+	if err := s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusFailed, "", nb.layout.Release); err != nil {
 		return err
 	}
 	return fmt.Errorf("task %s ended with status %s", t.ID, final.Status)
+}
+
+// Upgrade rolls out a new package version to the deployment's targets in
+// rollout.batch-sized batches, reusing the Deploy single-node flow. Each
+// node must already run a release: its current version/release directory
+// become the previous ones. On success the node runs the new version with
+// the old one remembered for rollback, and the deployment record is
+// rebound to the new package. On task failure the new package's
+// upgrade.rollback strategy decides: "" or switch auto-rolls the node back
+// to its previous release (status rolled_back), restore_required/none
+// stop and mark the node failed for manual handling. Failures before any
+// task dispatch (platform/build/preflight) leave the node on its old
+// release and mark it failed without a rollback — nothing changed on the
+// node. A batch exceeding max_failures stops the remaining batches; nodes
+// left untouched keep their old state. A non-nil error summarizes nodes
+// that did not reach the new version (rolled_back included).
+func (s *Service) Upgrade(ctx context.Context, depID, newPackageID string) error {
+	rec, err := s.store.GetDeployment(ctx, depID)
+	if err != nil {
+		return err
+	}
+	group, nodeIDs, err := parseTargets(rec.Targets)
+	if err != nil {
+		return err
+	}
+	targets, err := s.expandTargets(ctx, group, nodeIDs)
+	if err != nil {
+		return err
+	}
+	if len(targets) == 0 {
+		return fmt.Errorf("deployment %s: no targets", rec.Name)
+	}
+	batch, maxFailures, err := parseRollout(rec.Rollout)
+	if err != nil {
+		return err
+	}
+	values, err := parseValues(rec.Values)
+	if err != nil {
+		return err
+	}
+	newDP, err := s.loadPackage(ctx, newPackageID, rec.Runtime)
+	if err != nil {
+		return err
+	}
+	// The pre-upgrade package backs the automatic rollback. A missing or
+	// broken old package disables auto rollback (affected nodes then
+	// fail), but does not block the upgrade itself.
+	oldDP, oldErr := s.loadPackage(ctx, rec.PackageID, rec.Runtime)
+	if oldErr != nil {
+		s.log.Warn("deployment: old package unavailable, auto rollback disabled",
+			"deployment", rec.Name, "package_id", rec.PackageID, "err", oldErr)
+		oldDP = nil
+	}
+
+	s.log.Info("deployment: upgrade start", "deployment", rec.Name, "runtime", rec.Runtime,
+		"package_id", newPackageID, "nodes", len(targets), "batch", batch, "max_failures", maxFailures)
+
+	failedTotal := 0
+	stopped := false
+	upgraded := false
+	for i := 0; i < len(targets); i += batch {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := i + batch
+		if end > len(targets) {
+			end = len(targets)
+		}
+		batchFailures := 0
+		for _, nodeID := range targets[i:end] {
+			if err := s.upgradeNode(ctx, rec, newDP, oldDP, nodeID, values); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				batchFailures++
+				failedTotal++
+				s.log.Warn("deployment: node upgrade failed", "deployment", rec.Name, "node_id", nodeID, "err", err)
+				continue
+			}
+			upgraded = true
+			s.log.Info("deployment: node upgraded", "deployment", rec.Name, "node_id", nodeID,
+				"version", newDP.pkg.Metadata.Version)
+		}
+		if batchFailures > maxFailures {
+			stopped = true
+			s.log.Warn("deployment: batch failure threshold exceeded, stopping upgrade",
+				"deployment", rec.Name, "batch_failures", batchFailures, "max_failures", maxFailures)
+			break
+		}
+	}
+
+	if upgraded {
+		if err := s.store.UpdateDeploymentPackage(ctx, rec.ID, newPackageID); err != nil {
+			return err
+		}
+	}
+	if failedTotal > 0 {
+		suffix := ""
+		if stopped {
+			suffix = "; upgrade stopped early, remaining nodes keep their current version"
+		}
+		return fmt.Errorf("deployment %s: %d node(s) failed to upgrade%s", rec.Name, failedTotal, suffix)
+	}
+	s.log.Info("deployment: upgrade complete", "deployment", rec.Name, "nodes", len(targets))
+	return nil
+}
+
+// upgradeNode runs the new release on one node and settles its state,
+// applying the rollback policy on task failure. It returns nil only when
+// the node reaches running on the new version.
+func (s *Service) upgradeNode(ctx context.Context, rec store.DeploymentRecord, newDP, oldDP *deployPackage, nodeID string, values map[string]any) error {
+	prev, err := s.store.GetDeploymentNode(ctx, rec.ID, nodeID)
+	if err != nil || prev.CurrentVersion == "" || prev.ReleaseDir == "" {
+		if uerr := s.upsertNode(ctx, store.DeploymentNode{
+			DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusFailed,
+		}); uerr != nil {
+			return uerr
+		}
+		return fmt.Errorf("node %s has no deployed release to upgrade", nodeID)
+	}
+	prevVersion, prevRelease := prev.CurrentVersion, prev.ReleaseDir
+
+	// settleUndispatched marks the node failed while keeping its old
+	// release: nothing ran on the node, so no rollback is needed.
+	settleUndispatched := func() error {
+		return s.upsertNode(ctx, store.DeploymentNode{
+			DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusFailed,
+			CurrentVersion: prevVersion, ReleaseDir: prevRelease,
+			PreviousVersion: prev.PreviousVersion, PreviousReleaseDir: prev.PreviousReleaseDir,
+		})
+	}
+
+	nb, err := s.buildNode(ctx, rec, newDP, nodeID, values)
+	if err != nil {
+		if uerr := settleUndispatched(); uerr != nil {
+			return uerr
+		}
+		return err
+	}
+
+	if err := s.upsertNode(ctx, store.DeploymentNode{
+		DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusDeploying,
+		CurrentVersion: prevVersion, ReleaseDir: prevRelease,
+	}); err != nil {
+		return err
+	}
+
+	t, err := s.tasks.CreateWithPreflight(ctx, nodeID, rec.Name, nb.steps, newDP.preflight, nb.ctxData)
+	if err != nil {
+		// Preflight failed before dispatch: the node is untouched.
+		if uerr := settleUndispatched(); uerr != nil {
+			return uerr
+		}
+		return err
+	}
+
+	final, err := s.waitForTask(ctx, t.ID)
+	if err != nil {
+		return err
+	}
+	if final.Status == store.TaskStatusSucceeded {
+		return s.upsertNode(ctx, store.DeploymentNode{
+			DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusRunning,
+			CurrentVersion: newDP.pkg.Metadata.Version, ReleaseDir: nb.layout.Release,
+			PreviousVersion: prevVersion, PreviousReleaseDir: prevRelease,
+		})
+	}
+	return s.failUpgrade(ctx, rec, newDP, oldDP, nodeID, values, prevVersion, prevRelease, nb.layout.Release,
+		fmt.Errorf("task %s ended with status %s", t.ID, final.Status))
+}
+
+// failUpgrade applies the new package's rollback policy after the upgrade
+// task ran and failed: switch (or "") rolls the node back to its previous
+// release automatically; restore_required/none stop for manual handling.
+// The returned error always describes the upgrade failure.
+func (s *Service) failUpgrade(ctx context.Context, rec store.DeploymentRecord, newDP, oldDP *deployPackage, nodeID string, values map[string]any, prevVersion, prevRelease, newRelease string, cause error) error {
+	strategy := newDP.pkg.Upgrade.Rollback
+	if strategy == "restore_required" || strategy == "none" {
+		s.log.Warn("deployment: upgrade failed, manual intervention required",
+			"deployment", rec.Name, "node_id", nodeID, "rollback", strategy, "err", cause)
+		if uerr := s.markUpgradeFailed(ctx, rec.ID, nodeID, newDP.pkg.Metadata.Version, newRelease, prevVersion, prevRelease); uerr != nil {
+			return uerr
+		}
+		return cause
+	}
+
+	// "" or switch: automatic rollback to the previous release.
+	if oldDP == nil {
+		if uerr := s.markUpgradeFailed(ctx, rec.ID, nodeID, newDP.pkg.Metadata.Version, newRelease, prevVersion, prevRelease); uerr != nil {
+			return uerr
+		}
+		return fmt.Errorf("%w; auto rollback unavailable: pre-upgrade package not loadable", cause)
+	}
+	s.log.Info("deployment: upgrade failed, rolling back", "deployment", rec.Name, "node_id", nodeID,
+		"previous_version", prevVersion, "err", cause)
+	if rbErr := s.runRollbackTask(ctx, rec, oldDP, nodeID, values, prevRelease); rbErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Rollback failed too: record the attempted release and keep the
+		// previous fields so a manual rollback can retry.
+		if uerr := s.markUpgradeFailed(ctx, rec.ID, nodeID, newDP.pkg.Metadata.Version, newRelease, prevVersion, prevRelease); uerr != nil {
+			return uerr
+		}
+		return fmt.Errorf("upgrade failed (%v); auto rollback failed: %w", cause, rbErr)
+	}
+	if uerr := s.upsertNode(ctx, store.DeploymentNode{
+		DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusRolledBack,
+		CurrentVersion: prevVersion, ReleaseDir: prevRelease,
+	}); uerr != nil {
+		return uerr
+	}
+	return fmt.Errorf("upgrade failed, rolled back to %s: %w", prevVersion, cause)
+}
+
+// markUpgradeFailed records a failed upgrade that left the node on the
+// attempted new release, keeping the previous fields for manual recovery.
+func (s *Service) markUpgradeFailed(ctx context.Context, depID, nodeID, newVersion, newRelease, prevVersion, prevRelease string) error {
+	return s.upsertNode(ctx, store.DeploymentNode{
+		DeploymentID: depID, NodeID: nodeID, Status: store.DeploymentNodeStatusFailed,
+		CurrentVersion: newVersion, ReleaseDir: newRelease,
+		PreviousVersion: prevVersion, PreviousReleaseDir: prevRelease,
+	})
+}
+
+// runRollbackTask builds and runs the rollback task switching one node's
+// current symlink back to previousRelease, restarting the service through
+// it and waiting for readiness. dp is the package whose runtime identity
+// (unit name / compose file) matches the previous release. It settles no
+// node state; the caller records the outcome.
+func (s *Service) runRollbackTask(ctx context.Context, rec store.DeploymentRecord, dp *deployPackage, nodeID string, values map[string]any, previousRelease string) error {
+	platform, fallback := s.nodePlatform(ctx, nodeID)
+	if fallback {
+		s.log.Warn("deployment: node platform unknown, using fallback", "node_id", nodeID, "platform", platform)
+	}
+	arch := platformArch(platform)
+	params := mergeParams(dp.pkg, arch, values)
+	opts := deploy.BuildOptions{Arch: arch, Params: params, Instance: rec.Name}
+	// Restrict the package view to the deployment runtime so
+	// BuildRollbackSteps picks the matching restart path even when the
+	// package declares both runtimes.
+	rbPkg := *dp.pkg
+	rbPkg.Runtimes = map[string]yaml.Node{rec.Runtime: dp.pkg.Runtimes[rec.Runtime]}
+	steps, err := deploy.BuildRollbackSteps(&rbPkg, dp.lock, dp.templates, opts, previousRelease)
+	if err != nil {
+		return err
+	}
+	ctxData := renderContext(dp.pkg, arch, params, rec.Name)
+	t, err := s.tasks.CreateWithPreflight(ctx, nodeID, rec.Name, steps, dp.preflight, ctxData)
+	if err != nil {
+		return err
+	}
+	final, err := s.waitForTask(ctx, t.ID)
+	if err != nil {
+		return err
+	}
+	if final.Status != store.TaskStatusSucceeded {
+		return fmt.Errorf("rollback task %s ended with status %s", t.ID, final.Status)
+	}
+	return nil
+}
+
+// Rollback manually switches every target node back to its previous
+// release (release.switch + restart + readiness), settling each node to
+// rolled_back with the previous version/release promoted to current and
+// the previous fields cleared. Nodes without a previous version/release
+// are reported as errors and left untouched.
+//
+// P1 simplification: the rollback steps are built from the deployment's
+// current package (record.PackageID), which supplies the unit name /
+// compose file identity. This is correct while upgrades stay within one
+// package name; cross-package rollback boundaries are deferred to P3.
+func (s *Service) Rollback(ctx context.Context, depID string) error {
+	rec, err := s.store.GetDeployment(ctx, depID)
+	if err != nil {
+		return err
+	}
+	group, nodeIDs, err := parseTargets(rec.Targets)
+	if err != nil {
+		return err
+	}
+	targets, err := s.expandTargets(ctx, group, nodeIDs)
+	if err != nil {
+		return err
+	}
+	if len(targets) == 0 {
+		return fmt.Errorf("deployment %s: no targets", rec.Name)
+	}
+	values, err := parseValues(rec.Values)
+	if err != nil {
+		return err
+	}
+	dp, err := s.loadPackage(ctx, rec.PackageID, rec.Runtime)
+	if err != nil {
+		return err
+	}
+
+	s.log.Info("deployment: rollback start", "deployment", rec.Name, "nodes", len(targets),
+		"package_id", rec.PackageID,
+		"note", "P1 builds rollback steps from the current package; cross-package rollback is not supported")
+
+	failedTotal := 0
+	for _, nodeID := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := s.store.GetDeploymentNode(ctx, rec.ID, nodeID)
+		if err != nil || n.PreviousVersion == "" || n.PreviousReleaseDir == "" {
+			failedTotal++
+			s.log.Warn("deployment: node has no previous version to roll back to",
+				"deployment", rec.Name, "node_id", nodeID)
+			continue
+		}
+		if err := s.upsertNode(ctx, store.DeploymentNode{
+			DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusDeploying,
+			CurrentVersion: n.CurrentVersion, ReleaseDir: n.ReleaseDir,
+			PreviousVersion: n.PreviousVersion, PreviousReleaseDir: n.PreviousReleaseDir,
+		}); err != nil {
+			return err
+		}
+		if err := s.runRollbackTask(ctx, rec, dp, nodeID, values, n.PreviousReleaseDir); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			failedTotal++
+			s.log.Warn("deployment: node rollback failed", "deployment", rec.Name, "node_id", nodeID, "err", err)
+			// Keep current/previous so the rollback can be retried.
+			if uerr := s.upsertNode(ctx, store.DeploymentNode{
+				DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusFailed,
+				CurrentVersion: n.CurrentVersion, ReleaseDir: n.ReleaseDir,
+				PreviousVersion: n.PreviousVersion, PreviousReleaseDir: n.PreviousReleaseDir,
+			}); uerr != nil {
+				return uerr
+			}
+			continue
+		}
+		if err := s.upsertNode(ctx, store.DeploymentNode{
+			DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusRolledBack,
+			CurrentVersion: n.PreviousVersion, ReleaseDir: n.PreviousReleaseDir,
+		}); err != nil {
+			return err
+		}
+		s.log.Info("deployment: node rolled back", "deployment", rec.Name, "node_id", nodeID,
+			"version", n.PreviousVersion)
+	}
+	if failedTotal > 0 {
+		return fmt.Errorf("deployment %s: %d node(s) could not roll back (no previous version or rollback failed)", rec.Name, failedTotal)
+	}
+	s.log.Info("deployment: rollback complete", "deployment", rec.Name, "nodes", len(targets))
+	return nil
 }
 
 // waitForTask polls the task until it reaches a terminal status, returning
@@ -306,16 +679,24 @@ func (s *Service) waitForTask(ctx context.Context, taskID string) (store.Task, e
 	}
 }
 
-// setNode upserts one node's rollout state with a fresh timestamp.
+// setNode upserts one node's rollout state with a fresh timestamp. It is
+// the initial-deploy path: previous version/release fields stay empty.
 func (s *Service) setNode(ctx context.Context, depID, nodeID, status, version, releaseDir string) error {
-	return s.store.UpsertDeploymentNode(ctx, store.DeploymentNode{
+	return s.upsertNode(ctx, store.DeploymentNode{
 		DeploymentID:   depID,
 		NodeID:         nodeID,
 		Status:         status,
 		CurrentVersion: version,
 		ReleaseDir:     releaseDir,
-		UpdatedAt:      time.Now(),
 	})
+}
+
+// upsertNode persists a full node state (including the previous
+// version/release fields used by upgrade and rollback) with a fresh
+// timestamp.
+func (s *Service) upsertNode(ctx context.Context, n store.DeploymentNode) error {
+	n.UpdatedAt = time.Now()
+	return s.store.UpsertDeploymentNode(ctx, n)
 }
 
 // expandTargets resolves the group or explicit node ids into an ordered node

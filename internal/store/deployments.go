@@ -55,15 +55,18 @@ type DeploymentRecord struct {
 
 // DeploymentNode is the rollout state of one node within a deployment.
 // CurrentVersion/PreviousVersion track the release the node runs and the
-// one it ran before; Status is pending|deploying|running|failed|rolled_back.
+// one it ran before; ReleaseDir/PreviousReleaseDir hold the matching
+// on-node release directories (the rollback target of the current
+// symlink). Status is pending|deploying|running|failed|rolled_back.
 type DeploymentNode struct {
-	DeploymentID    string
-	NodeID          string
-	CurrentVersion  string
-	PreviousVersion string
-	Status          string
-	ReleaseDir      string
-	UpdatedAt       time.Time
+	DeploymentID       string
+	NodeID             string
+	CurrentVersion     string
+	PreviousVersion    string
+	Status             string
+	ReleaseDir         string
+	PreviousReleaseDir string
+	UpdatedAt          time.Time
 }
 
 // deploymentColumns is the canonical column list used by deployment
@@ -73,7 +76,7 @@ const deploymentColumns = `id, name, package_id, runtime, targets, "values", bin
 
 // deploymentNodeColumns is the canonical column list used by deployment
 // node queries; it must stay in sync with scanDeploymentNode.
-const deploymentNodeColumns = `deployment_id, node_id, current_version, previous_version, status, release_dir, updated_at`
+const deploymentNodeColumns = `deployment_id, node_id, current_version, previous_version, status, release_dir, previous_release_dir, updated_at`
 
 // CreateDeployment inserts a new deployment after checking name
 // uniqueness inside the same transaction: if another deployment already
@@ -163,6 +166,16 @@ func (s *Store) DeleteDeployment(ctx context.Context, id string) error {
 	return nil
 }
 
+// UpdateDeploymentPackage rebinds the deployment to a new package (after
+// a successful upgrade) and refreshes updated_at. It returns ErrNotFound
+// when no deployment has the given id.
+func (s *Store) UpdateDeploymentPackage(ctx context.Context, id, packageID string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE deployments SET package_id = ?, updated_at = ? WHERE id = ?`,
+		packageID, time.Now().UnixMilli(), id)
+	return checkUpdated(res, err, "update deployment package", id)
+}
+
 // UpsertDeploymentNode inserts or replaces the rollout state of one node
 // within a deployment, keyed by (deployment_id, node_id). An empty Status
 // defaults to pending.
@@ -171,14 +184,15 @@ func (s *Store) UpsertDeploymentNode(ctx context.Context, n DeploymentNode) erro
 		n.Status = DeploymentNodeStatusPending
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO deployment_nodes (`+deploymentNodeColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO deployment_nodes (`+deploymentNodeColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(deployment_id, node_id) DO UPDATE SET
 		   current_version = excluded.current_version,
 		   previous_version = excluded.previous_version,
 		   status = excluded.status,
 		   release_dir = excluded.release_dir,
+		   previous_release_dir = excluded.previous_release_dir,
 		   updated_at = excluded.updated_at`,
-		n.DeploymentID, n.NodeID, n.CurrentVersion, n.PreviousVersion, n.Status, n.ReleaseDir, n.UpdatedAt.UnixMilli())
+		n.DeploymentID, n.NodeID, n.CurrentVersion, n.PreviousVersion, n.Status, n.ReleaseDir, n.PreviousReleaseDir, n.UpdatedAt.UnixMilli())
 	if err != nil {
 		return fmt.Errorf("store: upsert deployment node %q/%q: %w", n.DeploymentID, n.NodeID, err)
 	}
@@ -244,7 +258,7 @@ func scanDeployment(row interface{ Scan(dest ...any) error }) (DeploymentRecord,
 func scanDeploymentNode(row interface{ Scan(dest ...any) error }) (DeploymentNode, error) {
 	var n DeploymentNode
 	var updatedAt int64
-	err := row.Scan(&n.DeploymentID, &n.NodeID, &n.CurrentVersion, &n.PreviousVersion, &n.Status, &n.ReleaseDir, &updatedAt)
+	err := row.Scan(&n.DeploymentID, &n.NodeID, &n.CurrentVersion, &n.PreviousVersion, &n.Status, &n.ReleaseDir, &n.PreviousReleaseDir, &updatedAt)
 	if err != nil {
 		return DeploymentNode{}, err
 	}
