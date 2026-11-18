@@ -25,7 +25,8 @@
 // the current symlink back at the previous release and restarts the
 // service; restore_required/none stop for manual handling. Rollback
 // performs that switch manually for nodes that remember a previous
-// release.
+// release. Preview projects the same build into a dry-run plan (steps,
+// rendered files, changes, preflight) without dispatching anything.
 //
 // The package deliberately does not import internal/api: the package loading,
 // platform resolution and parameter merging helpers mirror the deploy API's
@@ -651,6 +652,135 @@ func (s *Service) Rollback(ctx context.Context, depID string) error {
 	}
 	s.log.Info("deployment: rollback complete", "deployment", rec.Name, "nodes", len(targets))
 	return nil
+}
+
+// StepSummary is the preview projection of one task step: its id, module
+// and JSON args, without executing anything.
+type StepSummary struct {
+	ID     string
+	Module string
+	Args   json.RawMessage
+}
+
+// DeployPlan is the dry-run projection of deploying a package to a
+// deployment's targets: the step sequence, every rendered file, the
+// changes relative to the nodes' current version and the package
+// preflight. P1 keeps no per-file hashes, so changes are described at
+// version/file granularity (see Preview).
+type DeployPlan struct {
+	Steps     []StepSummary
+	Files     []deploy.RenderedFile
+	Changes   []string
+	Preflight []pkgformat.PreflightItem
+}
+
+// Preview builds the deployment plan of packageID without dispatching
+// anything. Steps are built for the first target node's platform
+// (linux/amd64 when there are no nodes) and all templates are rendered.
+// Changes compare against the first target node's current version: an
+// absent version is a first deploy, a different one an upgrade — both
+// list every rendered file as a new/changed candidate (plus compose
+// image refs); the same version is a config-only change, skipping the
+// artifact delivery steps (artifact.fetch/file.extract/docker.load).
+// Preflight items come from the package declaration.
+func (s *Service) Preview(ctx context.Context, depID, packageID string) (*DeployPlan, error) {
+	rec, err := s.store.GetDeployment(ctx, depID)
+	if err != nil {
+		return nil, err
+	}
+	dp, err := s.loadPackage(ctx, packageID, rec.Runtime)
+	if err != nil {
+		return nil, err
+	}
+	group, nodeIDs, err := parseTargets(rec.Targets)
+	if err != nil {
+		return nil, err
+	}
+	targets, err := s.expandTargets(ctx, group, nodeIDs)
+	if err != nil {
+		return nil, err
+	}
+	platform := defaultPlatform
+	if len(targets) > 0 {
+		platform, _ = s.nodePlatform(ctx, targets[0])
+	}
+	arch := platformArch(platform)
+	values, err := parseValues(rec.Values)
+	if err != nil {
+		return nil, err
+	}
+	params := mergeParams(dp.pkg, arch, values)
+	opts := deploy.BuildOptions{Arch: arch, Params: params, Instance: rec.Name}
+
+	var steps []*agentv1.Step
+	var files []deploy.RenderedFile
+	switch rec.Runtime {
+	case "compose":
+		steps, files, err = deploy.BuildComposeSteps(dp.pkg, dp.lock, dp.templates, opts)
+	default:
+		steps, files, err = deploy.BuildSystemdSteps(dp.pkg, dp.lock, dp.templates, opts)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Compare against the first target node's current version (the plan
+	// is built for that node). P1 stores no file hashes, so same-version
+	// previews are config-only and cross-version previews list every
+	// rendered file as a candidate.
+	currentVersion := ""
+	if len(targets) > 0 {
+		if n, nerr := s.store.GetDeploymentNode(ctx, rec.ID, targets[0]); nerr == nil {
+			currentVersion = n.CurrentVersion
+		}
+	}
+	version := dp.pkg.Metadata.Version
+	configOnly := currentVersion != "" && currentVersion == version
+
+	changes := make([]string, 0, len(files)+2)
+	switch {
+	case configOnly:
+		changes = append(changes, fmt.Sprintf("仅配置变更（版本 %s 不变）", version))
+	case currentVersion == "":
+		changes = append(changes, "首次部署 "+version)
+	default:
+		changes = append(changes, "升级到 "+version)
+	}
+	if !configOnly && rec.Runtime == "compose" {
+		rt, perr := pkgformat.ParseCompose(dp.pkg.Runtimes["compose"])
+		if perr != nil {
+			return nil, perr
+		}
+		ctxData := renderContext(dp.pkg, arch, params, rec.Name)
+		for _, img := range rt.Images {
+			ref, rerr := render.Render(img.Ref, ctxData)
+			if rerr != nil {
+				return nil, fmt.Errorf("deployment: preview image ref: %w", rerr)
+			}
+			changes = append(changes, "新镜像: "+ref)
+		}
+	}
+	for _, f := range files {
+		changes = append(changes, "新文件/变更文件: "+f.Path)
+	}
+
+	if configOnly {
+		filtered := make([]*agentv1.Step, 0, len(steps))
+		for _, st := range steps {
+			switch st.GetModule() {
+			case "artifact.fetch", "file.extract", "docker.load":
+				continue
+			}
+			filtered = append(filtered, st)
+		}
+		steps = filtered
+	}
+
+	summaries := make([]StepSummary, 0, len(steps))
+	for _, st := range steps {
+		summaries = append(summaries, StepSummary{ID: st.GetId(), Module: st.GetModule(), Args: st.GetArgs()})
+	}
+	return &DeployPlan{Steps: summaries, Files: files, Changes: changes, Preflight: dp.preflight}, nil
 }
 
 // waitForTask polls the task until it reaches a terminal status, returning
