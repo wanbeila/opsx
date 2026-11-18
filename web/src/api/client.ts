@@ -272,6 +272,9 @@ export interface DeploymentView {
   runtime: string // systemd|compose
   targets: DeploymentTargets
   values: Record<string, unknown>
+  // bind maps a package dependency name (requires) to a target name:
+  // another deployment or a registered external service (M3-P2).
+  bind?: Record<string, string>
   rollout: DeploymentRollout
   replicas: number
   created_at: string
@@ -295,6 +298,9 @@ export interface CreateDeploymentRequest {
   runtime: string
   targets: DeploymentTargets
   values?: Record<string, unknown>
+  // bind resolves package requires: dependency name -> deployment or
+  // external service name. Secret values inside values are write-only.
+  bind?: Record<string, string>
   rollout?: DeploymentRollout
   replicas?: number
 }
@@ -313,9 +319,18 @@ export function deployDeployment(id: string) {
   return client.post(`/deployments/${encodeURIComponent(id)}/deploy`)
 }
 
-export function upgradeDeployment(id: string, packageID: string) {
+// extra carries optional bind/values updates alongside the target package
+// (M3-P2 binding editor). Secret values are write-only: omit a key to keep
+// its current value.
+export function upgradeDeployment(
+  id: string,
+  packageID: string,
+  extra?: { bind?: Record<string, string>; values?: Record<string, unknown> },
+) {
   return client.post(`/deployments/${encodeURIComponent(id)}/upgrade`, {
     package_id: packageID,
+    ...(extra?.bind && Object.keys(extra.bind).length > 0 ? { bind: extra.bind } : {}),
+    ...(extra?.values && Object.keys(extra.values).length > 0 ? { values: extra.values } : {}),
   })
 }
 
@@ -517,6 +532,148 @@ export function getSettings() {
 
 export function putSettings(settings: SettingsMap) {
   return client.put<{ settings: SettingsMap; defaults: SettingsMap }>('/settings', { settings })
+}
+
+// ---- Config groups (internal/api/configgroups.go, M3-P2 Task 10 contract) ----
+
+export interface ConfigGroupView {
+  name: string
+  // schema is a JSON Schema subset; the API may hand it back as an object
+  // or as the stored YAML text. Both spellings are accepted on write.
+  schema: unknown
+  values: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+export function listConfigGroups() {
+  return client.get<{ config_groups: ConfigGroupView[] }>('/config-groups')
+}
+
+// getConfigGroup returns the group object directly (no wrapper).
+export function getConfigGroup(name: string) {
+  return client.get<ConfigGroupView>(`/config-groups/${encodeURIComponent(name)}`)
+}
+
+export function createConfigGroup(req: {
+  name: string
+  schema?: unknown
+  values: Record<string, unknown>
+}) {
+  return client.post<ConfigGroupView>('/config-groups', req)
+}
+
+export function updateConfigGroup(
+  name: string,
+  req: { schema?: unknown; values: Record<string, unknown> },
+) {
+  return client.put<ConfigGroupView>(`/config-groups/${encodeURIComponent(name)}`, req)
+}
+
+export function deleteConfigGroup(name: string) {
+  return client.delete(`/config-groups/${encodeURIComponent(name)}`)
+}
+
+// applyConfigGroup answers 202: referencing deployments are re-rendered
+// asynchronously (config-only redeploy), the UI polls deployment state.
+export function applyConfigGroup(name: string) {
+  return client.post(`/config-groups/${encodeURIComponent(name)}/apply`)
+}
+
+// ---- External services (internal/api/externalservices.go, M3-P2) ----
+
+export interface ExternalServiceView {
+  name: string
+  provides: string // postgres|mysql|redis|http|...
+  version: string
+  // outputs/health may arrive as objects or as the stored JSON text;
+  // secret outputs are masked to "******" (or kept as secretRef markers).
+  outputs: Record<string, unknown> | string
+  health: { tcp?: { host: string; port: number }; http?: { url: string } } | string
+  created_at: string
+  updated_at: string
+}
+
+export interface ExternalCheckResult {
+  reachable: boolean
+  database_exists: boolean
+  missing_privileges: string[]
+  error: string
+}
+
+// normalizeCheckResult accepts the snake_case API contract and the raw
+// Go-struct PascalCase spelling, so the panel works with either backend
+// serialization.
+export function normalizeCheckResult(raw: unknown): ExternalCheckResult {
+  const r = (raw ?? {}) as Record<string, unknown>
+  const pick = <T,>(snake: string, pascal: string, fallback: T): T => {
+    if (r[snake] !== undefined) return r[snake] as T
+    if (r[pascal] !== undefined) return r[pascal] as T
+    return fallback
+  }
+  return {
+    reachable: pick('reachable', 'Reachable', false),
+    database_exists: pick('database_exists', 'DatabaseExists', false),
+    missing_privileges: pick('missing_privileges', 'MissingPrivileges', [] as string[]),
+    error: pick('error', 'Error', ''),
+  }
+}
+
+export function listExternalServices() {
+  return client.get<{ external_services: ExternalServiceView[] }>('/external-services')
+}
+
+export function getExternalService(name: string) {
+  return client.get<ExternalServiceView>(`/external-services/${encodeURIComponent(name)}`)
+}
+
+// registerExternalService posts the ExternalService YAML manifest plus the
+// write-only secret plaintexts. Success answers 201 with the stored record;
+// a failed validation answers 400 with the CheckResult (nothing stored).
+export function registerExternalService(manifest: string, secrets: Record<string, string>) {
+  return client.post<ExternalServiceView>('/external-services', { manifest, secrets })
+}
+
+export function deleteExternalService(name: string) {
+  return client.delete(`/external-services/${encodeURIComponent(name)}`)
+}
+
+export function checkExternalService(name: string) {
+  return client.post<ExternalCheckResult>(
+    `/external-services/${encodeURIComponent(name)}/check`,
+  )
+}
+
+export function externalServiceSQLScript(name: string, consumers: string[]) {
+  return client.get<{ script: string }>(
+    `/external-services/${encodeURIComponent(name)}/sql-script`,
+    { params: { consumers: consumers.join(',') } },
+  )
+}
+
+// ---- Site secrets (internal/api/sitesecrets.go, M3-P2) ----
+
+// SiteSecretMeta is metadata only: secret values are never returned.
+export interface SiteSecretMeta {
+  name: string
+  generate: string // random32|random64|hex64|pkcs12|tls-cert|...
+  immutable: boolean
+  dual: boolean
+  has_previous: boolean
+  created_at: string
+  rotated_at: string | null
+}
+
+export function listSiteSecrets() {
+  return client.get<{ secrets: SiteSecretMeta[] }>('/site-secrets')
+}
+
+export function rotateSiteSecret(key: string) {
+  return client.post(`/site-secrets/${encodeURIComponent(key)}/rotate`)
+}
+
+export function clearSiteSecretPrevious(key: string) {
+  return client.post(`/site-secrets/${encodeURIComponent(key)}/clear-previous`)
 }
 
 export default client

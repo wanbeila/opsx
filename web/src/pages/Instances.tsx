@@ -31,15 +31,18 @@ import {
   getDeployment,
   getPackage,
   listDeployments,
+  listExternalServices,
   listNodes,
   listPackages,
   rollbackDeployment,
   upgradeDeployment,
   type DeploymentPreview,
   type DeploymentView,
+  type ExternalServiceView,
   type NodeView,
   type PackageView,
 } from '../api/client'
+import { asRecord, asStringList, yamlField } from '../lib/yamlmini'
 import { TABLE_SCROLL_Y } from '../layout'
 
 // Per-node rollout state (store.DeploymentNode.Status).
@@ -67,7 +70,8 @@ const runtimeColors: Record<string, string> = {
 
 // aggregateStatus folds per-node state into one list-level Tag: an active
 // rollout wins, then failures, then rollbacks, then pending nodes.
-function aggregateStatus(dep: DeploymentView): { key: string; label: string; color: string } {
+// Exported for the config-group "affected deployments" panel.
+export function aggregateStatus(dep: DeploymentView): { key: string; label: string; color: string } {
   const ns = dep.nodes ?? []
   if (ns.length === 0) return { key: 'none', label: '未部署', color: 'default' }
   const count = (s: string) => ns.filter((n) => n.status === s).length
@@ -113,6 +117,227 @@ function detectRuntimes(manifest: string): string[] {
     if (m) names.push(m[1])
   }
   return names
+}
+
+// RequireSpec is one package dependency (requires block, spec 9.1): at
+// deploy time the name is bound to a running deployment or an external
+// service whose provides/version satisfy the declaration.
+interface RequireSpec {
+  name: string
+  provides: string[]
+  version: string
+  optional: boolean
+}
+
+// detectRequires extracts the requires mapping from a package.yaml
+// manifest with the scoped YAML-subset reader (best-effort, same
+// philosophy as detectRuntimes).
+function detectRequires(manifest: string): RequireSpec[] {
+  let raw: unknown
+  try {
+    raw = yamlField(manifest, 'requires')
+  } catch {
+    return []
+  }
+  const rec = asRecord(raw)
+  if (!rec) return []
+  return Object.entries(rec).map(([name, v]) => {
+    const spec = asRecord(v) ?? {}
+    return {
+      name,
+      provides: asStringList(spec.provides),
+      version: typeof spec.version === 'string' ? spec.version : '',
+      optional: spec.optional === true,
+    }
+  })
+}
+
+// SecretParamSpec is one write-only secret parameter (params properties
+// with secret: true, spec section 5).
+interface SecretParamSpec {
+  name: string
+  title: string
+  description: string
+  generate: string
+  scope: string
+  siteKey: string
+  required: boolean
+}
+
+function detectSecretParams(manifest: string): SecretParamSpec[] {
+  let raw: unknown
+  try {
+    raw = yamlField(manifest, 'params')
+  } catch {
+    return []
+  }
+  const schema = asRecord(raw)
+  if (!schema) return []
+  const props = asRecord(schema.properties) ?? {}
+  const required = asStringList(schema.required)
+  const out: SecretParamSpec[] = []
+  for (const [name, v] of Object.entries(props)) {
+    const spec = asRecord(v)
+    if (!spec || spec.secret !== true) continue
+    out.push({
+      name,
+      title: typeof spec.title === 'string' ? spec.title : name,
+      description: typeof spec.description === 'string' ? spec.description : '',
+      generate: typeof spec.generate === 'string' ? spec.generate : '',
+      scope: typeof spec.scope === 'string' ? spec.scope : '',
+      siteKey: typeof spec.siteKey === 'string' ? spec.siteKey : '',
+      required: required.includes(name),
+    })
+  }
+  return out
+}
+
+// stripBindPrefix turns the editor's kind-prefixed Select values
+// (dep:<name> / ext:<name>) back into the plain target names the bind
+// contract expects.
+function stripBindPrefix(bindings: Record<string, string>): Record<string, string> {
+  const bind: Record<string, string> = {}
+  for (const [k, v] of Object.entries(bindings)) {
+    if (v) bind[k] = v.replace(/^(dep|ext):/, '')
+  }
+  return bind
+}
+
+// BindingEditor renders the package requires list (each dependency bound
+// to a running deployment or an external service, optional may stay
+// empty) plus write-only secret parameter inputs (M3-P2 Task 12).
+function BindingEditor({
+  requires,
+  secrets,
+  bindings,
+  onBindings,
+  secretValues,
+  onSecretValues,
+  deployments,
+  externalServices,
+  upgradeMode,
+}: {
+  requires: RequireSpec[]
+  secrets: SecretParamSpec[]
+  bindings: Record<string, string>
+  onBindings: (next: Record<string, string>) => void
+  secretValues: Record<string, string>
+  onSecretValues: (next: Record<string, string>) => void
+  deployments: DeploymentView[]
+  externalServices: ExternalServiceView[]
+  upgradeMode?: boolean
+}) {
+  if (requires.length === 0 && secrets.length === 0) return null
+  const running = deployments.filter((d) => aggregateStatus(d).key === 'running')
+  const options = [
+    {
+      label: '运行中部署',
+      options: running.map((d) => ({ value: `dep:${d.name}`, label: d.name })),
+    },
+    {
+      label: '外部服务',
+      options: externalServices.map((s) => ({
+        value: `ext:${s.name}`,
+        label: `${s.name}（${s.provides}）`,
+      })),
+    },
+  ]
+  return (
+    <>
+      {requires.length > 0 && (
+        <div>
+          <Typography.Text type="secondary">依赖绑定（requires）</Typography.Text>
+          <Space direction="vertical" style={{ width: '100%', marginTop: 6 }} size={8}>
+            {requires.map((r) => (
+              <div key={r.name}>
+                <div
+                  style={{
+                    fontSize: 12,
+                    marginBottom: 4,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <Typography.Text strong style={{ fontFamily: 'var(--mono)', fontSize: 12 }}>
+                    {r.name}
+                  </Typography.Text>
+                  {r.provides.map((p) => (
+                    <Tag key={p} color="blue">
+                      {p}
+                    </Tag>
+                  ))}
+                  {r.version && (
+                    <Typography.Text code style={{ fontSize: 11 }}>
+                      {r.version}
+                    </Typography.Text>
+                  )}
+                  {r.optional ? (
+                    <Tag>optional</Tag>
+                  ) : (
+                    <span style={{ color: '#dc2626' }}>*</span>
+                  )}
+                </div>
+                <Select
+                  allowClear
+                  showSearch
+                  optionFilterProp="label"
+                  placeholder={r.optional ? '可选依赖，留空跳过' : '选择运行中部署或外部服务'}
+                  style={{ width: '100%' }}
+                  value={bindings[r.name] || undefined}
+                  onChange={(v) => onBindings({ ...bindings, [r.name]: v ?? '' })}
+                  options={options}
+                />
+              </div>
+            ))}
+          </Space>
+        </div>
+      )}
+      {secrets.length > 0 && (
+        <div>
+          <Typography.Text type="secondary">密钥参数（secret · 只写）</Typography.Text>
+          <Space direction="vertical" style={{ width: '100%', marginTop: 6 }} size={8}>
+            {secrets.map((s) => (
+              <div key={s.name}>
+                <div
+                  style={{
+                    fontSize: 12,
+                    marginBottom: 4,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span style={{ fontWeight: 500 }}>{s.title}</span>
+                  <Typography.Text type="secondary" style={{ fontFamily: 'var(--mono)', fontSize: 11 }}>
+                    {s.name}
+                  </Typography.Text>
+                  {s.scope === 'site' && s.siteKey && <Tag color="purple">site: {s.siteKey}</Tag>}
+                  {s.required && <span style={{ color: '#dc2626' }}>*</span>}
+                </div>
+                <Input.Password
+                  placeholder={
+                    upgradeMode
+                      ? '留空沿用当前值（只写）'
+                      : s.generate
+                        ? `平台自动生成（${s.generate}），可留空`
+                        : '只写：保存后不可读'
+                  }
+                  value={secretValues[s.name] ?? ''}
+                  onChange={(e) => onSecretValues({ ...secretValues, [s.name]: e.target.value })}
+                />
+                {s.description && (
+                  <div style={{ fontSize: 12, color: '#9ca3af', marginTop: 4 }}>{s.description}</div>
+                )}
+              </div>
+            ))}
+          </Space>
+        </div>
+      )}
+    </>
+  )
 }
 
 // PreviewView renders a deployment plan: change summary plus the same
@@ -215,6 +440,15 @@ export default function Instances() {
   const [cMaxFailures, setCMaxFailures] = useState(0)
   const [cValues, setCValues] = useState('{}')
   const createPkgRef = useRef<string>()
+  // Binding editor state (create): requires/secret specs come from the
+  // picked package manifest; bindings keep dep:/ext: prefixes until submit.
+  const [cRequires, setCRequires] = useState<RequireSpec[]>([])
+  const [cSecrets, setCSecrets] = useState<SecretParamSpec[]>([])
+  const [cBindings, setCBindings] = useState<Record<string, string>>({})
+  const [cSecretValues, setCSecretValues] = useState<Record<string, string>>({})
+
+  // External services available as binding targets.
+  const [extServices, setExtServices] = useState<ExternalServiceView[]>([])
 
   // Detail drawer.
   const [detail, setDetail] = useState<DeploymentView | null>(null)
@@ -224,6 +458,12 @@ export default function Instances() {
   const [upgradeDep, setUpgradeDep] = useState<DeploymentView | null>(null)
   const [uPkgId, setUPkgId] = useState<string>()
   const [uPreview, setUPreview] = useState<DeploymentPreview | null>(null)
+  // Binding editor state (upgrade), prefilled from the stored bind map.
+  const [uRequires, setURequires] = useState<RequireSpec[]>([])
+  const [uSecrets, setUSecrets] = useState<SecretParamSpec[]>([])
+  const [uBindings, setUBindings] = useState<Record<string, string>>({})
+  const [uSecretValues, setUSecretValues] = useState<Record<string, string>>({})
+  const upgradePkgRef = useRef<string>()
 
   // Preview modal.
   const [previewDep, setPreviewDep] = useState<DeploymentView | null>(null)
@@ -252,7 +492,24 @@ export default function Instances() {
     listNodes()
       .then((res) => setNodes(res.data.nodes ?? []))
       .catch(() => undefined)
+    // Binding targets: registered external services (501 before the
+    // M3-P2 API lands is tolerated silently).
+    listExternalServices()
+      .then((res) => setExtServices(res.data.external_services ?? []))
+      .catch(() => undefined)
   }, [refresh])
+
+  // loadBindingSpecs reads requires/secret params out of a package manifest.
+  const loadBindingSpecs = useCallback(
+    (pkgId: string): Promise<{ requires: RequireSpec[]; secrets: SecretParamSpec[] }> =>
+      getPackage(pkgId)
+        .then((res) => ({
+          requires: detectRequires(res.data.manifest),
+          secrets: detectSecretParams(res.data.manifest),
+        }))
+        .catch(() => ({ requires: [], secrets: [] })),
+    [],
+  )
 
   // Short list-polling window after an async action (deploy/upgrade/rollback).
   useEffect(() => {
@@ -402,16 +659,25 @@ export default function Instances() {
     setCBatch(1)
     setCMaxFailures(0)
     setCValues('{}')
+    setCRequires([])
+    setCSecrets([])
+    setCBindings({})
+    setCSecretValues({})
     createPkgRef.current = undefined
     setCreateOpen(true)
   }
 
   // Runtime follows the selected package: read its manifest and preselect
-  // the first declared runtime (manual override stays possible).
+  // the first declared runtime (manual override stays possible). The same
+  // manifest feeds the binding editor (requires + secret params).
   const onPickCreatePackage = (pkgId: string) => {
     setCPkgId(pkgId)
     setCRuntime(undefined)
     setRuntimeOptions([])
+    setCRequires([])
+    setCSecrets([])
+    setCBindings({})
+    setCSecretValues({})
     createPkgRef.current = pkgId
     getPackage(pkgId)
       .then((res) => {
@@ -421,6 +687,8 @@ export default function Instances() {
           setRuntimeOptions(rts)
           setCRuntime(rts[0])
         }
+        setCRequires(detectRequires(res.data.manifest))
+        setCSecrets(detectSecretParams(res.data.manifest))
       })
       .catch(() => undefined)
   }
@@ -458,6 +726,26 @@ export default function Instances() {
       message.error('参数 JSON 格式错误')
       return
     }
+    // Required dependencies must be bound; optional ones may stay empty.
+    for (const r of cRequires) {
+      if (!r.optional && !cBindings[r.name]) {
+        message.warning(`请为依赖 ${r.name} 选择绑定目标`)
+        return
+      }
+    }
+    // Required secrets without a generator need a user value; generated
+    // ones may stay empty (the control plane generates them).
+    for (const s of cSecrets) {
+      if (s.required && !s.generate && !(cSecretValues[s.name] ?? '').trim()) {
+        message.warning(`请填写密钥参数 ${s.name}`)
+        return
+      }
+    }
+    // Secret inputs are write-only: merge non-empty values into values.
+    for (const [k, v] of Object.entries(cSecretValues)) {
+      if (v) values[k] = v
+    }
+    const bind = stripBindPrefix(cBindings)
     setBusy(true)
     try {
       await createDeployment({
@@ -466,6 +754,7 @@ export default function Instances() {
         runtime: cRuntime,
         targets: cTargetMode === 'nodes' ? { nodes: cNodes } : { group: cGroup.trim() },
         values,
+        ...(Object.keys(bind).length > 0 ? { bind } : {}),
         rollout: { batch: cBatch, max_failures: cMaxFailures },
         replicas: cReplicas,
       })
@@ -484,12 +773,50 @@ export default function Instances() {
   const openUpgrade = (dep: DeploymentView) => {
     setUpgradeDep(dep)
     setUPreview(null)
+    setUSecretValues({})
+    // Prefill the binding editor from the stored bind map; external
+    // service targets get the ext: prefix, everything else dep:.
+    const pre: Record<string, string> = {}
+    for (const [k, v] of Object.entries(dep.bind ?? {})) {
+      pre[k] = extServices.some((s) => s.name === v) ? `ext:${v}` : `dep:${v}`
+    }
+    setUBindings(pre)
     // Default to the newest other revision of the same package, if any.
     const current = pkgById.get(dep.package_id)
     const candidates = current
       ? packages.filter((p) => p.name === current.name && p.id !== dep.package_id)
       : []
-    setUPkgId(candidates.length > 0 ? candidates[candidates.length - 1].id : dep.package_id)
+    const target = candidates.length > 0 ? candidates[candidates.length - 1].id : dep.package_id
+    setUPkgId(target)
+    setURequires([])
+    setUSecrets([])
+    upgradePkgRef.current = target
+    void loadBindingSpecs(target).then((specs) => {
+      if (upgradePkgRef.current !== target) return
+      setURequires(specs.requires)
+      setUSecrets(specs.secrets)
+    })
+  }
+
+  // onPickUpgradePackage reloads requires/secret specs for the new target
+  // package, keeping bindings whose dependency is still declared.
+  const onPickUpgradePackage = (pkgId: string) => {
+    setUPkgId(pkgId)
+    setUPreview(null)
+    setUSecretValues({})
+    upgradePkgRef.current = pkgId
+    void loadBindingSpecs(pkgId).then((specs) => {
+      if (upgradePkgRef.current !== pkgId) return
+      setURequires(specs.requires)
+      setUSecrets(specs.secrets)
+      setUBindings((prev) => {
+        const next: Record<string, string> = {}
+        for (const r of specs.requires) {
+          if (prev[r.name]) next[r.name] = prev[r.name]
+        }
+        return next
+      })
+    })
   }
 
   const doUpgradePreview = async () => {
@@ -510,9 +837,22 @@ export default function Instances() {
       message.warning('请选择目标安装包')
       return
     }
+    for (const r of uRequires) {
+      if (!r.optional && !uBindings[r.name]) {
+        message.warning(`请为依赖 ${r.name} 选择绑定目标`)
+        return
+      }
+    }
+    const bind = stripBindPrefix(uBindings)
+    // Write-only secrets: only non-empty inputs are submitted, empty keys
+    // keep their current value.
+    const secretValues: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(uSecretValues)) {
+      if (v) secretValues[k] = v
+    }
     setBusy(true)
     try {
-      await upgradeDeployment(upgradeDep.id, uPkgId)
+      await upgradeDeployment(upgradeDep.id, uPkgId, { bind, values: secretValues })
       message.success('升级任务已提交，节点状态将自动刷新')
       setUpgradeDep(null)
       trackAsyncAction()
@@ -931,6 +1271,16 @@ export default function Instances() {
               style={{ fontFamily: 'var(--mono)', fontSize: 12 }}
             />
           </div>
+          <BindingEditor
+            requires={cRequires}
+            secrets={cSecrets}
+            bindings={cBindings}
+            onBindings={setCBindings}
+            secretValues={cSecretValues}
+            onSecretValues={setCSecretValues}
+            deployments={deployments}
+            externalServices={extServices}
+          />
         </Space>
       </Modal>
 
@@ -987,10 +1337,7 @@ export default function Instances() {
               placeholder="选择目标安装包"
               style={{ width: '100%' }}
               value={uPkgId}
-              onChange={(v) => {
-                setUPkgId(v)
-                setUPreview(null)
-              }}
+              onChange={onPickUpgradePackage}
               options={packages.map((p) => ({
                 value: p.id,
                 label: `${p.name} ${p.version}-${p.revision}`,
@@ -1000,6 +1347,17 @@ export default function Instances() {
           <Alert
             type="warning"
             message="升级将分批重启目标节点上的服务，失败时按包的回滚策略处理（switch 自动切回上一版本），建议避开业务高峰执行。"
+          />
+          <BindingEditor
+            requires={uRequires}
+            secrets={uSecrets}
+            bindings={uBindings}
+            onBindings={setUBindings}
+            secretValues={uSecretValues}
+            onSecretValues={setUSecretValues}
+            deployments={deployments}
+            externalServices={extServices}
+            upgradeMode
           />
           {uPreview && <PreviewView preview={uPreview} />}
         </Space>

@@ -3,7 +3,9 @@ import AppLayout from './components/AppLayout'
 import Audit from './pages/Audit'
 import Backup from './pages/Backup'
 import Baseline from './pages/Baseline'
+import ConfigGroups from './pages/ConfigGroups'
 import Dashboard from './pages/Dashboard'
+import ExternalServices from './pages/ExternalServices'
 import Init from './pages/Init'
 import Instances from './pages/Instances'
 import Login from './pages/Login'
@@ -12,6 +14,7 @@ import NodeDetail from './pages/NodeDetail'
 import Nodes from './pages/Nodes'
 import Packages from './pages/Packages'
 import Settings from './pages/Settings'
+import SiteSecrets from './pages/SiteSecrets'
 import Tasks from './pages/Tasks'
 import Tokens from './pages/Tokens'
 
@@ -31,6 +34,9 @@ export default function App() {
         <Route path="/logs" element={<Logs />} />
         <Route path="/packages" element={<Packages />} />
         <Route path="/instances" element={<Instances />} />
+        <Route path="/config-groups" element={<ConfigGroups />} />
+        <Route path="/external-services" element={<ExternalServices />} />
+        <Route path="/site-secrets" element={<SiteSecrets />} />
         <Route path="/audit" element={<Audit />} />
         <Route path="/backup" element={<Backup />} />
         <Route path="/settings" element={<Settings />} />
