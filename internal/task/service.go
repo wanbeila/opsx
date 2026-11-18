@@ -65,19 +65,27 @@ type SessionLookup interface {
 
 // Service orchestrates tasks on the control plane.
 type Service struct {
-	store           *store.Store
-	sessions        SessionLookup
-	log             *slog.Logger
-	reconcileWindow time.Duration
+	store              *store.Store
+	sessions           SessionLookup
+	log                *slog.Logger
+	reconcileWindow    time.Duration
+	clockSkewThreshold time.Duration
 }
 
 // NewService creates a task service. A nil logger falls back to
-// slog.Default(); options (see reconcile.go) tune reconnect behavior.
+// slog.Default(); options (see reconcile.go and preflight.go) tune
+// reconnect and preflight behavior.
 func NewService(st *store.Store, sessions SessionLookup, logger *slog.Logger, opts ...Option) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	s := &Service{store: st, sessions: sessions, log: logger, reconcileWindow: DefaultReconcileWindow}
+	s := &Service{
+		store:              st,
+		sessions:           sessions,
+		log:                logger,
+		reconcileWindow:    DefaultReconcileWindow,
+		clockSkewThreshold: DefaultClockSkewThreshold,
+	}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -90,6 +98,21 @@ func NewService(st *store.Store, sessions SessionLookup, logger *slog.Logger, op
 // (node_id, instance) lock and returns store.ErrTaskLocked on conflict.
 // An offline node leaves the task pending for later dispatch.
 func (s *Service) Create(ctx context.Context, nodeID, instance string, steps []*agentv1.Step) (store.Task, error) {
+	t, err := s.createRecord(ctx, nodeID, instance, steps)
+	if err != nil {
+		return store.Task{}, err
+	}
+	if sess, ok := s.sessions.Session(nodeID); ok {
+		go s.dispatch(t, sess)
+	}
+	return t, nil
+}
+
+// createRecord persists a new pending task without dispatching it. The
+// task ID is a UUIDv7; Spec is the JSON-serialized step list. CreateTask
+// enforces the (node_id, instance) lock and returns store.ErrTaskLocked
+// on conflict.
+func (s *Service) createRecord(ctx context.Context, nodeID, instance string, steps []*agentv1.Step) (store.Task, error) {
 	u, err := uuid.NewV7()
 	if err != nil {
 		return store.Task{}, fmt.Errorf("task: generate task id: %w", err)
@@ -110,9 +133,6 @@ func (s *Service) Create(ctx context.Context, nodeID, instance string, steps []*
 	}
 	if err := s.store.CreateTask(ctx, t); err != nil {
 		return store.Task{}, err
-	}
-	if sess, ok := s.sessions.Session(nodeID); ok {
-		go s.dispatch(t, sess)
 	}
 	return t, nil
 }

@@ -35,6 +35,12 @@ import (
 	"github.com/suaniao-tech/opsx/internal/wire"
 )
 
+// clockSkewWarnThreshold is the absolute agent/server clock difference
+// above which a node is flagged with a warning once its skew is measured
+// after joining. The node is still allowed to join; deployment gating is
+// handled separately by the preflight clock check.
+const clockSkewWarnThreshold = task.DefaultClockSkewThreshold
+
 // controlService implements the agent-facing ControlService for one
 // session. Every RPC is implicitly bound to the session's node ID; all
 // other RPCs stay Unimplemented.
@@ -78,6 +84,10 @@ func (c *controlService) Heartbeat(ctx context.Context, req *agentv1.HeartbeatRe
 		skew := agentTime.AsTime().Sub(now)
 		if err := c.srv.store.SetClockSkew(ctx, c.sess.NodeID, skew); err != nil {
 			return nil, status.Errorf(codes.Internal, "record clock skew: %v", err)
+		}
+		if skew > clockSkewWarnThreshold || skew < -clockSkewWarnThreshold {
+			c.srv.logger.Warn("server: node clock skew exceeds threshold",
+				"node", c.sess.NodeID, "skew", skew, "threshold", clockSkewWarnThreshold)
 		}
 	}
 	return &agentv1.HeartbeatResponse{ServerTime: timestamppb.New(now)}, nil
