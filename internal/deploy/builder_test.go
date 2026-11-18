@@ -307,6 +307,7 @@ func TestLayoutPaths(t *testing.T) {
 		Base:     "/opt/opsx/apps/docker-engine",
 		Release:  "/opt/opsx/apps/docker-engine/releases/29.9.3-1",
 		Shared:   "/opt/opsx/apps/docker-engine/shared",
+		Current:  "/opt/opsx/apps/docker-engine/current",
 	}, l)
 
 	const instanceYAML = `apiVersion: opsx.suaniao.tech/v1alpha1
@@ -327,6 +328,7 @@ health:
 		Base:     "/opt/opsx/apps/web-1",
 		Release:  "/opt/opsx/apps/web-1/releases/1.0.0-2",
 		Shared:   "/opt/opsx/apps/web-1/shared",
+		Current:  "/opt/opsx/apps/web-1/current",
 	}, l)
 
 	// Empty instance falls back to the package name.

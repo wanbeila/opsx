@@ -51,6 +51,7 @@ type Layout struct {
 	Base     string // AppsRoot/<instance>
 	Release  string // Base/releases/<version>-<revision>
 	Shared   string // Base/shared
+	Current  string // Base/current — symlink switched atomically by release.switch
 }
 
 // NewLayout computes the instance layout for pkg. scope:node packages
@@ -66,6 +67,7 @@ func NewLayout(pkg *pkgformat.Package, instance string) Layout {
 		Base:     base,
 		Release:  path.Join(base, "releases", fmt.Sprintf("%s-%d", pkg.Metadata.Version, pkg.Metadata.Revision)),
 		Shared:   path.Join(base, "shared"),
+		Current:  path.Join(base, "current"),
 	}
 }
 
