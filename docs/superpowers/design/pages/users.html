@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>用户与角色 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body data-page="users" data-title="用户与角色">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>用户与角色</h1>
+      <div class="sub">共 6 个账户 · 启用 5 · 已绑定 TOTP 3 · 角色变更即时生效并记入审计</div>
+    </div>
+    <div class="row">
+      <button class="btn" onclick="renderUsers()">↻ 刷新</button>
+      <button class="btn-primary btn" onclick="openUserModal('create')">＋ 创建用户</button>
+    </div>
+  </div>
+
+  <div id="pageAlert" class="alert alert-success mb-16" style="display:none"></div>
+
+  <div class="tabs">
+    <div class="tab active" data-tab="users" onclick="switchTab('users')">用户</div>
+    <div class="tab" data-tab="roles" onclick="switchTab('roles')">角色权限</div>
+  </div>
+
+  <!-- 用户列表 -->
+  <div id="panel-users">
+    <div class="card card-pad mb-16">
+      <div class="row wrap">
+        <input class="input" style="max-width:260px" placeholder="🔍 搜索用户名 / 姓名">
+        <select class="input" style="max-width:140px"><option>全部角色</option><option>管理员</option><option>运维</option><option>只读</option><option>审计员</option></select>
+        <select class="input" style="max-width:150px"><option>全部 TOTP 状态</option><option>已绑定</option><option>未绑定</option></select>
+        <div class="spacer"></div>
+        <span class="dim small">策略：管理员与运维登录必须绑定 TOTP</span>
+      </div>
+    </div>
+    <div class="card table-wrap">
+      <table class="tbl">
+        <thead><tr>
+          <th>用户名</th><th>角色</th><th>TOTP</th><th>最近登录</th><th>状态</th><th>操作</th>
+        </tr></thead>
+        <tbody id="tbUsers"></tbody>
+      </table>
+    </div>
+    <div class="row-between mt-16">
+      <span class="dim small">显示 1–6 条，共 6 条</span>
+      <span class="dim small">禁用账户将立即吊销其全部会话与 API 凭证</span>
+    </div>
+  </div>
+
+  <!-- 角色权限 -->
+  <div id="panel-roles" style="display:none">
+    <div class="grid grid-4 mb-16" id="roleCards"></div>
+    <div class="card">
+      <div class="card-title" style="padding:20px 20px 0">角色权限矩阵
+        <span class="dim small">✓ 允许 · — 禁止 · 权限变更需管理员双人复核</span>
+      </div>
+      <div class="table-wrap mt-16">
+        <table class="tbl">
+          <thead><tr>
+            <th>权限项</th><th>管理员</th><th>运维</th><th>只读</th><th>审计员</th>
+          </tr></thead>
+          <tbody>
+            <tr><td><strong>节点查看</strong><div class="dim small">服务器列表 / 主机看板 / 指标</div></td>
+              <td style="color:var(--success);font-weight:600">✓</td><td style="color:var(--success);font-weight:600">✓</td><td style="color:var(--success);font-weight:600">✓</td><td style="color:var(--success);font-weight:600">✓</td></tr>
+            <tr><td><strong>任务下发</strong><div class="dim small">脚本 / 命令任务，高危任务需审批</div></td>
+              <td style="color:var(--success);font-weight:600">✓</td><td style="color:var(--success);font-weight:600">✓</td><td class="dim">—</td><td class="dim">—</td></tr>
+            <tr><td><strong>部署</strong><div class="dim small">安装包 / 部署编排 / 实例管理 / 回滚</div></td>
+              <td style="color:var(--success);font-weight:600">✓</td><td style="color:var(--success);font-weight:600">✓</td><td class="dim">—</td><td class="dim">—</td></tr>
+            <tr><td><strong>审批</strong><div class="dim small">高危操作双人审批（发起人须回避）</div></td>
+              <td style="color:var(--success);font-weight:600">✓</td><td style="color:var(--success);font-weight:600">✓</td><td class="dim">—</td><td class="dim">—</td></tr>
+            <tr><td><strong>Web 终端</strong><div class="dim small">交互式 shell，全程审计</div></td>
+              <td style="color:var(--success);font-weight:600">✓</td><td style="color:var(--success);font-weight:600">✓</td><td class="dim">—</td><td class="dim">—</td></tr>
+            <tr><td><strong>用户管理</strong><div class="dim small">创建 / 禁用账户、分配角色、重置密码</div></td>
+              <td style="color:var(--success);font-weight:600">✓</td><td class="dim">—</td><td class="dim">—</td><td class="dim">—</td></tr>
+            <tr><td><strong>审计查看</strong><div class="dim small">审计日志检索 / 导出</div></td>
+              <td style="color:var(--success);font-weight:600">✓</td><td class="dim">—</td><td class="dim">—</td><td style="color:var(--success);font-weight:600">✓</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="alert alert-info mt-16">ℹ 审计员仅可查看审计日志与节点状态，不可执行任何变更操作；审计日志本身不可被任何角色删改。</div>
+  </div>
+
+  <!-- 创建/编辑用户模态框 -->
+  <div id="userModal" class="modal-mask" style="display:none">
+    <div class="modal">
+      <div class="modal-head"><h3 id="umTitle">创建用户</h3><button class="modal-close" onclick="closeUserModal()">✕</button></div>
+      <div class="modal-body">
+        <div id="umErr" class="alert alert-danger mb-16" style="display:none"></div>
+        <div class="alert alert-info mb-16">ℹ 遵循最小权限原则：新建账户默认不授予管理员角色，管理员须由现有管理员编辑提升。</div>
+        <div class="field"><label>用户名</label><input class="input mono" id="umName" placeholder="小写字母 / 数字，如 zhaolei"><div class="hint">创建后不可修改，将用于登录与审计署名</div></div>
+        <div class="field"><label>姓名 / 备注</label><input class="input" id="umDisplay" placeholder="如：赵磊 · 实习生"></div>
+        <div class="field"><label>角色</label>
+          <select class="input" id="umRole"><option>运维</option><option>只读</option><option>审计员</option><option>管理员</option></select>
+        </div>
+        <div class="field" id="umPwdField"><label>初始密码</label><input class="input" id="umPwd" type="password" placeholder="至少 10 位，含大小写字母与数字"><div class="hint">首次登录强制修改密码并绑定 TOTP</div></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeUserModal()">取消</button>
+        <button class="btn-primary btn" id="umSubmit" onclick="submitUser()">创建</button>
+      </div>
+    </div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+
+  /* ===== 用户数据（mock） ===== */
+  const USERS = [
+    {u:'admin',    name:'系统管理员',      role:'管理员', totp:true,  last:'今天 12:31 · 10.0.0.5',   active:true, self:true},
+    {u:'zhangwei', name:'张伟 · 运维组',   role:'运维',   totp:true,  last:'今天 09:12 · 10.0.0.8',   active:true},
+    {u:'liuna',    name:'刘娜 · 运维组',   role:'运维',   totp:false, last:'昨天 17:40 · 10.0.0.9',   active:true},
+    {u:'wangfang', name:'王芳 · 平台组',   role:'只读',   totp:false, last:'11-15 10:22 · 10.0.2.14', active:true},
+    {u:'chenjie',  name:'陈杰 · 安全组',   role:'审计员', totp:true,  last:'今天 08:45 · 10.0.2.30',  active:true},
+    {u:'zhaolei',  name:'赵磊 · 实习生',   role:'只读',   totp:false, last:'从未登录',                active:false}
+  ];
+  const ROLE_TAG = {'管理员':'tag-purple','运维':'tag-blue','只读':'tag-gray','审计员':'tag-yellow'};
+  const ROLE_DESC = {
+    '管理员':'全部权限，含用户管理与系统设置',
+    '运维':'节点运维、任务、部署与审批',
+    '只读':'仅查看节点与看板，无任何变更权限',
+    '审计员':'节点查看 + 审计日志检索导出'
+  };
+
+  function renderUsers(){
+    el('tbUsers').innerHTML = USERS.map(x => `
+      <tr>
+        <td><strong>${x.u}</strong>${x.self ? ' <span class="tag tag-blue">我</span>' : ''}<div class="dim small">${x.name}</div></td>
+        <td><span class="tag ${ROLE_TAG[x.role]}">${x.role}</span></td>
+        <td>${x.totp ? '<span class="tag tag-green"><span class="dot"></span>已绑定</span>' : '<span class="tag tag-gray">未绑定</span>'}</td>
+        <td class="dim small">${x.last}</td>
+        <td>${x.active ? '<span class="tag tag-green"><span class="dot"></span>正常</span>' : '<span class="tag tag-gray"><span class="dot"></span>已禁用</span>'}</td>
+        <td>${x.self
+          ? '<span class="dim small">当前账户</span>'
+          : `<div class="row">
+              <button class="btn btn-sm btn-ghost" onclick="openUserModal('edit','${x.u}')">编辑</button>
+              <button class="btn btn-sm ${x.active ? 'btn-ghost' : 'btn-primary'}" onclick="toggleUser('${x.u}')">${x.active ? '禁用' : '启用'}</button>
+            </div>`}
+        </td>
+      </tr>`).join('');
+    /* 角色概览卡 */
+    el('roleCards').innerHTML = Object.keys(ROLE_TAG).map(r => {
+      const n = USERS.filter(x => x.role===r).length;
+      return `<div class="card card-pad">
+        <div class="row-between mb-8"><span class="tag ${ROLE_TAG[r]}">${r}</span><span class="dim small">${n} 人</span></div>
+        <div class="small muted">${ROLE_DESC[r]}</div>
+      </div>`;
+    }).join('');
+  }
+
+  function switchTab(name){
+    document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab===name));
+    el('panel-users').style.display = name==='users' ? 'block' : 'none';
+    el('panel-roles').style.display = name==='roles' ? 'block' : 'none';
+  }
+
+  function toggleUser(u){
+    const x = USERS.find(v => v.u===u);
+    x.active = !x.active;
+    renderUsers();
+    flash(`✓ 账户 ${u} 已${x.active ? '启用' : '禁用'}${x.active ? '' : '，其全部会话与 API 凭证已吊销'}。`);
+  }
+
+  /* ===== 创建 / 编辑 ===== */
+  let editTarget = null;
+  function openUserModal(mode, u){
+    editTarget = mode==='edit' ? u : null;
+    el('umErr').style.display = 'none';
+    if (mode==='edit'){
+      const x = USERS.find(v => v.u===u);
+      el('umTitle').textContent = '编辑用户 · ' + u;
+      el('umName').value = x.u; el('umName').disabled = true;
+      el('umDisplay').value = x.name;
+      el('umRole').value = x.role;
+      el('umPwdField').style.display = 'none';
+      el('umSubmit').textContent = '保存';
+    } else {
+      el('umTitle').textContent = '创建用户';
+      el('umName').value = ''; el('umName').disabled = false;
+      el('umDisplay').value = '';
+      el('umRole').value = '运维';
+      el('umPwd').value = '';
+      el('umPwdField').style.display = 'block';
+      el('umSubmit').textContent = '创建';
+    }
+    el('userModal').style.display = 'flex';
+  }
+  function closeUserModal(){ el('userModal').style.display = 'none'; }
+
+  function submitUser(){
+    const u = el('umName').value.trim(), name = el('umDisplay').value.trim(), role = el('umRole').value;
+    const err = m => { el('umErr').textContent = m; el('umErr').style.display = 'flex'; };
+    if (!u) return err('请填写用户名');
+    if (!/^[a-z0-9_-]{2,32}$/.test(u)) return err('用户名须为 2–32 位小写字母 / 数字 / _ / -');
+    if (!editTarget && USERS.some(x => x.u===u)) return err('用户名已存在');
+    if (!editTarget && el('umPwd').value.length < 10) return err('初始密码至少 10 位');
+    if (editTarget){
+      const x = USERS.find(v => v.u===editTarget);
+      x.name = name || x.name; x.role = role;
+      flash(`✓ 用户 ${editTarget} 已更新，角色变更已记入审计日志。`);
+    } else {
+      USERS.push({u, name: name || u, role, totp:false, last:'从未登录', active:true});
+      flash(`✓ 用户 ${u} 已创建（角色：${role}），首次登录须修改密码并绑定 TOTP。`);
+    }
+    closeUserModal();
+    renderUsers();
+  }
+
+  function flash(msg){
+    el('pageAlert').textContent = msg;
+    el('pageAlert').style.display = 'flex';
+    setTimeout(() => el('pageAlert').style.display = 'none', 5000);
+  }
+
+  document.addEventListener('DOMContentLoaded', renderUsers);
+</script>
+</body>
+</html>

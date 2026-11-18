@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Web 终端 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body data-page="terminal" data-title="Web 终端">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>Web 终端</h1>
+      <div class="sub">交互式 shell · 空闲 15 分钟自动断开 · 单节点最多 3 个并发会话</div>
+    </div>
+    <span class="dim small">当前用户：admin · 权限：运维终端</span>
+  </div>
+
+  <!-- 连接控制 -->
+  <div class="card card-pad mb-16">
+    <div class="row wrap">
+      <select class="input" id="nodeSel" style="max-width:200px" onchange="changeNode()">
+        <option value="web-01">web-01（10.0.1.11）</option>
+        <option value="web-02">web-02（10.0.1.12）</option>
+        <option value="db-01">db-01（10.0.1.21）</option>
+        <option value="cache-01">cache-01（10.0.1.31）</option>
+        <option value="edge-sh-03">edge-sh-03（10.2.0.33）</option>
+        <option value="loong-node-01">loong-node-01（10.3.0.5）</option>
+      </select>
+      <select class="input" id="userSel" style="max-width:130px">
+        <option value="opsx">用户：opsx</option>
+        <option value="root">用户：root</option>
+      </select>
+      <button class="btn btn-danger" id="connBtn" onclick="toggleConn()">⏏ 断开连接</button>
+      <div class="spacer"></div>
+      <span class="dim small">会话 <span class="mono" id="sessId">term-8f3a2c</span> · 已连接 <span class="mono" id="sessTime">00:04:12</span> · 已审计 <span class="mono" id="auditCount">4</span> 条命令</span>
+    </div>
+  </div>
+
+  <div class="alert alert-warn mb-16">⚠ 终端操作全程审计：所有输入与输出将实时记录至<a href="audit.html" style="color:inherit;text-decoration:underline">审计日志</a>；高危命令（rm -rf / mkfs / dd / reboot 等）将被拦截，须先在<a href="approvals.html" style="color:inherit;text-decoration:underline">审批中心</a>提交申请。</div>
+
+  <!-- 终端区 -->
+  <div class="terminal" id="term" style="white-space:pre-wrap"></div>
+
+  <!-- 输入区 -->
+  <div class="input-group mt-16">
+    <input class="input mono" id="cmdInput" placeholder="输入命令，回车发送（演示环境：help 查看可用命令）" autocomplete="off">
+    <button class="btn btn-primary" id="sendBtn" onclick="sendCmd()">发送 ⏎</button>
+  </div>
+  <div class="dim small mt-8">演示命令：help / ls / pwd / uptime / whoami / df -h / free -h / cat /etc/os-release / systemctl status opsx-agent / clear / exit</div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+  const term = el('term');
+  let host = 'web-01', user = 'opsx', connected = true, seconds = 252, audit = 4, promptLine = null;
+
+  /* ===== 终端行渲染 ===== */
+  function line(text, color){
+    const d = document.createElement('div');
+    d.textContent = text;
+    if (color) d.style.color = color;
+    term.appendChild(d);
+    return d;
+  }
+  function sysLine(text){ return line('[opsx] ' + text, '#64748b'); }
+  function outBlock(text, color){ text.split('\n').forEach(l => line(l, color)); }
+  function newPrompt(){
+    promptLine = document.createElement('div');
+    const p = document.createElement('span');
+    p.className = 'prompt';
+    p.textContent = `${user}@${host}:~$ `;
+    promptLine.appendChild(p);
+    const c = document.createElement('span');
+    c.className = 'cursor';
+    promptLine.appendChild(c);
+    term.appendChild(promptLine);
+    term.scrollTop = term.scrollHeight;
+  }
+  function removeCursor(){
+    const c = promptLine && promptLine.querySelector('.cursor');
+    if (c) c.remove();
+  }
+
+  /* ===== 模拟命令输出 ===== */
+  const OUTPUTS = {
+    'help': 'opsx web terminal 演示环境，可用命令：\n  ls / pwd / whoami / uptime / date / df -h / free -h\n  cat /etc/os-release / systemctl status opsx-agent\n  clear（清屏） / exit（断开）\n高危命令（rm -rf、mkfs、dd、reboot、shutdown、iptables -F 等）将被审批拦截。',
+    'ls': 'deploy  logs  opsx-agent.yaml  scripts',
+    'pwd': '/home/opsx',
+    'whoami': 'opsx',
+    'date': 'Wed Nov 18 12:47:31 CST 2026',
+    'uptime': ' 12:47:31 up 42 days,  3:18,  2 users,  load average: 1.20, 0.94, 0.71',
+    'df -h': 'Filesystem      Size  Used Avail Use% Mounted on\n/dev/vda1        50G   18G   30G  38% /\n/dev/vdb        500G  120G  355G  25% /data\ntmpfs           7.8G     0  7.8G   0% /dev/shm',
+    'free -h': '               total        used        free      shared  buff/cache   available\nMem:            15Gi       9.8Gi       2.1Gi        64Mi       3.6Gi       5.2Gi\nSwap:             0B          0B          0B',
+    'cat /etc/os-release': 'PRETTY_NAME="Ubuntu 22.04.3 LTS"\nNAME="Ubuntu"\nVERSION_ID="22.04"\nVERSION="22.04.3 LTS (Jammy Jellyfish)"\nID=ubuntu\nVERSION_CODENAME=jammy',
+    'systemctl status opsx-agent': '● opsx-agent.service - opsx node agent\n     Loaded: loaded (/etc/systemd/system/opsx-agent.service; enabled)\n     Active: active (running) since Tue 2026-11-18 06:00:12 CST; 6h ago\n   Main PID: 1201 (opsx-agent)\n      Tasks: 9 (limit: 4915)\n     Memory: 24.3M\n        CPU: 1min 42.318s\n     CGroup: /system.slice/opsx-agent.service\n             └─1201 /usr/local/bin/opsx-agent --config /etc/opsx/agent.yaml'
+  };
+  const DANGEROUS = [/^rm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)/, /^mkfs/, /^dd\s/, /^reboot/, /^shutdown/, /^fdisk/, /^iptables\s+-F/, /^sudo\s/, /^chmod\s+777\s+\//];
+
+  function exec(cmd){
+    audit++; el('auditCount').textContent = audit;
+    if (cmd === 'clear'){ term.innerHTML = ''; newPrompt(); return; }
+    if (cmd === 'exit'){ disconnect('会话已由用户主动关闭（exit）。'); return; }
+    if (DANGEROUS.some(re => re.test(cmd))){
+      outBlock('⛔ 高危命令已拦截：' + cmd, '#f87171');
+      line('[opsx] 请前往「审批中心」提交申请（类型：危险命令），双人审批通过后由任务引擎执行。', '#f59e0b');
+      newPrompt(); return;
+    }
+    const key = cmd.replace(/\s+--no-pager$/, '');
+    if (OUTPUTS[key] !== undefined){ outBlock(OUTPUTS[key]); }
+    else if (cmd === 'uname -a'){ outBlock(`Linux ${host} 5.15.0-91-generic #101-Ubuntu SMP x86_64 GNU/Linux`); }
+    else if (/^echo\s/.test(cmd)){ outBlock(cmd.slice(5)); }
+    else if (cmd.startsWith('systemctl status')){ outBlock(`Unit ${cmd.split(' ')[2] || '?'} could not be found.`); }
+    else { outBlock(`-bash: ${cmd.split(' ')[0]}: command not found`, '#f87171'); }
+    newPrompt();
+  }
+
+  function sendCmd(){
+    if (!connected) return;
+    const cmd = el('cmdInput').value.trim();
+    if (!cmd) return;
+    el('cmdInput').value = '';
+    removeCursor();
+    promptLine.appendChild(document.createTextNode(cmd));
+    exec(cmd);
+  }
+
+  /* ===== 连接管理 ===== */
+  function banner(){
+    line(`Welcome to opsx web terminal — ${host} (${el('nodeSel').selectedOptions[0].textContent.match(/（(.+)）/)[1]})`, '#3b82f6');
+    sysLine(`会话 ${el('sessId').textContent} · 用户 ${user} · 2026-11-18 12:41:07 · mTLS 通道已建立`);
+    line('Last login: Tue Nov 18 09:12:44 2026 from 10.0.0.5');
+  }
+  function disconnect(reason){
+    connected = false;
+    removeCursor();
+    sysLine(reason || '连接已断开。');
+    el('connBtn').textContent = '⌨ 连接';
+    el('connBtn').className = 'btn btn-primary';
+    el('cmdInput').disabled = true;
+    el('sendBtn').disabled = true;
+  }
+  function toggleConn(){
+    if (connected){ disconnect('会话已断开，审计记录已归档。'); return; }
+    connected = true;
+    host = el('nodeSel').value; user = el('userSel').value;
+    seconds = 0; audit = 0;
+    el('sessId').textContent = 'term-' + Math.random().toString(16).slice(2, 8);
+    el('auditCount').textContent = '0';
+    el('connBtn').textContent = '⏏ 断开连接';
+    el('connBtn').className = 'btn btn-danger';
+    el('cmdInput').disabled = false;
+    el('sendBtn').disabled = false;
+    banner(); newPrompt();
+    el('cmdInput').focus();
+  }
+  function changeNode(){
+    if (!connected) return;
+    host = el('nodeSel').value;
+    removeCursor();
+    sysLine(`目标节点已切换至 ${host}，新会话已建立，旧会话审计已归档。`);
+    newPrompt();
+  }
+
+  /* ===== 初始化：预置一段真实感会话 ===== */
+  document.addEventListener('DOMContentLoaded', () => {
+    banner();
+    const history = [
+      ['uname -a', OUTPUTS['uname'] || `Linux web-01 5.15.0-91-generic #101-Ubuntu SMP x86_64 GNU/Linux`],
+      ['df -h /data', 'Filesystem      Size  Used Avail Use% Mounted on\n/dev/vdb        500G  120G  355G  25% /data'],
+      ['systemctl status opsx-agent --no-pager', OUTPUTS['systemctl status opsx-agent']]
+    ];
+    history.forEach(([cmd, out]) => {
+      newPrompt(); removeCursor();
+      promptLine.appendChild(document.createTextNode(cmd));
+      outBlock(out);
+    });
+    newPrompt();
+    el('cmdInput').addEventListener('keydown', e => { if (e.key === 'Enter') sendCmd(); });
+    setInterval(() => {
+      if (!connected) return;
+      seconds++;
+      const h = String(Math.floor(seconds/3600)).padStart(2,'0'),
+            m = String(Math.floor(seconds%3600/60)).padStart(2,'0'),
+            s = String(seconds%60).padStart(2,'0');
+      el('sessTime').textContent = `${h}:${m}:${s}`;
+    }, 1000);
+  });
+</script>
+</body>
+</html>

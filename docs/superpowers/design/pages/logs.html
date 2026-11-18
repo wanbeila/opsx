@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>实时日志 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+<style>
+  /* 少量页面级补充：来源分段选择器 + 更高的日志视口 */
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; flex-shrink: 0; }
+  .seg-btn { padding: 8px 14px; background: var(--bg-elev); border: none; color: var(--text-2); font-size: 13px; cursor: pointer; font-family: inherit; transition: .15s; }
+  .seg-btn + .seg-btn { border-left: 1px solid var(--border); }
+  .seg-btn.active { background: var(--primary); color: #fff; }
+  #logview { height: calc(100vh - 320px); min-height: 420px; }
+</style>
+</head>
+<body data-page="logs" data-title="实时日志">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>实时日志</h1>
+      <div class="sub">通过 agent 长连接流式拉取节点日志 · journald unit 或容器 stdout/stderr</div>
+    </div>
+    <div class="row">
+      <span id="connTag" class="tag tag-green"><span class="dot"></span>已连接</span>
+    </div>
+  </div>
+
+  <!-- 控制条 -->
+  <div class="card card-pad mb-16">
+    <div class="row wrap">
+      <select class="input" id="nodeSel" style="max-width:220px"></select>
+
+      <div class="seg" id="srcSeg">
+        <button class="seg-btn" data-src="journald" type="button">journald</button>
+        <button class="seg-btn active" data-src="container" type="button">容器</button>
+      </div>
+
+      <input class="input" id="targetInput" style="max-width:200px" value="api-gateway" placeholder="容器名或 ID">
+
+      <div class="row" style="gap:6px">
+        <span class="dim small">tail</span>
+        <input class="input" id="tailInput" type="number" min="1" max="10000" value="100" style="width:90px">
+      </div>
+
+      <button class="btn btn-danger" id="connBtn" type="button">断开</button>
+      <button class="btn" id="pauseBtn" type="button">暂停</button>
+      <button class="btn" id="clearBtn" type="button">清空</button>
+
+      <div class="row" style="gap:8px">
+        <span class="small muted">自动滚动</span>
+        <div class="switch on" id="scrollSwitch" role="switch" aria-checked="true" tabindex="0"></div>
+      </div>
+
+      <div class="spacer"></div>
+      <span class="dim small" id="statLine">已接收 0 条 · stderr 0</span>
+    </div>
+    <div class="row mt-8">
+      <span class="dim small" id="hintLine">流目标：web-01 · container/api-gateway · 暂停时新日志进入缓冲区</span>
+    </div>
+  </div>
+
+  <!-- 日志区 -->
+  <div class="card card-pad">
+    <div class="card-title">
+      <span>日志流 <span class="mono dim" id="streamTarget" style="font-weight:400"></span></span>
+      <span class="dim small" id="bufferLine"></span>
+    </div>
+    <div class="logview" id="logview"></div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+
+  const NODES = [
+    { id: '01a1ecf4-245a-7167-a9b1-8855c7127683', host: 'web-01', ip: '10.0.1.11' },
+    { id: '01a1ecf4-3b6b-7268-b0c2-9966d8238794', host: 'web-02', ip: '10.0.1.12' },
+    { id: '01a1ecf4-4c7c-7369-c1d3-aa77e9349a2c', host: 'db-01', ip: '10.0.1.21' },
+    { id: '01a1ecf5-5d8d-7470-d2e4-bb88fa45ab3d', host: 'cache-01', ip: '10.0.1.31' },
+    { id: '01a1ecf5-7f0f-7672-f406-ddaa1c67cd5f', host: 'edge-sh-03', ip: '10.2.0.33' },
+    { id: '01a1ecf6-8a10-7773-0517-eebb2d78de60', host: 'build-01', ip: '10.3.0.8' },
+    { id: '01a1ecf6-9b21-7874-1628-ffcc3e89ef71', host: 'loong-node-01', ip: '10.3.0.5' },
+  ];
+  NODES.forEach(n => {
+    const o = document.createElement('option');
+    o.value = n.id; o.textContent = `${n.host} (${n.ip})`;
+    el('nodeSel').appendChild(o);
+  });
+
+  let source = 'container';
+  let connected = true, paused = false, autoScroll = true;
+  let buffer = [], total = 0, stderrCount = 0, timer = null;
+  let uptimeSec = 11565; // 3h12m45s
+  const logview = el('logview');
+  const MAX_LINES = 2000;
+
+  function pad(n, w) { return String(n).padStart(w, '0'); }
+  function fmtTs(d) { return `${pad(d.getHours(),2)}:${pad(d.getMinutes(),2)}:${pad(d.getSeconds(),2)}.${pad(d.getMilliseconds(),3)}`; }
+  function rnd(a) { return a[Math.floor(Math.random() * a.length)]; }
+  function ri(min, max) { return Math.floor(min + Math.random() * (max - min)); }
+  function fmtUptime(s) { const h = Math.floor(s/3600), m = Math.floor(s%3600/60), ss = s%60; return `${h}h${pad(m,2)}m${pad(ss,2)}s`; }
+
+  /* 容器心跳 / 应用日志 */
+  function containerLine() {
+    uptimeSec += ri(1, 3);
+    const r = Math.random();
+    if (r < 0.30) return { stream: 'stdout', msg: `heartbeat ok uptime=${fmtUptime(uptimeSec)} goroutines=${ri(120,180)} mem=${ri(210,320)}MB` };
+    if (r < 0.55) return { stream: 'stdout', msg: `GET /healthz 200 ${(Math.random()*2+0.4).toFixed(1)}ms` };
+    if (r < 0.70) return { stream: 'stdout', msg: `${rnd(['GET','POST'])} ${rnd(['/api/v1/orders','/api/v1/users','/api/v1/metrics'])} ${rnd([200,200,201])} ${ri(2,48)}ms` };
+    if (r < 0.80) return { stream: 'stdout', msg: `grpc: /opsx.agent.v1.AgentService/Heartbeat ok ${ri(1,9)}ms seq=${ri(4000,9999)}` };
+    if (r < 0.90) return { stream: 'stdout', msg: `cache hit ratio=${ri(88,99)}% keys=${ri(12000,40000)} evicted=${ri(0,40)}` };
+    if (r < 0.96) return { stream: 'stderr', msg: `WARN slow query duration=${ri(400,1200)}ms table=${rnd(['events','tasks','metrics'])}` };
+    return { stream: 'stderr', msg: `ERROR upstream timeout after 3000ms, retry ${ri(1,3)}/3 addr=10.0.1.21:5432` };
+  }
+
+  /* journald（opsx-docker / dockerd）日志 */
+  function journaldLine() {
+    const r = Math.random();
+    const t = `time="${new Date().toISOString()}"`;
+    if (r < 0.45) return { stream: 'stdout', msg: `dockerd[1234]: ${t} level=info msg="heartbeat" containers=${ri(3,9)} running=${ri(3,9)} goroutines=${ri(90,160)}` };
+    if (r < 0.65) return { stream: 'stdout', msg: `dockerd[1234]: ${t} level=info msg="containerd event" topic=/tasks/exit id=${Math.random().toString(16).slice(2,14)}` };
+    if (r < 0.80) return { stream: 'stdout', msg: `dockerd[1234]: ${t} level=info msg="API listen on /var/run/docker.sock" version=29.9.3` };
+    if (r < 0.90) return { stream: 'stdout', msg: `containerd[1102]: ${t} level=info msg="shim disconnected" id=${Math.random().toString(16).slice(2,14)}` };
+    if (r < 0.96) return { stream: 'stderr', msg: `dockerd[1234]: ${t} level=warning msg="failed to prune images" error="context deadline exceeded"` };
+    return { stream: 'stderr', msg: `dockerd[1234]: ${t} level=error msg="healthcheck failed" container=api-gateway exit=1` };
+  }
+
+  function genLine() { return source === 'container' ? containerLine() : journaldLine(); }
+
+  function appendLine(line, ts) {
+    const div = document.createElement('div');
+    div.className = 'ln';
+    const tsSpan = document.createElement('span');
+    tsSpan.className = 'ts'; tsSpan.textContent = fmtTs(ts) + ' ';
+    const msgSpan = document.createElement('span');
+    msgSpan.className = line.stream; msgSpan.textContent = line.msg;
+    div.appendChild(tsSpan); div.appendChild(msgSpan);
+    logview.appendChild(div);
+    while (logview.childElementCount > MAX_LINES) logview.removeChild(logview.firstChild);
+    total++; if (line.stream === 'stderr') stderrCount++;
+    if (autoScroll) logview.scrollTop = logview.scrollHeight;
+    updateStats();
+  }
+
+  function updateStats() {
+    el('statLine').textContent = `已接收 ${total} 条 · stderr ${stderrCount}`;
+    el('bufferLine').textContent = paused && buffer.length ? `缓冲 ${buffer.length} 条` : '';
+    el('pauseBtn').textContent = paused ? `继续（${buffer.length} 条缓冲）` : '暂停';
+  }
+
+  function updateTarget() {
+    const node = NODES.find(n => n.id === el('nodeSel').value) || NODES[0];
+    const target = el('targetInput').value.trim() || (source === 'journald' ? 'opsx-docker' : 'api-gateway');
+    const label = `${node.host} · ${source}/${target}`;
+    el('streamTarget').textContent = label;
+    el('hintLine').textContent = `流目标：${label} · tail ${el('tailInput').value} · 暂停时新日志进入缓冲区`;
+  }
+
+  function setConnTag() {
+    const tag = el('connTag');
+    if (!connected) { tag.className = 'tag tag-gray'; tag.innerHTML = '<span class="dot"></span>未连接'; }
+    else if (paused) { tag.className = 'tag tag-yellow'; tag.innerHTML = '<span class="dot"></span>已暂停'; }
+    else { tag.className = 'tag tag-green'; tag.innerHTML = '<span class="dot"></span>已连接'; }
+    el('connBtn').textContent = connected ? '断开' : '连接';
+    el('connBtn').className = connected ? 'btn btn-danger' : 'btn btn-primary';
+    el('pauseBtn').disabled = !connected;
+  }
+
+  function tick() {
+    if (!connected) return;
+    const line = genLine();
+    if (paused) { buffer.push({ line, ts: new Date() }); if (buffer.length > 500) buffer.shift(); updateStats(); }
+    else appendLine(line, new Date());
+  }
+
+  function startStream() {
+    stopStream();
+    timer = setInterval(tick, 700);
+  }
+  function stopStream() { if (timer) { clearInterval(timer); timer = null; } }
+
+  function seedBacklog() {
+    logview.innerHTML = ''; total = 0; stderrCount = 0; buffer = [];
+    const n = Math.min(parseInt(el('tailInput').value, 10) || 100, 60);
+    const now = Date.now();
+    for (let i = n; i > 0; i--) appendLine(genLine(), new Date(now - i * 900));
+    logview.scrollTop = logview.scrollHeight;
+  }
+
+  /* 事件绑定 */
+  el('connBtn').addEventListener('click', () => {
+    connected = !connected;
+    if (connected) { paused = false; startStream(); } else { stopStream(); }
+    setConnTag(); updateStats();
+  });
+
+  el('pauseBtn').addEventListener('click', () => {
+    if (!connected) return;
+    if (paused) {
+      const flush = buffer; buffer = [];
+      flush.forEach(b => appendLine(b.line, b.ts));
+      paused = false;
+    } else { paused = true; }
+    setConnTag(); updateStats();
+  });
+
+  el('clearBtn').addEventListener('click', () => {
+    logview.innerHTML = ''; buffer = []; total = 0; stderrCount = 0; updateStats();
+  });
+
+  el('scrollSwitch').addEventListener('click', () => {
+    autoScroll = !autoScroll;
+    el('scrollSwitch').classList.toggle('on', autoScroll);
+    el('scrollSwitch').setAttribute('aria-checked', String(autoScroll));
+    if (autoScroll) logview.scrollTop = logview.scrollHeight;
+  });
+
+  el('srcSeg').addEventListener('click', e => {
+    const btn = e.target.closest('.seg-btn'); if (!btn) return;
+    source = btn.dataset.src;
+    el('srcSeg').querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+    const inp = el('targetInput');
+    if (source === 'journald') { inp.placeholder = 'unit 名（opsx- 前缀）'; inp.value = 'opsx-docker'; }
+    else { inp.placeholder = '容器名或 ID'; inp.value = 'api-gateway'; }
+    updateTarget(); seedBacklog();
+  });
+
+  el('nodeSel').addEventListener('change', () => { updateTarget(); seedBacklog(); });
+  el('targetInput').addEventListener('change', () => { updateTarget(); seedBacklog(); });
+  el('tailInput').addEventListener('change', () => { updateTarget(); seedBacklog(); });
+
+  /* 初始化：默认已连接，实时滚动 */
+  updateTarget(); seedBacklog(); setConnTag(); startStream();
+</script>
+</body>
+</html>

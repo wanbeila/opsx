@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>登录 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body style="display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;background:radial-gradient(1200px 600px at 50% -10%,rgba(59,130,246,.08),transparent),var(--bg)">
+
+  <div style="width:100%;max-width:400px">
+    <div class="card" style="padding:32px;box-shadow:var(--shadow)">
+      <!-- 品牌 -->
+      <div style="text-align:center;margin-bottom:28px">
+        <div style="width:48px;height:48px;border-radius:12px;background:linear-gradient(135deg,var(--primary),var(--cyan));display:flex;align-items:center;justify-content:center;font-weight:700;color:#fff;font-size:22px;margin:0 auto 12px">o</div>
+        <div style="font-size:22px;font-weight:700;letter-spacing:.5px">opsx</div>
+        <div class="dim small mt-8">服务器管理系统</div>
+      </div>
+
+      <div id="loginAlert" class="alert mb-16" style="display:none"></div>
+
+      <div class="field">
+        <label>用户名</label>
+        <input class="input" id="loginUser" placeholder="请输入用户名" autofocus autocomplete="username">
+      </div>
+      <div class="field">
+        <label>密码</label>
+        <input class="input" id="loginPwd" type="password" placeholder="请输入密码" autocomplete="current-password">
+      </div>
+      <div class="field" id="totpField" style="display:none">
+        <label>TOTP 动态验证码</label>
+        <input class="input mono" id="loginTotp" maxlength="6" placeholder="6 位动态码" style="letter-spacing:4px">
+      </div>
+
+      <button class="btn btn-primary" id="loginBtn" style="width:100%;justify-content:center;padding:10px 16px" onclick="doLogin()">登 录</button>
+
+      <div class="divider"></div>
+      <div class="small" style="text-align:center">
+        首次启动？<a href="#" onclick="toggleInit(event)">初始化</a>
+      </div>
+      <div id="initHint" class="alert alert-info mt-16" style="display:none">
+        ℹ 首次部署请在管理节点执行 <code>opsx server init --admin-user admin --listen :8443</code> 创建初始管理员，随后使用生成的临时密码登录并立即修改。
+      </div>
+    </div>
+    <div class="dim small" style="text-align:center;margin-top:16px">opsx v0.2 · 内部运维平台 · 登录与操作全程审计</div>
+  </div>
+
+<script>
+  const el = id => document.getElementById(id);
+  function showAlert(type, msg){
+    const a = el('loginAlert');
+    a.className = 'alert mb-16 alert-' + type;
+    a.textContent = msg;
+    a.style.display = 'flex';
+  }
+  function doLogin(){
+    const u = el('loginUser').value.trim(), p = el('loginPwd').value;
+    if (!u || !p) return showAlert('danger', '请输入用户名和密码');
+    /* 演示：admin 账户已绑定 TOTP，追加动态码步骤 */
+    if (u === 'admin' && el('totpField').style.display === 'none'){
+      el('totpField').style.display = 'block';
+      showAlert('info', '该账户已启用两步验证，请输入 TOTP 动态验证码');
+      el('loginTotp').focus();
+      return;
+    }
+    if (el('totpField').style.display === 'block' && !/^\d{6}$/.test(el('loginTotp').value.trim())){
+      return showAlert('danger', '请输入 6 位数字动态验证码');
+    }
+    const btn = el('loginBtn');
+    btn.disabled = true; btn.textContent = '登录中…';
+    showAlert('success', '✓ 登录成功，正在进入控制台…');
+    setTimeout(() => { location.href = 'dashboard.html'; }, 700);
+  }
+  function toggleInit(e){
+    e.preventDefault();
+    const h = el('initHint');
+    h.style.display = h.style.display === 'none' ? 'flex' : 'none';
+  }
+  document.addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
+</script>
+</body>
+</html>

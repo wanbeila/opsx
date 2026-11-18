@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>部署编排 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body data-page="deployments" data-title="部署编排">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>部署编排</h1>
+      <div class="sub">Bundle 级编排 · 滚动发布 · 失败自动回滚 · 进行中 1</div>
+    </div>
+    <div class="row">
+      <a class="btn" href="tasks.html">✅ 查看任务</a>
+      <button class="btn btn-primary" onclick="openWizard()">＋ 新建部署</button>
+    </div>
+  </div>
+
+  <div id="createdAlert" class="alert alert-success mb-16" style="display:none">
+    ✓ 部署请求已提交：<strong>dep-0149</strong> · docker-engine 29.9.3-1 → prod · 5 台节点，已创建 5 个部署任务，可在「任务」页跟踪进度。
+  </div>
+
+  <!-- 概览统计 -->
+  <div class="grid grid-4 mb-24">
+    <div class="card stat"><div class="label">进行中</div><div class="value" style="color:var(--primary)">1</div><div class="delta">dep-0148 · 3/5 节点</div></div>
+    <div class="card stat"><div class="label">今日完成</div><div class="value" style="color:var(--success)">2</div><div class="delta up">全部成功</div></div>
+    <div class="card stat"><div class="label">近 30 天成功率</div><div class="value">98.2<span style="font-size:16px;color:var(--text-2)">%</span></div><div class="delta dim">56 次部署 · 1 次部分失败</div></div>
+    <div class="card stat"><div class="label">平均耗时</div><div class="value">4<span style="font-size:16px;color:var(--text-2)">m</span> 32<span style="font-size:16px;color:var(--text-2)">s</span></div><div class="delta dim">单节点均值 · 含健康等待</div></div>
+  </div>
+
+  <!-- 进行中部署 -->
+  <div class="card card-pad mb-24">
+    <div class="card-title">进行中的部署
+      <span class="dim small">每 5 秒自动刷新 · 上次 12:47:05</span>
+    </div>
+    <div class="row wrap mb-16">
+      <strong style="font-size:15px">docker-engine-29.9.3</strong>
+      <span class="tag tag-purple">Bundle</span>
+      <span class="tag tag-blue"><span class="dot"></span>执行中</span>
+      <span class="dim small mono">dep-0148</span>
+      <div class="spacer"></div>
+      <span class="dim small">发起 2026-11-18 12:32:05 · admin · 已耗时 15m</span>
+    </div>
+
+    <div class="row mb-8">
+      <div class="progress" style="flex:1"><i style="width:60%"></i></div>
+      <span class="small mono">3 / 5 节点</span>
+    </div>
+    <div class="pill-row mb-16">
+      <span class="tag tag-green">✓ web-01 · 12:33</span>
+      <span class="tag tag-green">✓ web-02 · 12:35</span>
+      <span class="tag tag-blue"><span class="dot"></span>web-03 · 部署中</span>
+      <span class="tag tag-gray">web-04 · 等待</span>
+      <span class="tag tag-gray">web-05 · 等待</span>
+    </div>
+    <div class="dim small mono mb-16">web-03 ▸ systemd.install — 安装 opsx-docker.service（daemon-reload + enable）…</div>
+
+    <div class="grid grid-4 mb-16">
+      <div class="kv" style="border-bottom:none"><span class="k">发布策略</span><span class="v">滚动 · 每批 1 台</span></div>
+      <div class="kv" style="border-bottom:none"><span class="k">失败策略</span><span class="v">自动回滚并暂停</span></div>
+      <div class="kv" style="border-bottom:none"><span class="k">单节点超时</span><span class="v">10 分钟</span></div>
+      <div class="kv" style="border-bottom:none"><span class="k">Bundle 校验</span><span class="v" style="color:var(--success)">签名 ✓ 哈希 ✓</span></div>
+    </div>
+
+    <div class="row">
+      <button class="btn btn-sm">📜 实时日志</button>
+      <button class="btn btn-sm">⏸ 暂停</button>
+      <div class="spacer"></div>
+      <button class="btn btn-sm btn-danger">✕ 取消部署</button>
+    </div>
+  </div>
+
+  <!-- 部署历史 -->
+  <div class="card">
+    <div class="card-title" style="padding:20px 20px 0">部署历史
+      <div class="row">
+        <select class="input" style="max-width:140px"><option>全部状态</option><option>成功</option><option>部分失败</option><option>已取消</option></select>
+        <select class="input" style="max-width:160px"><option>全部 Bundle</option><option>docker-engine-29.9.3</option><option>node-exporter-1.9.1</option></select>
+      </div>
+    </div>
+    <div class="table-wrap mt-16">
+      <table class="tbl">
+        <thead><tr>
+          <th>部署 ID</th><th>Bundle / 版本</th><th>目标</th><th>状态</th><th>进度</th>
+          <th>发起人</th><th>开始时间</th><th>耗时</th><th></th>
+        </tr></thead>
+        <tbody>
+          <tr>
+            <td class="num">dep-0148</td>
+            <td><strong>docker-engine</strong> <span class="mono small dim">29.9.3-1</span></td>
+            <td>prod · 5 台</td>
+            <td><span class="tag tag-blue"><span class="dot"></span>执行中</span></td>
+            <td><div class="row"><div class="progress" style="width:70px"><i style="width:60%"></i></div><span class="small mono">3/5</span></div></td>
+            <td>admin</td>
+            <td class="dim small">今天 12:32</td>
+            <td class="num">15m…</td>
+            <td><button class="btn btn-sm btn-ghost">详情</button></td>
+          </tr>
+          <tr>
+            <td class="num">dep-0147</td>
+            <td><strong>docker-engine</strong> <span class="mono small dim">29.9.3-1</span></td>
+            <td>staging · 2 台</td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td><div class="row"><div class="progress green" style="width:70px"><i style="width:100%"></i></div><span class="small mono">2/2</span></div></td>
+            <td>admin</td>
+            <td class="dim small">11-17 16:20</td>
+            <td class="num">3m 42s</td>
+            <td><button class="btn btn-sm btn-ghost">详情</button></td>
+          </tr>
+          <tr>
+            <td class="num">dep-0146</td>
+            <td><strong>node-exporter</strong> <span class="mono small dim">1.9.1-1</span></td>
+            <td>全部 · 24 台</td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td><div class="row"><div class="progress green" style="width:70px"><i style="width:100%"></i></div><span class="small mono">24/24</span></div></td>
+            <td>李婧</td>
+            <td class="dim small">11-14 09:12</td>
+            <td class="num">12m 47s</td>
+            <td><button class="btn btn-sm btn-ghost">详情</button></td>
+          </tr>
+          <tr>
+            <td class="num">dep-0145</td>
+            <td><strong>docker-engine</strong> <span class="mono small dim">29.9.3-1</span></td>
+            <td>prod · web-04（灰度）</td>
+            <td><span class="tag tag-red"><span class="dot"></span>失败</span><div class="dim small">readiness 超时 · 已自动回滚</div></td>
+            <td><div class="row"><div class="progress red" style="width:70px"><i style="width:100%"></i></div><span class="small mono">0/1</span></div></td>
+            <td>admin</td>
+            <td class="dim small">11-15 22:40</td>
+            <td class="num">8m 03s</td>
+            <td><button class="btn btn-sm btn-ghost">详情</button></td>
+          </tr>
+          <tr>
+            <td class="num">dep-0144</td>
+            <td><strong>redis</strong> <span class="mono small dim">7.4.1-1</span></td>
+            <td>staging · 1 台</td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td><div class="row"><div class="progress green" style="width:70px"><i style="width:100%"></i></div><span class="small mono">1/1</span></div></td>
+            <td>王磊</td>
+            <td class="dim small">11-10 11:02</td>
+            <td class="num">1m 58s</td>
+            <td><button class="btn btn-sm btn-ghost">详情</button></td>
+          </tr>
+          <tr>
+            <td class="num">dep-0143</td>
+            <td><strong>docker-engine</strong> <span class="mono small dim">29.9.3-1</span></td>
+            <td>edge · 3 台</td>
+            <td><span class="tag tag-gray">已取消</span><div class="dim small">edge-sh-03 离线 · 人工取消</div></td>
+            <td><div class="row"><div class="progress yellow" style="width:70px"><i style="width:33%"></i></div><span class="small mono">1/3</span></div></td>
+            <td>admin</td>
+            <td class="dim small">11-12 15:30</td>
+            <td class="num">2m 11s</td>
+            <td><button class="btn btn-sm btn-ghost">详情</button></td>
+          </tr>
+          <tr>
+            <td class="num">dep-0132</td>
+            <td><strong>docker-engine</strong> <span class="mono small dim">29.9.2-1</span></td>
+            <td>prod · 5 台</td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td><div class="row"><div class="progress green" style="width:70px"><i style="width:100%"></i></div><span class="small mono">5/5</span></div></td>
+            <td>admin</td>
+            <td class="dim small">10-23 09:15</td>
+            <td class="num">7m 26s</td>
+            <td><button class="btn btn-sm btn-ghost">详情</button></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="row-between mt-16">
+    <span class="dim small">显示 1–7 条，共 56 条</span>
+    <div class="row">
+      <button class="btn btn-sm">‹</button>
+      <button class="btn btn-sm btn-primary">1</button>
+      <button class="btn btn-sm">2</button>
+      <button class="btn btn-sm">3</button>
+      <button class="btn btn-sm">…</button>
+      <button class="btn btn-sm">8</button>
+      <button class="btn btn-sm">›</button>
+    </div>
+  </div>
+
+  <!-- 新建部署向导 -->
+  <div id="wizMask" class="modal-mask" style="display:none">
+    <div class="modal lg">
+      <div class="modal-head"><h3>新建部署</h3><button class="modal-close" onclick="closeWizard()">✕</button></div>
+      <div class="modal-body">
+        <div class="steps" id="wizSteps">
+          <div class="step" onclick="goStep(1)"><span class="n">1</span><div class="t">选包</div></div>
+          <div class="step" onclick="goStep(2)"><span class="n">2</span><div class="t">选目标</div></div>
+          <div class="step" onclick="goStep(3)"><span class="n">3</span><div class="t">参数</div></div>
+          <div class="step" onclick="goStep(4)"><span class="n">4</span><div class="t">预检预览</div></div>
+          <div class="step" onclick="goStep(5)"><span class="n">5</span><div class="t">确认</div></div>
+        </div>
+
+        <!-- 第 1 步：选包 -->
+        <div id="wizS1" style="display:none">
+          <div class="alert alert-info mb-16">ℹ 制品来自离线 Bundle 导入（11-17），SHA256SUMS 与包签名均已校验通过。</div>
+          <div class="card card-pad mb-16" style="border-color:var(--primary);background:var(--primary-soft);cursor:pointer">
+            <div class="row-between">
+              <div><strong>docker-engine</strong> <span class="mono small">29.9.3-1</span> <span class="tag tag-purple">Bundle</span></div>
+              <span class="tag tag-blue">已选择</span>
+            </div>
+            <div class="dim small mt-8">container-runtime · linux/amd64 · arm64 · loong64 · 内置包（builtin 信任）· 含 containerd 2.1.4</div>
+          </div>
+          <div class="card card-pad mb-16" style="cursor:pointer">
+            <div class="row-between"><div><strong>node-exporter</strong> <span class="mono small">1.9.1-1</span></div><span class="dim small">选择</span></div>
+            <div class="dim small mt-8">metrics · linux/amd64 · arm64 · 已签名 · 导入 11-13</div>
+          </div>
+          <div class="card card-pad" style="cursor:pointer">
+            <div class="row-between"><div><strong>redis</strong> <span class="mono small">7.4.1-1</span></div><span class="dim small">选择</span></div>
+            <div class="dim small mt-8">cache · linux/amd64 · 已签名 · 导入 11-08</div>
+          </div>
+        </div>
+
+        <!-- 第 2 步：选目标 -->
+        <div id="wizS2" style="display:none">
+          <div class="grid grid-2 mb-16">
+            <div class="field" style="margin-bottom:0"><label>选择方式</label>
+              <select class="input"><option>按分组</option><option>按节点</option></select>
+            </div>
+            <div class="field" style="margin-bottom:0"><label>分组</label>
+              <select class="input"><option>prod（5 台在线）</option><option>staging（3 台在线）</option><option>edge（6 台在线）</option></select>
+            </div>
+          </div>
+          <div class="card table-wrap">
+            <table class="tbl">
+              <thead><tr><th style="width:36px"><input type="checkbox" checked></th><th>节点</th><th>架构</th><th>当前版本</th><th>状态</th></tr></thead>
+              <tbody>
+                <tr><td><input type="checkbox" checked></td><td><strong>web-01</strong></td><td>amd64</td><td class="mono small">29.9.3-1</td><td><span class="tag tag-green">已是目标版本</span></td></tr>
+                <tr><td><input type="checkbox" checked></td><td><strong>web-02</strong></td><td>amd64</td><td class="mono small">29.9.3-1</td><td><span class="tag tag-green">已是目标版本</span></td></tr>
+                <tr><td><input type="checkbox" checked></td><td><strong>web-03</strong></td><td>amd64</td><td class="mono small">29.9.2-1</td><td><span class="tag tag-blue">待升级</span></td></tr>
+                <tr><td><input type="checkbox" checked></td><td><strong>web-04</strong></td><td>amd64</td><td class="mono small">29.9.2-1</td><td><span class="tag tag-blue">待升级</span></td></tr>
+                <tr><td><input type="checkbox" checked></td><td><strong>web-05</strong></td><td>amd64</td><td class="mono small">29.9.2-1</td><td><span class="tag tag-blue">待升级</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="dim small mt-8">已选 5 台 · 滚动顺序按列表自上而下 · 已是目标版本的节点将跳过安装、仅做健康复核。</div>
+        </div>
+
+        <!-- 第 3 步：参数 -->
+        <div id="wizS3" style="display:none">
+          <div class="grid grid-2">
+            <div class="field"><label>data_root（数据目录）</label><input class="input mono" value="/data/docker"><div class="hint">预检要求该路径可用空间 ≥ 30Gi</div></div>
+            <div class="field"><label>registry_mirrors（镜像加速）</label><input class="input mono" value="https://mirror.opsx.internal"><div class="hint">多个地址用逗号分隔，留空表示不配置</div></div>
+            <div class="field"><label>log_max_size（单日志上限）</label><input class="input mono" value="100m"></div>
+            <div class="field"><label>log_max_file（日志份数）</label><input class="input mono" value="3"></div>
+          </div>
+          <div class="divider"></div>
+          <div class="grid grid-3">
+            <div class="field"><label>发布策略</label><select class="input"><option>滚动 · 每批 1 台</option><option>滚动 · 每批 2 台</option><option>全部并行</option></select></div>
+            <div class="field"><label>失败策略</label><select class="input"><option>自动回滚并暂停</option><option>仅暂停</option><option>继续后续节点</option></select></div>
+            <div class="field"><label>单节点超时</label><select class="input"><option>10 分钟</option><option>5 分钟</option><option>30 分钟</option></select></div>
+          </div>
+        </div>
+
+        <!-- 第 4 步：预检预览（默认展示） -->
+        <div id="wizS4">
+          <div class="alert alert-success mb-16">✓ 预检通过 5/5 台节点，可以执行。预检于 12:46:32 在各节点 agent 上实际运行。</div>
+          <div class="card table-wrap mb-16">
+            <table class="tbl">
+              <thead><tr><th>节点</th><th>内核 ≥4.18</th><th>cgroup</th><th>端口</th><th>磁盘 ≥30Gi</th><th>冲突包</th></tr></thead>
+              <tbody>
+                <tr><td><strong>web-01</strong></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">5.15.0-91</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">v2</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">2375 空闲</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">128Gi</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">无</span></td></tr>
+                <tr><td><strong>web-02</strong></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">5.15.0-91</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">v2</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">2375 空闲</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">96Gi</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">无</span></td></tr>
+                <tr><td><strong>web-03</strong></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">5.15.0-88</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">v2</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">2375 空闲</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">210Gi</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">无</span></td></tr>
+                <tr><td><strong>web-04</strong></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">5.15.0-91</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">v2</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">2375 空闲</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">74Gi</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">无</span></td></tr>
+                <tr><td><strong>web-05</strong></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">5.15.0-91</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">v2</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">2375 空闲</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">156Gi</span></td>
+                  <td><span style="color:var(--success)">✓</span> <span class="dim small">无</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="grid grid-2">
+            <div>
+              <div class="row-between mb-8"><strong class="small">渲染配置 · daemon.json</strong><span class="dim small">5 台参数一致 · 以 web-01 为例</span></div>
+              <div class="codeblock">{
+  "data-root": "/data/docker",
+  "registry-mirrors": [
+    "https://mirror.opsx.internal"
+  ],
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "100m",
+    "max-file": "3"
+  }
+}</div>
+              <div class="dim small mt-8">写入实例目录 <span class="mono">shared/daemon.json</span>，由 dockerd --config-file 引用。</div>
+            </div>
+            <div>
+              <div class="row-between mb-8"><strong class="small">步骤序列（每节点一个任务）</strong><span class="dim small">systemd 运行时</span></div>
+              <div class="codeblock">1 artifact.fetch   下载 docker-29.9.3-amd64.tgz
+                   sha256:9f2c41aa…e7d2
+2 file.extract     解压 → releases/29.9.3-1/bin/
+3 file.write       渲染 shared/daemon.json
+                   units/opsx-containerd.service
+4 systemd.install  opsx-containerd → opsx-docker
+                   daemon-reload + enable
+5 systemd.start    containerd → dockerd
+6 health.wait      docker info · 3s × 20 次
+7 current 切换     29.9.2-1 → 29.9.3-1（原子）</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 第 5 步：确认 -->
+        <div id="wizS5" style="display:none">
+          <div class="card card-pad mb-16">
+            <div class="kv"><span class="k">Bundle</span><span class="v mono">docker-engine-29.9.3 · 29.9.3-1</span></div>
+            <div class="kv"><span class="k">目标</span><span class="v">prod · web-01 ~ web-05（5 台）</span></div>
+            <div class="kv"><span class="k">参数</span><span class="v mono small">data_root=/data/docker · mirror×1 · 100m×3</span></div>
+            <div class="kv"><span class="k">策略</span><span class="v">滚动每批 1 台 · 失败自动回滚并暂停 · 超时 10m</span></div>
+            <div class="kv"><span class="k">预检</span><span class="v" style="color:var(--success)">5/5 通过（12:46:32）</span></div>
+            <div class="kv"><span class="k">预计耗时</span><span class="v">约 6 分钟</span></div>
+          </div>
+          <div class="alert alert-info">ℹ 执行后将创建 5 个部署任务（每节点一个），可在「任务」页查看步骤事件与实时日志；任一节点失败将自动回滚该节点并暂停后续批次。</div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" id="wizPrev" onclick="prevStep()">← 上一步</button>
+        <div class="spacer"></div>
+        <button class="btn" onclick="closeWizard()">取消</button>
+        <button class="btn btn-primary" id="wizNext" onclick="nextStep()">下一步 →</button>
+      </div>
+    </div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  let cur = 4;
+  function goStep(n){
+    cur = n;
+    for (let i = 1; i <= 5; i++){
+      document.getElementById('wizS' + i).style.display = (i === n) ? '' : 'none';
+      const s = document.getElementById('wizSteps').children[i - 1];
+      s.className = 'step' + (i < n ? ' done' : i === n ? ' active' : '');
+      s.querySelector('.n').textContent = i < n ? '✓' : i;
+    }
+    document.getElementById('wizPrev').disabled = (n === 1);
+    document.getElementById('wizNext').textContent =
+      n < 4 ? '下一步 →' : n === 4 ? '▶ 执行部署' : '确认执行';
+  }
+  function prevStep(){ if (cur > 1) goStep(cur - 1); }
+  function nextStep(){
+    if (cur < 5) { goStep(cur + 1); return; }
+    closeWizard();
+    document.getElementById('createdAlert').style.display = 'flex';
+    window.scrollTo({top: 0});
+  }
+  function openWizard(){ goStep(4); document.getElementById('wizMask').style.display = 'flex'; }
+  function closeWizard(){ document.getElementById('wizMask').style.display = 'none'; }
+  goStep(4);
+</script>
+</body>
+</html>

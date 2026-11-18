@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>加入令牌 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body data-page="tokens" data-title="加入令牌">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>加入令牌</h1>
+      <div class="sub">一次性加入凭证 · 使用或过期后自动失效 · 共 <span id="totalCount">6</span> 个</div>
+    </div>
+    <button class="btn btn-primary" onclick="openCreate()">＋ 创建令牌</button>
+  </div>
+
+  <div class="grid grid-3 mb-24">
+    <div class="card stat">
+      <div class="label">未使用</div>
+      <div class="value" style="color:var(--success)" id="statUnused">3</div>
+      <div class="delta dim">在有效期内可用于加入节点</div>
+    </div>
+    <div class="card stat">
+      <div class="label">已使用</div>
+      <div class="value" style="color:var(--primary)" id="statUsed">2</div>
+      <div class="delta dim">一次性凭证，加入后即失效</div>
+    </div>
+    <div class="card stat">
+      <div class="label">已过期</div>
+      <div class="value" style="color:var(--danger)" id="statExpired">1</div>
+      <div class="delta dim">到期未使用，自动作废</div>
+    </div>
+  </div>
+
+  <!-- 过滤条 -->
+  <div class="card card-pad mb-16">
+    <div class="row wrap">
+      <input class="input" id="q" style="max-width:280px" placeholder="🔍 搜索令牌 ID / 分组 / 节点" oninput="applyFilter()">
+      <select class="input" id="stateFilter" style="max-width:150px" onchange="applyFilter()">
+        <option value="all">全部状态</option>
+        <option value="unused">未使用</option>
+        <option value="used">已使用</option>
+        <option value="expired">已过期</option>
+      </select>
+      <div class="spacer"></div>
+      <span class="dim small">令牌明文仅在创建时展示一次</span>
+    </div>
+  </div>
+
+  <!-- 令牌表格 -->
+  <div class="card table-wrap">
+    <table class="tbl">
+      <thead><tr>
+        <th>令牌 ID</th><th>分组</th><th>创建时间</th><th>过期时间</th><th>使用状态</th><th>使用者</th><th>操作</th>
+      </tr></thead>
+      <tbody id="tokenBody">
+        <tr data-state="unused" data-search="tok_9f3a2c71 prod" data-token="9f3a2c71d4e8b0562a.Xk9Qm2vR7tL4wZ8pN3cY6bH1">
+          <td class="num">tok_9f3a2c71…</td>
+          <td><span class="tag tag-blue">prod</span></td>
+          <td class="dim small">2026-11-18 12:10</td>
+          <td class="small">2026-11-18 13:10 <span class="dim">（1 小时）</span></td>
+          <td class="state"><span class="tag tag-green"><span class="dot"></span>未使用</span></td>
+          <td class="dim">—</td>
+          <td class="actions"><button class="btn btn-sm" onclick="copyJoinCommand(this)">📋 复制命令</button> <button class="btn btn-sm btn-ghost" onclick="revokeToken(this)">吊销</button></td>
+        </tr>
+        <tr data-state="unused" data-search="tok_5b8e0d42 prod" data-token="5b8e0d42f7a1c93608.Tz4Wq8nK2mV7xR5pL9cB3hY6">
+          <td class="num">tok_5b8e0d42…</td>
+          <td><span class="tag tag-blue">prod</span></td>
+          <td class="dim small">2026-11-17 16:40</td>
+          <td class="small">2026-11-18 16:40 <span class="dim">（24 小时）</span></td>
+          <td class="state"><span class="tag tag-green"><span class="dot"></span>未使用</span></td>
+          <td class="dim">—</td>
+          <td class="actions"><button class="btn btn-sm" onclick="copyJoinCommand(this)">📋 复制命令</button> <button class="btn btn-sm btn-ghost" onclick="revokeToken(this)">吊销</button></td>
+        </tr>
+        <tr data-state="unused" data-search="tok_c21d77aa edge" data-token="c21d77aa09b4e6f813.Mn6Bv2cX9zQ4wE7rT1yU8iO3">
+          <td class="num">tok_c21d77aa…</td>
+          <td><span class="tag tag-purple">edge</span></td>
+          <td class="dim small">2026-11-18 09:30</td>
+          <td class="small">2026-11-18 15:30 <span class="dim">（6 小时）</span></td>
+          <td class="state"><span class="tag tag-green"><span class="dot"></span>未使用</span></td>
+          <td class="dim">—</td>
+          <td class="actions"><button class="btn btn-sm" onclick="copyJoinCommand(this)">📋 复制命令</button> <button class="btn btn-sm btn-ghost" onclick="revokeToken(this)">吊销</button></td>
+        </tr>
+        <tr data-state="used" data-search="tok_8055e705 prod web-05">
+          <td class="num">tok_8055e705…</td>
+          <td><span class="tag tag-blue">prod</span></td>
+          <td class="dim small">2026-11-12 10:20</td>
+          <td class="small">2026-11-12 11:20 <span class="dim">（1 小时）</span></td>
+          <td class="state"><span class="tag tag-gray">已使用</span></td>
+          <td><a href="node-detail.html">web-05</a> <span class="dim small">2026-11-12 10:31</span></td>
+          <td class="actions dim">—</td>
+        </tr>
+        <tr data-state="used" data-search="tok_e4a91b06 staging build-02">
+          <td class="num">tok_e4a91b06…</td>
+          <td><span class="tag tag-gray">staging</span></td>
+          <td class="dim small">2026-11-10 14:03</td>
+          <td class="small">2026-11-11 14:03 <span class="dim">（24 小时）</span></td>
+          <td class="state"><span class="tag tag-gray">已使用</span></td>
+          <td><a href="node-detail.html">build-02</a> <span class="dim small">2026-11-10 15:12</span></td>
+          <td class="actions dim">—</td>
+        </tr>
+        <tr data-state="expired" data-search="tok_77c0f3d9 prod">
+          <td class="num">tok_77c0f3d9…</td>
+          <td><span class="tag tag-blue">prod</span></td>
+          <td class="dim small">2026-11-02 08:55</td>
+          <td class="small">2026-11-02 09:55 <span class="dim">（1 小时）</span></td>
+          <td class="state"><span class="tag tag-red">已过期</span></td>
+          <td class="dim">—</td>
+          <td class="actions dim">—</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="row-between mt-16">
+    <span class="dim small">显示 1–6 条，共 6 条 · 过期令牌保留 30 天后自动清理</span>
+    <a href="nodes.html">查看服务器 →</a>
+  </div>
+
+  <!-- 创建令牌模态框 -->
+  <div id="createModal" class="modal-mask" style="display:none">
+    <div class="modal">
+      <div class="modal-head"><h3>创建加入令牌</h3><button class="modal-close" onclick="closeCreate()">✕</button></div>
+      <div class="modal-body">
+        <div class="alert alert-info mb-16">ℹ 令牌为一次性凭证：节点成功加入或超过有效期后自动失效。明文仅在创建成功时展示一次。</div>
+        <div class="field">
+          <label>分组</label>
+          <select class="input" id="createGroup">
+            <option selected>prod</option>
+            <option>staging</option>
+            <option>edge</option>
+          </select>
+          <div class="hint">节点加入后自动归入该分组</div>
+        </div>
+        <div class="field">
+          <label>有效期</label>
+          <select class="input" id="createTtl">
+            <option value="1" selected>1 小时</option>
+            <option value="6">6 小时</option>
+            <option value="24">24 小时</option>
+          </select>
+        </div>
+        <div class="field" style="margin-bottom:0">
+          <label>备注（可选）</label>
+          <input class="input" id="createNote" placeholder="如：web 扩容第二批">
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeCreate()">取消</button>
+        <button class="btn btn-primary" onclick="createToken()">创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 创建成功模态框 -->
+  <div id="successModal" class="modal-mask" style="display:none">
+    <div class="modal lg">
+      <div class="modal-head"><h3>令牌创建成功</h3><button class="modal-close" onclick="closeSuccess()">✕</button></div>
+      <div class="modal-body">
+        <div class="alert alert-warn mb-16">⚠ 令牌仅显示一次，请立即复制并妥善保存。关闭本窗口后无法再次查看，遗失需重新创建。</div>
+        <div class="field">
+          <label>令牌</label>
+          <div class="row">
+            <div class="codeblock" id="tokenValue" style="flex:1"></div>
+            <button class="btn" onclick="copyText(document.getElementById('tokenValue').textContent, this)">📋 复制</button>
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:0">
+          <label>完整加入命令</label>
+          <div class="codeblock" id="joinCmd"></div>
+          <div class="hint">在目标机器以 root（或 sudo）执行；加入成功后令牌立即失效，节点自动进入所选分组。</div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="copyText(document.getElementById('joinCmd').textContent, this)">📋 复制命令</button>
+        <button class="btn btn-primary" onclick="closeSuccess()">完成</button>
+      </div>
+    </div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+  const SERVER = 'https://opsx.example.com';
+  const CA_PIN = 'sha256:0a411ff88d2be1f2c39d5e7a1b4f8062d9e3a7c5b1f4e8d2a6c0b9f3e7d1a5c8';
+
+  function buildCmd(token){
+    return 'opsx-agent join \\\n  --server ' + SERVER + ' \\\n  --token ' + token + ' \\\n  --ca-pin ' + CA_PIN;
+  }
+
+  /* 复制到剪贴板（file:// 下回退到 execCommand） */
+  function copyText(text, btn){
+    const done = () => {
+      const old = btn.textContent;
+      btn.textContent = '✓ 已复制';
+      setTimeout(() => btn.textContent = old, 1500);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+    } else fallbackCopy(text, done);
+  }
+  function fallbackCopy(text, done){
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch(e) {}
+    document.body.removeChild(ta);
+  }
+
+  /* 创建 / 关闭模态框 */
+  function openCreate(){ el('createModal').style.display = 'flex'; }
+  function closeCreate(){ el('createModal').style.display = 'none'; }
+  function closeSuccess(){ el('successModal').style.display = 'none'; }
+
+  function randFrom(charset, n){
+    let s = '';
+    for (let i = 0; i < n; i++) s += charset[Math.floor(Math.random() * charset.length)];
+    return s;
+  }
+  const pad = n => String(n).padStart(2, '0');
+  function fmt(d){
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  function createToken(){
+    const group = el('createGroup').value;
+    const ttl = parseInt(el('createTtl').value, 10);
+    const token = randFrom('0123456789abcdef', 16) + '.' + randFrom('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789', 24);
+    const shortId = 'tok_' + token.slice(0, 8);
+    const now = new Date(2026, 10, 18, 12, 46);           /* 原型固定“当前时间” */
+    const expire = new Date(now.getTime() + ttl * 3600 * 1000);
+    const groupTag = group === 'edge' ? 'tag-purple' : group === 'staging' ? 'tag-gray' : 'tag-blue';
+
+    el('tokenValue').textContent = token;
+    el('joinCmd').textContent = buildCmd(token);
+    closeCreate();
+    el('successModal').style.display = 'flex';
+
+    el('tokenBody').insertAdjacentHTML('afterbegin',
+      '<tr data-state="unused" data-search="' + shortId + ' ' + group + '" data-token="' + token + '">' +
+      '<td class="num">' + shortId + '…</td>' +
+      '<td><span class="tag ' + groupTag + '">' + group + '</span></td>' +
+      '<td class="dim small">' + fmt(now) + '</td>' +
+      '<td class="small">' + fmt(expire) + ' <span class="dim">（' + ttl + ' 小时）</span></td>' +
+      '<td class="state"><span class="tag tag-green"><span class="dot"></span>未使用</span></td>' +
+      '<td class="dim">—</td>' +
+      '<td class="actions"><button class="btn btn-sm" onclick="copyJoinCommand(this)">📋 复制命令</button> <button class="btn btn-sm btn-ghost" onclick="revokeToken(this)">吊销</button></td>' +
+      '</tr>');
+    updateStats();
+    applyFilter();
+  }
+
+  /* 已有令牌：直接复制加入命令 */
+  function copyJoinCommand(btn){
+    const token = btn.closest('tr').dataset.token;
+    copyText(buildCmd(token), btn);
+  }
+
+  /* 吊销未使用令牌 */
+  function revokeToken(btn){
+    const tr = btn.closest('tr');
+    tr.dataset.state = 'revoked';
+    tr.querySelector('.state').innerHTML = '<span class="tag tag-red">已吊销</span>';
+    tr.querySelector('.actions').innerHTML = '<span class="dim">—</span>';
+    updateStats();
+    applyFilter();
+  }
+
+  /* 统计与过滤 */
+  function updateStats(){
+    const rows = document.querySelectorAll('#tokenBody tr');
+    let unused = 0, used = 0, expired = 0;
+    rows.forEach(r => {
+      if (r.dataset.state === 'unused') unused++;
+      else if (r.dataset.state === 'used') used++;
+      else if (r.dataset.state === 'expired') expired++;
+    });
+    el('statUnused').textContent = unused;
+    el('statUsed').textContent = used;
+    el('statExpired').textContent = expired;
+    el('totalCount').textContent = rows.length;
+  }
+  function applyFilter(){
+    const q = el('q').value.trim().toLowerCase();
+    const state = el('stateFilter').value;
+    document.querySelectorAll('#tokenBody tr').forEach(r => {
+      const okState = state === 'all' || r.dataset.state === state;
+      const okText = !q || r.dataset.search.toLowerCase().includes(q);
+      r.style.display = okState && okText ? '' : 'none';
+    });
+  }
+</script>
+</body>
+</html>

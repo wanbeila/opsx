@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>审计日志 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body data-page="audit" data-title="审计日志">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>审计日志</h1>
+      <div class="sub">共 1,284 条记录 · 保留 180 天 · 每条记录含前序哈希，篡改即断链</div>
+    </div>
+    <div class="row">
+      <span class="dim small">只读视图 · 审计记录不可修改或删除</span>
+    </div>
+  </div>
+
+  <!-- 哈希链校验状态 -->
+  <div class="alert alert-success mb-16">
+    <span>🔗</span>
+    <div class="spacer">
+      <strong>哈希链校验通过</strong> — 全部 1,284 条审计记录连续完整，未发现篡改。
+      <div class="small mt-8" style="opacity:.85" id="verifyMeta">最近校验 2026-11-18 12:40:22 · 耗时 0.8 s · 校验范围 #1 – #1284</div>
+    </div>
+    <button class="btn btn-sm" id="verifyBtn" onclick="verifyChain()">重新校验</button>
+  </div>
+
+  <!-- 过滤条 -->
+  <div class="card card-pad mb-16">
+    <div class="row wrap">
+      <input class="input" style="max-width:220px" placeholder="🔍 搜索操作人">
+      <select class="input" style="max-width:190px">
+        <option>全部动作</option>
+        <option>user.login · 登录</option>
+        <option>node.delete · 删除节点</option>
+        <option>token.create · 创建令牌</option>
+        <option>package.deploy · 部署安装包</option>
+        <option>baseline.apply · 应用基线</option>
+      </select>
+      <select class="input" style="max-width:130px">
+        <option>全部结果</option>
+        <option>成功</option>
+        <option>失败</option>
+        <option>拒绝</option>
+      </select>
+      <select class="input" style="max-width:140px">
+        <option>今天</option>
+        <option>近 24 小时</option>
+        <option>近 7 天</option>
+        <option>近 30 天</option>
+        <option>自定义…</option>
+      </select>
+      <div class="spacer"></div>
+      <button class="btn" onclick="exportCsv()">⬇ 导出 CSV</button>
+    </div>
+  </div>
+
+  <!-- 审计表格 -->
+  <div class="card table-wrap">
+    <table class="tbl" id="auditTable">
+      <thead><tr>
+        <th>时间</th><th>操作人</th><th>来源 IP</th><th>动作</th><th>目标</th><th>结果</th><th>哈希</th>
+      </tr></thead>
+      <tbody>
+        <tr>
+          <td class="num">2026-11-18 12:38:47</td>
+          <td><strong>admin</strong><div class="dim small">管理员</div></td>
+          <td class="num">10.0.0.5</td>
+          <td><span class="tag tag-blue">package.deploy</span></td>
+          <td>web-01 · nginx 1.25.3 → 1.25.4<div class="dim small">部署单 dep-20261118-009</div></td>
+          <td><span class="tag tag-green"><span class="dot"></span>success</span></td>
+          <td><span class="mono dim small" title="sha256:a3f8c2e19b04d7f83c5e9a1b2d4f60718293a4b5c6d7e8f99c21">a3f8c2…9c21</span></td>
+        </tr>
+        <tr>
+          <td class="num">2026-11-18 12:21:03</td>
+          <td><strong>zhangwei</strong><div class="dim small">运维</div></td>
+          <td class="num">10.0.0.23</td>
+          <td><span class="tag tag-green">baseline.apply</span></td>
+          <td>prod 分组 · 基线 hardening-v3<div class="dim small">覆盖 6 台节点</div></td>
+          <td><span class="tag tag-green"><span class="dot"></span>success</span></td>
+          <td><span class="mono dim small" title="sha256:7be24d09c1a8f5e3b2d4096a7c8e1f023456789abcde41d0">7be24d…41d0</span></td>
+        </tr>
+        <tr>
+          <td class="num">2026-11-18 11:56:40</td>
+          <td><strong>admin</strong><div class="dim small">管理员</div></td>
+          <td class="num">10.0.0.5</td>
+          <td><span class="tag tag-red">node.delete</span></td>
+          <td>cache-03<div class="dim small mono">01a1ecf7-3b2c-7841-95d0-aa66f712f092</div></td>
+          <td><span class="tag tag-green"><span class="dot"></span>success</span></td>
+          <td><span class="mono dim small" title="sha256:c91d55ab07e2f8341a6b9c0d2e4f50718293a4b5c6d777aa">c91d55…77aa</span></td>
+        </tr>
+        <tr>
+          <td class="num">2026-11-18 11:32:18</td>
+          <td><strong>liuyang</strong><div class="dim small">运维</div></td>
+          <td class="num">10.0.0.31</td>
+          <td><span class="tag tag-purple">token.create</span></td>
+          <td>加入令牌 tk-8f3a…<div class="dim small">分组 prod · 有效期 1 小时</div></td>
+          <td><span class="tag tag-green"><span class="dot"></span>success</span></td>
+          <td><span class="mono dim small" title="sha256:5e07f3c2a9b8d7e6f504132111111111178899aabbccb3c9">5e07f3…b3c9</span></td>
+        </tr>
+        <tr>
+          <td class="num">2026-11-18 10:48:55</td>
+          <td><strong>wangfang</strong><div class="dim small">运维</div></td>
+          <td class="num">10.0.0.42</td>
+          <td><span class="tag tag-green">baseline.apply</span></td>
+          <td>db-01 · 基线 db-tuning-v2<div class="dim small">3 项检查未通过，已回滚</div></td>
+          <td><span class="tag tag-red"><span class="dot"></span>failure</span></td>
+          <td><span class="mono dim small" title="sha256:e4a19c77b2d3e4f5061728394a5b6c7d8e9f0a1b2c3d08f6">e4a19c…08f6</span></td>
+        </tr>
+        <tr>
+          <td class="num">2026-11-18 09:15:27</td>
+          <td><strong>zhangwei</strong><div class="dim small">运维</div></td>
+          <td class="num">10.0.0.23</td>
+          <td><span class="tag tag-red">node.delete</span></td>
+          <td>web-05<div class="dim small">权限不足：删除节点需要 admin 角色</div></td>
+          <td><span class="tag tag-yellow"><span class="dot"></span>denied</span></td>
+          <td><span class="mono dim small" title="sha256:82f0b6de1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8bc5e3">82f0b6…c5e3</span></td>
+        </tr>
+        <tr>
+          <td class="num">2026-11-18 08:52:11</td>
+          <td><strong>admin</strong><div class="dim small">管理员</div></td>
+          <td class="num">10.0.0.5</td>
+          <td><span class="tag tag-gray">user.login</span></td>
+          <td>管理控制台<div class="dim small">会话 sess-7c1e… · TOTP 二次验证</div></td>
+          <td><span class="tag tag-green"><span class="dot"></span>success</span></td>
+          <td><span class="mono dim small" title="sha256:90cd1a4fb3c4d5e6f708192a3b4c5d6e7f8091a2b3c45e17">90cd1a…5e17</span></td>
+        </tr>
+        <tr>
+          <td class="num">2026-11-18 08:47:36</td>
+          <td><strong>ops</strong><div class="dim small">未知账号</div></td>
+          <td class="num">203.0.113.9</td>
+          <td><span class="tag tag-gray">user.login</span></td>
+          <td>管理控制台<div class="dim small">密码错误（第 3 次），账号已临时锁定</div></td>
+          <td><span class="tag tag-red"><span class="dot"></span>failure</span></td>
+          <td><span class="mono dim small" title="sha256:d2b8e901a2b3c4d5e6f70811111111111233445566773a44">d2b8e9…3a44</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="row-between mt-16">
+    <span class="dim small">显示 1–8 条，共 1,284 条 · 哈希为 SHA-256 前 6 位 / 后 4 位，悬停查看完整值</span>
+    <div class="row">
+      <button class="btn btn-sm">‹</button>
+      <button class="btn btn-sm btn-primary">1</button>
+      <button class="btn btn-sm">2</button>
+      <button class="btn btn-sm">3</button>
+      <button class="btn btn-sm" disabled>…</button>
+      <button class="btn btn-sm">161</button>
+      <button class="btn btn-sm">›</button>
+    </div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  function pad(n){ return String(n).padStart(2,'0'); }
+  function nowStr(){
+    const d = new Date();
+    return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  /* 重新校验哈希链（原型模拟） */
+  function verifyChain(){
+    const btn = document.getElementById('verifyBtn');
+    btn.disabled = true; btn.textContent = '校验中…';
+    setTimeout(() => {
+      document.getElementById('verifyMeta').textContent =
+        `最近校验 ${nowStr()} · 耗时 0.8 s · 校验范围 #1 – #1284`;
+      btn.disabled = false; btn.textContent = '重新校验';
+    }, 900);
+  }
+
+  /* 导出当前页为 CSV */
+  function exportCsv(){
+    const rows = [...document.querySelectorAll('#auditTable tbody tr')].map(tr =>
+      [...tr.cells].slice(0, 6).map(td => '"' + td.textContent.trim().replace(/\s+/g,' ').replace(/"/g,'""') + '"').join(','));
+    const csv = '\ufeff时间,操作人,来源IP,动作,目标,结果\n' + rows.join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], {type:'text/csv;charset=utf-8'}));
+    a.download = 'opsx-audit-20261118.csv';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+</script>
+</body>
+</html>

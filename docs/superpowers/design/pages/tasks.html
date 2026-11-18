@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>任务管理 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+<style>
+  /* 页面级补充：结果 JSON 折叠块 */
+  details.result { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elev); }
+  details.result summary { cursor: pointer; padding: 11px 14px; font-size: 13px; color: var(--text-2); list-style: none; display: flex; align-items: center; gap: 8px; }
+  details.result summary::-webkit-details-marker { display: none; }
+  details.result summary::before { content: "▸"; color: var(--text-3); transition: .15s; }
+  details.result[open] summary::before { transform: rotate(90deg); }
+  details.result .codeblock { border: none; border-top: 1px solid var(--border); border-radius: 0; }
+</style>
+</head>
+<body data-page="tasks" data-title="任务管理">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>任务管理</h1>
+      <div class="sub" id="headSub">共 6 个任务 · running 1 · failed 1 · 点击行查看事件流</div>
+    </div>
+    <div class="row">
+      <button class="btn" id="refreshBtn" type="button">↻ 刷新</button>
+    </div>
+  </div>
+
+  <!-- 过滤条 -->
+  <div class="card card-pad mb-16">
+    <div class="row wrap">
+      <select class="input" id="nodeFilter" style="max-width:200px">
+        <option value="">全部节点</option>
+      </select>
+      <select class="input" id="statusFilter" style="max-width:160px">
+        <option value="">全部状态</option>
+        <option value="pending">pending</option>
+        <option value="running">running</option>
+        <option value="succeeded">succeeded</option>
+        <option value="failed">failed</option>
+        <option value="cancelled">cancelled</option>
+        <option value="unknown">unknown</option>
+      </select>
+      <div class="row" style="gap:8px">
+        <span class="small muted">自动刷新</span>
+        <div class="switch on" id="refreshSwitch" role="switch" aria-checked="true" tabindex="0"></div>
+      </div>
+      <div class="spacer"></div>
+      <span class="dim small" id="lastRefresh">每 5 秒自动刷新 · 上次 12:45:10</span>
+    </div>
+  </div>
+
+  <!-- 任务表格 -->
+  <div class="card table-wrap">
+    <table class="tbl">
+      <thead><tr>
+        <th>ID</th><th>节点</th><th>实例</th><th>状态</th><th>创建时间</th><th style="width:90px">操作</th>
+      </tr></thead>
+      <tbody id="taskBody"></tbody>
+    </table>
+  </div>
+
+  <div class="row-between mt-16">
+    <span class="dim small" id="countLine">显示 6 条，共 6 条</span>
+    <span class="dim small">任务事件经 agent 长连接实时上报 · 保留 7 天</span>
+  </div>
+
+  <!-- 任务详情抽屉 -->
+  <div id="drawerMask" class="drawer-mask" style="display:none" onclick="closeDrawer()"></div>
+  <div id="drawer" class="drawer" style="display:none">
+    <div class="drawer-head">
+      <div>
+        <strong class="mono" id="dId" style="font-size:16px"></strong>
+        <span id="dStatus"></span>
+        <div class="dim small mono mt-8" id="dPkg"></div>
+      </div>
+      <button class="modal-close" onclick="closeDrawer()">✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="row mb-16">
+        <button class="btn btn-sm btn-danger" id="dCancel" type="button">取消任务</button>
+        <a class="btn btn-sm" id="dNodeLink" href="nodes.html">🖥 查看节点</a>
+        <a class="btn btn-sm" href="logs.html">📜 节点日志</a>
+        <div class="spacer"></div>
+        <span class="dim small" id="dCreated"></span>
+      </div>
+
+      <div id="dAlert"></div>
+
+      <div class="grid grid-2 mb-16">
+        <div class="card card-pad">
+          <div class="card-title">基本信息</div>
+          <div class="kv"><span class="k">节点</span><span class="v" id="dNode"></span></div>
+          <div class="kv"><span class="k">实例</span><span class="v mono" id="dInstance"></span></div>
+          <div class="kv"><span class="k">安装包</span><span class="v mono" id="dPkg2"></span></div>
+          <div class="kv"><span class="k">触发人</span><span class="v">admin</span></div>
+          <div class="kv"><span class="k">耗时</span><span class="v" id="dDuration"></span></div>
+        </div>
+        <div class="card card-pad">
+          <div class="card-title">执行摘要</div>
+          <div class="kv"><span class="k">步骤进度</span><span class="v" id="dProgressText"></span></div>
+          <div class="progress mt-8 mb-16" id="dProgressBarWrap"><i id="dProgressBar" style="width:0%"></i></div>
+          <div class="kv"><span class="k">当前步骤</span><span class="v mono" id="dCurrent"></span></div>
+          <div class="kv"><span class="k">重试次数</span><span class="v">0</span></div>
+        </div>
+      </div>
+
+      <div class="card card-pad mb-16">
+        <div class="card-title">事件流 <span class="dim small" id="dEventCount"></span></div>
+        <div class="timeline" id="dTimeline"></div>
+        <div class="empty" id="dEmpty" style="display:none;padding:24px">
+          <div class="ico">⏳</div>任务处于 pending，尚未下发到 agent
+        </div>
+      </div>
+
+      <details class="result" id="dResult">
+        <summary>结果 JSON（result）</summary>
+        <div class="codeblock" id="dResultCode"></div>
+      </details>
+    </div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+
+  const NODES = [
+    { id: '01a1ecf4-245a-7167-a9b1-8855c7127683', host: 'web-01', ip: '10.0.1.11' },
+    { id: '01a1ecf4-3b6b-7268-b0c2-9966d8238794', host: 'web-02', ip: '10.0.1.12' },
+    { id: '01a1ecf4-4c7c-7369-c1d3-aa77e9349a2c', host: 'db-01', ip: '10.0.1.21' },
+    { id: '01a1ecf5-5d8d-7470-d2e4-bb88fa45ab3d', host: 'cache-01', ip: '10.0.1.31' },
+    { id: '01a1ecf5-6e9e-7571-e3f5-cc990b56bc4e', host: 'cache-02', ip: '10.0.1.32' },
+    { id: '01a1ecf5-7f0f-7672-f406-ddaa1c67cd5f', host: 'edge-sh-03', ip: '10.2.0.33' },
+  ];
+  NODES.forEach(n => { const o = document.createElement('option'); o.value = n.id; o.textContent = n.host; el('nodeFilter').appendChild(o); });
+  const nodeById = id => NODES.find(n => n.id === id);
+
+  const DOCKER_STEPS = [
+    { id: 'artifact.fetch:docker-29.9.3-amd64.tgz', module: 'artifact.fetch' },
+    { id: 'file.extract:docker-29.9.3-amd64.tgz', module: 'file.extract' },
+    { id: 'file.write:shared/daemon.json', module: 'file.write' },
+    { id: 'file.write:units/opsx-containerd.service', module: 'file.write' },
+    { id: 'file.write:units/opsx-docker.service', module: 'file.write' },
+    { id: 'systemd.install:opsx-containerd.service', module: 'systemd.install' },
+    { id: 'systemd.install:opsx-docker.service', module: 'systemd.install' },
+    { id: 'systemd.start:opsx-containerd.service', module: 'systemd.start' },
+    { id: 'systemd.start:opsx-docker.service', module: 'systemd.start' },
+    { id: 'health.wait', module: 'health.wait' },
+  ];
+  const BASELINE_STEPS = [
+    { id: 'baseline.hostname', module: 'baseline' },
+    { id: 'baseline.ntp', module: 'baseline' },
+    { id: 'baseline.ops_user', module: 'baseline' },
+    { id: 'baseline.swap_off', module: 'baseline' },
+    { id: 'baseline.sysctl', module: 'baseline' },
+    { id: 'baseline.nofile', module: 'baseline' },
+    { id: 'baseline.firewall', module: 'baseline' },
+  ];
+  const REDIS_STEPS = [
+    { id: 'artifact.fetch:redis-7.4.2-amd64.tgz', module: 'artifact.fetch' },
+    { id: 'file.extract:redis-7.4.2-amd64.tgz', module: 'file.extract' },
+    { id: 'file.write:shared/redis.conf', module: 'file.write' },
+    { id: 'file.write:units/opsx-redis.service', module: 'file.write' },
+    { id: 'systemd.install:opsx-redis.service', module: 'systemd.install' },
+    { id: 'systemd.start:opsx-redis.service', module: 'systemd.start' },
+    { id: 'health.wait', module: 'health.wait' },
+  ];
+
+  const HEALTH_LOG = '$ /opt/opsx/apps/docker-engine/releases/29.9.3-1/bin/docker info\nServer Version: 29.9.3\nStorage Driver: overlay2\nContainers: 4 (running: 4)\nreadiness probe passed (1/20)';
+
+  const TASKS = [
+    { id: '01a2c1d4-8f3a-7b21-9c4e-2d5f6a7b8c9d', node: '01a1ecf4-245a-7167-a9b1-8855c7127683',
+      pkg: 'docker-engine-29.9.3-1', instance: 'docker-engine', status: 'running', created: '2026-11-18 12:44:02',
+      steps: DOCKER_STEPS, stopIndex: 8, completed: 8, duration: '进行中 · 已 62s',
+      artifact: 'docker-29.9.3-amd64.tgz', artifactSize: '84.2 MB', sha: '9f2c41aa07d3…b8e1',
+      release: '/opt/opsx/apps/docker-engine/releases/29.9.3-1',
+      runLog: 'systemd: starting opsx-docker.service …\nwaiting for unit active (state=activating)' },
+    { id: '01a2c2e5-9a4b-7c32-ad5f-3e6a7b8c9d0e', node: '01a1ecf5-7f0f-7672-f406-ddaa1c67cd5f',
+      pkg: 'server-baseline-1.0.0-1', instance: 'server-baseline', status: 'pending', created: '2026-11-18 12:44:50',
+      steps: BASELINE_STEPS, completed: 0, duration: '—',
+      result: { status: 'pending', steps_completed: 0, steps_total: 7, queued: true } },
+    { id: '01a2c0b3-7e2b-7a10-8d3f-1c4e5f6a7b8c', node: '01a1ecf4-3b6b-7268-b0c2-9966d8238794',
+      pkg: 'docker-engine-29.9.3-1', instance: 'docker-engine', status: 'succeeded', created: '2026-11-18 12:41:10',
+      steps: DOCKER_STEPS, completed: 10, duration: '14.2s',
+      artifact: 'docker-29.9.3-amd64.tgz', artifactSize: '84.2 MB', sha: '9f2c41aa07d3…b8e1',
+      release: '/opt/opsx/apps/docker-engine/releases/29.9.3-1', healthLog: HEALTH_LOG,
+      result: { status: 'succeeded', steps_completed: 10, steps_total: 10, duration_ms: 14213, instance: 'docker-engine', release: '29.9.3-1', health: { ready: true, probe: 'exec docker info' } } },
+    { id: '01a2bf92-6d1c-790f-7e2a-0b3d4e5f6a7b', node: '01a1ecf4-4c7c-7369-c1d3-aa77e9349a2c',
+      pkg: 'redis-cache-7.4.2-1', instance: 'redis-cache', status: 'failed', created: '2026-11-18 12:32:18',
+      steps: REDIS_STEPS, failIndex: 6, completed: 6, duration: '60.2s',
+      artifact: 'redis-7.4.2-amd64.tgz', artifactSize: '12.8 MB', sha: '3c9d02bb18e4…a7f2',
+      release: '/opt/opsx/apps/redis-cache/releases/7.4.2-1',
+      failLog: '$ /opt/opsx/apps/redis-cache/releases/7.4.2-1/bin/redis-cli ping\nCould not connect to Redis at 127.0.0.1:6379: Connection refused\nreadiness probe failed (20/20)',
+      failMsg: 'readiness 探针 20 次尝试后仍失败（redis 未监听 6379）',
+      result: { status: 'failed', failed_step: 'health.wait', error: 'readiness probe failed after 20 attempts', steps_completed: 6, steps_total: 7, duration_ms: 60213 } },
+    { id: '01a2be71-5c0d-78fe-6f19-fa2c3d4e5f60', node: '01a1ecf5-5d8d-7470-d2e4-bb88fa45ab3d',
+      pkg: 'redis-cache-7.4.2-1', instance: 'redis-cache', status: 'cancelled', created: '2026-11-18 12:20:44',
+      steps: REDIS_STEPS, cancelIndex: 2, completed: 2, duration: '8.4s',
+      artifact: 'redis-7.4.2-amd64.tgz', artifactSize: '12.8 MB', sha: '3c9d02bb18e4…a7f2',
+      release: '/opt/opsx/apps/redis-cache/releases/7.4.2-1',
+      result: { status: 'cancelled', cancelled_by: 'admin', steps_completed: 2, steps_total: 7, duration_ms: 8400 } },
+    { id: '01a29d50-4bfc-77ed-5e08-e91b2c3d4e5f', node: '01a1ecf5-6e9e-7571-e3f5-cc990b56bc4e',
+      pkg: 'docker-engine-29.9.3-1', instance: 'docker-engine', status: 'unknown', created: '2026-11-18 11:58:03',
+      steps: DOCKER_STEPS, stopIndex: 1, completed: 1, duration: '未知',
+      artifact: 'docker-29.9.3-amd64.tgz', artifactSize: '84.2 MB', sha: '9f2c41aa07d3…b8e1',
+      release: '/opt/opsx/apps/docker-engine/releases/29.9.3-1',
+      runLog: '… agent 连接中断，未收到后续事件（节点离线）',
+      result: { status: 'unknown', last_step: 'file.extract:docker-29.9.3-amd64.tgz', reason: 'agent offline, final state unconfirmed' } },
+  ];
+
+  const STATUS = {
+    pending:   { cls: 'tag-gray',   label: 'pending',   dot: false },
+    running:   { cls: 'tag-blue',   label: 'running',   dot: true },
+    succeeded: { cls: 'tag-green',  label: 'succeeded', dot: false },
+    failed:    { cls: 'tag-red',    label: 'failed',    dot: false },
+    cancelled: { cls: 'tag-yellow', label: 'cancelled', dot: false },
+    unknown:   { cls: 'tag-yellow', label: 'unknown',   dot: false },
+  };
+  const EV_TAG = {
+    task_started: 'tag-blue', step_started: 'tag-blue', log: 'tag-gray',
+    step_succeeded: 'tag-green', step_failed: 'tag-red',
+    task_succeeded: 'tag-green', task_failed: 'tag-red', task_cancelled: 'tag-yellow',
+  };
+
+  function shortId(id) { return id.slice(0, 8) + '…' + id.slice(-4); }
+  function statusTag(s) { const m = STATUS[s]; return `<span class="tag ${m.cls}">${m.dot ? '<span class="dot"></span>' : ''}${m.label}</span>`; }
+  function clock(d) { const p = n => String(n).padStart(2, '0'); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; }
+
+  function renderTable() {
+    const nf = el('nodeFilter').value, sf = el('statusFilter').value;
+    const rows = TASKS.filter(t => (!nf || t.node === nf) && (!sf || t.status === sf));
+    el('taskBody').innerHTML = rows.map(t => {
+      const n = nodeById(t.node);
+      const actionable = t.status === 'running' || t.status === 'pending';
+      return `<tr class="clickable" onclick="openDrawer('${t.id}')">
+        <td><span class="mono">${shortId(t.id)}</span><div class="dim small mono">${t.pkg}</div></td>
+        <td><strong>${n.host}</strong><div class="dim small mono">${n.ip}</div></td>
+        <td class="mono">${t.instance}</td>
+        <td>${statusTag(t.status)}</td>
+        <td class="dim small mono">${t.created}</td>
+        <td>${actionable
+          ? `<button class="btn btn-sm btn-danger" onclick="event.stopPropagation();cancelTask('${t.id}')">取消</button>`
+          : `<button class="btn btn-sm" disabled>取消</button>`}</td>
+      </tr>`;
+    }).join('');
+    el('countLine').textContent = `显示 ${rows.length} 条，共 ${TASKS.length} 条`;
+    const run = TASKS.filter(t => t.status === 'running').length;
+    const fail = TASKS.filter(t => t.status === 'failed').length;
+    el('headSub').textContent = `共 ${TASKS.length} 个任务 · running ${run} · failed ${fail} · 点击行查看事件流`;
+  }
+
+  function buildTimeline(t) {
+    const ev = [];
+    if (t.status === 'pending') return ev;
+    let cur = new Date(t.created.replace(' ', 'T')).getTime();
+    const adv = ms => { cur += ms; return clock(new Date(cur)); };
+    const n = nodeById(t.node);
+    ev.push({ type: 'task_started', cls: 'run', time: adv(0), step: '', msg: `任务下发到节点 ${n.host}，开始执行` });
+    const steps = t.steps;
+    for (let i = 0; i < steps.length; i++) {
+      const s = steps[i];
+      if (t.status === 'cancelled' && i >= t.cancelIndex) break;
+      ev.push({ type: 'step_started', cls: 'run', time: adv(300), step: s.id, msg: '' });
+      if (s.module === 'artifact.fetch') {
+        ev.push({ type: 'log', cls: '', time: adv(1200), step: s.id,
+          code: `fetch ${t.artifact} (${t.artifactSize})\nsha256=${t.sha} … verified\nwrite ${t.release}/${t.artifact}` });
+      }
+      if (t.status === 'failed' && i === t.failIndex) {
+        ev.push({ type: 'log', cls: '', time: adv(2500), step: s.id, code: t.failLog });
+        ev.push({ type: 'step_failed', cls: 'err', time: adv(200), step: s.id, msg: t.failMsg });
+        ev.push({ type: 'task_failed', cls: 'err', time: adv(100), step: '', msg: `任务失败：${t.failMsg}` });
+        return ev;
+      }
+      if ((t.status === 'running' || t.status === 'unknown') && i === t.stopIndex) {
+        ev.push({ type: 'log', cls: '', time: adv(800), step: s.id, code: t.runLog });
+        return ev;
+      }
+      if (s.module === 'health.wait' && t.healthLog) {
+        ev.push({ type: 'log', cls: '', time: adv(2000), step: s.id, code: t.healthLog });
+      }
+      ev.push({ type: 'step_succeeded', cls: 'ok', time: adv(1400), step: s.id, msg: '' });
+    }
+    if (t.status === 'cancelled') { ev.push({ type: 'task_cancelled', cls: '', time: adv(200), step: '', msg: '任务被 admin 取消' }); return ev; }
+    ev.push({ type: 'task_succeeded', cls: 'ok', time: adv(100), step: '', msg: `全部 ${steps.length} 个步骤执行成功` });
+    return ev;
+  }
+
+  function renderTimeline(ev) {
+    el('dTimeline').innerHTML = ev.map(e => `
+      <div class="tl-item ${e.cls}">
+        <div class="tl-head">
+          <span class="tag ${EV_TAG[e.type]}">${e.type}</span>
+          ${e.step ? `<span class="mono small">${e.step}</span>` : ''}
+          <span class="tl-time">${e.time}</span>
+        </div>
+        ${e.msg ? `<div class="tl-body">${e.msg}</div>` : ''}
+        ${e.code ? `<div class="codeblock mt-8">${e.code}</div>` : ''}
+      </div>`).join('');
+    el('dEventCount').textContent = `${ev.length} 个事件`;
+    el('dEmpty').style.display = ev.length ? 'none' : 'block';
+    el('dTimeline').style.display = ev.length ? 'block' : 'none';
+  }
+
+  let currentId = null;
+  function openDrawer(id) {
+    const t = TASKS.find(x => x.id === id); if (!t) return;
+    currentId = id;
+    const n = nodeById(t.node);
+    el('dId').textContent = shortId(t.id);
+    el('dStatus').innerHTML = statusTag(t.status);
+    el('dPkg').textContent = t.id;
+    el('dNode').textContent = `${n.host} (${n.ip})`;
+    el('dInstance').textContent = t.instance;
+    el('dPkg2').textContent = t.pkg;
+    el('dCreated').textContent = '创建于 ' + t.created;
+    el('dDuration').textContent = t.duration;
+    const total = t.steps.length;
+    el('dProgressText').textContent = `${t.completed} / ${total}`;
+    const pct = Math.round(t.completed / total * 100);
+    el('dProgressBar').style.width = pct + '%';
+    el('dProgressBarWrap').className = 'progress mt-8 mb-16 ' + (t.status === 'failed' ? 'red' : t.status === 'succeeded' ? 'green' : '');
+    const cur = t.status === 'running' ? t.steps[t.stopIndex].id : t.status === 'failed' ? t.steps[t.failIndex].id : '—';
+    el('dCurrent').textContent = cur;
+    const actionable = t.status === 'running' || t.status === 'pending';
+    el('dCancel').style.display = actionable ? 'inline-flex' : 'none';
+    el('dAlert').innerHTML =
+      t.status === 'unknown' ? '<div class="alert alert-warn mb-16">⚠ 节点离线，无法确认任务最终状态（unknown）。节点恢复连接后将自动补报事件。</div>' :
+      t.status === 'failed' ? `<div class="alert alert-danger mb-16">✕ ${t.failMsg}</div>` :
+      t.status === 'pending' ? '<div class="alert alert-info mb-16">ℹ 任务排队中，等待目标 agent 领取后开始执行。</div>' : '';
+    renderTimeline(buildTimeline(t));
+    if (t.result) { el('dResult').style.display = 'block'; el('dResultCode').textContent = JSON.stringify(t.result, null, 2); }
+    else { el('dResult').style.display = 'none'; }
+    el('drawer').style.display = 'flex';
+    el('drawerMask').style.display = 'block';
+  }
+  function closeDrawer() { el('drawer').style.display = 'none'; el('drawerMask').style.display = 'none'; currentId = null; }
+
+  function cancelTask(id) {
+    const t = TASKS.find(x => x.id === id); if (!t) return;
+    if (t.status !== 'running' && t.status !== 'pending') return;
+    t.status = 'cancelled';
+    t.cancelIndex = t.completed;
+    t.duration = '已取消';
+    t.result = { status: 'cancelled', cancelled_by: 'admin', steps_completed: t.completed, steps_total: t.steps.length };
+    renderTable();
+    if (currentId === id) openDrawer(id);
+  }
+  el('dCancel').addEventListener('click', () => { if (currentId) cancelTask(currentId); });
+
+  el('nodeFilter').addEventListener('change', renderTable);
+  el('statusFilter').addEventListener('change', renderTable);
+  el('refreshBtn').addEventListener('click', () => { renderTable(); stamp(); });
+
+  let autoRefresh = true;
+  function stamp() { el('lastRefresh').textContent = `每 5 秒自动刷新 · 上次 ${clock(new Date())}`; }
+  el('refreshSwitch').addEventListener('click', () => {
+    autoRefresh = !autoRefresh;
+    el('refreshSwitch').classList.toggle('on', autoRefresh);
+    el('refreshSwitch').setAttribute('aria-checked', String(autoRefresh));
+  });
+  setInterval(() => { if (autoRefresh) stamp(); }, 5000);
+
+  renderTable(); stamp();
+</script>
+</body>
+</html>

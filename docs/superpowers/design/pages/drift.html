@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>配置漂移 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+<style>
+  /* 仅 diff 高亮需要少量扩展 */
+  .codeblock .hl-add, .codeblock .hl-del { display: block; margin: 0 -16px; padding: 0 16px; }
+  .codeblock .hl-add { background: rgba(16, 185, 129, .12); color: #34d399; }
+  .codeblock .hl-del { background: rgba(239, 68, 68, .12); color: #f87171; }
+</style>
+</head>
+<body data-page="drift" data-title="配置漂移">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>配置漂移</h1>
+      <div class="sub">期望配置（包模板渲染）vs 节点实际状态 · 每 6 小时全量扫描</div>
+    </div>
+    <div class="row">
+      <button class="btn">⬇ 导出报告</button>
+      <button class="btn btn-primary">↻ 立即扫描</button>
+    </div>
+  </div>
+
+  <div class="alert alert-info mb-16">ℹ 漂移检测将包声明的配置文件（按实例参数渲染的期望值）与节点上的实际内容、权限逐字节比对。修复 = 重新渲染并写回期望配置；<strong>prod 分组的修复需两人审批（M4 审批中心）</strong>，其余分组可直接执行。</div>
+
+  <div id="fixAlert" class="alert alert-success mb-16" style="display:none"></div>
+
+  <!-- 概览统计 -->
+  <div class="grid grid-4 mb-24">
+    <div class="card stat">
+      <div class="label">检测配置项</div><div class="value" style="color:var(--cyan)">24</div>
+      <div class="delta dim">24 台节点 × 1 项 · 覆盖率 100%</div>
+      <div class="spark" id="spTotal"></div>
+    </div>
+    <div class="card stat">
+      <div class="label">当前漂移</div><div class="value" style="color:var(--danger)" id="statDrift">3</div>
+      <div class="delta down">内容变更 1 · 缺失 1 · 权限 1</div>
+      <div class="spark" id="spDrift"></div>
+    </div>
+    <div class="card stat">
+      <div class="label">累计已修复</div><div class="value" style="color:var(--success)">12</div>
+      <div class="delta up">自动 9 · 审批修复 3</div>
+      <div class="spark" id="spFixed"></div>
+    </div>
+    <div class="card stat">
+      <div class="label">上次扫描</div><div class="value">12:00</div>
+      <div class="delta dim">今天 · 耗时 4.2s · 下次 18:00</div>
+    </div>
+  </div>
+
+  <!-- 漂移列表 -->
+  <div class="card mb-24">
+    <div class="card-title" style="padding:20px 20px 0">漂移列表
+      <div class="row">
+        <select class="input" style="max-width:150px"><option>全部类型</option><option>内容变更</option><option>缺失</option><option>权限不符</option></select>
+        <select class="input" style="max-width:140px"><option>全部分组</option><option>prod</option><option>edge</option></select>
+      </div>
+    </div>
+    <div class="table-wrap mt-16">
+      <table class="tbl">
+        <thead><tr>
+          <th>节点</th><th>配置项</th><th>漂移类型</th><th>期望 vs 实际</th><th>检测时间</th><th>操作</th>
+        </tr></thead>
+        <tbody>
+          <tr id="row-web03">
+            <td><strong>web-03</strong> <span class="tag tag-blue">prod</span></td>
+            <td class="mono small">/etc/docker/daemon.json<div class="dim small">docker-engine@web-03 · 29.9.2-1</div></td>
+            <td id="type-web03"><span class="tag tag-yellow">内容变更</span></td>
+            <td>
+              <div class="mono small"><span style="color:var(--success)">期望</span> "max-size": "100m"</div>
+              <div class="mono small"><span style="color:var(--danger)">实际</span> "max-size": "50m"</div>
+            </td>
+            <td class="dim small">今天 12:00:14</td>
+            <td id="act-web03">
+              <button class="btn btn-sm" onclick="openDiff('web03')">diff</button>
+              <button class="btn btn-sm btn-primary" onclick="openDiff('web03')">修复</button>
+              <button class="btn btn-sm btn-ghost" onclick="ignoreDrift('web03')">忽略</button>
+            </td>
+          </tr>
+          <tr id="row-db02">
+            <td><strong>db-02</strong> <span class="tag tag-blue">prod</span></td>
+            <td class="mono small">/etc/docker/daemon.json<div class="dim small">docker-engine@db-02 · 29.9.2-1</div></td>
+            <td id="type-db02"><span class="tag tag-red">缺失</span></td>
+            <td>
+              <div class="mono small"><span style="color:var(--success)">期望</span> 文件存在（渲染 11 行）</div>
+              <div class="mono small"><span style="color:var(--danger)">实际</span> 文件不存在</div>
+            </td>
+            <td class="dim small">今天 12:00:14</td>
+            <td id="act-db02">
+              <button class="btn btn-sm" onclick="openDiff('db02')">diff</button>
+              <button class="btn btn-sm btn-primary" onclick="openDiff('db02')">修复</button>
+              <button class="btn btn-sm btn-ghost" onclick="ignoreDrift('db02')">忽略</button>
+            </td>
+          </tr>
+          <tr id="row-edge02">
+            <td><strong>edge-sh-02</strong> <span class="tag tag-purple">edge</span></td>
+            <td class="mono small">/etc/docker/daemon.json<div class="dim small">docker-engine@edge-sh-02 · 29.9.2-1</div></td>
+            <td id="type-edge02"><span class="tag tag-purple">权限不符</span></td>
+            <td>
+              <div class="mono small"><span style="color:var(--success)">期望</span> 0600 root:root</div>
+              <div class="mono small"><span style="color:var(--danger)">实际</span> 0644 root:root</div>
+            </td>
+            <td class="dim small">今天 12:00:14</td>
+            <td id="act-edge02">
+              <button class="btn btn-sm" onclick="openDiff('edge02')">diff</button>
+              <button class="btn btn-sm btn-primary" onclick="openDiff('edge02')">修复</button>
+              <button class="btn btn-sm btn-ghost" onclick="ignoreDrift('edge02')">忽略</button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 最近修复记录 -->
+  <div class="card">
+    <div class="card-title" style="padding:20px 20px 0">最近修复记录<span class="dim small">近 30 天 · 共 12 条</span></div>
+    <div class="table-wrap mt-16">
+      <table class="tbl">
+        <thead><tr><th>节点</th><th>配置项</th><th>漂移类型</th><th>修复方式</th><th>操作人</th><th>时间</th><th>结果</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>web-02</strong></td><td class="mono small">/etc/docker/daemon.json</td>
+            <td><span class="tag tag-yellow">内容变更</span></td>
+            <td>自动修复（staging 验证后放行）</td><td>admin</td>
+            <td class="dim small">11-16 09:12</td><td><span class="tag tag-green">成功</span></td>
+          </tr>
+          <tr>
+            <td><strong>cache-01</strong></td><td class="mono small">/etc/docker/daemon.json</td>
+            <td><span class="tag tag-purple">权限不符</span></td>
+            <td>审批修复 <span class="dim small mono">apr-0027 · 2/2</span></td><td>李婧 → 王强</td>
+            <td class="dim small">11-13 15:40</td><td><span class="tag tag-green">成功</span></td>
+          </tr>
+          <tr>
+            <td><strong>build-01</strong></td><td class="mono small">/etc/docker/daemon.json</td>
+            <td><span class="tag tag-red">缺失</span></td>
+            <td>自动修复</td><td>admin</td>
+            <td class="dim small">11-10 12:05</td><td><span class="tag tag-green">成功</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="row-between mt-16">
+    <span class="dim small">忽略的漂移不再告警，但仍会在每次扫描中记录 · 可在审计日志中追溯</span>
+    <a href="audit.html">查看审计日志 →</a>
+  </div>
+
+  <!-- diff 模态框 -->
+  <div id="diffMask" class="modal-mask" style="display:none">
+    <div class="modal lg">
+      <div class="modal-head"><h3 id="diffTitle">配置 diff</h3><button class="modal-close" onclick="closeDiff()">✕</button></div>
+      <div class="modal-body">
+        <div class="row wrap mb-16">
+          <span id="diffType" class="tag tag-yellow">内容变更</span>
+          <span class="mono small" id="diffPath">/etc/docker/daemon.json</span>
+          <div class="spacer"></div>
+          <span class="dim small" id="diffMeta"></span>
+        </div>
+
+        <div id="diffMode" class="grid grid-2 mb-16" style="display:none">
+          <div class="card card-pad">
+            <div class="dim small mb-8">期望权限</div>
+            <div class="mono" style="color:var(--success)" id="modeExp">-rw------- (0600) root:root</div>
+          </div>
+          <div class="card card-pad">
+            <div class="dim small mb-8">实际权限</div>
+            <div class="mono" style="color:var(--danger)" id="modeAct">-rw-r--r-- (0644) root:root</div>
+          </div>
+        </div>
+
+        <div class="grid grid-2 mb-16">
+          <div>
+            <div class="row-between mb-8"><strong class="small">期望配置（渲染）</strong><span class="dim small">包模板 × 实例参数</span></div>
+            <div class="codeblock" id="diffExp"></div>
+          </div>
+          <div>
+            <div class="row-between mb-8"><strong class="small">实际配置（节点）</strong><span class="dim small" id="diffActNode"></span></div>
+            <div class="codeblock" id="diffAct"></div>
+          </div>
+        </div>
+
+        <div id="diffApproval" class="alert alert-warn">⚠ 修复将以期望配置覆盖节点文件并重启 opsx-docker（约 5–10 秒，live-restore 保持容器运行）。该节点属于 <strong>prod</strong> 分组：修复需<strong>两人审批（M4）</strong>，点击「修复」将创建审批单，第二人批准后由 agent 执行。</div>
+        <div id="diffNoApproval" class="alert alert-info" style="display:none">ℹ 修复将重新写入期望权限（chmod 0600），不改动文件内容、不重启服务。edge 分组无需审批，确认后立即执行。</div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" onclick="ignoreFromModal()">忽略此漂移</button>
+        <div class="spacer"></div>
+        <button class="btn" onclick="closeDiff()">取消</button>
+        <button class="btn btn-primary" onclick="fixDrift()">▶ 修复</button>
+      </div>
+    </div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+
+  spark(el('spTotal'), series(3, 24, 24, 1.5), '#06b6d4');
+  spark(el('spDrift'), series(5, 24, 3, 3), '#ef4444');
+  spark(el('spFixed'), series(9, 24, 12, 4), '#10b981');
+
+  const EXP_PROD = `{
+  "data-root": "/data/docker",
+  "registry-mirrors": [
+    "https://mirror.opsx.internal"
+  ],
+  "log-driver": "json-file",
+  "log-opts": {
+@@MAXSIZE@@
+    "max-file": "3"
+  }
+}`;
+  const EXP_EDGE = `{
+  "data-root": "/data/docker",
+  "registry-mirrors": [],
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "100m",
+    "max-file": "3"
+  }
+}`;
+  const line = (cls, txt) => '<span class="' + cls + '">' + txt + '</span>';
+
+  const DRIFT = {
+    web03: {
+      node: 'web-03', group: 'prod', approval: true,
+      type: ['tag-yellow', '内容变更'],
+      meta: 'docker-engine@web-03 · 29.9.2-1 · 今天 12:00:14 检出',
+      exp: EXP_PROD.replace('@@MAXSIZE@@', line('hl-add', '    "max-size": "100m",')),
+      act: EXP_PROD.replace('@@MAXSIZE@@', line('hl-del', '    "max-size": "50m",')),
+      mode: null
+    },
+    db02: {
+      node: 'db-02', group: 'prod', approval: true,
+      type: ['tag-red', '缺失'],
+      meta: 'docker-engine@db-02 · 29.9.2-1 · 今天 12:00:14 检出',
+      exp: EXP_PROD.replace('@@MAXSIZE@@', '    "max-size": "100m",'),
+      act: '<span class="dim">（文件不存在）\n\n节点上未找到 /etc/docker/daemon.json，\n可能已被人工删除。\ndockerd 当前以缺省配置运行。</span>',
+      mode: null
+    },
+    edge02: {
+      node: 'edge-sh-02', group: 'edge', approval: false,
+      type: ['tag-purple', '权限不符'],
+      meta: 'docker-engine@edge-sh-02 · 29.9.2-1 · 今天 12:00:14 检出',
+      exp: EXP_EDGE, act: EXP_EDGE,
+      mode: ['-rw------- (0600) root:root', '-rw-r--r-- (0644) root:root']
+    }
+  };
+
+  let curKey = null;
+  function openDiff(key){
+    const d = DRIFT[key]; curKey = key;
+    el('diffTitle').textContent = '配置 diff · ' + d.node;
+    el('diffType').className = 'tag ' + d.type[0];
+    el('diffType').textContent = d.type[1];
+    el('diffPath').textContent = '/etc/docker/daemon.json';
+    el('diffMeta').textContent = d.meta;
+    el('diffActNode').textContent = d.node + ' · 12:00:14 采集';
+    el('diffExp').innerHTML = d.exp;
+    el('diffAct').innerHTML = d.act;
+    el('diffMode').style.display = d.mode ? 'grid' : 'none';
+    if (d.mode){ el('modeExp').textContent = d.mode[0]; el('modeAct').textContent = d.mode[1]; }
+    el('diffApproval').style.display = d.approval ? 'flex' : 'none';
+    el('diffNoApproval').style.display = d.approval ? 'none' : 'flex';
+    el('diffMask').style.display = 'flex';
+  }
+  function closeDiff(){ el('diffMask').style.display = 'none'; }
+
+  function bumpDrift(n){
+    const s = el('statDrift');
+    s.textContent = Math.max(0, parseInt(s.textContent) + n);
+  }
+  function showFixAlert(html){
+    el('fixAlert').innerHTML = html;
+    el('fixAlert').style.display = 'flex';
+    window.scrollTo({top: 0});
+  }
+  function fixDrift(){
+    const d = DRIFT[curKey]; closeDiff();
+    if (d.approval){
+      el('act-' + curKey).innerHTML = '<span class="tag tag-purple">审批已提交</span> <span class="dim small mono">apr-0031</span>';
+      showFixAlert('✓ 修复审批单 <strong>apr-0031</strong> 已创建（' + d.node + ' · /etc/docker/daemon.json）。M4 两人审批：admin 已发起，等待第二人批准后自动执行。');
+    } else {
+      el('type-' + curKey).innerHTML = '<span class="tag tag-green">已修复</span>';
+      el('act-' + curKey).innerHTML = '<span class="dim small">今天 12:48 · chmod 0600 · 内容未变更</span>';
+      bumpDrift(-1);
+      showFixAlert('✓ ' + d.node + ' 权限已修复为 0600 root:root，未重启服务。下次扫描 18:00 复核。');
+    }
+  }
+  function ignoreDrift(key){
+    const d = DRIFT[key];
+    el('type-' + key).innerHTML = '<span class="tag tag-gray">已忽略</span>';
+    el('act-' + key).innerHTML = '<span class="dim small">不再告警 · 扫描仍记录</span>';
+    bumpDrift(-1);
+  }
+  function ignoreFromModal(){ const k = curKey; closeDiff(); ignoreDrift(k); }
+</script>
+</body>
+</html>

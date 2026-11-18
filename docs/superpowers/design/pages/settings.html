@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>系统设置 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body data-page="settings" data-title="系统设置">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>系统设置</h1>
+      <div class="sub">配置版本 <span id="cfgVer">v23</span> · 最近修改 admin · 2026-11-17 18:20 · 保存后即时生效</div>
+    </div>
+    <div class="row">
+      <span class="tag tag-gray">仅 admin 可修改</span>
+    </div>
+  </div>
+
+  <form id="settingsForm" onsubmit="return false">
+  <div class="grid grid-2">
+
+    <!-- 时序数据库 -->
+    <div class="card card-pad">
+      <div class="card-title">📈 时序数据库</div>
+      <div class="field">
+        <label>指标保留天数</label>
+        <input class="input" type="number" value="15" min="1">
+        <div class="hint">超过保留期的时序数据将被自动清理</div>
+      </div>
+      <div class="field">
+        <label>乱序写入窗口</label>
+        <div class="input-group">
+          <input class="input" type="number" value="24" min="0">
+          <select class="input" style="max-width:90px"><option>小时</option><option>分钟</option></select>
+        </div>
+        <div class="hint">允许迟到指标写入的时间窗口，窗口外的数据点将被丢弃</div>
+      </div>
+    </div>
+
+    <!-- 序列数限制 -->
+    <div class="card card-pad">
+      <div class="card-title">🧮 序列数限制</div>
+      <div class="field">
+        <label>每目标最大序列数</label>
+        <input class="input" type="number" value="10000" min="100" step="100">
+        <div class="hint">单个采集目标允许的最大时间序列数，防止指标爆炸</div>
+      </div>
+      <div class="field">
+        <label>每节点最大序列数</label>
+        <input class="input" type="number" value="50000" min="1000" step="1000">
+        <div class="hint">超出后新序列将被拒绝，并触发「序列数超限」告警</div>
+      </div>
+    </div>
+
+    <!-- 心跳与离线判定 -->
+    <div class="card card-pad">
+      <div class="card-title">💓 心跳与离线判定</div>
+      <div class="field">
+        <label>心跳间隔</label>
+        <div class="input-group">
+          <input class="input" type="number" value="15" min="5">
+          <select class="input" style="max-width:90px"><option>秒</option></select>
+        </div>
+        <div class="hint">agent 上报心跳的间隔，变更将下发至全部在线节点</div>
+      </div>
+      <div class="field">
+        <label>离线判定（连续丢失次数）</label>
+        <input class="input" type="number" value="3" min="1">
+        <div class="hint">连续丢失 3 次心跳判定离线 · 按当前间隔约 45 秒</div>
+      </div>
+    </div>
+
+    <!-- 证书管理 -->
+    <div class="card card-pad">
+      <div class="card-title">📜 证书管理</div>
+      <div class="field">
+        <label>节点证书有效期</label>
+        <div class="input-group">
+          <input class="input" type="number" value="30" min="1">
+          <select class="input" style="max-width:90px"><option>天</option></select>
+        </div>
+        <div class="hint">新加入节点签发的 mTLS 证书有效期</div>
+      </div>
+      <div class="field">
+        <label>自动续期阈值</label>
+        <div class="input-group">
+          <input class="input" type="number" value="50" min="10" max="90">
+          <select class="input" style="max-width:90px"><option>%</option></select>
+        </div>
+        <div class="hint">剩余有效期低于 50% 时自动续期，无需重启 agent</div>
+      </div>
+      <div class="kv"><span class="k">CA 指纹</span><span class="v mono">sha256:0a411ff8…2be1f2</span></div>
+    </div>
+
+    <!-- 备份策略 -->
+    <div class="card card-pad">
+      <div class="card-title">💾 备份策略</div>
+      <div class="field">
+        <label>审计日志保留</label>
+        <div class="input-group">
+          <input class="input" type="number" value="180" min="30">
+          <select class="input" style="max-width:90px"><option>天</option></select>
+        </div>
+        <div class="hint">审计记录到期后归档清理，哈希链保持连续</div>
+      </div>
+      <div class="row-between mb-16">
+        <div>
+          <div style="font-size:13px">自动备份</div>
+          <div class="dim small">每日 02:00 全量备份，加密后写入备份目录</div>
+        </div>
+        <div class="switch on" onclick="this.classList.toggle('on')"></div>
+      </div>
+      <div class="field">
+        <label>备份保留份数</label>
+        <input class="input" type="number" value="12" min="1">
+        <div class="hint">超出后自动删除最旧的备份 · 当前已用 12 / 12 份</div>
+      </div>
+    </div>
+
+    <!-- 安全 -->
+    <div class="card card-pad">
+      <div class="card-title">🛡 安全</div>
+      <div class="row-between mb-16">
+        <div>
+          <div style="font-size:13px">CSRF 防护</div>
+          <div class="dim small">校验请求来源令牌，拦截跨站请求伪造</div>
+        </div>
+        <div class="switch on" onclick="this.classList.toggle('on')"></div>
+      </div>
+      <div class="row-between mb-16">
+        <div>
+          <div style="font-size:13px">登录失败锁定</div>
+          <div class="dim small">连续 5 次密码错误锁定账号 15 分钟，并写入审计</div>
+        </div>
+        <div class="switch on" onclick="this.classList.toggle('on')"></div>
+      </div>
+      <div class="row-between mb-16">
+        <div>
+          <div style="font-size:13px">会话超时</div>
+          <div class="dim small">空闲超时后自动退出登录</div>
+        </div>
+        <div class="switch on" onclick="this.classList.toggle('on')"></div>
+      </div>
+      <div class="field">
+        <label>会话超时时长</label>
+        <div class="input-group">
+          <input class="input" type="number" value="30" min="5">
+          <select class="input" style="max-width:90px"><option>分钟</option><option>小时</option></select>
+        </div>
+      </div>
+    </div>
+
+  </div>
+  </form>
+
+  <div id="savedAlert" class="alert alert-success mt-24" style="display:none">
+    <span>✔</span>
+    <div class="spacer" id="savedText">设置已保存</div>
+    <button class="modal-close" onclick="document.getElementById('savedAlert').style.display='none'">✕</button>
+  </div>
+
+  <div class="row-between mt-24">
+    <span class="dim small">心跳、证书与序列数限制变更保存后将下发至全部在线节点。</span>
+    <div class="row">
+      <button class="btn" onclick="resetDefaults()">恢复默认</button>
+      <button class="btn btn-primary" id="saveBtn" onclick="saveSettings()">保存设置</button>
+    </div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+
+  function saveSettings(){
+    const btn = el('saveBtn');
+    btn.disabled = true; btn.textContent = '保存中…';
+    setTimeout(() => {
+      el('cfgVer').textContent = 'v24';
+      el('savedText').innerHTML = '<strong>设置已保存</strong> — 配置版本 v24 · 已下发至 21 台在线节点 · 审计记录 #1285';
+      el('savedAlert').className = 'alert alert-success mt-24';
+      el('savedAlert').style.display = 'flex';
+      btn.disabled = false; btn.textContent = '保存设置';
+    }, 700);
+  }
+
+  function resetDefaults(){
+    el('settingsForm').reset();
+    document.querySelectorAll('#settingsForm .switch').forEach(s => s.classList.add('on'));
+    el('savedText').innerHTML = '<strong>已恢复默认值</strong> — 尚未保存，点击「保存设置」后生效';
+    el('savedAlert').className = 'alert alert-info mt-24';
+    el('savedAlert').style.display = 'flex';
+  }
+</script>
+</body>
+</html>

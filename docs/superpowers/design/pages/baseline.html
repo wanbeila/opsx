@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>服务器基线 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body data-page="baseline" data-title="服务器基线">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>服务器基线</h1>
+      <div class="sub">当前版本 <strong id="verLabel">v12</strong> · 最近更新 2026-11-16 10:22 · 操作人 admin</div>
+    </div>
+    <div class="row">
+      <button class="btn" onclick="location.reload()">↺ 重置为已保存</button>
+      <button class="btn btn-primary" onclick="saveBaseline()">💾 保存基线</button>
+    </div>
+  </div>
+
+  <div class="alert alert-info mb-16">ℹ 基线定义节点加入后的标准配置，由 agent 在目标机器执行。修改保存后生成新版本，需通过下方「批量应用」下发到节点；巡检（dry-run）只读取比对，不改动系统。</div>
+  <div id="saveMsg" class="alert alert-success mb-16" style="display:none"></div>
+
+  <div class="grid grid-2 mb-24">
+    <!-- 左：基线参数 -->
+    <div class="card card-pad">
+      <div class="card-title">基线参数</div>
+
+      <div class="field">
+        <label>主机名规则</label>
+        <input class="input mono" value="{role}-{seq}">
+        <div class="hint">新节点命名模板，{role} 取分组角色，{seq} 为两位自增序号，如 web-01</div>
+      </div>
+
+      <div class="field">
+        <label>运维用户</label>
+        <input class="input mono" value="ops">
+        <div class="hint">agent 以该用户运行；不存在时自动创建并配置 sudo 免密</div>
+      </div>
+
+      <div class="field">
+        <label>NTP 服务器</label>
+        <textarea class="input mono" rows="3">ntp.aliyun.com
+time.cloudflare.com
+ntp.tencent.com</textarea>
+        <div class="hint">每行一个，按顺序配置为 chrony 上游</div>
+      </div>
+
+      <div class="field">
+        <label>时区</label>
+        <select class="input">
+          <option selected>Asia/Shanghai</option>
+          <option>UTC</option>
+          <option>Asia/Tokyo</option>
+          <option>Asia/Singapore</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <div class="row-between">
+          <label style="margin:0">禁用 Swap</label>
+          <div class="switch" id="swapSwitch" onclick="this.classList.toggle('on')"></div>
+        </div>
+        <div class="hint">生产节点建议禁用；关闭开关表示保留系统现有 swap 配置</div>
+      </div>
+
+      <div class="field">
+        <label>sysctl 参数</label>
+        <div class="table-wrap" style="border:1px solid var(--border);border-radius:var(--radius-sm)">
+          <table class="tbl">
+            <thead><tr><th>参数</th><th>值</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td class="mono small">net.core.somaxconn</td><td><input class="input mono" style="width:110px;padding:5px 9px" value="65535"></td><td class="dim small">TCP 监听队列上限</td></tr>
+              <tr><td class="mono small">net.ipv4.tcp_tw_reuse</td><td><input class="input mono" style="width:110px;padding:5px 9px" value="1"></td><td class="dim small">允许 TIME_WAIT 复用</td></tr>
+              <tr><td class="mono small">vm.swappiness</td><td><input class="input mono" style="width:110px;padding:5px 9px" value="10"></td><td class="dim small">降低 swap 倾向</td></tr>
+              <tr><td class="mono small">fs.file-max</td><td><input class="input mono" style="width:110px;padding:5px 9px" value="1048576"></td><td class="dim small">系统级文件句柄上限</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="hint">写入 /etc/sysctl.d/99-opsx.conf 并立即生效</div>
+      </div>
+
+      <div class="field">
+        <label>文件描述符上限（nofile）</label>
+        <input class="input mono" type="number" value="65536">
+        <div class="hint">soft / hard 同值，写入 /etc/security/limits.d/opsx.conf</div>
+      </div>
+
+      <div class="field" style="margin-bottom:0">
+        <label>防火墙放行端口</label>
+        <input class="input mono" value="22, 80, 443, 9100">
+        <div class="hint">逗号分隔；agent 通信端口 8443 自动放行，无需填写</div>
+      </div>
+    </div>
+
+    <!-- 右：巡检结果 -->
+    <div class="card card-pad">
+      <div class="card-title">基线巡检（dry-run）
+        <button class="btn btn-sm btn-primary" id="btnDryRun" onclick="runDryRun()">▶ 运行巡检</button>
+      </div>
+
+      <div class="field">
+        <label>目标节点</label>
+        <select class="input">
+          <option selected>web-01（10.0.1.11）</option>
+          <option>web-02（10.0.1.12）</option>
+          <option>db-01（10.0.1.21）</option>
+          <option>cache-01（10.0.1.31）</option>
+          <option>edge-sh-03（10.2.0.33）</option>
+        </select>
+      </div>
+
+      <div class="alert alert-info mb-16">ℹ dry-run 仅读取节点当前状态与基线比对，不会修改任何配置。</div>
+
+      <div class="table-wrap" style="border:1px solid var(--border);border-radius:var(--radius-sm)">
+        <table class="tbl">
+          <thead><tr><th>检查项</th><th>当前值</th><th>期望值</th><th>结果</th></tr></thead>
+          <tbody>
+            <tr><td>SELinux</td><td class="mono small">disabled</td><td class="mono small">disabled</td><td><span class="tag tag-green">✓ 符合</span></td></tr>
+            <tr><td>空闲磁盘</td><td class="small">无</td><td class="small">无</td><td><span class="tag tag-green">✓ 符合</span></td></tr>
+            <tr><td>时钟偏差</td><td class="num">0.3s</td><td class="num">≤ 1s</td><td><span class="tag tag-green">✓ 符合</span></td></tr>
+            <tr><td>内核版本</td><td class="num">5.15.0-91</td><td class="num">≥ 5.15</td><td><span class="tag tag-green">✓ 满足</span></td></tr>
+            <tr><td>运维用户</td><td class="mono small">ops（uid 1001）</td><td class="mono small">ops</td><td><span class="tag tag-green">✓ 符合</span></td></tr>
+            <tr><td>nofile</td><td class="num">65536</td><td class="num">65536</td><td><span class="tag tag-green">✓ 符合</span></td></tr>
+            <tr><td>Swap</td><td class="small">已禁用</td><td class="small">禁用</td><td><span class="tag tag-green">✓ 符合</span></td></tr>
+            <tr><td>vm.swappiness</td><td class="num">60</td><td class="num">10</td><td><span class="tag tag-yellow">⚠ 待调优</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="row-between mt-16">
+        <span class="small muted">共 8 项 · <span style="color:var(--success)">7 符合</span> · <span style="color:var(--warning)">1 待调优</span></span>
+        <span class="dim small" id="dryRunTime">上次巡检 2026-11-18 12:41:07</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 批量应用 -->
+  <div class="card card-pad">
+    <div class="card-title">批量应用基线 <span class="dim small">将已保存的 v12 下发到所选节点</span></div>
+    <div id="applyMsg" class="alert alert-success mb-16" style="display:none"></div>
+
+    <div class="row wrap mb-16">
+      <label class="row" style="gap:8px;cursor:pointer">
+        <input type="checkbox" id="checkAll" style="accent-color:var(--primary)" onclick="toggleAll(this)"> <span class="small muted">全选</span>
+      </label>
+      <div class="divider" style="width:1px;height:20px;margin:0 4px"></div>
+      <label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" class="node-check" checked style="accent-color:var(--primary)" onchange="updateSel()"> web-01 <span class="tag tag-blue">prod</span></label>
+      <label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" class="node-check" checked style="accent-color:var(--primary)" onchange="updateSel()"> web-02 <span class="tag tag-blue">prod</span></label>
+      <label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" class="node-check" style="accent-color:var(--primary)" onchange="updateSel()"> db-01 <span class="tag tag-blue">prod</span></label>
+      <label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" class="node-check" style="accent-color:var(--primary)" onchange="updateSel()"> cache-01 <span class="tag tag-blue">prod</span></label>
+      <label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" class="node-check" style="accent-color:var(--primary)" onchange="updateSel()"> edge-sh-03 <span class="tag tag-purple">edge</span></label>
+      <label class="row" style="gap:8px;cursor:pointer"><input type="checkbox" class="node-check" style="accent-color:var(--primary)" onchange="updateSel()"> build-01 <span class="tag tag-gray">staging</span></label>
+      <div class="spacer"></div>
+      <span class="dim small" id="selCount">已选 2 个节点</span>
+      <button class="btn btn-primary" onclick="applyBaseline()">🚀 应用到所选节点</button>
+    </div>
+
+    <div class="table-wrap" style="border:1px solid var(--border);border-radius:var(--radius-sm)">
+      <table class="tbl">
+        <thead><tr><th>任务 ID</th><th>基线版本</th><th>节点数</th><th>状态</th><th>发起人</th><th>发起时间</th><th>耗时</th></tr></thead>
+        <tbody id="taskBody">
+          <tr>
+            <td class="num">TASK-20261116-003</td><td>v12</td><td class="num">6</td>
+            <td><span class="tag tag-green">✓ 成功</span></td>
+            <td>admin</td><td class="dim small">2026-11-16 10:25</td><td class="num">42s</td>
+          </tr>
+          <tr>
+            <td class="num">TASK-20261112-001</td><td>v11</td><td class="num">21</td>
+            <td><span class="tag tag-green">✓ 成功</span></td>
+            <td>admin</td><td class="dim small">2026-11-12 03:00</td><td class="num">3m 18s</td>
+          </tr>
+          <tr>
+            <td class="num">TASK-20261108-002</td><td>v10</td><td class="num">4</td>
+            <td><span class="tag tag-yellow">⚠ 部分成功（3/4）</span></td>
+            <td>system</td><td class="dim small">2026-11-08 22:14</td><td class="num">1m 02s</td>
+          </tr>
+          <tr>
+            <td class="num">TASK-20261101-001</td><td>v9</td><td class="num">24</td>
+            <td><span class="tag tag-green">✓ 成功</span></td>
+            <td>admin</td><td class="dim small">2026-11-01 09:30</td><td class="num">4m 51s</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="dim small mt-8">TASK-20261108-002 失败节点：edge-sh-03（防火墙规则写入被拒绝），可在任务详情中重试。</div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+
+  /* 节点多选 */
+  function toggleAll(box){
+    document.querySelectorAll('.node-check').forEach(c => c.checked = box.checked);
+    updateSel();
+  }
+  function updateSel(){
+    const n = document.querySelectorAll('.node-check:checked').length;
+    el('selCount').textContent = '已选 ' + n + ' 个节点';
+  }
+
+  /* dry-run 巡检 */
+  function runDryRun(){
+    const btn = el('btnDryRun');
+    btn.disabled = true; btn.textContent = '巡检中…';
+    setTimeout(() => {
+      btn.disabled = false; btn.textContent = '▶ 运行巡检';
+      el('dryRunTime').textContent = '上次巡检 2026-11-18 12:46:31';
+    }, 900);
+  }
+
+  /* 保存基线 */
+  let ver = 12;
+  function saveBaseline(){
+    ver++;
+    el('verLabel').textContent = 'v' + ver;
+    const msg = el('saveMsg');
+    msg.textContent = '✓ 基线已保存为 v' + ver + '，需通过「批量应用」下发到节点后生效。';
+    msg.style.display = 'flex';
+  }
+
+  /* 批量应用 */
+  let taskSeq = 7;
+  function applyBaseline(){
+    const n = document.querySelectorAll('.node-check:checked').length;
+    const msg = el('applyMsg');
+    if (!n) {
+      msg.className = 'alert alert-warn mb-16';
+      msg.textContent = '⚠ 请至少选择一个节点。';
+      msg.style.display = 'flex';
+      return;
+    }
+    const id = 'TASK-20261118-' + String(taskSeq++).padStart(3, '0');
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td class="num">' + id + '</td><td>v' + ver + '</td><td class="num">' + n + '</td>' +
+      '<td><span class="tag tag-blue"><span class="dot"></span>执行中</span></td>' +
+      '<td>admin</td><td class="dim small">2026-11-18 12:46</td><td class="num">—</td>';
+    el('taskBody').prepend(tr);
+    msg.className = 'alert alert-success mb-16';
+    msg.textContent = '✓ 基线应用任务 ' + id + ' 已创建，共 ' + n + ' 个节点，可在下方跟踪进度。';
+    msg.style.display = 'flex';
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>服务器 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body data-page="nodes" data-title="服务器管理">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>服务器</h1>
+      <div class="sub">共 24 台 · 在线 21 · 离线 2 · 疑似复制 1</div>
+    </div>
+    <div class="row">
+      <button class="btn">⬇ 导出</button>
+      <button class="btn-primary btn" onclick="document.getElementById('joinModal').style.display='flex'">＋ 添加服务器</button>
+    </div>
+  </div>
+
+  <!-- 概览统计 -->
+  <div class="grid grid-4 mb-24">
+    <div class="card stat"><div class="label">在线</div><div class="value" style="color:var(--success)">21</div><div class="delta up">↑ 2 较昨日</div></div>
+    <div class="card stat"><div class="label">离线</div><div class="value" style="color:var(--danger)">2</div><div class="delta down">需关注</div></div>
+    <div class="card stat"><div class="label">待加入</div><div class="value" style="color:var(--warning)">1</div><div class="delta">令牌未使用</div></div>
+    <div class="card stat"><div class="label">版本落后</div><div class="value" style="color:var(--purple)">3</div><div class="delta">建议升级 agent</div></div>
+  </div>
+
+  <!-- 过滤条 -->
+  <div class="card card-pad mb-16">
+    <div class="row wrap">
+      <input class="input" style="max-width:260px" placeholder="🔍 搜索主机名 / IP / 节点 ID">
+      <select class="input" style="max-width:140px"><option>全部分组</option><option>prod</option><option>staging</option><option>edge</option></select>
+      <select class="input" style="max-width:140px"><option>全部状态</option><option>在线</option><option>离线</option><option>待加入</option></select>
+      <select class="input" style="max-width:150px"><option>全部架构</option><option>amd64</option><option>arm64</option><option>loong64</option></select>
+      <div class="spacer"></div>
+      <span class="dim small">每 5 秒自动刷新 · 上次 12:45:10</span>
+    </div>
+  </div>
+
+  <!-- 表格 -->
+  <div class="card table-wrap">
+    <table class="tbl">
+      <thead><tr>
+        <th>主机名</th><th>分组</th><th>状态</th><th>IP 地址</th><th>架构</th>
+        <th>CPU</th><th>内存</th><th>Agent</th><th>最近在线</th><th></th>
+      </tr></thead>
+      <tbody>
+        <tr class="clickable" onclick="openDrawer('web-01')">
+          <td><strong>web-01</strong><div class="dim small mono">01a1ecf4…7683</div></td>
+          <td><span class="tag tag-blue">prod</span></td>
+          <td><span class="tag tag-green"><span class="dot"></span>在线</span></td>
+          <td class="num">10.0.1.11</td><td>amd64</td>
+          <td><div class="row"><div class="progress" style="width:60px"><i style="width:34%"></i></div><span class="small">34%</span></div></td>
+          <td><div class="row"><div class="progress green" style="width:60px"><i style="width:61%"></i></div><span class="small">61%</span></div></td>
+          <td><span class="tag tag-gray">0.2.0</span></td>
+          <td class="dim small">刚刚</td>
+          <td><button class="btn btn-sm btn-ghost">⋯</button></td>
+        </tr>
+        <tr class="clickable" onclick="openDrawer('db-01')">
+          <td><strong>db-01</strong><div class="dim small mono">01a1ecf4…9a2c</div></td>
+          <td><span class="tag tag-blue">prod</span></td>
+          <td><span class="tag tag-green"><span class="dot"></span>在线</span></td>
+          <td class="num">10.0.1.21</td><td>amd64</td>
+          <td><div class="row"><div class="progress yellow" style="width:60px"><i style="width:78%"></i></div><span class="small">78%</span></div></td>
+          <td><div class="row"><div class="progress red" style="width:60px"><i style="width:89%"></i></div><span class="small">89%</span></div></td>
+          <td><span class="tag tag-gray">0.2.0</span></td>
+          <td class="dim small">1 分钟前</td>
+          <td><button class="btn btn-sm btn-ghost">⋯</button></td>
+        </tr>
+        <tr class="clickable">
+          <td><strong>edge-sh-03</strong><div class="dim small mono">01a1ecf5…b71d</div></td>
+          <td><span class="tag tag-purple">edge</span></td>
+          <td><span class="tag tag-green"><span class="dot"></span>在线</span></td>
+          <td class="num">10.2.0.33</td><td>arm64</td>
+          <td><div class="row"><div class="progress" style="width:60px"><i style="width:12%"></i></div><span class="small">12%</span></div></td>
+          <td><div class="row"><div class="progress green" style="width:60px"><i style="width:40%"></i></div><span class="small">40%</span></div></td>
+          <td><span class="tag tag-yellow">0.1.0 ⚠</span></td>
+          <td class="dim small">2 分钟前</td>
+          <td><button class="btn btn-sm btn-ghost">⋯</button></td>
+        </tr>
+        <tr class="clickable">
+          <td><strong>cache-02</strong><div class="dim small mono">01a1ecf5…c3f0</div></td>
+          <td><span class="tag tag-blue">prod</span></td>
+          <td><span class="tag tag-red"><span class="dot"></span>离线</span></td>
+          <td class="num">10.0.1.32</td><td>amd64</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td><span class="tag tag-gray">0.2.0</span></td>
+          <td class="dim small">2 小时前</td>
+          <td><button class="btn btn-sm btn-ghost">⋯</button></td>
+        </tr>
+        <tr class="clickable">
+          <td><strong>web-04</strong> <span class="tag tag-red">疑似复制</span><div class="dim small mono">01a1ecf6…d44a</div></td>
+          <td><span class="tag tag-blue">prod</span></td>
+          <td><span class="tag tag-yellow"><span class="dot"></span>待核实</span></td>
+          <td class="num">10.0.1.14</td><td>amd64</td>
+          <td class="dim">—</td><td class="dim">—</td>
+          <td><span class="tag tag-gray">0.2.0</span></td>
+          <td class="dim small">5 分钟前</td>
+          <td><button class="btn btn-sm btn-ghost">⋯</button></td>
+        </tr>
+        <tr class="clickable">
+          <td><strong>loong-node-01</strong><div class="dim small mono">01a1ecf6…e5b1</div></td>
+          <td><span class="tag tag-gray">staging</span></td>
+          <td><span class="tag tag-green"><span class="dot"></span>在线</span></td>
+          <td class="num">10.3.0.5</td><td>loong64</td>
+          <td><div class="row"><div class="progress" style="width:60px"><i style="width:22%"></i></div><span class="small">22%</span></div></td>
+          <td><div class="row"><div class="progress green" style="width:60px"><i style="width:55%"></i></div><span class="small">55%</span></div></td>
+          <td><span class="tag tag-gray">0.2.0</span></td>
+          <td class="dim small">刚刚</td>
+          <td><button class="btn btn-sm btn-ghost">⋯</button></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="row-between mt-16">
+    <span class="dim small">显示 1–6 条，共 24 条</span>
+    <div class="row">
+      <button class="btn btn-sm">‹</button>
+      <button class="btn btn-sm btn-primary">1</button>
+      <button class="btn btn-sm">2</button>
+      <button class="btn btn-sm">3</button>
+      <button class="btn btn-sm">4</button>
+      <button class="btn btn-sm">›</button>
+    </div>
+  </div>
+
+  <!-- 节点详情抽屉 -->
+  <div id="drawerMask" class="drawer-mask" style="display:none" onclick="closeDrawer()"></div>
+  <div id="drawer" class="drawer" style="display:none">
+    <div class="drawer-head">
+      <div><strong id="dName" style="font-size:16px">web-01</strong> <span class="tag tag-green"><span class="dot"></span>在线</span>
+        <div class="dim small mono mt-8">01a1ecf4-245a-7167-a9b1-8855c7127683</div></div>
+      <button class="modal-close" onclick="closeDrawer()">✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="row mb-16">
+        <button class="btn btn-sm btn-primary">⌨ 打开终端</button>
+        <button class="btn btn-sm">📜 查看日志</button>
+        <button class="btn btn-sm">🧱 应用基线</button>
+        <div class="spacer"></div>
+        <button class="btn btn-sm btn-danger">删除节点</button>
+      </div>
+      <div class="tabs">
+        <div class="tab active">概览</div><div class="tab">主机信息</div><div class="tab">证书</div><div class="tab">变更历史</div>
+      </div>
+      <div class="grid grid-2 mb-16">
+        <div class="card card-pad"><div class="card-title">资源</div>
+          <div class="kv"><span class="k">CPU 使用率</span><span class="v">34% · 8 核</span></div>
+          <div class="kv"><span class="k">内存</span><span class="v">9.8 / 16 GB</span></div>
+          <div class="kv"><span class="k">磁盘 /data</span><span class="v">120 / 500 GB</span></div>
+          <div class="kv"><span class="k">负载 1/5/15</span><span class="v">1.2 / 0.9 / 0.7</span></div>
+        </div>
+        <div class="card card-pad"><div class="card-title">身份</div>
+          <div class="kv"><span class="k">分组</span><span class="v">prod</span></div>
+          <div class="kv"><span class="k">操作系统</span><span class="v">Ubuntu 22.04</span></div>
+          <div class="kv"><span class="k">内核</span><span class="v mono">5.15.0-91</span></div>
+          <div class="kv"><span class="k">来源 IP</span><span class="v mono">10.0.1.11</span></div>
+        </div>
+      </div>
+      <div class="card card-pad">
+        <div class="card-title">CPU 趋势（近 1 小时）</div>
+        <div class="chart" id="dChart"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 添加服务器模态框 -->
+  <div id="joinModal" class="modal-mask" style="display:none">
+    <div class="modal">
+      <div class="modal-head"><h3>添加服务器</h3><button class="modal-close" onclick="document.getElementById('joinModal').style.display='none'">✕</button></div>
+      <div class="modal-body">
+        <div class="alert alert-info mb-16">ℹ 在目标机器执行下方命令即可加入。令牌一次性有效，默认 1 小时过期。</div>
+        <div class="field"><label>分组</label><select class="input"><option>prod</option><option>staging</option><option>edge</option></select></div>
+        <div class="field"><label>有效期</label><select class="input"><option>1 小时</option><option>6 小时</option><option>24 小时</option></select></div>
+        <div class="field"><label>加入命令</label>
+          <div class="codeblock">opsx-agent join \
+  --server https://opsx.example.com \
+  --token 8055e705bea95a10.0qx1HQiAs… \
+  --ca-pin sha256:0a411ff88d2be1f2…</div>
+        </div>
+      </div>
+      <div class="modal-foot"><button class="btn" onclick="document.getElementById('joinModal').style.display='none'">关闭</button><button class="btn-primary btn">📋 复制命令</button></div>
+    </div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  function openDrawer(name){
+    document.getElementById('dName').textContent=name;
+    document.getElementById('drawer').style.display='flex';
+    document.getElementById('drawerMask').style.display='block';
+    lineChart(document.getElementById('dChart'),[{color:'#3b82f6',points:series(7,40,34,30)}],{area:true,max:100,min:0});
+  }
+  function closeDrawer(){
+    document.getElementById('drawer').style.display='none';
+    document.getElementById('drawerMask').style.display='none';
+  }
+</script>
+</body>
+</html>

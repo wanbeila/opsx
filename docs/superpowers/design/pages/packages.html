@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>安装包 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+<style>
+  /* 页面级补充：分段选择器 / 节点多选列表 / 文件折叠块 */
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden; }
+  .seg-btn { padding: 8px 14px; background: var(--bg-elev); border: none; color: var(--text-2); font-size: 13px; cursor: pointer; font-family: inherit; transition: .15s; }
+  .seg-btn + .seg-btn { border-left: 1px solid var(--border); }
+  .seg-btn.active { background: var(--primary); color: #fff; }
+  .node-list { border: 1px solid var(--border); border-radius: var(--radius-sm); max-height: 190px; overflow-y: auto; }
+  .node-check { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--border-soft); cursor: pointer; font-size: 13px; }
+  .node-check:last-child { border-bottom: none; }
+  .node-check:hover { background: var(--card-hover); }
+  .node-check input { accent-color: var(--primary); width: 15px; height: 15px; }
+  .node-check.off { opacity: .5; cursor: not-allowed; }
+  details.file { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-elev); margin-bottom: 12px; }
+  details.file summary { cursor: pointer; padding: 10px 14px; font-size: 12.5px; color: var(--text-2); list-style: none; display: flex; align-items: center; gap: 8px; font-family: var(--mono); }
+  details.file summary::-webkit-details-marker { display: none; }
+  details.file summary::before { content: "▸"; color: var(--text-3); transition: .15s; font-family: inherit; }
+  details.file[open] summary::before { transform: rotate(90deg); }
+  details.file .codeblock { border: none; border-top: 1px solid var(--border); border-radius: 0; }
+</style>
+</head>
+<body data-page="packages" data-title="安装包">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>安装包</h1>
+      <div class="sub" id="headSub">共 6 个包 · builtin 2 · signed 2 · unsigned 2 · 部署前可预览步骤与渲染文件</div>
+    </div>
+    <div class="row">
+      <button class="btn" type="button">⬆ 导入包</button>
+      <button class="btn" id="refreshBtn" type="button">↻ 刷新</button>
+    </div>
+  </div>
+
+  <div class="alert alert-info mb-16">ℹ 内置包（builtin）随控制面分发无需签名；signed 为受信密钥验签通过；unsigned 需在系统设置中显式允许后方可导入与部署。</div>
+
+  <!-- 包表格 -->
+  <div class="card table-wrap">
+    <table class="tbl">
+      <thead><tr>
+        <th>ID</th><th>名称</th><th>版本</th><th>信任级别</th><th style="width:100px">操作</th>
+      </tr></thead>
+      <tbody id="pkgBody"></tbody>
+    </table>
+  </div>
+
+  <div class="row-between mt-16">
+    <span class="dim small">制品经离线 bundle 导入 · 包定义与制品解耦，部署时校验 lock 制品存在</span>
+    <a href="deployments.html">部署编排 →</a>
+  </div>
+
+  <!-- 部署模态框 -->
+  <div id="deployModal" class="modal-mask" style="display:none">
+    <div class="modal lg">
+      <div class="modal-head">
+        <h3 id="mTitle">部署</h3>
+        <button class="modal-close" onclick="closeModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="mAlert"></div>
+
+        <div class="field">
+          <label>部署目标</label>
+          <div class="seg" id="targetSeg">
+            <button class="seg-btn active" data-t="nodes" type="button">指定节点</button>
+            <button class="seg-btn" data-t="group" type="button">按分组</button>
+          </div>
+          <div id="targetNodes" class="mt-8"><div class="node-list" id="nodeList"></div></div>
+          <div id="targetGroup" class="mt-8" style="display:none">
+            <select class="input" id="groupSel">
+              <option value="prod">prod</option>
+              <option value="staging">staging</option>
+              <option value="edge">edge</option>
+            </select>
+            <div class="hint" id="groupHint"></div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>实例名</label>
+          <input class="input mono" id="instanceInput" placeholder="scope:instance 包必填，其余留空">
+          <div class="hint" id="instanceHint"></div>
+        </div>
+
+        <div class="field">
+          <label>部署参数（JSON 对象）</label>
+          <textarea class="input mono" id="paramsInput" rows="6" spellcheck="false"></textarea>
+          <div class="hint">与包默认值合并 · 模板仅渲染一次，参数中的模板语法不会被二次执行</div>
+        </div>
+
+        <!-- 预览结果 -->
+        <div id="previewResult" style="display:none">
+          <div class="divider"></div>
+          <div class="card-title">预览结果 <span id="pvSummary" class="tag tag-green"></span></div>
+          <div class="steps" id="pvPhases"></div>
+          <div class="field">
+            <label>步骤清单（<span id="pvStepCount"></span>）</label>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th style="width:40px">#</th><th style="width:150px">module</th><th>step ID</th></tr></thead>
+                <tbody id="pvStepsBody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div id="pvFiles"></div>
+          <div class="field">
+            <label>预检（<span id="pvPreflightCount"></span>）</label>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>检查项</th><th>要求</th><th>实际</th><th style="width:80px">结果</th></tr></thead>
+                <tbody id="pvPreflightBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div id="deployResult"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" id="previewBtn" type="button">预览</button>
+        <button class="btn btn-primary" id="deployBtn" type="button">部署</button>
+        <button class="btn" type="button" onclick="closeModal()">关闭</button>
+      </div>
+    </div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+
+  const NODES = [
+    { id: '01a1ecf4-245a-7167-a9b1-8855c7127683', host: 'web-01', ip: '10.0.1.11', arch: 'amd64', group: 'prod', online: true },
+    { id: '01a1ecf4-3b6b-7268-b0c2-9966d8238794', host: 'web-02', ip: '10.0.1.12', arch: 'amd64', group: 'prod', online: true },
+    { id: '01a1ecf4-4c7c-7369-c1d3-aa77e9349a2c', host: 'db-01', ip: '10.0.1.21', arch: 'amd64', group: 'prod', online: true },
+    { id: '01a1ecf5-5d8d-7470-d2e4-bb88fa45ab3d', host: 'cache-01', ip: '10.0.1.31', arch: 'amd64', group: 'prod', online: true },
+    { id: '01a1ecf5-6e9e-7571-e3f5-cc990b56bc4e', host: 'cache-02', ip: '10.0.1.32', arch: 'amd64', group: 'prod', online: false },
+    { id: '01a1ecf5-7f0f-7672-f406-ddaa1c67cd5f', host: 'edge-sh-03', ip: '10.2.0.33', arch: 'arm64', group: 'edge', online: true },
+    { id: '01a1ecf6-8a10-7773-0517-eebb2d78de60', host: 'build-01', ip: '10.3.0.8', arch: 'amd64', group: 'staging', online: true },
+    { id: '01a1ecf6-9b21-7874-1628-ffcc3e89ef71', host: 'loong-node-01', ip: '10.3.0.5', arch: 'loong64', group: 'staging', online: true },
+  ];
+
+  const PACKAGES = [
+    { id: 'server-baseline-1.0.0-1', name: 'server-baseline', version: '1.0.0', revision: 1, trust: 'builtin', scope: 'node',
+      desc: '最小服务器基线（NTP / 用户 / swap / sysctl / 防火墙）',
+      params: { ntp_servers: ['ntp.aliyun.com', 'cn.pool.ntp.org'], hostname: '', ops_user: 'ops', swap_off: true, serve: false, allow_subnet: '10.0.0.0/8', ports: [], dry_run: false, sysctl: { 'vm.overcommit_memory': '1' }, nofile: 65536 } },
+    { id: 'docker-engine-29.9.3-1', name: 'docker-engine', version: '29.9.3', revision: 1, trust: 'builtin', scope: 'node',
+      desc: 'Docker 引擎（dockerd + containerd，systemd 运行时）',
+      params: { data_root: '/data/docker', registry_mirrors: ['https://registry-mirror.example.com'], log_max_size: '100m', log_max_file: 3 } },
+    { id: 'nginx-proxy-1.27.4-2', name: 'nginx-proxy', version: '1.27.4', revision: 2, trust: 'signed', scope: 'node',
+      desc: 'Nginx 反向代理（signer: opsx-release-key）',
+      params: { http_port: 80, https_port: 443, worker_processes: 'auto', upstream: '127.0.0.1:8080' } },
+    { id: 'redis-cache-7.4.2-1', name: 'redis-cache', version: '7.4.2', revision: 1, trust: 'signed', scope: 'instance',
+      desc: 'Redis 缓存（scope:instance，需指定实例名）',
+      params: { port: 6379, maxmemory: '2gb', maxmemory_policy: 'allkeys-lru', appendonly: true } },
+    { id: 'node-exporter-1.9.1-1', name: 'node-exporter', version: '1.9.1', revision: 1, trust: 'unsigned', scope: 'node',
+      desc: 'Prometheus 节点指标导出器（未签名）',
+      params: { listen_addr: ':9100', collectors: ['cpu', 'meminfo', 'diskstats', 'network'] } },
+    { id: 'internal-tool-0.3.0-1', name: 'internal-tool', version: '0.3.0', revision: 1, trust: 'unsigned', scope: 'instance',
+      desc: '内部工具（未签名，scope:instance）',
+      params: { log_level: 'info', config_path: '/etc/internal-tool/config.yaml' } },
+  ];
+
+  const TRUST = { builtin: { cls: 'tag-blue', label: 'builtin' }, signed: { cls: 'tag-green', label: 'signed' }, unsigned: { cls: 'tag-gray', label: 'unsigned' } };
+
+  function renderTable() {
+    el('pkgBody').innerHTML = PACKAGES.map(p => {
+      const t = TRUST[p.trust];
+      return `<tr>
+        <td class="mono">${p.id}</td>
+        <td><strong>${p.name}</strong><div class="dim small">${p.desc}</div></td>
+        <td class="mono">${p.version}-${p.revision}<div class="dim small">scope:${p.scope}</div></td>
+        <td><span class="tag ${t.cls}">${t.label}</span></td>
+        <td><button class="btn btn-sm btn-primary" onclick="openDeploy('${p.id}')">部署</button></td>
+      </tr>`;
+    }).join('');
+  }
+
+  /* ===== 部署模态框 ===== */
+  let current = null, targetMode = 'nodes';
+
+  function renderNodeList() {
+    el('nodeList').innerHTML = NODES.map((n, i) => `
+      <label class="node-check ${n.online ? '' : 'off'}">
+        <input type="checkbox" data-node="${n.id}" ${n.online ? '' : 'disabled'} ${i === 0 ? 'checked' : ''}>
+        <span><strong>${n.host}</strong> <span class="dim small mono">${n.ip} · ${n.arch}</span></span>
+        <span class="spacer"></span>
+        ${n.online ? `<span class="tag tag-blue">${n.group}</span>` : '<span class="tag tag-red">离线</span>'}
+      </label>`).join('');
+  }
+
+  function openDeploy(id) {
+    current = PACKAGES.find(p => p.id === id); if (!current) return;
+    targetMode = 'nodes';
+    el('mTitle').textContent = `部署 ${current.id}`;
+    el('mAlert').innerHTML = current.trust === 'unsigned'
+      ? '<div class="alert alert-warn mb-16">⚠ 未签名包（unsigned），请确认来源可信后再部署。</div>'
+      : `<div class="alert alert-info mb-16">ℹ ${current.desc} · scope:${current.scope} · 信任级别 ${current.trust}</div>`;
+    el('paramsInput').value = JSON.stringify(current.params, null, 2);
+    el('instanceInput').value = current.scope === 'instance' ? current.name + '-01' : '';
+    el('instanceHint').textContent = current.scope === 'instance'
+      ? 'scope:instance 包必填，实例目录 /opt/opsx/apps/<实例名>'
+      : 'scope:node 包忽略实例名，固定使用包名 ' + current.name;
+    el('targetSeg').querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.t === 'nodes'));
+    el('targetNodes').style.display = 'block'; el('targetGroup').style.display = 'none';
+    renderNodeList(); updateGroupHint();
+    el('previewResult').style.display = 'none';
+    el('deployResult').innerHTML = '';
+    el('deployBtn').disabled = false; el('deployBtn').textContent = '部署';
+    el('deployModal').style.display = 'flex';
+  }
+  function closeModal() { el('deployModal').style.display = 'none'; }
+
+  function selectedNodes() {
+    if (targetMode === 'group') { const g = el('groupSel').value; return NODES.filter(n => n.online && n.group === g); }
+    return NODES.filter(n => el('nodeList').querySelector(`input[data-node="${n.id}"]`)?.checked);
+  }
+  function updateGroupHint() {
+    const g = el('groupSel').value;
+    const c = NODES.filter(n => n.online && n.group === g).length;
+    el('groupHint').textContent = `分组 ${g} 匹配 ${c} 台在线节点`;
+  }
+
+  el('targetSeg').addEventListener('click', e => {
+    const b = e.target.closest('.seg-btn'); if (!b) return;
+    targetMode = b.dataset.t;
+    el('targetSeg').querySelectorAll('.seg-btn').forEach(x => x.classList.toggle('active', x === b));
+    el('targetNodes').style.display = targetMode === 'nodes' ? 'block' : 'none';
+    el('targetGroup').style.display = targetMode === 'group' ? 'block' : 'none';
+    updateGroupHint();
+  });
+  el('groupSel').addEventListener('change', updateGroupHint);
+
+  function readParams() {
+    try {
+      const v = JSON.parse(el('paramsInput').value);
+      if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new Error('not object');
+      return v;
+    } catch { return null; }
+  }
+
+  /* ===== 预览构建 ===== */
+  function buildPreview(p, node, params) {
+    const arch = node.arch;
+    const rel = `/opt/opsx/apps/${p.name}/releases/${p.version}-${p.revision}`;
+    const shared = `/opt/opsx/apps/${p.name}/shared`;
+
+    if (p.name === 'docker-engine') {
+      const daemon = {
+        'data-root': params.data_root ?? '/data/docker',
+        'registry-mirrors': params.registry_mirrors ?? [],
+        'log-driver': 'json-file',
+        'log-opts': { 'max-size': params.log_max_size ?? '100m', 'max-file': String(params.log_max_file ?? 3) },
+      };
+      const containerd = `[Unit]\nDescription=opsx containerd\nAfter=network-online.target\n\n[Service]\nExecStart=${rel}/bin/containerd\nRestart=on-failure\n\n[Install]\nWantedBy=multi-user.target`;
+      const dockerUnit = `[Unit]\nDescription=opsx docker-engine\nAfter=network-online.target opsx-containerd.service\n\n[Service]\nExecStart=${rel}/bin/dockerd --config-file ${shared}/daemon.json\nRestart=on-failure\n\n[Install]\nWantedBy=multi-user.target`;
+      return {
+        phases: ['拉取制品', '渲染配置', '安装 unit', '启动服务', '健康检查'],
+        steps: [
+          { module: 'artifact.fetch', id: `artifact.fetch:docker-${p.version}-${arch}.tgz` },
+          { module: 'file.extract', id: `file.extract:docker-${p.version}-${arch}.tgz` },
+          { module: 'file.write', id: 'file.write:shared/daemon.json' },
+          { module: 'file.write', id: 'file.write:units/opsx-containerd.service' },
+          { module: 'file.write', id: 'file.write:units/opsx-docker.service' },
+          { module: 'systemd.install', id: 'systemd.install:opsx-containerd.service' },
+          { module: 'systemd.install', id: 'systemd.install:opsx-docker.service' },
+          { module: 'systemd.start', id: 'systemd.start:opsx-containerd.service' },
+          { module: 'systemd.start', id: 'systemd.start:opsx-docker.service' },
+          { module: 'health.wait', id: 'health.wait' },
+        ],
+        files: [
+          { path: `${shared}/daemon.json`, mode: '0644', content: JSON.stringify(daemon, null, 2), primary: true },
+          { path: `${rel}/units/opsx-containerd.service`, mode: '0644', content: containerd },
+          { path: `${rel}/units/opsx-docker.service`, mode: '0644', content: dockerUnit },
+        ],
+        preflight: [
+          { check: 'kernel', req: '>=4.18', actual: '5.15.0-91-generic', ok: true },
+          { check: 'cgroup', req: 'v2_or_v1', actual: 'v2 (unified)', ok: true },
+          { check: 'conflicts', req: '无 docker-ce / podman-docker', actual: '未安装', ok: true },
+          { check: 'disk_free', req: `${params.data_root ?? '/data/docker'} ≥30Gi`, actual: '214 GiB 可用', ok: true },
+        ],
+      };
+    }
+
+    if (p.name === 'server-baseline') {
+      const sysctl = Object.entries(params.sysctl ?? {}).map(([k, v]) => `${k} = ${v}`).join('\n');
+      return {
+        phases: ['校验参数', '构造基线步骤', '预检'],
+        steps: [
+          { module: 'baseline', id: 'baseline.hostname' },
+          { module: 'baseline', id: 'baseline.ntp' },
+          { module: 'baseline', id: 'baseline.ops_user' },
+          { module: 'baseline', id: 'baseline.swap_off' },
+          { module: 'baseline', id: 'baseline.sysctl' },
+          { module: 'baseline', id: 'baseline.nofile' },
+          { module: 'baseline', id: 'baseline.firewall' },
+        ],
+        files: [
+          { path: '/etc/sysctl.d/99-opsx.conf', mode: '0644', content: `# rendered by opsx server-baseline\n${sysctl}`, primary: true },
+        ],
+        preflight: [
+          { check: 'clock', req: '时钟偏移 <5s', actual: '偏移 0.3s（NTP 已同步）', ok: true },
+        ],
+      };
+    }
+
+    /* 通用 systemd 包 */
+    const confName = p.name === 'redis-cache' ? 'redis.conf' : p.name === 'nginx-proxy' ? 'nginx.conf' : 'config.yaml';
+    const conf = `# rendered by opsx ${p.id}\n` + Object.entries(params).map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join('\n');
+    const unit = `[Unit]\nDescription=opsx ${p.name}\nAfter=network-online.target\n\n[Service]\nExecStart=${rel}/bin/${p.name} --config ${shared}/${confName}\nRestart=on-failure\n\n[Install]\nWantedBy=multi-user.target`;
+    return {
+      phases: ['拉取制品', '渲染配置', '安装并启动', '健康检查'],
+      steps: [
+        { module: 'artifact.fetch', id: `artifact.fetch:${p.name}-${p.version}-${arch}.tgz` },
+        { module: 'file.extract', id: `file.extract:${p.name}-${p.version}-${arch}.tgz` },
+        { module: 'file.write', id: `file.write:shared/${confName}` },
+        { module: 'file.write', id: `file.write:units/opsx-${p.name}.service` },
+        { module: 'systemd.install', id: `systemd.install:opsx-${p.name}.service` },
+        { module: 'systemd.start', id: `systemd.start:opsx-${p.name}.service` },
+        { module: 'health.wait', id: 'health.wait' },
+      ],
+      files: [
+        { path: `${shared}/${confName}`, mode: '0644', content: conf, primary: true },
+        { path: `${rel}/units/opsx-${p.name}.service`, mode: '0644', content: unit },
+      ],
+      preflight: [
+        { check: 'kernel', req: '>=4.18', actual: '5.15.0-91-generic', ok: true },
+        { check: 'disk_free', req: `${rel} ≥1Gi`, actual: '214 GiB 可用', ok: true },
+        { check: 'conflicts', req: `无同名系统包`, actual: '未安装', ok: true },
+      ],
+    };
+  }
+
+  function codeblock(text) { const d = document.createElement('div'); d.className = 'codeblock'; d.textContent = text; return d; }
+
+  function renderPreview(pv) {
+    el('pvPhases').innerHTML = pv.phases.map(t => `<div class="step done"><span class="n">✓</span><div class="t">${t}</div></div>`).join('');
+    el('pvStepCount').textContent = pv.steps.length;
+    el('pvStepsBody').innerHTML = pv.steps.map((s, i) => `<tr><td class="num">${i + 1}</td><td><span class="tag tag-blue mono">${s.module}</span></td><td class="mono small">${s.id}</td></tr>`).join('');
+    const filesWrap = el('pvFiles'); filesWrap.innerHTML = '';
+    pv.files.forEach(f => {
+      if (f.primary) {
+        const field = document.createElement('div'); field.className = 'field';
+        const label = document.createElement('label'); label.innerHTML = `渲染文件 · <span class="mono">${f.path}</span> <span class="dim">（${f.mode}）</span>`;
+        field.appendChild(label); field.appendChild(codeblock(f.content)); filesWrap.appendChild(field);
+      } else {
+        const det = document.createElement('details'); det.className = 'file';
+        const sum = document.createElement('summary'); sum.textContent = `${f.path}（${f.mode}）`;
+        det.appendChild(sum); det.appendChild(codeblock(f.content)); filesWrap.appendChild(det);
+      }
+    });
+    el('pvPreflightCount').textContent = pv.preflight.length;
+    el('pvPreflightBody').innerHTML = pv.preflight.map(c => `<tr><td class="mono">${c.check}</td><td>${c.req}</td><td>${c.actual}</td><td>${c.ok ? '<span class="tag tag-green">通过</span>' : '<span class="tag tag-red">失败</span>'}</td></tr>`).join('');
+    const allOk = pv.preflight.every(c => c.ok);
+    el('pvSummary').className = 'tag ' + (allOk ? 'tag-green' : 'tag-red');
+    el('pvSummary').textContent = `${pv.steps.length} 步骤 · ${pv.files.length} 文件 · ${pv.preflight.length} 预检 · ${allOk ? '全部通过' : '存在失败'}`;
+    el('previewResult').style.display = 'block';
+  }
+
+  el('previewBtn').addEventListener('click', () => {
+    const params = readParams();
+    if (!params) { el('mAlert').innerHTML = '<div class="alert alert-danger mb-16">✕ 参数 JSON 格式错误，须为 JSON 对象。</div>'; return; }
+    const nodes = selectedNodes();
+    if (!nodes.length) { el('mAlert').innerHTML = '<div class="alert alert-warn mb-16">⚠ 预览需要至少一个目标节点。</div>'; return; }
+    el('mAlert').innerHTML = '';
+    renderPreview(buildPreview(current, nodes[0], params));
+    el('previewResult').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  });
+
+  el('deployBtn').addEventListener('click', () => {
+    const params = readParams();
+    if (!params) { el('mAlert').innerHTML = '<div class="alert alert-danger mb-16">✕ 参数 JSON 格式错误，须为 JSON 对象。</div>'; return; }
+    if (current.scope === 'instance' && !el('instanceInput').value.trim()) {
+      el('mAlert').innerHTML = '<div class="alert alert-warn mb-16">⚠ scope:instance 包必须填写实例名。</div>'; return;
+    }
+    const nodes = selectedNodes();
+    if (!nodes.length) { el('mAlert').innerHTML = '<div class="alert alert-warn mb-16">⚠ 请选择至少一个目标节点。</div>'; return; }
+    el('mAlert').innerHTML = '';
+    const ids = nodes.map((_, i) => '01a2c3' + String(10 + i).padStart(2, '0') + '…' + Math.random().toString(16).slice(2, 6));
+    el('deployResult').innerHTML = `<div class="alert alert-success mt-16">✓ 部署请求已提交 · 创建 ${nodes.length} 个任务（${ids.join('、')}）<br><a href="tasks.html" class="mt-8" style="display:inline-block">前往任务管理查看进度 →</a></div>`;
+    el('deployBtn').disabled = true; el('deployBtn').textContent = '已提交';
+  });
+
+  el('refreshBtn').addEventListener('click', renderTable);
+  renderTable();
+</script>
+</body>
+</html>

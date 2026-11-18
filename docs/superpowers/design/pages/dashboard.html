@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>主机看板 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body data-page="dashboard" data-title="主机看板">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>主机看板</h1>
+      <div class="sub">共 24 台节点 · 在线 21 · 指标采集间隔 30 秒</div>
+    </div>
+    <div class="row wrap">
+      <select class="input" style="max-width:190px">
+        <option>全部节点（21 在线）</option>
+        <option>web-01</option>
+        <option>web-02</option>
+        <option>db-01</option>
+        <option>cache-01</option>
+        <option>edge-sh-03</option>
+        <option>loong-node-01</option>
+      </select>
+      <select class="input" style="max-width:140px">
+        <option>近 1 小时</option>
+        <option>近 6 小时</option>
+        <option>近 24 小时</option>
+        <option>近 7 天</option>
+      </select>
+      <span class="dim small">每 30 秒自动刷新 · 上次 12:45:10</span>
+    </div>
+  </div>
+
+  <!-- 概览统计 -->
+  <div class="grid grid-4 mb-24">
+    <div class="card stat">
+      <div class="label">在线节点</div>
+      <div class="value" style="color:var(--success)">21</div>
+      <div class="delta up">↑ 2 较昨日</div>
+      <div class="spark" id="sparkOnline"></div>
+    </div>
+    <div class="card stat">
+      <div class="label">平均 CPU</div>
+      <div class="value" style="color:var(--primary)">42<span style="font-size:16px;color:var(--text-2)">%</span></div>
+      <div class="delta down">↑ 3.2% 较昨日</div>
+      <div class="spark" id="sparkCpu"></div>
+    </div>
+    <div class="card stat">
+      <div class="label">平均内存</div>
+      <div class="value" style="color:var(--purple)">67<span style="font-size:16px;color:var(--text-2)">%</span></div>
+      <div class="delta up">↓ 1.5% 较昨日</div>
+      <div class="spark" id="sparkMem"></div>
+    </div>
+    <div class="card stat">
+      <div class="label">平均磁盘</div>
+      <div class="value" style="color:var(--cyan)">45<span style="font-size:16px;color:var(--text-2)">%</span></div>
+      <div class="delta dim">↑ 0.8% 较昨日</div>
+      <div class="spark" id="sparkDisk"></div>
+    </div>
+  </div>
+
+  <!-- 资源趋势 -->
+  <div class="grid grid-2 mb-24">
+    <div class="card card-pad">
+      <div class="card-title">CPU 使用率<span class="dim small">均值 42% · 峰值 66%</span></div>
+      <div class="chart" id="chartCpu"></div>
+      <div class="legend mt-8"><span><i style="background:var(--primary)"></i>CPU 使用率（%）</span></div>
+    </div>
+    <div class="card card-pad">
+      <div class="card-title">内存使用率<span class="dim small">均值 67% · 峰值 78%</span></div>
+      <div class="chart" id="chartMem"></div>
+      <div class="legend mt-8"><span><i style="background:var(--purple)"></i>内存使用率（%）</span></div>
+    </div>
+    <div class="card card-pad">
+      <div class="card-title">磁盘使用率<span class="dim small">均值 45% · 峰值 49%</span></div>
+      <div class="chart" id="chartDisk"></div>
+      <div class="legend mt-8"><span><i style="background:var(--cyan)"></i>磁盘使用率（%）</span></div>
+    </div>
+    <div class="card card-pad">
+      <div class="card-title">网络吞吐<span class="dim small">入站 246 Mbps · 出站 158 Mbps</span></div>
+      <div class="chart" id="chartNet"></div>
+      <div class="legend mt-8">
+        <span><i style="background:var(--primary)"></i>入站（Mbps）</span>
+        <span><i style="background:var(--success)"></i>出站（Mbps）</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 资源 Top5 -->
+  <div class="card">
+    <div class="card-title" style="padding:20px 20px 0">资源占用 Top 5
+      <select class="input" style="max-width:150px">
+        <option>按综合压力排序</option>
+        <option>按 CPU 排序</option>
+        <option>按内存排序</option>
+        <option>按磁盘排序</option>
+      </select>
+    </div>
+    <div class="table-wrap mt-16">
+      <table class="tbl">
+        <thead><tr>
+          <th>排名</th><th>主机名</th><th>分组</th><th>CPU</th><th>内存</th><th>磁盘</th><th>负载（1 分钟）</th>
+        </tr></thead>
+        <tbody>
+          <tr class="clickable">
+            <td class="num">1</td>
+            <td><strong>db-01</strong><div class="dim small mono">10.0.1.21</div></td>
+            <td><span class="tag tag-blue">prod</span></td>
+            <td><div class="row"><div class="progress yellow" style="width:90px"><i style="width:78%"></i></div><span class="small">78%</span></div></td>
+            <td><div class="row"><div class="progress red" style="width:90px"><i style="width:89%"></i></div><span class="small">89%</span></div></td>
+            <td><div class="row"><div class="progress yellow" style="width:90px"><i style="width:72%"></i></div><span class="small">72%</span></div></td>
+            <td class="num">6.4 / 8 核</td>
+          </tr>
+          <tr class="clickable">
+            <td class="num">2</td>
+            <td><strong>web-02</strong><div class="dim small mono">10.0.1.12</div></td>
+            <td><span class="tag tag-blue">prod</span></td>
+            <td><div class="row"><div class="progress yellow" style="width:90px"><i style="width:71%"></i></div><span class="small">71%</span></div></td>
+            <td><div class="row"><div class="progress yellow" style="width:90px"><i style="width:76%"></i></div><span class="small">76%</span></div></td>
+            <td><div class="row"><div class="progress green" style="width:90px"><i style="width:48%"></i></div><span class="small">48%</span></div></td>
+            <td class="num">5.7 / 8 核</td>
+          </tr>
+          <tr class="clickable">
+            <td class="num">3</td>
+            <td><strong>cache-01</strong><div class="dim small mono">10.0.1.31</div></td>
+            <td><span class="tag tag-blue">prod</span></td>
+            <td><div class="row"><div class="progress green" style="width:90px"><i style="width:58%"></i></div><span class="small">58%</span></div></td>
+            <td><div class="row"><div class="progress yellow" style="width:90px"><i style="width:82%"></i></div><span class="small">82%</span></div></td>
+            <td><div class="row"><div class="progress green" style="width:90px"><i style="width:35%"></i></div><span class="small">35%</span></div></td>
+            <td class="num">2.3 / 4 核</td>
+          </tr>
+          <tr class="clickable">
+            <td class="num">4</td>
+            <td><strong>build-01</strong><div class="dim small mono">10.3.0.8</div></td>
+            <td><span class="tag tag-gray">staging</span></td>
+            <td><div class="row"><div class="progress yellow" style="width:90px"><i style="width:66%"></i></div><span class="small">66%</span></div></td>
+            <td><div class="row"><div class="progress green" style="width:90px"><i style="width:54%"></i></div><span class="small">54%</span></div></td>
+            <td><div class="row"><div class="progress yellow" style="width:90px"><i style="width:81%"></i></div><span class="small">81%</span></div></td>
+            <td class="num">5.1 / 8 核</td>
+          </tr>
+          <tr class="clickable">
+            <td class="num">5</td>
+            <td><strong>web-01</strong><div class="dim small mono">10.0.1.11</div></td>
+            <td><span class="tag tag-blue">prod</span></td>
+            <td><div class="row"><div class="progress green" style="width:90px"><i style="width:34%"></i></div><span class="small">34%</span></div></td>
+            <td><div class="row"><div class="progress yellow" style="width:90px"><i style="width:61%"></i></div><span class="small">61%</span></div></td>
+            <td><div class="row"><div class="progress green" style="width:90px"><i style="width:24%"></i></div><span class="small">24%</span></div></td>
+            <td class="num">1.2 / 8 核</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="row-between mt-16">
+    <span class="dim small">统计窗口：近 1 小时 · 进度条颜色：绿 &lt;60% · 黄 60–85% · 红 &gt;85%</span>
+    <a href="nodes.html">查看全部服务器 →</a>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+
+  /* 统计卡 sparkline */
+  spark(el('sparkOnline'), series(3, 24, 21, 2), '#10b981');
+  spark(el('sparkCpu'),    series(5, 24, 42, 20), '#3b82f6');
+  spark(el('sparkMem'),    series(9, 24, 67, 10), '#8b5cf6');
+  spark(el('sparkDisk'),   series(13, 24, 45, 6), '#06b6d4');
+
+  /* 资源趋势（近 1 小时，48 个采样点） */
+  lineChart(el('chartCpu'),  [{color:'#3b82f6', points: series(11, 48, 42, 30)}], {area:true, max:100, min:0});
+  lineChart(el('chartMem'),  [{color:'#8b5cf6', points: series(23, 48, 67, 14)}], {area:true, max:100, min:0});
+  lineChart(el('chartDisk'), [{color:'#06b6d4', points: series(37, 48, 45, 8)}],  {area:true, max:100, min:0});
+  lineChart(el('chartNet'), [
+    {color:'#3b82f6', points: series(51, 48, 240, 160)},
+    {color:'#10b981', points: series(67, 48, 150, 110)}
+  ], {area:true, min:0});
+</script>
+</body>
+</html>

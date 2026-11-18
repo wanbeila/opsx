@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>备份恢复 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body data-page="backup" data-title="备份恢复">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>备份恢复</h1>
+      <div class="sub">数据目录 /var/lib/opsx · 自动备份每日 02:00 · 备份保留 12 份</div>
+    </div>
+    <div class="row">
+      <button class="btn">⬆ 导入备份</button>
+      <button class="btn btn-primary" id="backupNowBtn" onclick="backupNow()">💾 立即备份</button>
+    </div>
+  </div>
+
+  <div id="backupDone" class="alert alert-success mb-16" style="display:none">
+    <span>✔</span>
+    <div class="spacer" id="backupDoneText">手动备份完成</div>
+    <button class="modal-close" onclick="document.getElementById('backupDone').style.display='none'">✕</button>
+  </div>
+
+  <!-- 概览统计 -->
+  <div class="grid grid-4 mb-24">
+    <div class="card stat">
+      <div class="label">备份总数</div>
+      <div class="value">12</div>
+      <div class="delta dim">自动 10 · 手动 2</div>
+    </div>
+    <div class="card stat">
+      <div class="label">最近备份</div>
+      <div class="value">2<span style="font-size:16px;color:var(--text-2)"> 小时前</span></div>
+      <div class="delta dim">11-18 10:30 · 自动</div>
+    </div>
+    <div class="card stat">
+      <div class="label">备份大小</div>
+      <div class="value">256<span style="font-size:16px;color:var(--text-2)"> MB</span></div>
+      <div class="delta dim">最近一份 · 累计 2.9 GB</div>
+    </div>
+    <div class="card stat">
+      <div class="label">密钥托管</div>
+      <div class="value" style="color:var(--success)">已配置</div>
+      <div class="delta up">主密钥已离线托管</div>
+    </div>
+  </div>
+
+  <!-- 主密钥托管 -->
+  <div class="card card-pad mb-24">
+    <div class="card-title">主密钥托管<span class="tag tag-green"><span class="dot"></span>已配置</span></div>
+    <div class="alert alert-success mb-16">
+      <span>🔐</span>
+      <div>主密钥已于 <strong>2026-11-10 14:22</strong> 由 admin 导出托管。备份中的令牌、凭据等敏感字段使用该密钥加密，<strong>恢复任何备份都必须提供此密钥</strong>。</div>
+    </div>
+    <div class="grid grid-2">
+      <div>
+        <div class="kv"><span class="k">密钥指纹</span><span class="v mono">sha256:9f2c41ab…a17b</span></div>
+        <div class="kv"><span class="k">加密算法</span><span class="v">AES-256-GCM</span></div>
+      </div>
+      <div>
+        <div class="kv"><span class="k">最近导出</span><span class="v">2026-11-10 14:22 · admin</span></div>
+        <div class="kv"><span class="k">托管状态</span><span class="v" style="color:var(--success)">已确认离线保管</span></div>
+      </div>
+    </div>
+    <div class="row wrap mt-16">
+      <button class="btn">⬇ 重新导出密钥</button>
+      <button class="btn">⬆ 导入密钥</button>
+      <div class="spacer"></div>
+      <span class="dim small">导出 / 导入均需输入管理员口令确认；密钥请离线保管，平台不留存明文。</span>
+    </div>
+  </div>
+
+  <!-- 备份列表 -->
+  <div class="card">
+    <div class="card-title" style="padding:20px 20px 0">备份列表
+      <select class="input" style="max-width:150px">
+        <option>全部类型</option>
+        <option>自动</option>
+        <option>手动</option>
+      </select>
+    </div>
+    <div class="table-wrap mt-16">
+      <table class="tbl">
+        <thead><tr>
+          <th>时间</th><th>文件名</th><th>大小</th><th>类型</th><th>状态</th><th>操作</th>
+        </tr></thead>
+        <tbody>
+          <tr>
+            <td class="num">2026-11-18 10:30</td>
+            <td class="mono small">opsx-backup-20261118-103000.tar.gz.enc</td>
+            <td class="num">256 MB</td>
+            <td><span class="tag tag-blue">自动</span></td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td><div class="row">
+              <button class="btn btn-sm btn-ghost">下载</button>
+              <button class="btn btn-sm btn-ghost" onclick="openRestore('opsx-backup-20261118-103000.tar.gz.enc')">恢复</button>
+              <button class="btn btn-sm btn-ghost" style="color:var(--danger)">删除</button>
+            </div></td>
+          </tr>
+          <tr>
+            <td class="num">2026-11-18 02:00</td>
+            <td class="mono small">opsx-backup-20261118-020000.tar.gz.enc</td>
+            <td class="num">254 MB</td>
+            <td><span class="tag tag-blue">自动</span></td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td><div class="row">
+              <button class="btn btn-sm btn-ghost">下载</button>
+              <button class="btn btn-sm btn-ghost" onclick="openRestore('opsx-backup-20261118-020000.tar.gz.enc')">恢复</button>
+              <button class="btn btn-sm btn-ghost" style="color:var(--danger)">删除</button>
+            </div></td>
+          </tr>
+          <tr>
+            <td class="num">2026-11-17 16:42</td>
+            <td class="mono small">opsx-backup-20261117-164211.tar.gz.enc<div class="dim small" style="font-family:inherit">备注：v0.2 升级前手动备份</div></td>
+            <td class="num">251 MB</td>
+            <td><span class="tag tag-purple">手动</span></td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td><div class="row">
+              <button class="btn btn-sm btn-ghost">下载</button>
+              <button class="btn btn-sm btn-ghost" onclick="openRestore('opsx-backup-20261117-164211.tar.gz.enc')">恢复</button>
+              <button class="btn btn-sm btn-ghost" style="color:var(--danger)">删除</button>
+            </div></td>
+          </tr>
+          <tr>
+            <td class="num">2026-11-17 02:00</td>
+            <td class="mono small">opsx-backup-20261117-020000.tar.gz.enc</td>
+            <td class="num">249 MB</td>
+            <td><span class="tag tag-blue">自动</span></td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td><div class="row">
+              <button class="btn btn-sm btn-ghost">下载</button>
+              <button class="btn btn-sm btn-ghost" onclick="openRestore('opsx-backup-20261117-020000.tar.gz.enc')">恢复</button>
+              <button class="btn btn-sm btn-ghost" style="color:var(--danger)">删除</button>
+            </div></td>
+          </tr>
+          <tr>
+            <td class="num">2026-11-16 02:00</td>
+            <td class="mono small">opsx-backup-20261116-020000.tar.gz.enc</td>
+            <td class="num">—</td>
+            <td><span class="tag tag-blue">自动</span></td>
+            <td><span class="tag tag-red"><span class="dot"></span>失败</span><div class="dim small">磁盘空间不足</div></td>
+            <td><div class="row">
+              <button class="btn btn-sm btn-ghost" disabled>下载</button>
+              <button class="btn btn-sm btn-ghost" disabled>恢复</button>
+              <button class="btn btn-sm btn-ghost" style="color:var(--danger)">删除</button>
+            </div></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="row-between mt-16">
+    <span class="dim small">显示 1–5 条，共 12 条 · 备份文件以主密钥加密（.enc），下载后需离线解密</span>
+    <div class="row">
+      <button class="btn btn-sm">‹</button>
+      <button class="btn btn-sm btn-primary">1</button>
+      <button class="btn btn-sm">2</button>
+      <button class="btn btn-sm">3</button>
+      <button class="btn btn-sm">›</button>
+    </div>
+  </div>
+
+  <!-- 恢复向导模态框 -->
+  <div id="restoreModal" class="modal-mask" style="display:none">
+    <div class="modal lg">
+      <div class="modal-head"><h3>恢复备份</h3><button class="modal-close" onclick="closeRestore()">✕</button></div>
+      <div class="modal-body">
+        <div id="rsFlow">
+          <div class="steps">
+            <div class="step active" id="rsStep1"><div class="n">1</div><div class="t">选择备份</div></div>
+            <div class="step" id="rsStep2"><div class="n">2</div><div class="t">完整性校验</div></div>
+            <div class="step" id="rsStep3"><div class="n">3</div><div class="t">确认恢复</div></div>
+          </div>
+
+          <!-- 步骤 1：选择备份 -->
+          <div id="rsPanel1">
+            <div class="field">
+              <label>选择备份文件</label>
+              <select class="input mono" id="restoreSel">
+                <option value="opsx-backup-20261118-103000.tar.gz.enc">opsx-backup-20261118-103000.tar.gz.enc · 256 MB · 今天 10:30</option>
+                <option value="opsx-backup-20261118-020000.tar.gz.enc">opsx-backup-20261118-020000.tar.gz.enc · 254 MB · 今天 02:00</option>
+                <option value="opsx-backup-20261117-164211.tar.gz.enc">opsx-backup-20261117-164211.tar.gz.enc · 251 MB · 昨天 16:42（手动）</option>
+                <option value="opsx-backup-20261117-020000.tar.gz.enc">opsx-backup-20261117-020000.tar.gz.enc · 249 MB · 昨天 02:00</option>
+              </select>
+              <div class="hint">仅可选择校验成功的备份；失败或损坏的备份不可用于恢复。</div>
+            </div>
+            <div class="alert alert-info">ℹ 恢复将覆盖当前数据库与配置，期间服务短暂不可用（约 30 秒），全部 agent 会自动重连。</div>
+          </div>
+
+          <!-- 步骤 2：完整性校验 -->
+          <div id="rsPanel2" style="display:none">
+            <div class="alert alert-success mb-16"><span>✔</span><div><strong>完整性校验通过</strong> — SHA-256 一致 · 哈希链连续 · 主密钥解密成功。</div></div>
+            <div class="kv"><span class="k">文件哈希</span><span class="v mono">sha256:7be24d09…41d0</span></div>
+            <div class="kv"><span class="k">审计记录</span><span class="v">1,276 条 · 链尾 #1276</span></div>
+            <div class="kv"><span class="k">备份时间</span><span class="v">2026-11-18 10:30:00</span></div>
+            <div class="kv"><span class="k">密钥解密</span><span class="v" style="color:var(--success)">成功（指纹 sha256:9f2c41ab…a17b）</span></div>
+            <div class="alert alert-warn mt-16"><span>⚠</span><div><strong>篡改校验说明：</strong>恢复前会验证备份哈希链与主密钥签名。若文件被篡改、截断或密钥不匹配，校验将失败并立即中止恢复，不会写入任何数据。</div></div>
+          </div>
+
+          <!-- 步骤 3：确认恢复 -->
+          <div id="rsPanel3" style="display:none">
+            <div class="alert alert-danger mb-16"><span>⚠</span><div><strong>此操作不可撤销。</strong>恢复将覆盖当前全部数据（节点、令牌、审计、配置），建议先执行一次手动备份。</div></div>
+            <div class="kv"><span class="k">恢复至</span><span class="v mono" id="rsTarget">opsx-backup-20261118-103000.tar.gz.enc</span></div>
+            <div class="kv"><span class="k">影响范围</span><span class="v">24 台节点 · 1,284 条审计 · 全部配置</span></div>
+            <div class="field mt-16">
+              <label class="row" style="cursor:pointer;display:flex"><input type="checkbox" id="restoreAck" onchange="updateRestoreBtn()"> 我已了解恢复会覆盖当前数据，且操作不可撤销</label>
+            </div>
+            <div class="field">
+              <label>输入 <code>RESTORE</code> 以确认</label>
+              <input class="input mono" id="restoreConfirm" placeholder="RESTORE" oninput="updateRestoreBtn()" autocomplete="off">
+            </div>
+          </div>
+        </div>
+
+        <!-- 恢复完成 -->
+        <div id="rsDone" style="display:none">
+          <div class="alert alert-success"><span>✔</span><div><strong>恢复完成</strong> — 已还原至 2026-11-18 10:30 的备份，服务已自动重启（耗时 28 s），21 台在线 agent 已重连。</div></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeRestore()">取消</button>
+        <button class="btn" id="rsPrev" onclick="restoreStep(-1)" style="display:none">上一步</button>
+        <button class="btn btn-primary" id="rsNext" onclick="restoreStep(1)">下一步</button>
+        <button class="btn btn-danger" id="rsGo" onclick="goRestore()" style="display:none" disabled>开始恢复</button>
+      </div>
+    </div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+  let rstep = 1;
+
+  /* 立即备份（原型模拟） */
+  function pad(n){ return String(n).padStart(2,'0'); }
+  function backupNow(){
+    const btn = el('backupNowBtn');
+    btn.disabled = true; btn.textContent = '⏳ 备份中…';
+    setTimeout(() => {
+      const d = new Date();
+      const name = `opsx-backup-${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.tar.gz.enc`;
+      el('backupDoneText').innerHTML = `<strong>手动备份完成</strong> — <span class="mono">${name}</span> · 256 MB · 哈希链校验通过`;
+      el('backupDone').style.display = 'flex';
+      btn.disabled = false; btn.textContent = '💾 立即备份';
+    }, 1200);
+  }
+
+  /* 恢复向导 */
+  function openRestore(name){
+    el('restoreSel').value = name;
+    el('restoreAck').checked = false;
+    el('restoreConfirm').value = '';
+    el('rsFlow').style.display = 'block';
+    el('rsDone').style.display = 'none';
+    rstep = 1;
+    renderRestore();
+    el('restoreModal').style.display = 'flex';
+  }
+  function closeRestore(){ el('restoreModal').style.display = 'none'; }
+  function restoreStep(d){
+    rstep = Math.min(3, Math.max(1, rstep + d));
+    if (rstep === 3) el('rsTarget').textContent = el('restoreSel').value;
+    renderRestore();
+  }
+  function renderRestore(){
+    for (let i = 1; i <= 3; i++){
+      const s = el('rsStep' + i);
+      s.className = 'step' + (i < rstep ? ' done' : i === rstep ? ' active' : '');
+      s.querySelector('.n').textContent = i < rstep ? '✓' : i;
+      el('rsPanel' + i).style.display = i === rstep ? 'block' : 'none';
+    }
+    el('rsPrev').style.display = rstep > 1 ? 'inline-flex' : 'none';
+    el('rsNext').style.display = rstep < 3 ? 'inline-flex' : 'none';
+    el('rsGo').style.display = rstep === 3 ? 'inline-flex' : 'none';
+    updateRestoreBtn();
+  }
+  function updateRestoreBtn(){
+    el('rsGo').disabled = !(el('restoreAck').checked && el('restoreConfirm').value.trim() === 'RESTORE');
+  }
+  function goRestore(){
+    el('rsFlow').style.display = 'none';
+    el('rsDone').style.display = 'block';
+    el('rsPrev').style.display = 'none';
+    el('rsNext').style.display = 'none';
+    el('rsGo').style.display = 'none';
+  }
+</script>
+</body>
+</html>

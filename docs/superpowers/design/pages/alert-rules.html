@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>告警规则 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body data-page="alert-rules" data-title="告警规则">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>告警规则</h1>
+      <div class="sub" id="ruleCount">共 6 条规则 · 启用 5 · 评估间隔 30 秒</div>
+    </div>
+    <div class="row wrap">
+      <input class="input" id="searchInput" style="max-width:260px" placeholder="🔍 搜索规则名 / PromQL" oninput="renderRules()">
+      <button class="btn btn-primary" onclick="openRuleModal()">＋ 新建规则</button>
+    </div>
+  </div>
+
+  <div id="saveBanner" class="alert alert-success mb-16" style="display:none"></div>
+
+  <!-- 过滤条 -->
+  <div class="card card-pad mb-16">
+    <div class="row wrap">
+      <select class="input" id="sevFilter" style="max-width:150px" onchange="renderRules()">
+        <option value="">全部级别</option><option>critical</option><option>warning</option><option>info</option>
+      </select>
+      <select class="input" id="stateFilter" style="max-width:150px" onchange="renderRules()">
+        <option value="">全部状态</option><option value="on">已启用</option><option value="off">已停用</option>
+      </select>
+      <select class="input" style="max-width:160px"><option>全部分组</option><option>prod</option><option>staging</option><option>edge</option></select>
+      <div class="spacer"></div>
+      <span class="dim small">规则变更后 30 秒内生效 · <a href="alerts.html">查看告警中心 →</a></span>
+    </div>
+  </div>
+
+  <!-- 规则表格 -->
+  <div class="card table-wrap">
+    <table class="tbl">
+      <thead><tr>
+        <th>规则名</th><th>PromQL</th><th>条件</th><th>持续</th>
+        <th>严重级别</th><th>通知渠道</th><th>启用</th><th>操作</th>
+      </tr></thead>
+      <tbody id="ruleBody"></tbody>
+    </table>
+  </div>
+
+  <div class="row-between mt-16">
+    <span class="dim small">条件持续满足「持续时长」后才触发告警 · 恢复后自动发送恢复通知</span>
+    <a href="channels.html">管理通知渠道 →</a>
+  </div>
+
+  <!-- 新建 / 编辑规则模态框 -->
+  <div id="ruleModal" class="modal-mask" style="display:none">
+    <div class="modal lg">
+      <div class="modal-head"><h3 id="ruleModalTitle">新建告警规则</h3><button class="modal-close" onclick="closeRuleModal()">✕</button></div>
+      <div class="modal-body">
+        <div id="ruleErr" class="alert alert-danger mb-16" style="display:none"></div>
+
+        <div class="field"><label>规则名</label>
+          <input class="input" id="f-name" placeholder="例如：CPU 过高">
+          <div class="hint">展示在告警列表与通知消息中，建议使用简短中文</div>
+        </div>
+
+        <div class="field"><label>PromQL 表达式</label>
+          <textarea class="input mono" id="f-expr" rows="3" placeholder='avg by(instance) (rate(node_cpu_seconds_total{mode!="idle"}[5m])) * 100'></textarea>
+          <div class="hint">返回瞬时向量；每个序列独立评估，instance 标签用于定位节点</div>
+        </div>
+
+        <div class="grid grid-3">
+          <div class="field"><label>运算符</label>
+            <select class="input" id="f-op" onchange="updatePreview()">
+              <option>&gt;</option><option>&gt;=</option><option>&lt;</option><option>&lt;=</option><option>==</option><option>!=</option>
+            </select>
+          </div>
+          <div class="field"><label>阈值</label>
+            <input class="input mono" id="f-th" value="80" oninput="updatePreview()">
+          </div>
+          <div class="field"><label>单位</label>
+            <select class="input" id="f-unit"><option>%</option><option>次</option><option>秒</option><option value="">无</option></select>
+          </div>
+        </div>
+
+        <div class="grid grid-2">
+          <div class="field"><label>持续时长</label>
+            <input class="input mono" id="f-dur" value="5m">
+            <div class="hint">支持 s / m / h，例如 5m；条件需持续满足该时长</div>
+          </div>
+          <div class="field"><label>严重级别</label>
+            <select class="input" id="f-sev"><option>critical</option><option>warning</option><option>info</option></select>
+            <div class="hint">critical 建议配置短信 / 电话等强提醒渠道</div>
+          </div>
+        </div>
+
+        <div class="field"><label>通知渠道（可多选）</label>
+          <div class="pill-row" id="f-channels">
+            <label class="tag tag-blue" style="cursor:pointer"><input type="checkbox" value="钉钉" checked style="accent-color:var(--primary)"> 钉钉</label>
+            <label class="tag tag-blue" style="cursor:pointer"><input type="checkbox" value="邮件" checked style="accent-color:var(--primary)"> 邮件</label>
+            <label class="tag tag-blue" style="cursor:pointer"><input type="checkbox" value="短信" style="accent-color:var(--primary)"> 短信</label>
+            <label class="tag tag-blue" style="cursor:pointer"><input type="checkbox" value="Webhook" style="accent-color:var(--primary)"> Webhook</label>
+            <label class="tag tag-blue" style="cursor:pointer"><input type="checkbox" value="企微" style="accent-color:var(--primary)"> 企微</label>
+          </div>
+          <div class="hint">未配置的渠道不会发送 · <a href="channels.html">前往配置 →</a></div>
+        </div>
+
+        <div class="card card-pad" style="background:var(--bg-elev)">
+          <div class="card-title">预览评估<span class="dim small" id="previewInfo"></span></div>
+          <div id="previewChart" style="height:120px"></div>
+          <div class="legend mt-8">
+            <span><i style="background:var(--primary)"></i>样本指标（近 1 小时）</span>
+            <span><i style="background:#64748b"></i>当前阈值</span>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeRuleModal()">取消</button>
+        <button class="btn btn-primary" onclick="saveRule()">保存规则</button>
+      </div>
+    </div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+  const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  const SEV_TAG = { critical:'tag-red', warning:'tag-yellow', info:'tag-blue' };
+  const CH_TAG = { '钉钉':'tag-blue', '邮件':'tag-purple', '短信':'tag-green', 'Webhook':'tag-gray', '企微':'tag-green' };
+
+  /* 规则数据：与告警中心 / 通知渠道页面保持一致 */
+  let RULES = [
+    { id:'cpu-high', name:'CPU 过高', desc:'节点 CPU 使用率持续越限',
+      expr:'avg by(instance) (rate(node_cpu_seconds_total{mode!="idle"}[5m])) * 100',
+      op:'>', th:80, unit:'%', dur:'5m', sev:'critical', channels:['钉钉','邮件'], on:true,
+      seed:11, base:72, amp:30, max:100 },
+    { id:'mem-low', name:'内存不足', desc:'可用内存占比过低',
+      expr:'(1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100',
+      op:'>', th:90, unit:'%', dur:'5m', sev:'critical', channels:['钉钉','短信'], on:true,
+      seed:23, base:84, amp:16, max:100 },
+    { id:'disk-full', name:'磁盘将满', desc:'/data 分区使用率越限',
+      expr:'(1 - node_filesystem_avail_bytes{mountpoint="/data"} / node_filesystem_size_bytes{mountpoint="/data"}) * 100',
+      op:'>', th:85, unit:'%', dur:'10m', sev:'warning', channels:['钉钉','邮件'], on:true,
+      seed:37, base:80, amp:12, max:100 },
+    { id:'node-down', name:'节点离线', desc:'exporter 心跳丢失',
+      expr:'up{job="node-exporter"}',
+      op:'==', th:0, unit:'', dur:'2m', sev:'critical', channels:['钉钉','短信','邮件'], on:true,
+      offline:true },
+    { id:'load-high', name:'负载过高', desc:'单核归一化负载越限',
+      expr:'node_load1 / count without(cpu, mode) (node_cpu_seconds_total{mode="idle"})',
+      op:'>', th:2, unit:'', dur:'10m', sev:'warning', channels:['邮件'], on:true,
+      seed:51, base:1.6, amp:1.6, max:4 },
+    { id:'disk-io-sat', name:'磁盘 IO 饱和', desc:'磁盘 IO 时间占比越限',
+      expr:'rate(node_disk_io_time_seconds_total[5m]) * 100',
+      op:'>', th:90, unit:'%', dur:'5m', sev:'info', channels:['Webhook'], on:false,
+      seed:67, base:70, amp:50, max:100 }
+  ];
+
+  function samplePoints(r){
+    if(r.offline) return Array(20).fill(1).concat(Array(10).fill(0), Array(18).fill(1));
+    return series(r.seed || 7, 48, r.base ?? 50, r.amp ?? 20);
+  }
+  function cmp(op, v, th){
+    switch(op){
+      case '>': return v > th; case '>=': return v >= th;
+      case '<': return v < th; case '<=': return v <= th;
+      case '==': return v === th; case '!=': return v !== th;
+    }
+    return false;
+  }
+  function condText(r){ return `${r.op} ${r.th}${r.unit}`; }
+
+  function renderRules(){
+    const q = (el('searchInput').value || '').trim().toLowerCase();
+    const sev = el('sevFilter').value, state = el('stateFilter').value;
+    const list = RULES.filter(r =>
+      (!q || r.name.toLowerCase().includes(q) || r.expr.toLowerCase().includes(q) || r.id.includes(q)) &&
+      (!sev || r.sev === sev) &&
+      (!state || (state === 'on') === r.on));
+
+    el('ruleBody').innerHTML = list.length ? list.map(r => `
+      <tr>
+        <td><strong>${esc(r.name)}</strong><div class="dim small">${esc(r.desc)}</div><div class="dim small mono">${r.id}</div></td>
+        <td><div class="mono small muted" style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.expr)}">${esc(r.expr)}</div></td>
+        <td class="num">${esc(condText(r))}</td>
+        <td class="num">${r.dur}</td>
+        <td><span class="tag ${SEV_TAG[r.sev]}"><span class="dot"></span>${r.sev}</span></td>
+        <td><div class="row" style="gap:6px">${r.channels.map(c => `<span class="tag ${CH_TAG[c] || 'tag-gray'}">${c}</span>`).join('')}</div></td>
+        <td><div class="switch ${r.on ? 'on' : ''}" onclick="toggleRule('${r.id}',this)"></div></td>
+        <td><div class="row">
+          <button class="btn btn-sm" onclick="openRuleModal('${r.id}')">编辑</button>
+          <button class="btn btn-sm btn-ghost" style="color:var(--danger)" onclick="deleteRule('${r.id}')">删除</button>
+        </div></td>
+      </tr>`).join('')
+      : '<tr><td colspan="8"><div class="empty"><div class="ico">🔍</div>没有匹配的规则</div></td></tr>';
+
+    el('ruleCount').textContent = `共 ${RULES.length} 条规则 · 启用 ${RULES.filter(r => r.on).length} · 评估间隔 30 秒`;
+  }
+
+  function toggleRule(id, sw){
+    const r = RULES.find(x => x.id === id); if(!r) return;
+    r.on = !r.on;
+    sw.classList.toggle('on', r.on);
+    el('ruleCount').textContent = `共 ${RULES.length} 条规则 · 启用 ${RULES.filter(x => x.on).length} · 评估间隔 30 秒`;
+  }
+
+  function deleteRule(id){
+    const r = RULES.find(x => x.id === id); if(!r) return;
+    if(!confirm(`确认删除规则「${r.name}」？删除后历史告警仍保留。`)) return;
+    RULES = RULES.filter(x => x.id !== id);
+    renderRules();
+  }
+
+  /* ---- 新建 / 编辑 ---- */
+  let editingId = null;
+
+  function openRuleModal(id){
+    editingId = id || null;
+    const r = id ? RULES.find(x => x.id === id) : null;
+    el('ruleModalTitle').textContent = r ? `编辑规则 · ${r.name}` : '新建告警规则';
+    el('ruleErr').style.display = 'none';
+    el('f-name').value = r ? r.name : '';
+    el('f-expr').value = r ? r.expr : '';
+    el('f-op').value = r ? r.op : '>';
+    el('f-th').value = r ? r.th : 80;
+    el('f-unit').value = r ? r.unit : '%';
+    el('f-dur').value = r ? r.dur : '5m';
+    el('f-sev').value = r ? r.sev : 'warning';
+    document.querySelectorAll('#f-channels input').forEach(cb => {
+      cb.checked = r ? r.channels.includes(cb.value) : (cb.value === '钉钉' || cb.value === '邮件');
+    });
+    previewRule = r || { seed:7, base:72, amp:30, max:100 };
+    updatePreview();
+    el('ruleModal').style.display = 'flex';
+  }
+  function closeRuleModal(){ el('ruleModal').style.display = 'none'; }
+
+  /* 预览评估：样本曲线 + 阈值线，实时统计触发次数 */
+  let previewRule = null;
+  function updatePreview(){
+    if(!previewRule) return;
+    const th = parseFloat(el('f-th').value) || 0;
+    const op = el('f-op').value;
+    const pts = samplePoints(previewRule);
+    lineChart(el('previewChart'), [
+      { color:'#3b82f6', points:pts },
+      { color:'#64748b', points:Array(pts.length).fill(th) }
+    ], { area:true, h:120, max:previewRule.offline ? 1.2 : (previewRule.max ?? Math.max(th * 1.2, 1)), min:0 });
+    const hits = pts.filter(v => cmp(op, v, th)).length;
+    el('previewInfo').textContent = `近 1 小时样本 48 点 · 按当前条件会触发 ${hits} 次`;
+  }
+
+  function saveRule(){
+    const name = el('f-name').value.trim(), expr = el('f-expr').value.trim();
+    if(!name || !expr){
+      el('ruleErr').textContent = '⚠ 规则名与 PromQL 表达式不能为空';
+      el('ruleErr').style.display = 'flex';
+      return;
+    }
+    const channels = [...document.querySelectorAll('#f-channels input:checked')].map(cb => cb.value);
+    const data = {
+      name, expr, op:el('f-op').value, th:parseFloat(el('f-th').value) || 0,
+      unit:el('f-unit').value, dur:el('f-dur').value.trim() || '5m',
+      sev:el('f-sev').value, channels, desc:'自定义规则'
+    };
+    if(editingId){
+      const r = RULES.find(x => x.id === editingId);
+      Object.assign(r, data);
+    }else{
+      RULES.push(Object.assign({ id:'rule-' + Date.now().toString(36), on:true, seed:17, base:data.th * 0.9, amp:data.th * 0.3, max:Math.max(data.th * 1.2, 1) }, data));
+    }
+    closeRuleModal();
+    renderRules();
+    const b = el('saveBanner');
+    b.textContent = `✓ 规则「${name}」已保存${editingId ? '并更新' : '并启用'}，30 秒内生效`;
+    b.style.display = 'flex';
+    setTimeout(() => b.style.display = 'none', 3500);
+  }
+
+  renderRules();
+</script>
+</body>
+</html>

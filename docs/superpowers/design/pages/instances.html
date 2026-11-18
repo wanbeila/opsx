@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>实例管理 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body data-page="instances" data-title="实例管理">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>实例管理</h1>
+      <div class="sub">共 7 个实例 · 健康 5 · 降级 1 · 部署中 1 · 可升级 3</div>
+    </div>
+    <div class="row">
+      <a class="btn" href="deployments.html">🚀 部署编排</a>
+      <button class="btn btn-primary" onclick="openUpgrade('docker-engine@web-04')">⬆ 批量升级</button>
+    </div>
+  </div>
+
+  <div id="upAlert" class="alert alert-success mb-16" style="display:none"></div>
+
+  <!-- 过滤条 -->
+  <div class="card card-pad mb-16">
+    <div class="row wrap">
+      <input class="input" style="max-width:260px" placeholder="🔍 搜索实例名 / 节点">
+      <select class="input" style="max-width:140px"><option>全部分组</option><option>prod</option><option>staging</option><option>edge</option></select>
+      <select class="input" style="max-width:170px"><option>全部包</option><option>docker-engine</option><option>node-exporter</option></select>
+      <select class="input" style="max-width:140px"><option>全部状态</option><option>健康</option><option>降级</option><option>部署中</option></select>
+      <div class="spacer"></div>
+      <span class="dim small">readiness 每 3 秒探测 · 上次 12:47:01</span>
+    </div>
+  </div>
+
+  <!-- 实例表格 -->
+  <div class="card table-wrap">
+    <table class="tbl">
+      <thead><tr>
+        <th>实例名</th><th>节点</th><th>当前版本</th><th>版本状态</th><th>健康（readiness）</th>
+        <th>运行时长</th><th>最近部署</th><th>操作</th>
+      </tr></thead>
+      <tbody>
+        <tr class="clickable" onclick="openDrawer('docker-engine@web-01')">
+          <td><strong>docker-engine@web-01</strong><div class="dim small mono">inst-7f3a…c21d</div></td>
+          <td>web-01 <span class="tag tag-blue">prod</span></td>
+          <td class="num">29.9.3-1</td>
+          <td><span class="tag tag-green">最新</span></td>
+          <td><span class="tag tag-green"><span class="dot"></span>健康</span></td>
+          <td class="num">14m</td>
+          <td class="dim small">dep-0148 · 今天 12:33</td>
+          <td onclick="event.stopPropagation()">
+            <button class="btn btn-sm" disabled>升级</button>
+            <button class="btn btn-sm btn-ghost" onclick="openDrawer('docker-engine@web-01')">回滚</button>
+            <button class="btn btn-sm btn-ghost" onclick="openDrawer('docker-engine@web-01')">详情</button>
+            <button class="btn btn-sm btn-ghost" title="重启实例">↻</button>
+          </td>
+        </tr>
+        <tr class="clickable" onclick="openDrawer('docker-engine@web-02')">
+          <td><strong>docker-engine@web-02</strong><div class="dim small mono">inst-7f3a…c9e4</div></td>
+          <td>web-02 <span class="tag tag-blue">prod</span></td>
+          <td class="num">29.9.3-1</td>
+          <td><span class="tag tag-green">最新</span></td>
+          <td><span class="tag tag-green"><span class="dot"></span>健康</span></td>
+          <td class="num">12m</td>
+          <td class="dim small">dep-0148 · 今天 12:35</td>
+          <td onclick="event.stopPropagation()">
+            <button class="btn btn-sm" disabled>升级</button>
+            <button class="btn btn-sm btn-ghost" onclick="openDrawer('docker-engine@web-02')">回滚</button>
+            <button class="btn btn-sm btn-ghost" onclick="openDrawer('docker-engine@web-02')">详情</button>
+            <button class="btn btn-sm btn-ghost" title="重启实例">↻</button>
+          </td>
+        </tr>
+        <tr class="clickable" onclick="openDrawer('docker-engine@web-03')">
+          <td><strong>docker-engine@web-03</strong><div class="dim small mono">inst-7f3a…d05b</div></td>
+          <td>web-03 <span class="tag tag-blue">prod</span></td>
+          <td class="num">29.9.2-1</td>
+          <td><span class="tag tag-blue"><span class="dot"></span>部署中</span></td>
+          <td><span class="tag tag-yellow"><span class="dot"></span>检测中</span></td>
+          <td class="dim">—</td>
+          <td class="dim small">dep-0148 · 进行中</td>
+          <td onclick="event.stopPropagation()">
+            <button class="btn btn-sm" disabled>升级</button>
+            <button class="btn btn-sm btn-ghost" disabled>回滚</button>
+            <button class="btn btn-sm btn-ghost" onclick="openDrawer('docker-engine@web-03')">详情</button>
+            <button class="btn btn-sm btn-ghost" disabled title="部署中不可重启">↻</button>
+          </td>
+        </tr>
+        <tr class="clickable" onclick="openDrawer('docker-engine@web-04')">
+          <td><strong>docker-engine@web-04</strong><div class="dim small mono">inst-7f3a…d77a</div></td>
+          <td>web-04 <span class="tag tag-blue">prod</span></td>
+          <td class="num">29.9.2-1</td>
+          <td><span class="tag tag-purple">可升级 → 29.9.3-1</span></td>
+          <td><span class="tag tag-green"><span class="dot"></span>健康</span></td>
+          <td class="num">2d 14h</td>
+          <td class="dim small">dep-0145 · 11-15（回滚）</td>
+          <td onclick="event.stopPropagation()">
+            <button class="btn btn-sm btn-primary" onclick="openUpgrade('docker-engine@web-04')">升级</button>
+            <button class="btn btn-sm btn-ghost" onclick="openDrawer('docker-engine@web-04')">回滚</button>
+            <button class="btn btn-sm btn-ghost" onclick="openDrawer('docker-engine@web-04')">详情</button>
+            <button class="btn btn-sm btn-ghost" title="重启实例">↻</button>
+          </td>
+        </tr>
+        <tr class="clickable" onclick="openDrawer('docker-engine@web-05')">
+          <td><strong>docker-engine@web-05</strong><div class="dim small mono">inst-7f3a…e102</div></td>
+          <td>web-05 <span class="tag tag-blue">prod</span></td>
+          <td class="num">29.9.2-1</td>
+          <td><span class="tag tag-purple">可升级 → 29.9.3-1</span></td>
+          <td><span class="tag tag-green"><span class="dot"></span>健康</span></td>
+          <td class="num">26d 3h</td>
+          <td class="dim small">dep-0132 · 10-23</td>
+          <td onclick="event.stopPropagation()">
+            <button class="btn btn-sm btn-primary" onclick="openUpgrade('docker-engine@web-05')">升级</button>
+            <button class="btn btn-sm btn-ghost" onclick="openDrawer('docker-engine@web-05')">回滚</button>
+            <button class="btn btn-sm btn-ghost" onclick="openDrawer('docker-engine@web-05')">详情</button>
+            <button class="btn btn-sm btn-ghost" title="重启实例">↻</button>
+          </td>
+        </tr>
+        <tr class="clickable" onclick="openDrawer('docker-engine@edge-sh-03')">
+          <td><strong>docker-engine@edge-sh-03</strong><div class="dim small mono">inst-8b21…f33c</div></td>
+          <td>edge-sh-03 <span class="tag tag-purple">edge</span></td>
+          <td class="num">29.9.2-1</td>
+          <td><span class="tag tag-purple">可升级 → 29.9.3-1</span></td>
+          <td><span class="tag tag-yellow"><span class="dot"></span>降级</span><div class="dim small">readiness 间歇超时</div></td>
+          <td class="num">41d 22h</td>
+          <td class="dim small">dep-0143 · 11-12（取消）</td>
+          <td onclick="event.stopPropagation()">
+            <button class="btn btn-sm btn-primary" onclick="openUpgrade('docker-engine@edge-sh-03')">升级</button>
+            <button class="btn btn-sm btn-ghost" onclick="openDrawer('docker-engine@edge-sh-03')">回滚</button>
+            <button class="btn btn-sm btn-ghost" onclick="openDrawer('docker-engine@edge-sh-03')">详情</button>
+            <button class="btn btn-sm btn-ghost" title="重启实例">↻</button>
+          </td>
+        </tr>
+        <tr class="clickable" onclick="openDrawer('node-exporter@db-01')">
+          <td><strong>node-exporter@db-01</strong><div class="dim small mono">inst-9c04…a8f1</div></td>
+          <td>db-01 <span class="tag tag-blue">prod</span></td>
+          <td class="num">1.9.1-1</td>
+          <td><span class="tag tag-green">最新</span></td>
+          <td><span class="tag tag-green"><span class="dot"></span>健康</span></td>
+          <td class="num">4d 3h</td>
+          <td class="dim small">dep-0146 · 11-14</td>
+          <td onclick="event.stopPropagation()">
+            <button class="btn btn-sm" disabled>升级</button>
+            <button class="btn btn-sm btn-ghost" onclick="openDrawer('node-exporter@db-01')">回滚</button>
+            <button class="btn btn-sm btn-ghost" onclick="openDrawer('node-exporter@db-01')">详情</button>
+            <button class="btn btn-sm btn-ghost" title="重启实例">↻</button>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="row-between mt-16">
+    <span class="dim small">显示 1–7 条，共 7 条 · 版本状态以包仓库最新 revision 为基准</span>
+    <a href="packages.html">查看安装包 →</a>
+  </div>
+
+  <!-- 升级模态框 -->
+  <div id="upMask" class="modal-mask" style="display:none">
+    <div class="modal">
+      <div class="modal-head"><h3 id="upTitle">升级实例</h3><button class="modal-close" onclick="closeUpgrade()">✕</button></div>
+      <div class="modal-body">
+        <div class="row mb-16" style="justify-content:center;gap:16px">
+          <div style="text-align:center"><div class="dim small mb-8">当前版本</div><span class="tag tag-gray mono" style="font-size:14px;padding:6px 14px" id="upFrom">29.9.2-1</span></div>
+          <div style="font-size:20px;color:var(--text-3)">→</div>
+          <div style="text-align:center"><div class="dim small mb-8">目标版本</div><span class="tag tag-blue mono" style="font-size:14px;padding:6px 14px" id="upTo">29.9.3-1</span></div>
+        </div>
+        <div class="field"><label>变更摘要（docker-engine 29.9.3）</label>
+          <div class="card card-pad small" style="line-height:1.9">
+            · dockerd 29.9.2 → 29.9.3：修复并发拉取镜像死锁<br>
+            · runc 1.3.3 → 1.3.4：修复 CVE-2026-31822<br>
+            · 内置 containerd 2.1.3 → 2.1.4<br>
+            · 配置模板无变更，现有 daemon.json 参数完全兼容
+          </div>
+        </div>
+        <div class="row-between mb-16">
+          <div>
+            <div style="font-weight:600">失败自动回滚</div>
+            <div class="dim small">readiness 连续 20 次失败（3s 间隔）后，current 自动切回 <span class="mono" id="upRb">29.9.2-1</span></div>
+          </div>
+          <div class="switch on" onclick="this.classList.toggle('on')"></div>
+        </div>
+        <div class="alert alert-warn">⚠ 升级将重启 opsx-docker 服务（约 5–10 秒）。已启用 live-restore，运行中的容器不受影响；建议避开业务高峰执行。</div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeUpgrade()">取消</button>
+        <button class="btn btn-primary" onclick="confirmUpgrade()">确认升级</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 实例详情抽屉 -->
+  <div id="drawerMask" class="drawer-mask" style="display:none" onclick="closeDrawer()"></div>
+  <div id="drawer" class="drawer" style="display:none">
+    <div class="drawer-head">
+      <div>
+        <strong id="dName" style="font-size:16px">docker-engine@web-01</strong> <span id="dHealth" class="tag tag-green"><span class="dot"></span>健康</span>
+        <div class="dim small mono mt-8" id="dSub">web-01 · prod · inst-7f3a…c21d</div>
+      </div>
+      <button class="modal-close" onclick="closeDrawer()">✕</button>
+    </div>
+    <div class="drawer-body">
+      <div class="row mb-16">
+        <button class="btn btn-sm btn-primary" id="dUpBtn">⬆ 升级</button>
+        <button class="btn btn-sm">↩ 回滚</button>
+        <button class="btn btn-sm">↻ 重启</button>
+        <button class="btn btn-sm">📜 日志</button>
+      </div>
+
+      <div class="grid grid-2 mb-16">
+        <div class="card card-pad">
+          <div class="card-title">健康 · readiness</div>
+          <div id="dHealthKv"></div>
+        </div>
+        <div class="card card-pad">
+          <div class="card-title">实例信息</div>
+          <div id="dInfoKv"></div>
+        </div>
+      </div>
+
+      <div class="card card-pad mb-16">
+        <div class="card-title">版本历史<span class="dim small">current 符号链接切换记录</span></div>
+        <div class="timeline" id="dTimeline"></div>
+      </div>
+
+      <div class="card card-pad mb-16">
+        <div class="card-title">当前配置<span class="dim small mono" id="dCfgPath"></span></div>
+        <div class="codeblock" id="dCfg"></div>
+      </div>
+
+      <div class="card card-pad">
+        <div class="card-title">资源占用（进程级 · 近 1 小时）</div>
+        <div class="grid grid-2">
+          <div>
+            <div class="row-between small mb-8"><span class="muted">CPU</span><span class="mono" id="dCpuV"></span></div>
+            <div class="spark" style="height:36px" id="dCpuSpark"></div>
+          </div>
+          <div>
+            <div class="row-between small mb-8"><span class="muted">内存 RSS</span><span class="mono" id="dMemV"></span></div>
+            <div class="spark" style="height:36px" id="dMemSpark"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+
+  const DAEMON = p => `{
+  "data-root": "${p.root}",
+  "registry-mirrors": ${p.mirrors},
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "${p.size}",
+    "max-file": "${p.file}"
+  }
+}`;
+  const prodP = {root:'/data/docker', mirrors:'[\n    "https://mirror.opsx.internal"\n  ]', size:'100m', file:'3'};
+  const edgeP = {root:'/data/docker', mirrors:'[]', size:'100m', file:'3'};
+
+  const INST = {
+    'docker-engine@web-01': {
+      node:'web-01', group:'prod', pkg:'docker-engine', ver:'29.9.3-1', latest:true,
+      health:['tag-green','健康'], uptime:'14m', last:'dep-0148 · 今天 12:33',
+      ok:412, lastCheck:'12:46:58', seed:11, cpu:'6.2%', mem:'182 MB',
+      cfgPath:'/opt/opsx/apps/docker-engine/shared/daemon.json', cfg:DAEMON(prodP),
+      hist:[
+        {v:'29.9.3-1', t:'今天 12:33', note:'dep-0148 · admin · 升级成功，readiness 通过', cls:'ok', cur:true},
+        {v:'29.9.2-1', t:'10-23 09:15', note:'dep-0132 · admin · 初始安装', cls:'ok'}
+      ]
+    },
+    'docker-engine@web-02': {
+      node:'web-02', group:'prod', pkg:'docker-engine', ver:'29.9.3-1', latest:true,
+      health:['tag-green','健康'], uptime:'12m', last:'dep-0148 · 今天 12:35',
+      ok:388, lastCheck:'12:46:59', seed:23, cpu:'8.4%', mem:'196 MB',
+      cfgPath:'/opt/opsx/apps/docker-engine/shared/daemon.json', cfg:DAEMON(prodP),
+      hist:[
+        {v:'29.9.3-1', t:'今天 12:35', note:'dep-0148 · admin · 升级成功，readiness 通过', cls:'ok', cur:true},
+        {v:'29.9.2-1', t:'10-23 09:17', note:'dep-0132 · admin · 初始安装', cls:'ok'}
+      ]
+    },
+    'docker-engine@web-03': {
+      node:'web-03', group:'prod', pkg:'docker-engine', ver:'29.9.2-1', latest:false, deploying:true,
+      health:['tag-yellow','检测中'], uptime:'—', last:'dep-0148 · 进行中',
+      ok:0, lastCheck:'12:47:00', seed:37, cpu:'—', mem:'—',
+      cfgPath:'/opt/opsx/apps/docker-engine/shared/daemon.json', cfg:DAEMON(prodP),
+      hist:[
+        {v:'29.9.3-1', t:'今天 12:41', note:'dep-0148 · admin · 安装中（systemd.start）', cls:'run', cur:true},
+        {v:'29.9.2-1', t:'10-23 09:19', note:'dep-0132 · admin · 初始安装', cls:'ok'}
+      ]
+    },
+    'docker-engine@web-04': {
+      node:'web-04', group:'prod', pkg:'docker-engine', ver:'29.9.2-1', latest:false,
+      health:['tag-green','健康'], uptime:'2d 14h', last:'dep-0145 · 11-15（回滚）',
+      ok:82140, lastCheck:'12:46:57', seed:41, cpu:'4.1%', mem:'171 MB',
+      cfgPath:'/opt/opsx/apps/docker-engine/shared/daemon.json', cfg:DAEMON(prodP),
+      hist:[
+        {v:'29.9.2-1', t:'11-15 22:48', note:'dep-0145 · 自动回滚 · readiness 超时后切回旧 release', cls:'ok', cur:true},
+        {v:'29.9.3-1', t:'11-15 22:40', note:'dep-0145 · admin · 升级失败：docker info 连续 20 次超时', cls:'err'},
+        {v:'29.9.2-1', t:'10-23 09:21', note:'dep-0132 · admin · 初始安装', cls:'ok'}
+      ]
+    },
+    'docker-engine@web-05': {
+      node:'web-05', group:'prod', pkg:'docker-engine', ver:'29.9.2-1', latest:false,
+      health:['tag-green','健康'], uptime:'26d 3h', last:'dep-0132 · 10-23',
+      ok:746520, lastCheck:'12:46:58', seed:53, cpu:'3.6%', mem:'164 MB',
+      cfgPath:'/opt/opsx/apps/docker-engine/shared/daemon.json', cfg:DAEMON(prodP),
+      hist:[
+        {v:'29.9.2-1', t:'10-23 09:23', note:'dep-0132 · admin · 初始安装', cls:'ok', cur:true}
+      ]
+    },
+    'docker-engine@edge-sh-03': {
+      node:'edge-sh-03', group:'edge', pkg:'docker-engine', ver:'29.9.2-1', latest:false,
+      health:['tag-yellow','降级'], uptime:'41d 22h', last:'dep-0143 · 11-12（取消）',
+      ok:0, lastCheck:'12:44:02', seed:67, cpu:'11.8%', mem:'243 MB',
+      cfgPath:'/opt/opsx/apps/docker-engine/shared/daemon.json', cfg:DAEMON(edgeP),
+      hist:[
+        {v:'29.9.2-1', t:'10-08 14:20', note:'dep-0121 · admin · 初始安装', cls:'ok', cur:true},
+        {v:'29.9.3-1', t:'11-12 15:31', note:'dep-0143 · 升级取消（节点离线，未切换 current）', cls:''}
+      ]
+    },
+    'node-exporter@db-01': {
+      node:'db-01', group:'prod', pkg:'node-exporter', ver:'1.9.1-1', latest:true,
+      health:['tag-green','健康'], uptime:'4d 3h', last:'dep-0146 · 11-14',
+      ok:115200, lastCheck:'12:46:59', seed:71, cpu:'0.8%', mem:'24 MB',
+      cfgPath:'/opt/opsx/apps/node-exporter/units/opsx-node-exporter.service',
+      cfg:`[Unit]
+Description=opsx node-exporter 1.9.1
+After=network-online.target
+
+[Service]
+ExecStart=/opt/opsx/apps/node-exporter/releases/1.9.1-1/bin/node_exporter \\
+  --web.listen-address=127.0.0.1:9100 \\
+  --collector.systemd
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target`,
+      hist:[
+        {v:'1.9.1-1', t:'11-14 09:24', note:'dep-0146 · 李婧 · 升级成功', cls:'ok', cur:true},
+        {v:'1.8.2-1', t:'09-02 10:40', note:'dep-0098 · admin · 初始安装', cls:'ok'}
+      ]
+    }
+  };
+
+  /* ===== 升级模态框 ===== */
+  let upTarget = null;
+  function openUpgrade(name){
+    const d = INST[name]; upTarget = name;
+    el('upTitle').textContent = '升级实例 · ' + name;
+    el('upFrom').textContent = d.ver;
+    el('upTo').textContent = d.pkg === 'docker-engine' ? '29.9.3-1' : d.ver;
+    el('upRb').textContent = d.ver;
+    el('upMask').style.display = 'flex';
+  }
+  function closeUpgrade(){ el('upMask').style.display = 'none'; }
+  function confirmUpgrade(){
+    const d = INST[upTarget];
+    closeUpgrade();
+    el('upAlert').innerHTML = '✓ 升级任务已创建：<strong>' + upTarget + '</strong> ' + d.ver +
+      ' → 29.9.3-1（task t-20261118-0093），失败将自动回滚。可在「任务」页跟踪。';
+    el('upAlert').style.display = 'flex';
+    window.scrollTo({top: 0});
+  }
+
+  /* ===== 详情抽屉 ===== */
+  function openDrawer(name){
+    const d = INST[name];
+    el('dName').textContent = name;
+    el('dHealth').className = 'tag ' + d.health[0];
+    el('dHealth').innerHTML = '<span class="dot"></span>' + d.health[1];
+    el('dSub').textContent = d.node + ' · ' + d.group + ' · scope: node';
+    el('dUpBtn').disabled = d.latest || d.deploying;
+
+    const checkCmd = d.pkg === 'docker-engine' ? 'docker info' : 'curl 127.0.0.1:9100/metrics';
+    el('dHealthKv').innerHTML =
+      kv('检查命令', '<span class="mono small">' + checkCmd + '</span>') +
+      kv('探测间隔 / 失败阈值', '3s / 20 次') +
+      kv('连续成功', d.ok ? d.ok.toLocaleString() + ' 次' : '0 次') +
+      kv('最近检查', d.lastCheck) +
+      kv('结果', d.health[1] === '健康'
+        ? '<span class="tag tag-green">通过</span>'
+        : d.deploying ? '<span class="tag tag-yellow">等待新版本就绪</span>'
+        : '<span class="tag tag-yellow">间歇超时（3/20）</span>');
+
+    el('dInfoKv').innerHTML =
+      kv('安装包', d.pkg) +
+      kv('当前版本', '<span class="mono">' + d.ver + '</span>') +
+      kv('release 目录', '<span class="mono small">releases/' + d.ver + '/</span>') +
+      kv('current 链接', '<span class="mono small">/opt/opsx/apps/' + d.pkg + '/current</span>') +
+      kv('运行时长', d.uptime) +
+      kv('最近部署', d.last);
+
+    el('dTimeline').innerHTML = d.hist.map(h => `
+      <div class="tl-item ${h.cls}">
+        <div class="tl-head"><strong class="mono">${h.v}</strong>
+          ${h.cur ? '<span class="tag tag-blue">current</span>' : ''}
+          <span class="tl-time">${h.t}</span></div>
+        <div class="tl-body">${h.note}</div>
+      </div>`).join('');
+
+    el('dCfgPath').textContent = d.cfgPath;
+    el('dCfg').textContent = d.cfg;
+
+    el('dCpuV').textContent = d.cpu;
+    el('dMemV').textContent = d.mem;
+    spark(el('dCpuSpark'), series(d.seed, 40, parseFloat(d.cpu) || 2, 6), '#3b82f6');
+    spark(el('dMemSpark'), series(d.seed + 3, 40, parseInt(d.mem) || 30, 24), '#8b5cf6');
+
+    el('drawer').style.display = 'flex';
+    el('drawerMask').style.display = 'block';
+  }
+  function kv(k, v){ return '<div class="kv"><span class="k">' + k + '</span><span class="v">' + v + '</span></div>'; }
+  function closeDrawer(){
+    el('drawer').style.display = 'none';
+    el('drawerMask').style.display = 'none';
+  }
+</script>
+</body>
+</html>

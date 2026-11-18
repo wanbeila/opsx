@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>通知渠道 · opsx</title>
+<link rel="stylesheet" href="../assets/opsx.css">
+</head>
+<body data-page="alert-rules" data-title="通知渠道">
+<main class="content">
+
+  <div class="page-head">
+    <div>
+      <h1>通知渠道</h1>
+      <div class="sub">5 个渠道 · 启用 3 · 近 24 小时发送 128 条 · 成功率 98.4%</div>
+    </div>
+    <div class="row">
+      <a class="btn" href="alert-rules.html">⚙ 告警规则</a>
+      <button class="btn btn-primary" onclick="openChannelModal('wecom')">＋ 添加渠道</button>
+    </div>
+  </div>
+
+  <div id="saveBanner" class="alert alert-success mb-16" style="display:none"></div>
+
+  <!-- 渠道卡片 -->
+  <div class="grid grid-3 mb-24">
+
+    <div class="card card-pad" id="card-dingtalk">
+      <div class="row-between mb-16">
+        <div class="row">
+          <div style="width:42px;height:42px;border-radius:10px;background:var(--primary-soft);display:flex;align-items:center;justify-content:center;font-size:20px">💬</div>
+          <div><strong>钉钉</strong><div class="dim small">群机器人 · ops-oncall</div></div>
+        </div>
+        <span class="tag tag-green" id="cs-dingtalk"><span class="dot"></span>启用</span>
+      </div>
+      <div class="kv"><span class="k">近 24 小时发送</span><span class="v mono">86 条</span></div>
+      <div class="kv"><span class="k">成功率</span><span class="v" style="color:var(--success)">98.8%</span></div>
+      <div class="kv"><span class="k">最近发送</span><span class="v small">今天 12:42:18</span></div>
+      <div class="spark mt-8" id="spark-dingtalk"></div>
+      <div class="row mt-16">
+        <button class="btn btn-sm" onclick="openChannelModal('dingtalk')">配置</button>
+        <button class="btn btn-sm" id="ct-btn-dingtalk" onclick="testCard('dingtalk')">📤 测试</button>
+      </div>
+      <div class="alert alert-success mt-16" id="ct-dingtalk" style="display:none">✓ 测试消息已发送到「ops-oncall」群，请到钉钉确认</div>
+    </div>
+
+    <div class="card card-pad" id="card-email">
+      <div class="row-between mb-16">
+        <div class="row">
+          <div style="width:42px;height:42px;border-radius:10px;background:var(--purple-soft);display:flex;align-items:center;justify-content:center;font-size:20px">✉️</div>
+          <div><strong>邮件</strong><div class="dim small">SMTP · ops***@example.com</div></div>
+        </div>
+        <span class="tag tag-green" id="cs-email"><span class="dot"></span>启用</span>
+      </div>
+      <div class="kv"><span class="k">近 24 小时发送</span><span class="v mono">32 条</span></div>
+      <div class="kv"><span class="k">成功率</span><span class="v" style="color:var(--success)">100%</span></div>
+      <div class="kv"><span class="k">最近发送</span><span class="v small">今天 12:42:19</span></div>
+      <div class="spark mt-8" id="spark-email"></div>
+      <div class="row mt-16">
+        <button class="btn btn-sm" onclick="openChannelModal('email')">配置</button>
+        <button class="btn btn-sm" id="ct-btn-email" onclick="testCard('email')">📤 测试</button>
+      </div>
+      <div class="alert alert-success mt-16" id="ct-email" style="display:none">✓ 测试邮件已发送到 ops***@example.com，请查收</div>
+    </div>
+
+    <div class="card card-pad" id="card-webhook">
+      <div class="row-between mb-16">
+        <div class="row">
+          <div style="width:42px;height:42px;border-radius:10px;background:rgba(6,182,212,.12);display:flex;align-items:center;justify-content:center;font-size:20px">🔗</div>
+          <div><strong>Webhook</strong><div class="dim small">POST JSON · hooks.example.com</div></div>
+        </div>
+        <span class="tag tag-green" id="cs-webhook"><span class="dot"></span>启用</span>
+      </div>
+      <div class="kv"><span class="k">近 24 小时发送</span><span class="v mono">10 条</span></div>
+      <div class="kv"><span class="k">成功率</span><span class="v" style="color:var(--warning)">90.0%</span></div>
+      <div class="kv"><span class="k">最近发送</span><span class="v small">今天 12:16:02</span></div>
+      <div class="spark mt-8" id="spark-webhook"></div>
+      <div class="row mt-16">
+        <button class="btn btn-sm" onclick="openChannelModal('webhook')">配置</button>
+        <button class="btn btn-sm" id="ct-btn-webhook" onclick="testCard('webhook')">📤 测试</button>
+      </div>
+      <div class="alert alert-success mt-16" id="ct-webhook" style="display:none">✓ 测试请求已发送 · HTTP 200 · 耗时 184ms</div>
+    </div>
+
+    <div class="card card-pad" id="card-wecom">
+      <div class="row-between mb-16">
+        <div class="row">
+          <div style="width:42px;height:42px;border-radius:10px;background:rgba(148,163,184,.12);display:flex;align-items:center;justify-content:center;font-size:20px">🏢</div>
+          <div><strong>企业微信</strong><div class="dim small">群机器人 · 未配置</div></div>
+        </div>
+        <span class="tag tag-gray" id="cs-wecom"><span class="dot"></span>未配置</span>
+      </div>
+      <div class="kv"><span class="k">近 24 小时发送</span><span class="v dim">—</span></div>
+      <div class="kv"><span class="k">成功率</span><span class="v dim">—</span></div>
+      <div class="kv"><span class="k">最近发送</span><span class="v dim">暂无记录</span></div>
+      <div class="dim small mt-16" style="min-height:52px">配置群机器人 Webhook 后启用，支持 @成员 提醒。</div>
+      <div class="row mt-16">
+        <button class="btn btn-sm btn-primary" onclick="openChannelModal('wecom')">配置</button>
+        <button class="btn btn-sm" id="ct-btn-wecom" onclick="testCard('wecom')" disabled>📤 测试</button>
+      </div>
+      <div class="alert alert-success mt-16" id="ct-wecom" style="display:none">✓ 测试消息已发送到企业微信群，请确认</div>
+    </div>
+
+    <div class="card card-pad" id="card-sms">
+      <div class="row-between mb-16">
+        <div class="row">
+          <div style="width:42px;height:42px;border-radius:10px;background:rgba(148,163,184,.12);display:flex;align-items:center;justify-content:center;font-size:20px">📱</div>
+          <div><strong>短信</strong><div class="dim small">阿里云短信 · 未配置</div></div>
+        </div>
+        <span class="tag tag-gray" id="cs-sms"><span class="dot"></span>未配置</span>
+      </div>
+      <div class="kv"><span class="k">近 24 小时发送</span><span class="v dim">—</span></div>
+      <div class="kv"><span class="k">成功率</span><span class="v dim">—</span></div>
+      <div class="kv"><span class="k">最近发送</span><span class="v dim">暂无记录</span></div>
+      <div class="dim small mt-16" style="min-height:52px">建议仅用于 critical 级别告警，需配置签名与模板。</div>
+      <div class="row mt-16">
+        <button class="btn btn-sm btn-primary" onclick="openChannelModal('sms')">配置</button>
+        <button class="btn btn-sm" id="ct-btn-sms" onclick="testCard('sms')" disabled>📤 测试</button>
+      </div>
+      <div class="alert alert-success mt-16" id="ct-sms" style="display:none">✓ 测试短信已发送到 138****8000，请查收</div>
+    </div>
+
+  </div>
+
+  <!-- 发送记录 -->
+  <div class="card">
+    <div class="card-title" style="padding:20px 20px 0">发送记录
+      <div class="row">
+        <select class="input" style="max-width:130px"><option>全部渠道</option><option>钉钉</option><option>邮件</option><option>Webhook</option><option>企微</option><option>短信</option></select>
+        <select class="input" style="max-width:120px"><option>全部状态</option><option>成功</option><option>失败</option></select>
+        <select class="input" style="max-width:130px"><option>近 24 小时</option><option>近 7 天</option><option>近 30 天</option></select>
+      </div>
+    </div>
+    <div class="table-wrap mt-16">
+      <table class="tbl">
+        <thead><tr>
+          <th>时间</th><th>渠道</th><th>告警</th><th>状态</th><th>重试</th>
+        </tr></thead>
+        <tbody>
+          <tr>
+            <td class="num">今天 12:42:18</td>
+            <td><span class="tag tag-blue">钉钉</span></td>
+            <td><strong>CPU 过高</strong> <span class="dim small">· db-01</span></td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td class="num">0</td>
+          </tr>
+          <tr>
+            <td class="num">今天 12:42:19</td>
+            <td><span class="tag tag-purple">邮件</span></td>
+            <td><strong>CPU 过高</strong> <span class="dim small">· db-01</span></td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td class="num">0</td>
+          </tr>
+          <tr>
+            <td class="num">今天 12:37:06</td>
+            <td><span class="tag tag-blue">钉钉</span></td>
+            <td><strong>磁盘将满</strong> <span class="dim small">· db-01</span></td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td class="num">0</td>
+          </tr>
+          <tr>
+            <td class="num">今天 12:16:02</td>
+            <td><span class="tag tag-gray">Webhook</span></td>
+            <td><strong>节点离线</strong> <span class="dim small">· cache-02</span></td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span><div class="dim small">第 1 次重试成功</div></td>
+            <td class="num">1</td>
+          </tr>
+          <tr>
+            <td class="num">今天 12:15:44</td>
+            <td><span class="tag tag-gray">Webhook</span></td>
+            <td><strong>节点离线</strong> <span class="dim small">· cache-02</span></td>
+            <td><span class="tag tag-red"><span class="dot"></span>失败</span><div class="dim small">HTTP 502 · 网关超时</div></td>
+            <td class="num">2</td>
+          </tr>
+          <tr>
+            <td class="num">今天 12:11:08</td>
+            <td><span class="tag tag-blue">钉钉</span></td>
+            <td><strong>CPU 过高</strong> <span class="dim small">· web-02</span></td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td class="num">0</td>
+          </tr>
+          <tr>
+            <td class="num">今天 11:32:08</td>
+            <td><span class="tag tag-blue">钉钉</span></td>
+            <td><strong>CPU 过高</strong> <span class="dim small">· db-01</span></td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td class="num">0</td>
+          </tr>
+          <tr>
+            <td class="num">今天 11:32:09</td>
+            <td><span class="tag tag-purple">邮件</span></td>
+            <td><strong>CPU 过高</strong> <span class="dim small">· db-01</span></td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td class="num">0</td>
+          </tr>
+          <tr>
+            <td class="num">今天 10:47:25</td>
+            <td><span class="tag tag-blue">钉钉</span></td>
+            <td><strong>节点离线</strong> <span class="dim small">· cache-02</span></td>
+            <td><span class="tag tag-green"><span class="dot"></span>成功</span></td>
+            <td class="num">0</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="row-between mt-16">
+    <span class="dim small">显示 1–9 条，共 128 条 · 失败自动重试 3 次（间隔 10s / 30s / 60s）</span>
+    <div class="row">
+      <button class="btn btn-sm">‹</button>
+      <button class="btn btn-sm btn-primary">1</button>
+      <button class="btn btn-sm">2</button>
+      <button class="btn btn-sm">3</button>
+      <button class="btn btn-sm">…</button>
+      <button class="btn btn-sm">15</button>
+      <button class="btn btn-sm">›</button>
+    </div>
+  </div>
+
+  <!-- 渠道配置模态框 -->
+  <div id="channelModal" class="modal-mask" style="display:none">
+    <div class="modal lg">
+      <div class="modal-head"><h3 id="chModalTitle">配置渠道 · 钉钉</h3><button class="modal-close" onclick="closeChannelModal()">✕</button></div>
+      <div class="modal-body">
+        <div class="field"><label>渠道类型</label>
+          <select class="input" id="ch-type" onchange="switchType(this.value)">
+            <option value="dingtalk">钉钉 · 群机器人</option>
+            <option value="wecom">企业微信 · 群机器人</option>
+            <option value="webhook">Webhook · 自定义 HTTP</option>
+            <option value="email">邮件 · SMTP</option>
+            <option value="sms">短信 · 云服务商</option>
+          </select>
+        </div>
+
+        <!-- 钉钉 -->
+        <div id="sec-dingtalk">
+          <div class="field"><label>Webhook URL</label>
+            <input class="input mono" value="https://oapi.dingtalk.com/robot/send?access_token=9f8e7d6c5b4a39281706f5e4d3c2b1a0">
+          </div>
+          <div class="field"><label>加签密钥</label>
+            <input class="input mono" value="SECe4d5c6b7a8990f1e2d3c4b5a69788990aabbccddeeff001122334455">
+            <div class="hint">安全设置选择「加签」时必填，复制机器人安全设置中的 SEC 开头密钥</div>
+          </div>
+          <div class="field"><label>@手机号</label>
+            <input class="input mono" value="13811118000, 13911119000">
+            <div class="hint">多个用逗号分隔；留空则不 @ 任何人</div>
+          </div>
+        </div>
+
+        <!-- 企业微信 -->
+        <div id="sec-wecom" style="display:none">
+          <div class="field"><label>Webhook URL</label>
+            <input class="input mono" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxxxxxx-xxxx-xxxx">
+            <div class="hint">在企业微信群 → 群机器人 → 添加机器人后获取</div>
+          </div>
+          <div class="field"><label>@成员（userid）</label>
+            <input class="input mono" placeholder="zhangsan, lisi（留空则不 @）">
+          </div>
+        </div>
+
+        <!-- Webhook -->
+        <div id="sec-webhook" style="display:none">
+          <div class="field"><label>URL</label>
+            <input class="input mono" value="https://hooks.example.com/alert">
+          </div>
+          <div class="grid grid-2">
+            <div class="field"><label>请求方法</label>
+              <select class="input"><option>POST</option><option>GET</option></select>
+            </div>
+            <div class="field"><label>超时</label>
+              <select class="input"><option>10 秒</option><option>30 秒</option><option>60 秒</option></select>
+            </div>
+          </div>
+          <div class="field"><label>自定义 Header（可选）</label>
+            <input class="input mono" placeholder="Authorization: Bearer xxxxxx">
+            <div class="hint">请求体为 JSON，包含 alertname / node / severity / value / fired_at 字段</div>
+          </div>
+        </div>
+
+        <!-- 邮件 -->
+        <div id="sec-email" style="display:none">
+          <div class="grid grid-2">
+            <div class="field"><label>SMTP 服务器</label><input class="input mono" value="smtp.example.com"></div>
+            <div class="field"><label>端口</label><input class="input mono" value="465"></div>
+          </div>
+          <div class="grid grid-2">
+            <div class="field"><label>用户名</label><input class="input mono" value="ops***@example.com"></div>
+            <div class="field"><label>密码 / 授权码</label><input class="input mono" type="password" value="password-placeholder"></div>
+          </div>
+          <div class="field"><label>收件人</label>
+            <input class="input mono" value="ops***@example.com, onc***@example.com">
+            <div class="hint">多个用逗号分隔</div>
+          </div>
+        </div>
+
+        <!-- 短信 -->
+        <div id="sec-sms" style="display:none">
+          <div class="field"><label>服务商</label>
+            <select class="input"><option>阿里云</option><option>腾讯云</option><option>华为云</option></select>
+          </div>
+          <div class="grid grid-2">
+            <div class="field"><label>AccessKey ID</label><input class="input mono" placeholder="LTAI5t…"></div>
+            <div class="field"><label>AccessKey Secret</label><input class="input mono" type="password" placeholder="••••••••"></div>
+          </div>
+          <div class="grid grid-2">
+            <div class="field"><label>签名</label><input class="input" placeholder="opsx运维"></div>
+            <div class="field"><label>模板 ID</label><input class="input mono" placeholder="SMS_2026111801"></div>
+          </div>
+          <div class="field"><label>接收手机号</label>
+            <input class="input mono" placeholder="13811118000, 13911119000">
+          </div>
+        </div>
+
+        <div class="field"><label>消息模板</label>
+          <textarea class="input mono" rows="6">【opsx告警】{{ .AlertName }}
+节点：{{ .Node }}（{{ .IP }}）
+级别：{{ .Severity }}
+当前值：{{ .Value }}（阈值 {{ .Threshold }}）
+触发时间：{{ .FiredAt }}
+请及时处理：https://opsx.example.com/alerts</textarea>
+          <div class="hint">支持 Go template 变量；恢复通知自动追加「已恢复」前缀</div>
+        </div>
+
+        <div class="row">
+          <button class="btn" onclick="modalTestSend()">📤 测试发送</button>
+          <span class="dim small">向当前渠道发送一条测试消息，验证配置是否可用</span>
+        </div>
+        <div class="alert alert-success mt-16" id="modalTestOk" style="display:none"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeChannelModal()">取消</button>
+        <button class="btn btn-primary" onclick="saveChannel()">保存配置</button>
+      </div>
+    </div>
+  </div>
+
+</main>
+<script src="../assets/opsx.js"></script>
+<script>
+  const el = id => document.getElementById(id);
+  const CH_NAME = { dingtalk:'钉钉', email:'邮件', webhook:'Webhook', wecom:'企业微信', sms:'短信' };
+  const TYPES = ['dingtalk','wecom','webhook','email','sms'];
+
+  spark(el('spark-dingtalk'), series(15, 24, 4, 3), '#3b82f6');
+  spark(el('spark-email'),    series(27, 24, 2, 1.6), '#8b5cf6');
+  spark(el('spark-webhook'),  series(39, 24, 1, 1.2), '#06b6d4');
+
+  /* ---- 配置模态框 ---- */
+  function switchType(type){
+    TYPES.forEach(t => el('sec-' + t).style.display = t === type ? '' : 'none');
+    el('chModalTitle').textContent = '配置渠道 · ' + CH_NAME[type];
+    el('modalTestOk').style.display = 'none';
+  }
+  function openChannelModal(type){
+    el('ch-type').value = type;
+    switchType(type);
+    el('channelModal').style.display = 'flex';
+  }
+  function closeChannelModal(){ el('channelModal').style.display = 'none'; }
+
+  function modalTestSend(){
+    const type = el('ch-type').value;
+    const target = { dingtalk:'「ops-oncall」群', email:'ops***@example.com', webhook:'https://hooks.example.com/alert',
+      wecom:'企业微信群', sms:'138****8000' }[type];
+    const ok = el('modalTestOk');
+    ok.textContent = `✓ 测试消息发送成功（${CH_NAME[type]} → ${target}）· 耗时 236ms`;
+    ok.style.display = 'flex';
+  }
+
+  function saveChannel(){
+    const type = el('ch-type').value;
+    const tag = el('cs-' + type);
+    tag.className = 'tag tag-green';
+    tag.innerHTML = '<span class="dot"></span>启用';
+    el('ct-btn-' + type).disabled = false;
+    closeChannelModal();
+    const b = el('saveBanner');
+    b.textContent = `✓ ${CH_NAME[type]}渠道配置已保存并启用，可点击「测试」验证`;
+    b.style.display = 'flex';
+    setTimeout(() => b.style.display = 'none', 3500);
+  }
+
+  /* ---- 卡片测试 ---- */
+  function testCard(type){
+    const box = el('ct-' + type);
+    box.style.display = 'flex';
+    setTimeout(() => box.style.display = 'none', 4000);
+  }
+</script>
+</body>
+</html>
