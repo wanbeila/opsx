@@ -190,11 +190,23 @@ message ProbeOutcome {
   string message = 3;
 }
 
+// ===== 日志（M2-P4） =====
+
+message LogRequest {
+  string source = 1;      // journald|container
+  string unit = 2;        // journald: unit 名（opsx- 前缀）
+  string container = 3;   // container: 名称或 ID
+  int64 tail_lines = 4;   // 初始历史行数，默认 100
+  bool follow = 5;
+}
+
+message LogLine {
+  int64 timestamp = 1;    // Unix 毫秒
+  string stream = 2;      // stdout|stderr
+  string message = 3;
+}
+
 // ===== 其他消息（本计划定义为空，后续计划补字段） =====
-
-message LogRequest {}
-
-message LogLine {}
 
 message TerminalInput {}
 
