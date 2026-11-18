@@ -5,6 +5,7 @@ import Backup from './pages/Backup'
 import Baseline from './pages/Baseline'
 import Dashboard from './pages/Dashboard'
 import Init from './pages/Init'
+import Instances from './pages/Instances'
 import Login from './pages/Login'
 import Logs from './pages/Logs'
 import NodeDetail from './pages/NodeDetail'
@@ -29,6 +30,7 @@ export default function App() {
         <Route path="/tasks" element={<Tasks />} />
         <Route path="/logs" element={<Logs />} />
         <Route path="/packages" element={<Packages />} />
+        <Route path="/instances" element={<Instances />} />
         <Route path="/audit" element={<Audit />} />
         <Route path="/backup" element={<Backup />} />
         <Route path="/settings" element={<Settings />} />

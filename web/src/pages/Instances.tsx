@@ -1,0 +1,1159 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Alert,
+  Button,
+  Card,
+  Collapse,
+  Descriptions,
+  Drawer,
+  Input,
+  InputNumber,
+  Modal,
+  Popconfirm,
+  Radio,
+  Select,
+  Space,
+  Spin,
+  Table,
+  Tag,
+  Tooltip,
+  Typography,
+  message,
+} from 'antd'
+import type { TableProps } from 'antd'
+import { useNavigate } from 'react-router-dom'
+import {
+  apiErrorMessage,
+  createDeployment,
+  deleteDeployment,
+  deployDeployment,
+  deploymentPreview,
+  getDeployment,
+  getPackage,
+  listDeployments,
+  listNodes,
+  listPackages,
+  rollbackDeployment,
+  upgradeDeployment,
+  type DeploymentPreview,
+  type DeploymentView,
+  type NodeView,
+  type PackageView,
+} from '../api/client'
+import { TABLE_SCROLL_Y } from '../layout'
+
+// Per-node rollout state (store.DeploymentNode.Status).
+const nodeStatusMeta: Record<string, { label: string; color: string }> = {
+  pending: { label: '等待中', color: 'default' },
+  deploying: { label: '部署中', color: 'processing' },
+  running: { label: '运行中', color: 'success' },
+  failed: { label: '失败', color: 'error' },
+  rolled_back: { label: '已回滚', color: 'warning' },
+}
+
+const statusFilterOptions = [
+  { value: 'running', label: '运行中' },
+  { value: 'deploying', label: '部署中' },
+  { value: 'failed', label: '失败' },
+  { value: 'rolled_back', label: '已回滚' },
+  { value: 'pending', label: '等待中' },
+  { value: 'none', label: '未部署' },
+]
+
+const runtimeColors: Record<string, string> = {
+  systemd: 'blue',
+  compose: 'purple',
+}
+
+// aggregateStatus folds per-node state into one list-level Tag: an active
+// rollout wins, then failures, then rollbacks, then pending nodes.
+function aggregateStatus(dep: DeploymentView): { key: string; label: string; color: string } {
+  const ns = dep.nodes ?? []
+  if (ns.length === 0) return { key: 'none', label: '未部署', color: 'default' }
+  const count = (s: string) => ns.filter((n) => n.status === s).length
+  const deploying = count('deploying')
+  const failed = count('failed')
+  const rolledBack = count('rolled_back')
+  const pending = count('pending')
+  if (deploying > 0) return { key: 'deploying', label: `部署中 ${deploying}/${ns.length}`, color: 'processing' }
+  if (failed > 0) return { key: 'failed', label: `失败 ${failed}/${ns.length}`, color: 'error' }
+  if (rolledBack > 0) return { key: 'rolled_back', label: `已回滚 ${rolledBack}/${ns.length}`, color: 'warning' }
+  if (pending > 0) return { key: 'pending', label: `等待中 ${pending}/${ns.length}`, color: 'default' }
+  if (count('running') === ns.length) return { key: 'running', label: '运行中', color: 'success' }
+  return { key: 'unknown', label: '未知', color: 'default' }
+}
+
+function uniqueVersions(dep: DeploymentView): string[] {
+  return Array.from(new Set((dep.nodes ?? []).map((n) => n.current_version).filter(Boolean)))
+}
+
+function canRollback(dep: DeploymentView): boolean {
+  return (dep.nodes ?? []).some((n) => Boolean(n.previous_version))
+}
+
+function formatTime(iso: string): string {
+  if (!iso) return '-'
+  return new Date(iso).toLocaleString('zh-CN', { hour12: false })
+}
+
+// detectRuntimes extracts the runtime names declared under the top-level
+// `runtimes:` mapping of a package.yaml manifest. The web bundle has no
+// YAML parser; manifests are machine-generated with 2-space indentation,
+// so a scoped line scan is enough. Best-effort: the create form always
+// allows manual selection.
+function detectRuntimes(manifest: string): string[] {
+  const lines = manifest.split(/\r?\n/)
+  const start = lines.findIndex((l) => /^runtimes:\s*(#.*)?$/.test(l))
+  if (start < 0) return []
+  const names: string[] = []
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i]
+    if (/^\S/.test(line)) break // next top-level key ends the mapping
+    const m = /^ {2}([A-Za-z0-9_-]+):/.exec(line)
+    if (m) names.push(m[1])
+  }
+  return names
+}
+
+// PreviewView renders a deployment plan: change summary plus the same
+// steps/files/preflight collapse used by the package deploy modal.
+function PreviewView({ preview }: { preview: DeploymentPreview }) {
+  const changes = preview.changes ?? []
+  return (
+    <Space direction="vertical" style={{ width: '100%' }} size={12}>
+      {changes.length > 0 ? (
+        <Alert
+          type="info"
+          message={`变更摘要（${changes.length}）`}
+          description={
+            <ul style={{ margin: 0, paddingLeft: 20 }}>
+              {changes.map((c, i) => (
+                <li key={i}>{c}</li>
+              ))}
+            </ul>
+          }
+        />
+      ) : (
+        <Alert type="success" message="与当前版本一致，无文件变更" />
+      )}
+      <Collapse
+        size="small"
+        items={[
+          {
+            key: 'steps',
+            label: `步骤（${preview.steps.length}）`,
+            children: (
+              <ol style={{ margin: 0, paddingLeft: 20, fontSize: 12 }}>
+                {preview.steps.map((s) => (
+                  <li key={s.id}>
+                    <Typography.Text code>{s.module}</Typography.Text> {s.id}
+                  </li>
+                ))}
+              </ol>
+            ),
+          },
+          {
+            key: 'files',
+            label: `渲染文件（${preview.files.length}）`,
+            children: preview.files.map((f) => (
+              <div key={f.path} style={{ marginBottom: 8 }}>
+                <Typography.Text code style={{ fontSize: 12 }}>
+                  {f.path}（{f.mode}）
+                </Typography.Text>
+                <pre style={{ fontSize: 12, whiteSpace: 'pre-wrap', margin: '4px 0' }}>{f.content}</pre>
+              </div>
+            )),
+          },
+          {
+            key: 'preflight',
+            label: `预检（${preview.preflight.length}）`,
+            children: (
+              <ul style={{ margin: 0, paddingLeft: 20, fontSize: 12 }}>
+                {preview.preflight.map((p, i) => (
+                  <li key={i}>
+                    {p.type}: {JSON.stringify(p.args)}
+                  </li>
+                ))}
+              </ul>
+            ),
+          },
+        ]}
+      />
+    </Space>
+  )
+}
+
+export default function Instances() {
+  const navigate = useNavigate()
+  const [deployments, setDeployments] = useState<DeploymentView[]>([])
+  const [packages, setPackages] = useState<PackageView[]>([])
+  const [nodes, setNodes] = useState<NodeView[]>([])
+  const [loading, setLoading] = useState(false)
+  const [lastRefresh, setLastRefresh] = useState<Date | null>(null)
+  // After a 202 action the list keeps refreshing for a short window so
+  // rollout progress is visible even with the drawer closed.
+  const [pollUntil, setPollUntil] = useState(0)
+  const [busy, setBusy] = useState(false)
+
+  // Filters (design: instances.html filter bar).
+  const [search, setSearch] = useState('')
+  const [pkgFilter, setPkgFilter] = useState<string>()
+  const [groupFilter, setGroupFilter] = useState<string>()
+  const [statusFilter, setStatusFilter] = useState<string>()
+
+  // Create modal.
+  const [createOpen, setCreateOpen] = useState(false)
+  const [cName, setCName] = useState('')
+  const [cPkgId, setCPkgId] = useState<string>()
+  const [cRuntime, setCRuntime] = useState<string>()
+  const [runtimeOptions, setRuntimeOptions] = useState<string[]>([])
+  const [cTargetMode, setCTargetMode] = useState<'nodes' | 'group'>('nodes')
+  const [cNodes, setCNodes] = useState<string[]>([])
+  const [cGroup, setCGroup] = useState('')
+  const [cReplicas, setCReplicas] = useState(1)
+  const [cBatch, setCBatch] = useState(1)
+  const [cMaxFailures, setCMaxFailures] = useState(0)
+  const [cValues, setCValues] = useState('{}')
+  const createPkgRef = useRef<string>()
+
+  // Detail drawer.
+  const [detail, setDetail] = useState<DeploymentView | null>(null)
+  const [detailOpen, setDetailOpen] = useState(false)
+
+  // Upgrade modal.
+  const [upgradeDep, setUpgradeDep] = useState<DeploymentView | null>(null)
+  const [uPkgId, setUPkgId] = useState<string>()
+  const [uPreview, setUPreview] = useState<DeploymentPreview | null>(null)
+
+  // Preview modal.
+  const [previewDep, setPreviewDep] = useState<DeploymentView | null>(null)
+  const [pPkgId, setPPkgId] = useState<string>()
+  const [pData, setPData] = useState<DeploymentPreview | null>(null)
+  const [pLoading, setPLoading] = useState(false)
+
+  const refresh = useCallback(async (quiet = false) => {
+    if (!quiet) setLoading(true)
+    try {
+      const res = await listDeployments()
+      setDeployments(res.data.deployments ?? [])
+      setLastRefresh(new Date())
+    } catch (err) {
+      if (!quiet) message.error(apiErrorMessage(err, '加载实例列表失败'))
+    } finally {
+      if (!quiet) setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void refresh()
+    listPackages()
+      .then((res) => setPackages(res.data.packages ?? []))
+      .catch(() => undefined)
+    listNodes()
+      .then((res) => setNodes(res.data.nodes ?? []))
+      .catch(() => undefined)
+  }, [refresh])
+
+  // Short list-polling window after an async action (deploy/upgrade/rollback).
+  useEffect(() => {
+    if (!pollUntil) return
+    const t = window.setInterval(() => {
+      if (Date.now() >= pollUntil) {
+        setPollUntil(0)
+        return
+      }
+      void refresh(true)
+    }, 3000)
+    return () => window.clearInterval(t)
+  }, [pollUntil, refresh])
+
+  // While the drawer is open, poll node state every 3s (design: readiness
+  // 每 3 秒探测). Polling errors are silent so transient failures do not
+  // spam messages; the last known state stays on screen.
+  const detailId = detail?.id
+  useEffect(() => {
+    if (!detailOpen || !detailId) return
+    const t = window.setInterval(async () => {
+      try {
+        const res = await getDeployment(detailId)
+        setDetail(res.data)
+        setDeployments((prev) => prev.map((d) => (d.id === detailId ? res.data : d)))
+      } catch {
+        // keep last known state
+      }
+    }, 3000)
+    return () => window.clearInterval(t)
+  }, [detailOpen, detailId])
+
+  const trackAsyncAction = () => {
+    void refresh()
+    setPollUntil(Date.now() + 30_000)
+  }
+
+  const pkgById = useMemo(() => new Map(packages.map((p) => [p.id, p])), [packages])
+  const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
+
+  const nodeLabel = useCallback(
+    (id: string) => {
+      const n = nodeById.get(id)
+      return n ? `${n.hostname} (${id.slice(0, 8)})` : id
+    },
+    [nodeById],
+  )
+
+  const groups = useMemo(
+    () =>
+      Array.from(
+        new Set(deployments.map((d) => d.targets?.group).filter((g): g is string => Boolean(g))),
+      ).sort(),
+    [deployments],
+  )
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return deployments.filter((d) => {
+      if (pkgFilter && d.package_id !== pkgFilter) return false
+      if (groupFilter && d.targets?.group !== groupFilter) return false
+      if (statusFilter && aggregateStatus(d).key !== statusFilter) return false
+      if (q) {
+        const matchesNode = (id: string) =>
+          id.toLowerCase().includes(q) ||
+          (nodeById.get(id)?.hostname ?? '').toLowerCase().includes(q)
+        const hit =
+          d.name.toLowerCase().includes(q) ||
+          (d.nodes ?? []).some((n) => matchesNode(n.node_id)) ||
+          (d.targets?.nodes ?? []).some(matchesNode)
+        if (!hit) return false
+      }
+      return true
+    })
+  }, [deployments, search, pkgFilter, groupFilter, statusFilter, nodeById])
+
+  const stats = useMemo(() => {
+    let running = 0
+    let deploying = 0
+    let failed = 0
+    for (const d of deployments) {
+      const k = aggregateStatus(d).key
+      if (k === 'running') running++
+      else if (k === 'deploying') deploying++
+      else if (k === 'failed') failed++
+    }
+    return { running, deploying, failed }
+  }, [deployments])
+
+  // ---- actions ----
+
+  const openDetail = async (id: string) => {
+    try {
+      const res = await getDeployment(id)
+      setDetail(res.data)
+      setDetailOpen(true)
+    } catch (err) {
+      message.error(apiErrorMessage(err, '加载实例详情失败'))
+    }
+  }
+
+  const doDeploy = async (dep: DeploymentView) => {
+    try {
+      await deployDeployment(dep.id)
+      message.success('部署任务已提交，节点状态将自动刷新')
+      trackAsyncAction()
+    } catch (err) {
+      message.error(apiErrorMessage(err, '提交部署失败'))
+    }
+  }
+
+  const doRollback = async (dep: DeploymentView) => {
+    try {
+      await rollbackDeployment(dep.id)
+      message.success('回滚任务已提交，节点状态将自动刷新')
+      trackAsyncAction()
+    } catch (err) {
+      message.error(apiErrorMessage(err, '提交回滚失败'))
+    }
+  }
+
+  const doDelete = async (dep: DeploymentView) => {
+    try {
+      await deleteDeployment(dep.id)
+      message.success('实例已删除')
+      if (detail?.id === dep.id) {
+        setDetailOpen(false)
+        setDetail(null)
+      }
+      void refresh()
+    } catch (err) {
+      message.error(apiErrorMessage(err, '删除实例失败'))
+    }
+  }
+
+  // ---- create ----
+
+  const openCreate = () => {
+    setCName('')
+    setCPkgId(undefined)
+    setCRuntime(undefined)
+    setRuntimeOptions([])
+    setCTargetMode('nodes')
+    setCNodes([])
+    setCGroup('')
+    setCReplicas(1)
+    setCBatch(1)
+    setCMaxFailures(0)
+    setCValues('{}')
+    createPkgRef.current = undefined
+    setCreateOpen(true)
+  }
+
+  // Runtime follows the selected package: read its manifest and preselect
+  // the first declared runtime (manual override stays possible).
+  const onPickCreatePackage = (pkgId: string) => {
+    setCPkgId(pkgId)
+    setCRuntime(undefined)
+    setRuntimeOptions([])
+    createPkgRef.current = pkgId
+    getPackage(pkgId)
+      .then((res) => {
+        if (createPkgRef.current !== pkgId) return // a newer pick won
+        const rts = detectRuntimes(res.data.manifest)
+        if (rts.length > 0) {
+          setRuntimeOptions(rts)
+          setCRuntime(rts[0])
+        }
+      })
+      .catch(() => undefined)
+  }
+
+  const doCreate = async () => {
+    if (!cName.trim()) {
+      message.warning('请输入实例名称')
+      return
+    }
+    if (!cPkgId) {
+      message.warning('请选择安装包')
+      return
+    }
+    if (!cRuntime) {
+      message.warning('请选择运行时')
+      return
+    }
+    if (cTargetMode === 'nodes' && cNodes.length === 0) {
+      message.warning('请选择目标节点')
+      return
+    }
+    if (cTargetMode === 'group' && !cGroup.trim()) {
+      message.warning('请输入分组名')
+      return
+    }
+    let values: Record<string, unknown>
+    try {
+      const parsed = JSON.parse(cValues)
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        message.error('参数必须是 JSON 对象')
+        return
+      }
+      values = parsed as Record<string, unknown>
+    } catch {
+      message.error('参数 JSON 格式错误')
+      return
+    }
+    setBusy(true)
+    try {
+      await createDeployment({
+        name: cName.trim(),
+        package_id: cPkgId,
+        runtime: cRuntime,
+        targets: cTargetMode === 'nodes' ? { nodes: cNodes } : { group: cGroup.trim() },
+        values,
+        rollout: { batch: cBatch, max_failures: cMaxFailures },
+        replicas: cReplicas,
+      })
+      message.success('实例已创建')
+      setCreateOpen(false)
+      void refresh()
+    } catch (err) {
+      message.error(apiErrorMessage(err, '创建实例失败'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // ---- upgrade ----
+
+  const openUpgrade = (dep: DeploymentView) => {
+    setUpgradeDep(dep)
+    setUPreview(null)
+    // Default to the newest other revision of the same package, if any.
+    const current = pkgById.get(dep.package_id)
+    const candidates = current
+      ? packages.filter((p) => p.name === current.name && p.id !== dep.package_id)
+      : []
+    setUPkgId(candidates.length > 0 ? candidates[candidates.length - 1].id : dep.package_id)
+  }
+
+  const doUpgradePreview = async () => {
+    if (!upgradeDep || !uPkgId) return
+    setBusy(true)
+    try {
+      const res = await deploymentPreview(upgradeDep.id, uPkgId)
+      setUPreview(res.data)
+    } catch (err) {
+      message.error(apiErrorMessage(err, '预览失败'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const doUpgrade = async () => {
+    if (!upgradeDep || !uPkgId) {
+      message.warning('请选择目标安装包')
+      return
+    }
+    setBusy(true)
+    try {
+      await upgradeDeployment(upgradeDep.id, uPkgId)
+      message.success('升级任务已提交，节点状态将自动刷新')
+      setUpgradeDep(null)
+      trackAsyncAction()
+    } catch (err) {
+      message.error(apiErrorMessage(err, '提交升级失败'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // ---- preview ----
+
+  const loadPreview = async (dep: DeploymentView, pkgId: string) => {
+    setPLoading(true)
+    try {
+      const res = await deploymentPreview(dep.id, pkgId)
+      setPData(res.data)
+    } catch (err) {
+      message.error(apiErrorMessage(err, '预览失败'))
+      setPData(null)
+    } finally {
+      setPLoading(false)
+    }
+  }
+
+  const openPreview = (dep: DeploymentView) => {
+    setPreviewDep(dep)
+    setPPkgId(dep.package_id)
+    setPData(null)
+    void loadPreview(dep, dep.package_id)
+  }
+
+  // ---- table columns ----
+
+  const columns: TableProps<DeploymentView>['columns'] = [
+    {
+      title: '实例名',
+      dataIndex: 'name',
+      render: (name: string, d) => (
+        <div>
+          <Typography.Text strong>{name}</Typography.Text>
+          <div style={{ fontSize: 12, color: '#9ca3af', fontFamily: 'var(--mono)' }}>
+            {d.id.length > 16 ? `${d.id.slice(0, 16)}…` : d.id}
+          </div>
+        </div>
+      ),
+    },
+    {
+      title: '安装包',
+      dataIndex: 'package_id',
+      render: (id: string) => {
+        const p = pkgById.get(id)
+        return p ? (
+          <div>
+            <div>{p.name}</div>
+            <div style={{ fontSize: 12, color: '#9ca3af' }}>
+              {p.version}-{p.revision}
+            </div>
+          </div>
+        ) : (
+          <Typography.Text code style={{ fontSize: 12 }}>
+            {id}
+          </Typography.Text>
+        )
+      },
+    },
+    {
+      title: '运行时',
+      dataIndex: 'runtime',
+      width: 100,
+      render: (r: string) => <Tag color={runtimeColors[r] ?? 'default'}>{r}</Tag>,
+    },
+    {
+      title: '目标',
+      key: 'targets',
+      width: 140,
+      render: (_: unknown, d) =>
+        d.targets?.group ? (
+          <Tag color="blue">分组 {d.targets.group}</Tag>
+        ) : (
+          <Tooltip title={(d.targets?.nodes ?? []).map(nodeLabel).join('、')}>
+            <Tag>{(d.targets?.nodes ?? []).length} 个节点</Tag>
+          </Tooltip>
+        ),
+    },
+    { title: '副本', dataIndex: 'replicas', width: 70 },
+    {
+      title: '状态',
+      key: 'status',
+      width: 130,
+      render: (_: unknown, d) => {
+        const s = aggregateStatus(d)
+        return <Tag color={s.color}>{s.label}</Tag>
+      },
+    },
+    {
+      title: '当前版本',
+      key: 'version',
+      width: 130,
+      render: (_: unknown, d) => {
+        const vs = uniqueVersions(d)
+        if (vs.length === 0) return <span style={{ color: '#9ca3af' }}>-</span>
+        if (vs.length === 1)
+          return (
+            <Typography.Text code style={{ fontSize: 12 }}>
+              {vs[0]}
+            </Typography.Text>
+          )
+        return (
+          <Tooltip title={vs.join('、')}>
+            <Tag color="purple">{vs.length} 个版本</Tag>
+          </Tooltip>
+        )
+      },
+    },
+    {
+      title: '操作',
+      key: 'actions',
+      width: 260,
+      render: (_: unknown, d) => {
+        const deploying = aggregateStatus(d).key === 'deploying'
+        const rollbackable = canRollback(d)
+        return (
+          <span onClick={(e) => e.stopPropagation()}>
+            <Space size={0}>
+              <Popconfirm
+                title="确认向目标节点发起部署？"
+                onConfirm={() => doDeploy(d)}
+                disabled={deploying}
+              >
+                <Button type="link" size="small" disabled={deploying}>
+                  部署
+                </Button>
+              </Popconfirm>
+              <Button type="link" size="small" onClick={() => openUpgrade(d)}>
+                升级
+              </Button>
+              <Popconfirm
+                title="确认回滚到上一版本？"
+                onConfirm={() => doRollback(d)}
+                disabled={!rollbackable}
+              >
+                <Button type="link" size="small" disabled={!rollbackable}>
+                  回滚
+                </Button>
+              </Popconfirm>
+              <Button type="link" size="small" onClick={() => openPreview(d)}>
+                预览
+              </Button>
+              <Popconfirm title={`确认删除实例 ${d.name}？`} onConfirm={() => doDelete(d)}>
+                <Button type="link" size="small" danger>
+                  删除
+                </Button>
+              </Popconfirm>
+            </Space>
+          </span>
+        )
+      },
+    },
+  ]
+
+  const nodeColumns: TableProps<DeploymentView['nodes'][number]>['columns'] = [
+    { title: '节点', dataIndex: 'node_id', render: (id: string) => nodeLabel(id) },
+    {
+      title: '当前版本',
+      dataIndex: 'current_version',
+      render: (v: string) =>
+        v ? (
+          <Typography.Text code style={{ fontSize: 12 }}>
+            {v}
+          </Typography.Text>
+        ) : (
+          '-'
+        ),
+    },
+    {
+      title: '上一版本',
+      dataIndex: 'previous_version',
+      render: (v: string) =>
+        v ? (
+          <Typography.Text code style={{ fontSize: 12 }}>
+            {v}
+          </Typography.Text>
+        ) : (
+          '-'
+        ),
+    },
+    {
+      title: '状态',
+      dataIndex: 'status',
+      width: 100,
+      render: (s: string) => {
+        const meta = nodeStatusMeta[s] ?? { label: s, color: 'default' }
+        return <Tag color={meta.color}>{meta.label}</Tag>
+      },
+    },
+    {
+      title: 'release 目录',
+      dataIndex: 'release_dir',
+      render: (v: string) =>
+        v ? (
+          <Typography.Text code style={{ fontSize: 12 }}>
+            {v}
+          </Typography.Text>
+        ) : (
+          '-'
+        ),
+    },
+    { title: '更新时间', dataIndex: 'updated_at', width: 160, render: formatTime },
+  ]
+
+  const detailAgg = detail ? aggregateStatus(detail) : null
+  const upgradeCurrent = upgradeDep ? uniqueVersions(upgradeDep) : []
+  const upgradeTargetPkg = uPkgId ? pkgById.get(uPkgId) : undefined
+
+  return (
+    <div>
+      {/* Page head: summary line + primary action (design: instances.html). */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 16,
+          flexWrap: 'wrap',
+          marginBottom: 16,
+        }}
+      >
+        <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+          共 {deployments.length} 个实例 · 运行中 {stats.running} · 部署中 {stats.deploying} · 失败{' '}
+          {stats.failed}
+        </Typography.Text>
+        <Button type="primary" onClick={openCreate}>
+          新建实例
+        </Button>
+      </div>
+
+      {/* Filter bar. */}
+      <Card size="small" style={{ marginBottom: 16 }} styles={{ body: { padding: 12 } }}>
+        <Space wrap>
+          <Input
+            allowClear
+            placeholder="搜索实例名 / 节点"
+            style={{ width: 240 }}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          <Select
+            allowClear
+            placeholder="全部分组"
+            style={{ width: 140 }}
+            value={groupFilter}
+            onChange={setGroupFilter}
+            options={groups.map((g) => ({ value: g, label: g }))}
+          />
+          <Select
+            allowClear
+            showSearch
+            optionFilterProp="label"
+            placeholder="全部包"
+            style={{ width: 200 }}
+            value={pkgFilter}
+            onChange={setPkgFilter}
+            options={packages.map((p) => ({
+              value: p.id,
+              label: `${p.name} ${p.version}-${p.revision}`,
+            }))}
+          />
+          <Select
+            allowClear
+            placeholder="全部状态"
+            style={{ width: 140 }}
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={statusFilterOptions}
+          />
+          <Button onClick={() => refresh()}>刷新</Button>
+          {lastRefresh && (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              上次刷新 {lastRefresh.toLocaleTimeString('zh-CN', { hour12: false })}
+            </Typography.Text>
+          )}
+        </Space>
+      </Card>
+
+      <Table
+        rowKey="id"
+        size="small"
+        loading={loading}
+        columns={columns}
+        dataSource={filtered}
+        onRow={(d) => ({ onClick: () => openDetail(d.id), style: { cursor: 'pointer' } })}
+        scroll={{ y: TABLE_SCROLL_Y }}
+        pagination={{ pageSize: 20, showSizeChanger: false }}
+      />
+      <div
+        style={{
+          marginTop: 12,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+        }}
+      >
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          显示 {filtered.length} 条，共 {deployments.length} 条
+        </Typography.Text>
+        <Button type="link" size="small" style={{ padding: 0 }} onClick={() => navigate('/packages')}>
+          查看安装包 →
+        </Button>
+      </div>
+
+      {/* Create modal. */}
+      <Modal
+        title="新建实例"
+        open={createOpen}
+        width={640}
+        onCancel={() => setCreateOpen(false)}
+        footer={[
+          <Button key="cancel" onClick={() => setCreateOpen(false)}>
+            取消
+          </Button>,
+          <Button key="ok" type="primary" loading={busy} onClick={doCreate}>
+            创建
+          </Button>,
+        ]}
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size={12}>
+          <div>
+            <Typography.Text type="secondary">实例名称</Typography.Text>
+            <Input
+              placeholder="如 redis-prod（scope:node 包建议与包同名）"
+              value={cName}
+              onChange={(e) => setCName(e.target.value)}
+            />
+          </div>
+          <div>
+            <Typography.Text type="secondary">安装包</Typography.Text>
+            <Select
+              showSearch
+              optionFilterProp="label"
+              placeholder="选择安装包"
+              style={{ width: '100%' }}
+              value={cPkgId}
+              onChange={onPickCreatePackage}
+              options={packages.map((p) => ({
+                value: p.id,
+                label: `${p.name} ${p.version}-${p.revision}`,
+              }))}
+            />
+          </div>
+          <div>
+            <Typography.Text type="secondary">运行时（随包自动识别，可手动调整）</Typography.Text>
+            <Select
+              placeholder="选择安装包后自动识别"
+              style={{ width: '100%' }}
+              value={cRuntime}
+              onChange={setCRuntime}
+              options={(runtimeOptions.length > 0 ? runtimeOptions : ['systemd', 'compose']).map(
+                (r) => ({ value: r, label: r }),
+              )}
+            />
+          </div>
+          <div>
+            <Typography.Text type="secondary">目标</Typography.Text>
+            <Space direction="vertical" style={{ width: '100%' }} size={8}>
+              <Radio.Group
+                value={cTargetMode}
+                onChange={(e) => setCTargetMode(e.target.value)}
+                options={[
+                  { value: 'nodes', label: '指定节点' },
+                  { value: 'group', label: '按分组' },
+                ]}
+                optionType="button"
+              />
+              {cTargetMode === 'nodes' ? (
+                <Select
+                  mode="multiple"
+                  placeholder="选择目标节点"
+                  style={{ width: '100%' }}
+                  value={cNodes}
+                  onChange={setCNodes}
+                  options={nodes.map((n) => ({
+                    value: n.id,
+                    label: `${n.hostname} (${n.id.slice(0, 8)})`,
+                  }))}
+                />
+              ) : (
+                <Input
+                  placeholder="分组名（如 prod）"
+                  value={cGroup}
+                  onChange={(e) => setCGroup(e.target.value)}
+                />
+              )}
+            </Space>
+          </div>
+          <Space size={12} style={{ width: '100%' }} styles={{ item: { flex: 1 } }}>
+            <div>
+              <Typography.Text type="secondary">副本数</Typography.Text>
+              <InputNumber min={1} style={{ width: '100%' }} value={cReplicas} onChange={(v) => setCReplicas(v ?? 1)} />
+            </div>
+            <div>
+              <Typography.Text type="secondary">每批节点数</Typography.Text>
+              <InputNumber min={1} style={{ width: '100%' }} value={cBatch} onChange={(v) => setCBatch(v ?? 1)} />
+            </div>
+            <div>
+              <Typography.Text type="secondary">容忍失败数</Typography.Text>
+              <InputNumber min={0} style={{ width: '100%' }} value={cMaxFailures} onChange={(v) => setCMaxFailures(v ?? 0)} />
+            </div>
+          </Space>
+          <div>
+            <Typography.Text type="secondary">参数 values（JSON 对象，可选）</Typography.Text>
+            <Input.TextArea
+              rows={4}
+              value={cValues}
+              onChange={(e) => setCValues(e.target.value)}
+              style={{ fontFamily: 'var(--mono)', fontSize: 12 }}
+            />
+          </div>
+        </Space>
+      </Modal>
+
+      {/* Upgrade modal: current → target plus optional plan preview. */}
+      <Modal
+        title={upgradeDep ? `升级实例 · ${upgradeDep.name}` : '升级实例'}
+        open={upgradeDep !== null}
+        width={680}
+        onCancel={() => setUpgradeDep(null)}
+        footer={[
+          <Button key="preview" onClick={doUpgradePreview} loading={busy}>
+            预览变更
+          </Button>,
+          <Button key="cancel" onClick={() => setUpgradeDep(null)}>
+            取消
+          </Button>,
+          <Button key="ok" type="primary" loading={busy} onClick={doUpgrade}>
+            确认升级
+          </Button>,
+        ]}
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size={12}>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'center',
+              alignItems: 'center',
+              gap: 16,
+            }}
+          >
+            <div style={{ textAlign: 'center' }}>
+              <div style={{ fontSize: 12, color: '#9ca3af', marginBottom: 8 }}>当前版本</div>
+              <Tag style={{ fontSize: 14, padding: '4px 12px', fontFamily: 'var(--mono)' }}>
+                {upgradeCurrent.length === 1
+                  ? upgradeCurrent[0]
+                  : upgradeCurrent.length > 1
+                    ? '多版本'
+                    : '未部署'}
+              </Tag>
+            </div>
+            <span style={{ fontSize: 20, color: '#9ca3af' }}>→</span>
+            <div style={{ textAlign: 'center' }}>
+              <div style={{ fontSize: 12, color: '#9ca3af', marginBottom: 8 }}>目标版本</div>
+              <Tag color="blue" style={{ fontSize: 14, padding: '4px 12px', fontFamily: 'var(--mono)' }}>
+                {upgradeTargetPkg ? `${upgradeTargetPkg.version}-${upgradeTargetPkg.revision}` : '-'}
+              </Tag>
+            </div>
+          </div>
+          <div>
+            <Typography.Text type="secondary">目标安装包</Typography.Text>
+            <Select
+              showSearch
+              optionFilterProp="label"
+              placeholder="选择目标安装包"
+              style={{ width: '100%' }}
+              value={uPkgId}
+              onChange={(v) => {
+                setUPkgId(v)
+                setUPreview(null)
+              }}
+              options={packages.map((p) => ({
+                value: p.id,
+                label: `${p.name} ${p.version}-${p.revision}`,
+              }))}
+            />
+          </div>
+          <Alert
+            type="warning"
+            message="升级将分批重启目标节点上的服务，失败时按包的回滚策略处理（switch 自动切回上一版本），建议避开业务高峰执行。"
+          />
+          {uPreview && <PreviewView preview={uPreview} />}
+        </Space>
+      </Modal>
+
+      {/* Preview modal: rendered files + change list for a chosen package. */}
+      <Modal
+        title={previewDep ? `部署预览 · ${previewDep.name}` : '部署预览'}
+        open={previewDep !== null}
+        width={720}
+        onCancel={() => setPreviewDep(null)}
+        footer={[
+          <Button key="close" onClick={() => setPreviewDep(null)}>
+            关闭
+          </Button>,
+        ]}
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size={12}>
+          <div>
+            <Typography.Text type="secondary">预览目标包</Typography.Text>
+            <Select
+              showSearch
+              optionFilterProp="label"
+              style={{ width: '100%' }}
+              value={pPkgId}
+              onChange={(v) => {
+                setPPkgId(v)
+                if (previewDep) void loadPreview(previewDep, v)
+              }}
+              options={packages.map((p) => ({
+                value: p.id,
+                label: `${p.name} ${p.version}-${p.revision}`,
+              }))}
+            />
+          </div>
+          <Spin spinning={pLoading}>
+            {pData ? (
+              <PreviewView preview={pData} />
+            ) : (
+              !pLoading && <Typography.Text type="secondary">暂无预览数据</Typography.Text>
+            )}
+          </Spin>
+        </Space>
+      </Modal>
+
+      {/* Detail drawer: info + per-node state, polled every 3s. */}
+      <Drawer
+        title={
+          detail && detailAgg ? (
+            <Space>
+              <span>{detail.name}</span>
+              <Tag color={detailAgg.color}>{detailAgg.label}</Tag>
+            </Space>
+          ) : (
+            '实例详情'
+          )
+        }
+        width={760}
+        open={detailOpen}
+        onClose={() => setDetailOpen(false)}
+      >
+        {detail && (
+          <>
+            <Space style={{ marginBottom: 16 }} wrap>
+              <Button
+                type="primary"
+                size="small"
+                disabled={detailAgg?.key === 'deploying'}
+                onClick={() => doDeploy(detail)}
+              >
+                部署
+              </Button>
+              <Button size="small" onClick={() => openUpgrade(detail)}>
+                升级
+              </Button>
+              <Popconfirm
+                title="确认回滚到上一版本？"
+                onConfirm={() => doRollback(detail)}
+                disabled={!canRollback(detail)}
+              >
+                <Button size="small" disabled={!canRollback(detail)}>
+                  回滚
+                </Button>
+              </Popconfirm>
+              <Button size="small" onClick={() => openPreview(detail)}>
+                预览
+              </Button>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                节点状态每 3 秒自动刷新
+              </Typography.Text>
+            </Space>
+            <Descriptions
+              bordered
+              size="small"
+              column={2}
+              style={{ marginBottom: 16 }}
+              items={[
+                {
+                  key: 'id',
+                  label: '实例 ID',
+                  children: (
+                    <Typography.Text code style={{ fontSize: 12 }}>
+                      {detail.id}
+                    </Typography.Text>
+                  ),
+                },
+                {
+                  key: 'package',
+                  label: '安装包',
+                  children: (() => {
+                    const p = pkgById.get(detail.package_id)
+                    return p ? `${p.name} ${p.version}-${p.revision}` : detail.package_id
+                  })(),
+                },
+                {
+                  key: 'runtime',
+                  label: '运行时',
+                  children: <Tag color={runtimeColors[detail.runtime] ?? 'default'}>{detail.runtime}</Tag>,
+                },
+                {
+                  key: 'targets',
+                  label: '目标',
+                  children: detail.targets?.group
+                    ? `分组 ${detail.targets.group}`
+                    : (detail.targets?.nodes ?? []).map(nodeLabel).join('、') || '-',
+                },
+                { key: 'replicas', label: '副本数', children: detail.replicas },
+                {
+                  key: 'rollout',
+                  label: '分批策略',
+                  children: `每批 ${detail.rollout?.batch ?? 1} 个节点 · 容忍失败 ${detail.rollout?.max_failures ?? 0}`,
+                },
+                { key: 'created', label: '创建时间', children: formatTime(detail.created_at) },
+                { key: 'updated', label: '更新时间', children: formatTime(detail.updated_at) },
+              ]}
+            />
+            <Card size="small" title="节点状态" style={{ marginBottom: 16 }}>
+              <Table
+                rowKey="node_id"
+                size="small"
+                pagination={false}
+                dataSource={detail.nodes ?? []}
+                columns={nodeColumns}
+                scroll={{ y: 320 }}
+              />
+            </Card>
+            <Card size="small" title="参数（values）">
+              <pre style={{ margin: 0, fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                {JSON.stringify(detail.values ?? {}, null, 2)}
+              </pre>
+            </Card>
+          </>
+        )}
+      </Drawer>
+    </div>
+  )
+}

@@ -232,6 +232,110 @@ export function deployPreview(packageID: string, nodeID: string, params?: Record
   })
 }
 
+// PackageDetail is served by GET /api/v1/packages/{id}: the summary plus
+// the original package.yaml (manifest) and artifacts.lock (lock) text.
+export interface PackageDetail {
+  package: PackageView
+  manifest: string
+  lock: string
+}
+
+export function getPackage(id: string) {
+  return client.get<PackageDetail>(`/packages/${encodeURIComponent(id)}`)
+}
+
+// ---- Deployments (internal/api/deployments.go, M3-P1 Task 10 contract) ----
+
+export interface DeploymentNodeView {
+  node_id: string
+  current_version: string
+  previous_version: string
+  status: string // pending|deploying|running|failed|rolled_back
+  release_dir: string
+  updated_at: string
+}
+
+export interface DeploymentTargets {
+  group?: string
+  nodes?: string[]
+}
+
+export interface DeploymentRollout {
+  batch: number
+  max_failures: number
+}
+
+export interface DeploymentView {
+  id: string
+  name: string
+  package_id: string
+  runtime: string // systemd|compose
+  targets: DeploymentTargets
+  values: Record<string, unknown>
+  rollout: DeploymentRollout
+  replicas: number
+  created_at: string
+  updated_at: string
+  nodes: DeploymentNodeView[]
+}
+
+export function listDeployments() {
+  return client.get<{ deployments: DeploymentView[] }>('/deployments')
+}
+
+// getDeployment returns the deployment object directly (no wrapper),
+// including per-node state.
+export function getDeployment(id: string) {
+  return client.get<DeploymentView>(`/deployments/${encodeURIComponent(id)}`)
+}
+
+export interface CreateDeploymentRequest {
+  name: string
+  package_id: string
+  runtime: string
+  targets: DeploymentTargets
+  values?: Record<string, unknown>
+  rollout?: DeploymentRollout
+  replicas?: number
+}
+
+export function createDeployment(req: CreateDeploymentRequest) {
+  return client.post<DeploymentView>('/deployments', req)
+}
+
+export function deleteDeployment(id: string) {
+  return client.delete(`/deployments/${encodeURIComponent(id)}`)
+}
+
+// deploy/upgrade/rollback are asynchronous: the backend answers 202 and
+// the UI polls deployment node state until the rollout settles.
+export function deployDeployment(id: string) {
+  return client.post(`/deployments/${encodeURIComponent(id)}/deploy`)
+}
+
+export function upgradeDeployment(id: string, packageID: string) {
+  return client.post(`/deployments/${encodeURIComponent(id)}/upgrade`, {
+    package_id: packageID,
+  })
+}
+
+export function rollbackDeployment(id: string) {
+  return client.post(`/deployments/${encodeURIComponent(id)}/rollback`)
+}
+
+export interface DeploymentPreview {
+  steps: { id: string; module: string; args: Record<string, unknown> }[]
+  files: PreviewFile[]
+  changes: string[]
+  preflight: { type: string; args: Record<string, unknown> }[]
+}
+
+export function deploymentPreview(id: string, packageID: string) {
+  return client.get<DeploymentPreview>(`/deployments/${encodeURIComponent(id)}/preview`, {
+    params: { package_id: packageID },
+  })
+}
+
 // ---- Logs SSE (internal/api/logs.go) ----
 
 // logStreamURL builds the SSE endpoint URL; EventSource sends the
