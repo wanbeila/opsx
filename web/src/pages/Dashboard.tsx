@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Alert, Button, Card, Col, Progress, Row, Space, Statistic, message } from 'antd'
+import { Alert, Button, Card, Col, Progress, Row, Segmented, Space, Statistic, message } from 'antd'
+import ReactECharts from 'echarts-for-react'
 import axios from 'axios'
-import { listNodes, queryMetrics, type QueryResponse } from '../api/client'
+import {
+  listNodes,
+  queryMetrics,
+  queryMetricsRange,
+  type QueryResponse,
+  type RangeQueryResponse,
+} from '../api/client'
 
 const REFRESH_INTERVAL_MS = 15_000
 
@@ -13,6 +20,27 @@ const QUERIES = {
   disk: 'avg(100 * disk_used_bytes / disk_total_bytes)',
 } as const
 
+// Trend chart definitions: each panel runs one or more range queries.
+const TRENDS = [
+  { title: 'CPU 使用率趋势', unit: '%', max: 100, series: [{ name: 'CPU', query: QUERIES.cpu, color: '#3b82f6' }] },
+  { title: '内存使用率趋势', unit: '%', max: 100, series: [{ name: '内存', query: QUERIES.mem, color: '#8b5cf6' }] },
+  { title: '磁盘使用率趋势', unit: '%', max: 100, series: [{ name: '磁盘', query: QUERIES.disk, color: '#06b6d4' }] },
+  {
+    title: '网络流量趋势',
+    unit: 'B/s',
+    series: [
+      { name: '入站', query: 'sum(rate(net_bytes_recv_total[5m]))', color: '#3b82f6' },
+      { name: '出站', query: 'sum(rate(net_bytes_sent_total[5m]))', color: '#10b981' },
+    ],
+  },
+] as const
+
+const RANGES = [
+  { label: '近 1 小时', seconds: 3600, step: '60s' },
+  { label: '近 6 小时', seconds: 6 * 3600, step: '300s' },
+  { label: '近 24 小时', seconds: 24 * 3600, step: '900s' },
+]
+
 interface Stats {
   online: number
   total: number
@@ -23,7 +51,6 @@ interface Stats {
 
 const EMPTY_STATS: Stats = { online: 0, total: 0, cpu: null, mem: null, disk: null }
 
-// firstScalar extracts the numeric value of a single-sample instant vector.
 function firstScalar(res: QueryResponse): number | null {
   const sample = res.data.result[0]
   if (!sample) return null
@@ -60,13 +87,107 @@ function UsageCard({ title, value }: { title: string; value: number | null }) {
   )
 }
 
+// toSeries converts a Prometheus matrix result into echarts [tsMs, value] points.
+function toSeries(res: RangeQueryResponse): [number, number][] {
+  const sample = res.data.result[0]
+  if (!sample) return []
+  return sample.values
+    .map(([ts, v]) => [ts * 1000, Number.parseFloat(v)] as [number, number])
+    .filter(([, v]) => !Number.isNaN(v))
+}
+
+function TrendChart({
+  title,
+  unit,
+  max,
+  series,
+  rangeSeconds,
+  step,
+}: {
+  title: string
+  unit: string
+  max?: number
+  series: readonly { name: string; query: string; color: string }[]
+  rangeSeconds: number
+  step: string
+}) {
+  const [data, setData] = useState<Record<string, [number, number][]>>({})
+  const [empty, setEmpty] = useState(false)
+
+  const load = useCallback(async () => {
+    const end = new Date()
+    const start = new Date(end.getTime() - rangeSeconds * 1000)
+    const results = await Promise.allSettled(
+      series.map((s) =>
+        queryMetricsRange(s.query, start.toISOString(), end.toISOString(), step),
+      ),
+    )
+    const next: Record<string, [number, number][]> = {}
+    let any = false
+    results.forEach((r, i) => {
+      if (r.status === 'fulfilled') {
+        const pts = toSeries(r.value.data)
+        next[series[i].name] = pts
+        if (pts.length > 0) any = true
+      } else {
+        next[series[i].name] = []
+      }
+    })
+    setData(next)
+    setEmpty(!any)
+  }, [series, rangeSeconds, step])
+
+  useEffect(() => {
+    void load()
+    const timer = setInterval(() => void load(), REFRESH_INTERVAL_MS)
+    return () => clearInterval(timer)
+  }, [load])
+
+  const option = {
+    backgroundColor: 'transparent',
+    textStyle: { color: '#94a3b8' },
+    tooltip: { trigger: 'axis', backgroundColor: '#1e293b', borderColor: '#334155', textStyle: { color: '#f1f5f9' } },
+    legend: { data: series.map((s) => s.name), textStyle: { color: '#94a3b8' }, top: 0 },
+    grid: { left: 48, right: 16, top: 36, bottom: 28 },
+    xAxis: { type: 'time', axisLine: { lineStyle: { color: '#334155' } }, axisLabel: { color: '#64748b' } },
+    yAxis: {
+      type: 'value',
+      max,
+      axisLabel: { color: '#64748b', formatter: unit === '%' ? '{value}%' : '{value}' },
+      splitLine: { lineStyle: { color: '#1e293b' } },
+    },
+    series: series.map((s) => ({
+      name: s.name,
+      type: 'line',
+      smooth: true,
+      showSymbol: false,
+      data: data[s.name] ?? [],
+      lineStyle: { color: s.color, width: 2 },
+      itemStyle: { color: s.color },
+      areaStyle: { color: s.color, opacity: 0.08 },
+    })),
+  }
+
+  return (
+    <Card title={title} styles={{ body: { padding: 12 } }}>
+      {empty ? (
+        <div style={{ height: 220, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b' }}>
+          暂无趋势数据
+        </div>
+      ) : (
+        <ReactECharts option={option} style={{ height: 220 }} notMerge lazyUpdate />
+      )}
+    </Card>
+  )
+}
+
 export default function Dashboard() {
   const [messageApi, contextHolder] = message.useMessage()
   const [stats, setStats] = useState<Stats>(EMPTY_STATS)
   const [loading, setLoading] = useState(false)
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
   const [metricsDisabled, setMetricsDisabled] = useState(false)
-  // Warn once per failure streak so the 15s refresh does not spam toasts.
+  const [rangeIdx, setRangeIdx] = useState(0)
   const warnedRef = useRef(false)
 
   const load = useCallback(async () => {
@@ -124,6 +245,8 @@ export default function Dashboard() {
     return () => clearInterval(timer)
   }, [load])
 
+  const range = RANGES[rangeIdx]
+
   return (
     <div>
       {contextHolder}
@@ -138,7 +261,12 @@ export default function Dashboard() {
         }}
       >
         <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>系统概览</h1>
-        <Space>
+        <Space wrap>
+          <Segmented
+            options={RANGES.map((r) => r.label)}
+            value={RANGES[rangeIdx].label}
+            onChange={(v) => setRangeIdx(RANGES.findIndex((r) => r.label === v))}
+          />
           <span style={{ fontSize: 12, color: '#94a3b8' }}>
             {updatedAt ? `最后更新 ${updatedAt.toLocaleTimeString('zh-CN', { hour12: false })}` : ''}
             {' · 每 15 秒自动刷新'}
@@ -181,6 +309,21 @@ export default function Dashboard() {
         <Col xs={24} sm={12} lg={6}>
           <UsageCard title="磁盘使用率" value={stats.disk} />
         </Col>
+      </Row>
+
+      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+        {TRENDS.map((t) => (
+          <Col xs={24} lg={12} key={t.title}>
+            <TrendChart
+              title={t.title}
+              unit={t.unit}
+              max={'max' in t ? t.max : undefined}
+              series={t.series}
+              rangeSeconds={range.seconds}
+              step={range.step}
+            />
+          </Col>
+        ))}
       </Row>
     </div>
   )

@@ -254,4 +254,165 @@ export interface LogLine {
   message: string
 }
 
+// ---- Audit (internal/api/audit.go) ----
+
+export interface AuditLogView {
+  id: number
+  timestamp: string
+  actor: string
+  source_ip: string
+  action: string
+  target_type: string
+  target_id: string
+  params: string
+  result: string // success|failure|denied
+}
+
+export function listAuditLogs(params?: { start?: string; end?: string; limit?: number }) {
+  return client.get<{ logs: AuditLogView[] }>('/audit/logs', { params })
+}
+
+export function verifyAuditChain() {
+  return client.post<{ valid: boolean; error?: string }>('/audit/verify')
+}
+
+// ---- Node detail (internal/api/nodes.go, node_facts.go) ----
+
+export interface NodeIdentity {
+  machine_id: string
+  macs: string[]
+  hostname: string
+  disk_serials: string[]
+}
+
+export interface NodeDetail {
+  id: string
+  hostname: string
+  role: string
+  group: string
+  identity: NodeIdentity
+  status: string
+  agent_version: string
+  outdated: boolean
+  last_addr: string
+  last_seen: string | null
+  clock_skew_ms: number
+  suspected_copy: boolean
+  cert_serial: string
+  cert_not_after: string
+  created_at: string
+}
+
+// getNode returns the node object directly (no wrapper).
+export function getNode(id: string) {
+  return client.get<NodeDetail>(`/nodes/${encodeURIComponent(id)}`)
+}
+
+export interface DiskView {
+  mountpoint: string
+  device: string
+  fstype: string
+  total_bytes: number
+}
+
+export interface NicView {
+  name: string
+  mac: string
+  addrs: string[]
+}
+
+export interface FactsView {
+  hostname: string
+  os: string
+  os_version: string
+  kernel: string
+  arch: string
+  cpu_cores: number
+  memory_bytes: number
+  disks: DiskView[]
+  nics: NicView[]
+  timezone: string
+  docker_version: string
+  containerd_version: string
+  selinux: string
+  firewall: string
+}
+
+export function getNodeFacts(id: string) {
+  return client.get<FactsView>(`/nodes/${encodeURIComponent(id)}/facts`)
+}
+
+export function getNodeFactsHistory(id: string) {
+  return client.get<{ history: { changed_at: string; facts: FactsView }[] }>(
+    `/nodes/${encodeURIComponent(id)}/facts-history`,
+  )
+}
+
+// ---- Baseline (internal/api/baseline.go) ----
+
+export function getBaselineParams(nodeID: string) {
+  return client.get('/baseline/params', { params: { node_id: nodeID } })
+}
+
+export function applyBaseline(nodeID: string, params: Record<string, unknown>) {
+  return client.post<{ task_id: string; status: string; error?: string }>('/baseline/apply', {
+    node_id: nodeID,
+    params,
+  })
+}
+
+// ---- Metrics range (internal/api/metrics.go, Prometheus matrix shape) ----
+
+export interface MatrixSample {
+  metric: Record<string, string>
+  values: [number, string][]
+}
+
+export interface RangeQueryResponse {
+  status: string
+  data: { resultType: string; result: MatrixSample[] }
+}
+
+export function queryMetricsRange(query: string, start: string, end: string, step: string) {
+  return client.get<RangeQueryResponse>('/metrics/query_range', {
+    params: { query, start, end, step },
+  })
+}
+
+// ---- Backup & key escrow (internal/api/backup.go) ----
+
+export interface BackupView {
+  name: string
+  size: number
+  created_at: string
+}
+
+export function createBackup() {
+  return client.post<BackupView>('/backup')
+}
+
+export function listBackups() {
+  return client.get<{ backups: BackupView[] }>('/backups')
+}
+
+export function backupDownloadURL(name: string) {
+  return `/api/v1/backups/${encodeURIComponent(name)}/download`
+}
+
+export function keyEscrowStatus() {
+  return client.get<{ master_key_present: boolean; master_key_file: string }>('/key-escrow/status')
+}
+
+// ---- Settings (internal/api/settings.go) ----
+
+export type SettingsMap = Record<string, string>
+
+export function getSettings() {
+  return client.get<{ settings: SettingsMap; defaults: SettingsMap }>('/settings')
+}
+
+export function putSettings(settings: SettingsMap) {
+  return client.put<{ settings: SettingsMap; defaults: SettingsMap }>('/settings', { settings })
+}
+
 export default client

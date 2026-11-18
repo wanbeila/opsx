@@ -68,7 +68,19 @@ export default function Nodes() {
 
   const columns: TableProps<NodeView>['columns'] = [
     { title: 'ID', dataIndex: 'id', width: 100 },
-    { title: '主机名', dataIndex: 'hostname' },
+    {
+      title: '主机名',
+      dataIndex: 'hostname',
+      render: (hostname: string, node) => (
+        <Button
+          type="link"
+          style={{ padding: 0, height: 'auto' }}
+          onClick={() => navigate(`/nodes/${node.id}`)}
+        >
+          {hostname}
+        </Button>
+      ),
+    },
     { title: '分组', dataIndex: 'group', width: 120 },
     {
       title: '状态',

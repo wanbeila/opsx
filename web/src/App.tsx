@@ -1,11 +1,16 @@
 import { Navigate, Route, Routes } from 'react-router-dom'
 import AppLayout from './components/AppLayout'
+import Audit from './pages/Audit'
+import Backup from './pages/Backup'
+import Baseline from './pages/Baseline'
 import Dashboard from './pages/Dashboard'
 import Init from './pages/Init'
 import Login from './pages/Login'
 import Logs from './pages/Logs'
+import NodeDetail from './pages/NodeDetail'
 import Nodes from './pages/Nodes'
 import Packages from './pages/Packages'
+import Settings from './pages/Settings'
 import Tasks from './pages/Tasks'
 import Tokens from './pages/Tokens'
 
@@ -17,11 +22,16 @@ export default function App() {
       <Route path="/" element={<Navigate to="/nodes" replace />} />
       <Route element={<AppLayout />}>
         <Route path="/nodes" element={<Nodes />} />
+        <Route path="/nodes/:id" element={<NodeDetail />} />
         <Route path="/tokens" element={<Tokens />} />
+        <Route path="/baseline" element={<Baseline />} />
         <Route path="/dashboard" element={<Dashboard />} />
         <Route path="/tasks" element={<Tasks />} />
         <Route path="/logs" element={<Logs />} />
         <Route path="/packages" element={<Packages />} />
+        <Route path="/audit" element={<Audit />} />
+        <Route path="/backup" element={<Backup />} />
+        <Route path="/settings" element={<Settings />} />
       </Route>
       <Route path="*" element={<Navigate to="/nodes" replace />} />
     </Routes>

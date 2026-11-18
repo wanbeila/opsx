@@ -1,0 +1,317 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Alert,
+  Button,
+  DatePicker,
+  Input,
+  Select,
+  Space,
+  Table,
+  Tag,
+  Typography,
+  message,
+  type TableProps,
+} from 'antd'
+import dayjs, { type Dayjs } from 'dayjs'
+import {
+  apiErrorMessage,
+  listAuditLogs,
+  verifyAuditChain,
+  type AuditLogView,
+} from '../api/client'
+
+// Action names mirror internal/api/middleware.go auditActions plus the
+// handlers that write their own entries (auth, init, policy denial).
+const actionOptions = [
+  { value: 'user.login', label: 'user.login · 登录' },
+  { value: 'user.logout', label: 'user.logout · 登出' },
+  { value: 'node.delete', label: 'node.delete · 删除节点' },
+  { value: 'token.create', label: 'token.create · 创建令牌' },
+  { value: 'token.delete', label: 'token.delete · 删除令牌' },
+  { value: 'task.create', label: 'task.create · 创建任务' },
+  { value: 'task.cancel', label: 'task.cancel · 取消任务' },
+  { value: 'package.import', label: 'package.import · 导入安装包' },
+  { value: 'package.deploy', label: 'package.deploy · 部署安装包' },
+  { value: 'baseline.apply', label: 'baseline.apply · 应用基线' },
+  { value: 'trustedkey.add', label: 'trustedkey.add · 添加信任密钥' },
+  { value: 'trustedkey.remove', label: 'trustedkey.remove · 移除信任密钥' },
+  { value: 'system.init', label: 'system.init · 系统初始化' },
+  { value: 'policy.denial', label: 'policy.denial · 策略拒绝' },
+]
+
+const actionColors: Record<string, string> = {
+  'user.login': 'default',
+  'user.logout': 'default',
+  'node.delete': 'red',
+  'token.create': 'purple',
+  'token.delete': 'purple',
+  'task.create': 'geekblue',
+  'task.cancel': 'geekblue',
+  'package.import': 'cyan',
+  'package.deploy': 'blue',
+  'baseline.apply': 'green',
+  'trustedkey.add': 'magenta',
+  'trustedkey.remove': 'magenta',
+  'system.init': 'gold',
+  'policy.denial': 'orange',
+}
+
+const resultColors: Record<string, string> = {
+  success: 'green',
+  failure: 'red',
+  denied: 'gold',
+}
+
+function formatTime(iso: string): string {
+  if (!iso) return '-'
+  return new Date(iso).toLocaleString('zh-CN', { hour12: false })
+}
+
+function csvCell(v: string): string {
+  return '"' + v.replace(/\r?\n/g, ' ').replace(/"/g, '""') + '"'
+}
+
+export default function Audit() {
+  const [logs, setLogs] = useState<AuditLogView[]>([])
+  const [loading, setLoading] = useState(false)
+  const [actorFilter, setActorFilter] = useState('')
+  const [actionFilter, setActionFilter] = useState<string>()
+  const [resultFilter, setResultFilter] = useState<string>()
+  const [range, setRange] = useState<[Dayjs | null, Dayjs | null] | null>(null)
+
+  const [chain, setChain] = useState<{ valid: boolean; error?: string } | null>(null)
+  const [verifying, setVerifying] = useState(false)
+  const [verifiedAt, setVerifiedAt] = useState<Date | null>(null)
+
+  // Server-side window: both bounds must be set, otherwise the backend
+  // defaults to the last 24 hours (internal/api/audit.go).
+  const refresh = useCallback(async () => {
+    setLoading(true)
+    try {
+      const params: { start?: string; end?: string; limit?: number } = { limit: 200 }
+      if (range && range[0] && range[1]) {
+        params.start = range[0].toISOString()
+        params.end = range[1].toISOString()
+      }
+      const res = await listAuditLogs(params)
+      setLogs(res.data.logs ?? [])
+    } catch (err) {
+      message.error(apiErrorMessage(err, '加载审计日志失败'))
+    } finally {
+      setLoading(false)
+    }
+  }, [range])
+
+  useEffect(() => {
+    refresh()
+  }, [refresh])
+
+  const doVerify = useCallback(async () => {
+    setVerifying(true)
+    try {
+      const res = await verifyAuditChain()
+      setChain(res.data)
+      setVerifiedAt(new Date())
+      if (!res.data.valid) {
+        message.error(res.data.error || '哈希链校验未通过')
+      }
+    } catch (err) {
+      message.error(apiErrorMessage(err, '哈希链校验失败'))
+    } finally {
+      setVerifying(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    doVerify()
+  }, [doVerify])
+
+  // Actor/action/result are filtered client-side; the API only accepts
+  // start/end/limit.
+  const filtered = useMemo(() => {
+    const kw = actorFilter.trim().toLowerCase()
+    return logs.filter(
+      (l) =>
+        (!kw || l.actor.toLowerCase().includes(kw)) &&
+        (!actionFilter || l.action === actionFilter) &&
+        (!resultFilter || l.result === resultFilter),
+    )
+  }, [logs, actorFilter, actionFilter, resultFilter])
+
+  const exportCsv = () => {
+    const header = '时间,操作人,来源IP,动作,目标类型,目标ID,结果,参数'
+    const rows = filtered.map((l) =>
+      [
+        formatTime(l.timestamp),
+        l.actor,
+        l.source_ip,
+        l.action,
+        l.target_type,
+        l.target_id,
+        l.result,
+        l.params,
+      ]
+        .map(csvCell)
+        .join(','),
+    )
+    const csv = '\ufeff' + header + '\n' + rows.join('\n')
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
+    a.download = `opsx-audit-${dayjs().format('YYYYMMDD-HHmmss')}.csv`
+    a.click()
+    URL.revokeObjectURL(a.href)
+    message.success(`已导出 ${filtered.length} 条审计记录`)
+  }
+
+  const columns: TableProps<AuditLogView>['columns'] = [
+    {
+      title: '时间',
+      dataIndex: 'timestamp',
+      width: 170,
+      render: (v: string) => formatTime(v),
+    },
+    {
+      title: '操作人',
+      dataIndex: 'actor',
+      width: 120,
+      render: (v: string) => <Typography.Text strong>{v || '-'}</Typography.Text>,
+    },
+    { title: '来源 IP', dataIndex: 'source_ip', width: 140, render: (v: string) => v || '-' },
+    {
+      title: '动作',
+      dataIndex: 'action',
+      width: 160,
+      render: (v: string) => <Tag color={actionColors[v] ?? 'default'}>{v}</Tag>,
+    },
+    {
+      title: '目标',
+      render: (_: unknown, r: AuditLogView) => {
+        if (!r.target_type && !r.target_id) return '-'
+        return (
+          <Space size={4}>
+            {r.target_type && <span>{r.target_type}</span>}
+            {r.target_id && (
+              <Typography.Text
+                type="secondary"
+                style={{ maxWidth: 220, fontSize: 12 }}
+                ellipsis={{ tooltip: r.target_id }}
+              >
+                {r.target_id}
+              </Typography.Text>
+            )}
+          </Space>
+        )
+      },
+    },
+    {
+      title: '结果',
+      dataIndex: 'result',
+      width: 100,
+      render: (v: string) => <Tag color={resultColors[v] ?? 'default'}>{v}</Tag>,
+    },
+    {
+      title: '参数',
+      dataIndex: 'params',
+      render: (v: string) =>
+        v ? (
+          <Typography.Paragraph
+            style={{ marginBottom: 0, fontSize: 12, maxWidth: 320 }}
+            ellipsis={{ rows: 1, expandable: true, symbol: '展开' }}
+          >
+            {v}
+          </Typography.Paragraph>
+        ) : (
+          '-'
+        ),
+    },
+  ]
+
+  const rangePresets: { label: string; value: [Dayjs, Dayjs] }[] = [
+    { label: '今天', value: [dayjs().startOf('day'), dayjs()] },
+    { label: '近 24 小时', value: [dayjs().subtract(24, 'hour'), dayjs()] },
+    { label: '近 7 天', value: [dayjs().subtract(7, 'day'), dayjs()] },
+    { label: '近 30 天', value: [dayjs().subtract(30, 'day'), dayjs()] },
+  ]
+
+  const verifyMeta = verifiedAt
+    ? `最近校验 ${verifiedAt.toLocaleString('zh-CN', { hour12: false })}`
+    : '尚未校验'
+
+  return (
+    <div>
+      <Alert
+        style={{ marginBottom: 16 }}
+        showIcon
+        type={chain ? (chain.valid ? 'success' : 'error') : 'info'}
+        message={
+          chain ? (chain.valid ? '哈希链完整' : '哈希链损坏') : verifying ? '正在校验哈希链…' : '哈希链尚未校验'
+        }
+        description={
+          <>
+            {chain && !chain.valid && chain.error && <div>{chain.error}</div>}
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {verifyMeta} · 只读视图，审计记录不可修改或删除
+            </Typography.Text>
+          </>
+        }
+        action={
+          <Button size="small" loading={verifying} onClick={doVerify}>
+            重新校验
+          </Button>
+        }
+      />
+      <Space style={{ marginBottom: 16 }} wrap>
+        <Input
+          allowClear
+          placeholder="搜索操作人"
+          style={{ width: 200 }}
+          value={actorFilter}
+          onChange={(e) => setActorFilter(e.target.value)}
+        />
+        <Select
+          allowClear
+          placeholder="全部动作"
+          style={{ width: 240 }}
+          value={actionFilter}
+          onChange={setActionFilter}
+          options={actionOptions}
+        />
+        <Select
+          allowClear
+          placeholder="全部结果"
+          style={{ width: 130 }}
+          value={resultFilter}
+          onChange={setResultFilter}
+          options={[
+            { value: 'success', label: 'success · 成功' },
+            { value: 'failure', label: 'failure · 失败' },
+            { value: 'denied', label: 'denied · 拒绝' },
+          ]}
+        />
+        <DatePicker.RangePicker
+          showTime
+          allowClear
+          presets={rangePresets}
+          value={range}
+          onChange={(dates) => setRange(dates)}
+        />
+        <Button onClick={refresh}>刷新</Button>
+        <Button onClick={exportCsv} disabled={filtered.length === 0}>
+          导出 CSV
+        </Button>
+      </Space>
+      <Table
+        rowKey="id"
+        size="small"
+        loading={loading}
+        columns={columns}
+        dataSource={filtered}
+        pagination={{
+          pageSize: 20,
+          showSizeChanger: true,
+          showTotal: (total) => `共 ${total} 条`,
+        }}
+      />
+    </div>
+  )
+}
