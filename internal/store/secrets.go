@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -54,6 +55,34 @@ func (s *Store) GetSecret(ctx context.Context, name string) ([]byte, error) {
 		return nil, fmt.Errorf("store: get secret %q: %w", name, err)
 	}
 	return blob, nil
+}
+
+// ListSecretNames returns the names of all secrets whose name starts
+// with prefix, sorted by name. An empty prefix lists every secret.
+// Only names are returned, never the sealed blobs.
+func (s *Store) ListSecretNames(ctx context.Context, prefix string) ([]string, error) {
+	// Escape LIKE wildcards so the prefix matches literally.
+	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT name FROM secrets WHERE name LIKE ? ESCAPE '\' ORDER BY name`,
+		esc.Replace(prefix)+"%")
+	if err != nil {
+		return nil, fmt.Errorf("store: list secret names: %w", err)
+	}
+	defer rows.Close()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("store: list secret names: %w", err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list secret names: %w", err)
+	}
+	return names, nil
 }
 
 // PutSetting inserts or replaces a setting value.

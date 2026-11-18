@@ -139,6 +139,32 @@ func TestHasSealedData(t *testing.T) {
 	require.True(t, has)
 }
 
+func TestListSecretNames(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	for _, name := range []string{"site:b", "site:a", "dep:1:p", "ca-key"} {
+		require.NoError(t, s.PutSecret(ctx, name, []byte{0x01}))
+	}
+
+	got, err := s.ListSecretNames(ctx, "site:")
+	require.NoError(t, err)
+	require.Equal(t, []string{"site:a", "site:b"}, got)
+
+	got, err = s.ListSecretNames(ctx, "dep:")
+	require.NoError(t, err)
+	require.Equal(t, []string{"dep:1:p"}, got)
+
+	// Empty prefix lists everything, sorted by name.
+	got, err = s.ListSecretNames(ctx, "")
+	require.NoError(t, err)
+	require.Equal(t, []string{"ca-key", "dep:1:p", "site:a", "site:b"}, got)
+
+	got, err = s.ListSecretNames(ctx, "zzz")
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
 func TestConsumeJoinTokenOnce(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
