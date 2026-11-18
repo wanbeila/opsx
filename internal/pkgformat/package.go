@@ -48,6 +48,7 @@ type Package struct {
 	Provides  []string             `yaml:"provides"`
 	Params    yaml.Node            `yaml:"params"`   // JSON Schema subset; stored, not deep-validated in M2
 	Runtimes  map[string]yaml.Node `yaml:"runtimes"` // systemd/compose/static; at least one required
+	Resources yaml.Node            `yaml:"resources"` // memory/cpu request+limit (spec 7.3); stored, not validated in M2
 	Preflight []yaml.Node          `yaml:"preflight"`
 	Health    map[string]yaml.Node `yaml:"health"`
 	Upgrade   struct {
