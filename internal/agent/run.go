@@ -40,6 +40,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/agent/artifact"
 	"github.com/suaniao-tech/opsx/internal/agent/facts"
 	"github.com/suaniao-tech/opsx/internal/agent/metrics"
+	"github.com/suaniao-tech/opsx/internal/agent/probe"
 	"github.com/suaniao-tech/opsx/internal/agent/task"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/fsutil"
@@ -410,8 +411,9 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 
 	// Serve AgentService towards the control plane on the same yamux
 	// session: RunTask/CancelTask delegate to the shared task executor,
-	// GetFacts keeps the facts collector. Policy denials are reported
-	// over this session's control client.
+	// GetFacts keeps the facts collector and Probe runs preflight
+	// probes. Policy denials are reported over this session's control
+	// client.
 	taskSvc := task.NewService(r.exec, func(d *agentv1.PolicyDenial) {
 		rpcCtx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
 		defer cancel()
@@ -643,7 +645,8 @@ func (r *runner) renewIfDue(ctx context.Context, control agentv1.ControlServiceC
 
 // agentService implements the control-plane-facing AgentService.
 // RunTask and CancelTask are delegated to the task engine, GetFacts
-// keeps the facts collector; every other RPC stays Unimplemented.
+// keeps the facts collector and Probe runs the preflight probes; every
+// other RPC stays Unimplemented.
 type agentService struct {
 	*task.Service
 	collector facts.Collector
@@ -651,4 +654,11 @@ type agentService struct {
 
 func (s *agentService) GetFacts(ctx context.Context, _ *agentv1.FactsRequest) (*agentv1.Facts, error) {
 	return s.collector.Collect(ctx)
+}
+
+// Probe executes the requested preflight items on the agent host. Each
+// item yields its own outcome (a failing item never aborts the rest) and
+// the result carries the agent wall clock for skew computation.
+func (s *agentService) Probe(ctx context.Context, req *agentv1.ProbeRequest) (*agentv1.ProbeResult, error) {
+	return probe.Run(ctx, req), nil
 }
