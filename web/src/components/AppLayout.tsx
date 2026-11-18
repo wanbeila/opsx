@@ -8,12 +8,18 @@ const menuItems = [
   { key: '/nodes', label: '服务器' },
   { key: '/tokens', label: '令牌' },
   { key: '/dashboard', label: '看板' },
+  { key: '/tasks', label: '任务' },
+  { key: '/logs', label: '日志' },
+  { key: '/packages', label: '安装包' },
 ]
 
 const pageTitles: Record<string, string> = {
   '/nodes': '服务器管理',
   '/tokens': '令牌管理',
   '/dashboard': '主机看板',
+  '/tasks': '任务管理',
+  '/logs': '实时日志',
+  '/packages': '安装包管理',
 }
 
 export default function AppLayout() {

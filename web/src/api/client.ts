@@ -130,4 +130,128 @@ export function queryMetrics(query: string) {
   return client.get<QueryResponse>('/metrics/query', { params: { query } })
 }
 
+// ---- Tasks (internal/api/tasks.go) ----
+
+export interface TaskStepView {
+  id: string
+  idempotency_key: string
+  module: string
+  args: Record<string, unknown>
+  timeout_seconds: number
+}
+
+export interface TaskView {
+  id: string
+  node_id: string
+  instance: string
+  status: string // pending|running|succeeded|failed|cancelled|unknown
+  steps: TaskStepView[]
+  created_at: string
+  updated_at: string
+}
+
+export interface TaskEventView {
+  task_id: string
+  step_id: string
+  seq: number
+  type: string
+  timestamp: string
+  message: string
+  exit_code: number
+  result?: Record<string, unknown>
+}
+
+export function listTasks(nodeID?: string, status?: string) {
+  return client.get<{ tasks: TaskView[] }>('/tasks', {
+    params: { node_id: nodeID || undefined, status: status || undefined },
+  })
+}
+
+export function getTask(id: string) {
+  return client.get<{ task: TaskView; events: TaskEventView[] }>(
+    `/tasks/${encodeURIComponent(id)}`,
+  )
+}
+
+export function cancelTask(id: string) {
+  return client.post(`/tasks/${encodeURIComponent(id)}/cancel`)
+}
+
+// ---- Packages & deployment (internal/api/packages.go, deploy.go) ----
+
+export interface PackageView {
+  id: string
+  name: string
+  version: string
+  revision: number
+  trust: string // builtin|signed|unsigned
+  created_at: string
+}
+
+export function listPackages() {
+  return client.get<{ packages: PackageView[] }>('/packages')
+}
+
+export interface DeployTargetResult {
+  node_id: string
+  task_id: string
+  status: string
+  error: string
+  note?: string
+}
+
+export interface DeployRequest {
+  package_id: string
+  node_ids?: string[]
+  group?: string
+  params?: Record<string, unknown>
+  instance?: string
+}
+
+export function deployPackage(req: DeployRequest) {
+  return client.post<{ tasks: DeployTargetResult[] }>('/packages/deploy', req)
+}
+
+export interface PreviewFile {
+  path: string
+  content: string
+  mode: string
+}
+
+export interface DeployPreview {
+  steps: { id: string; module: string; args: Record<string, unknown> }[]
+  files: PreviewFile[]
+  preflight: { type: string; args: Record<string, unknown> }[]
+}
+
+export function deployPreview(packageID: string, nodeID: string, params?: Record<string, unknown>) {
+  return client.post<DeployPreview>('/packages/deploy/preview', {
+    package_id: packageID,
+    node_id: nodeID,
+    params: params ?? {},
+  })
+}
+
+// ---- Logs SSE (internal/api/logs.go) ----
+
+// logStreamURL builds the SSE endpoint URL; EventSource sends the
+// session cookie automatically (same origin).
+export function logStreamURL(
+  nodeID: string,
+  source: 'journald' | 'container',
+  target: string,
+  tail: number,
+): string {
+  const params = new URLSearchParams({ source, tail: String(tail), follow: 'true' })
+  if (source === 'journald') params.set('unit', target)
+  else params.set('container', target)
+  return `/api/v1/nodes/${encodeURIComponent(nodeID)}/logs?${params.toString()}`
+}
+
+export interface LogLine {
+  timestamp: number // Unix ms
+  stream: string // stdout|stderr
+  message: string
+}
+
 export default client
