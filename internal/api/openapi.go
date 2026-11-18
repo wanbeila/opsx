@@ -239,6 +239,87 @@ const openAPISpec = `{
         }
       }
     },
+    "/api/v1/nodes/{id}/logs": {
+      "get": {
+        "tags": ["nodes"],
+        "summary": "节点实时日志（SSE）",
+        "description": "以 Server-Sent Events 转发节点 agent 的 TailLogs 日志流，控制面不存储日志。source=journald 时 unit 必填且必须带 opsx- 前缀；source=container 时 container 必填。tail 默认 100，follow 默认 true（follow=false 时输出历史后正常结束）。每条日志为一个 data 事件，载荷为 LogLine JSON；流错误（非 EOF）以 event: error 事件结束后关闭。客户端断开连接即取消 agent 侧日志子进程。节点离线/无会话返回 503；未配置会话注册表返回 501。GET 请求豁免 CSRF。",
+        "operationId": "streamNodeLogs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "节点 ID",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "required": true,
+            "description": "日志源",
+            "schema": { "type": "string", "enum": ["journald", "container"] }
+          },
+          {
+            "name": "unit",
+            "in": "query",
+            "required": false,
+            "description": "journald unit 名（source=journald 时必填，必须带 opsx- 前缀）",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "container",
+            "in": "query",
+            "required": false,
+            "description": "容器名称或 ID（source=container 时必填）",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "required": false,
+            "description": "初始历史行数，默认 100",
+            "schema": { "type": "integer", "format": "int64", "minimum": 1, "default": 100 }
+          },
+          {
+            "name": "follow",
+            "in": "query",
+            "required": false,
+            "description": "是否持续跟随，默认 true",
+            "schema": { "type": "boolean", "default": true }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SSE 日志流：每条日志为 data: <LogLine JSON> 事件；流错误以 event: error 事件结束",
+            "content": {
+              "text/event-stream": {
+                "schema": { "$ref": "#/components/schemas/LogLine" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置会话注册表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "503": {
+            "description": "节点离线或日志流无法建立",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tokens": {
       "post": {
         "tags": ["tokens"],
@@ -1169,6 +1250,23 @@ const openAPISpec = `{
             "type": "array",
             "items": { "$ref": "#/components/schemas/Node" }
           }
+        }
+      },
+      "LogLine": {
+        "type": "object",
+        "description": "一条日志（SSE data 事件载荷）",
+        "properties": {
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix 毫秒；journald 取日志时间，容器日志取接收时间"
+          },
+          "stream": {
+            "type": "string",
+            "enum": ["stdout", "stderr"],
+            "description": "日志流；journald PRIORITY≤3 归为 stderr"
+          },
+          "message": { "type": "string", "description": "日志内容（单行，超过 64KiB 截断）" }
         }
       },
       "CreateTokenRequest": {

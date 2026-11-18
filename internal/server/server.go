@@ -298,6 +298,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		Tasks:       s.tasks,
 		Packages:    s.importer,
 		Artifacts:   s.artifacts,
+		Sessions:    taskSessionLookup{srv: s},
 	}))
 
 	if *o.UIEnabled {

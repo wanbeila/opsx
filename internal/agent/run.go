@@ -658,8 +658,8 @@ func (r *runner) renewIfDue(ctx context.Context, control agentv1.ControlServiceC
 
 // agentService implements the control-plane-facing AgentService.
 // RunTask and CancelTask are delegated to the task engine, GetFacts
-// keeps the facts collector and Probe runs the preflight probes; every
-// other RPC stays Unimplemented.
+// keeps the facts collector, Probe runs the preflight probes and
+// TailLogs streams host logs; every other RPC stays Unimplemented.
 type agentService struct {
 	*task.Service
 	collector facts.Collector
@@ -667,6 +667,13 @@ type agentService struct {
 
 func (s *agentService) GetFacts(ctx context.Context, _ *agentv1.FactsRequest) (*agentv1.Facts, error) {
 	return s.collector.Collect(ctx)
+}
+
+// TailLogs streams journald/container log lines to the control plane.
+// The stream context bounds the underlying log command: cancelling it
+// (e.g. the SSE client disconnecting) kills the child process.
+func (s *agentService) TailLogs(req *agentv1.LogRequest, stream agentv1.AgentService_TailLogsServer) error {
+	return TailLogs(req, stream)
 }
 
 // Probe executes the requested preflight items on the agent host. Each

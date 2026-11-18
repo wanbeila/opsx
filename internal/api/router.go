@@ -67,6 +67,10 @@ type RouterOptions struct {
 	// Artifacts backs GET /api/v1/artifacts (metadata list). When nil,
 	// that endpoint returns 501 until the artifact service is wired in.
 	Artifacts *artifact.Service
+	// Sessions backs GET /api/v1/nodes/{id}/logs (live agent session
+	// lookup for the TailLogs SSE stream). When nil, that endpoint
+	// returns 501 until the session registry is wired in.
+	Sessions task.SessionLookup
 }
 
 // NewRouter assembles the management REST API. The middleware chain is
@@ -78,7 +82,8 @@ type RouterOptions struct {
 // management, package import and the artifact list additionally require
 // RouterOptions.Enroll, RouterOptions.TSDB, RouterOptions.Tasks,
 // RouterOptions.Packages and RouterOptions.Artifacts respectively; the
-// baseline endpoints also require RouterOptions.Tasks.
+// baseline endpoints also require RouterOptions.Tasks and the node log
+// stream requires RouterOptions.Sessions.
 func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 	idleTimeout := opts.SessionIdleTimeout
 	if idleTimeout <= 0 {
@@ -116,6 +121,9 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/nodes", listNodesHandler(st))
 		r.Get("/nodes/{id}", getNodeHandler(st))
 		r.Delete("/nodes/{id}", deleteNodeHandler(st))
+		// SSE log stream: GET is CSRF-exempt; the handler forwards the
+		// node's TailLogs stream and stores nothing.
+		r.Get("/nodes/{id}/logs", logsHandler(opts.Sessions))
 
 		r.Post("/tokens", createTokenHandler(opts.Enroll))
 		r.Get("/tokens", listTokensHandler(st))
