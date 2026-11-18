@@ -103,6 +103,69 @@ func TestRegistryPolicyGate(t *testing.T) {
 		}
 	})
 
+	t.Run("deployment module paths gated by writable prefixes", func(t *testing.T) {
+		r := NewRegistry("manage", nil, []string{dir}, "opsx-")
+		loadArgs := mustArgs(t, map[string]string{"path": filepath.Join(dir, "images", "x.tar")})
+		switchArgs := mustArgs(t, map[string]string{
+			"release": filepath.Join(dir, "releases", "1.0.0-1"),
+			"current": filepath.Join(dir, "current"),
+		})
+		composeArgs := mustArgs(t, map[string]string{
+			"project": "redis",
+			"file":    filepath.Join(dir, "current", "docker-compose.yml"),
+		})
+		for _, tc := range []struct {
+			name string
+			args json.RawMessage
+		}{
+			{"docker.load", loadArgs},
+			{"release.switch", switchArgs},
+			{"compose.up", composeArgs},
+			{"compose.down", composeArgs},
+		} {
+			if err := r.CheckPolicy(tc.name, tc.args); err != nil {
+				t.Errorf("%s inside writable: %v", tc.name, err)
+			}
+		}
+
+		outside := filepath.Join(t.TempDir(), "x")
+		for _, tc := range []struct {
+			name string
+			args json.RawMessage
+		}{
+			{"docker.load", mustArgs(t, map[string]string{"path": outside})},
+			{"release.switch", mustArgs(t, map[string]string{"release": filepath.Join(dir, "r"), "current": outside})},
+			{"release.switch", mustArgs(t, map[string]string{"release": outside, "current": filepath.Join(dir, "current")})},
+			{"compose.up", mustArgs(t, map[string]string{"project": "redis", "file": outside})},
+			{"compose.down", mustArgs(t, map[string]string{"project": "redis", "file": outside})},
+		} {
+			if err := r.CheckPolicy(tc.name, tc.args); !errors.Is(err, ErrPolicyDenied) {
+				t.Errorf("%s outside writable = %v, want ErrPolicyDenied", tc.name, err)
+			}
+		}
+
+		for _, tc := range []struct {
+			name string
+			args json.RawMessage
+		}{
+			{"docker.load", json.RawMessage(`{}`)},
+			{"release.switch", mustArgs(t, map[string]string{"release": filepath.Join(dir, "r")})},
+			{"compose.up", json.RawMessage(`{"project":"redis"}`)},
+			{"compose.down", json.RawMessage(`{`)},
+		} {
+			if err := r.CheckPolicy(tc.name, tc.args); !errors.Is(err, ErrPolicyDenied) {
+				t.Errorf("%s missing/malformed args = %v, want ErrPolicyDenied", tc.name, err)
+			}
+		}
+
+		monitor := NewRegistry("monitor", nil, []string{dir}, "opsx-")
+		for _, name := range []string{"docker.load", "release.switch", "compose.up", "compose.down"} {
+			if err := monitor.CheckPolicy(name, loadArgs); !errors.Is(err, ErrPolicyDenied) {
+				t.Errorf("monitor %s = %v, want ErrPolicyDenied", name, err)
+			}
+		}
+	})
+
 	t.Run("register and get", func(t *testing.T) {
 		r := NewRegistry("manage", nil, nil, "")
 		r.Register(stubModule{name: "exec.command"})

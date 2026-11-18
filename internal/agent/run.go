@@ -213,6 +213,12 @@ func Run(ctx context.Context, o Options) error {
 	reg.Register(task.NewFirewallOpen())
 	reg.Register(task.NewSelinuxCheck())
 	reg.Register(task.NewDiskIdentify())
+	// Deployment modules (M3-P1): offline image import, atomic current
+	// symlink switch and compose lifecycle for the deployment runtimes.
+	reg.Register(task.NewDockerLoad())
+	reg.Register(task.NewReleaseSwitch())
+	reg.Register(task.NewComposeUp())
+	reg.Register(task.NewComposeDown())
 	maxConcurrent := p.MaxConcurrentTasks
 	if maxConcurrent <= 0 {
 		maxConcurrent = 2

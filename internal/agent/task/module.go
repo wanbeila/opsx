@@ -108,7 +108,9 @@ func (r *Registry) Get(name string) (Module, error) {
 //     a writable prefix;
 //   - systemd.install src must lie under a writable prefix and its
 //     name must carry the configured unit prefix;
-//   - systemd.* units must carry the configured unit prefix.
+//   - systemd.* units must carry the configured unit prefix;
+//   - docker.load path, release.switch release/current and compose.*
+//     file must lie under a writable prefix.
 func (r *Registry) CheckPolicy(name string, args json.RawMessage) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -122,19 +124,24 @@ func (r *Registry) CheckPolicy(name string, args json.RawMessage) error {
 		}
 	}
 	switch {
-	case strings.HasPrefix(name, "file."), name == "artifact.fetch":
+	case strings.HasPrefix(name, "file."), name == "artifact.fetch", name == "docker.load":
 		return r.checkFilePaths(args)
 	case name == "systemd.install":
 		return r.checkInstall(args)
 	case strings.HasPrefix(name, "systemd."):
 		return r.checkUnit(args)
+	case name == "release.switch":
+		return r.checkReleaseSwitch(args)
+	case name == "compose.up", name == "compose.down":
+		return r.checkCompose(args)
 	}
 	return nil
 }
 
 // checkFilePaths verifies that every write target in args (path for
-// file.write, dest for file.extract and artifact.fetch) lies under a
-// writable prefix. Unparseable args or missing targets are denied.
+// file.write and docker.load, dest for file.extract and artifact.fetch)
+// lies under a writable prefix. Unparseable args or missing targets are
+// denied.
 func (r *Registry) checkFilePaths(args json.RawMessage) error {
 	var a struct {
 		Path string `json:"path"`
@@ -212,6 +219,45 @@ func (r *Registry) checkInstall(args json.RawMessage) error {
 	}
 	if !strings.HasPrefix(a.Name, r.unitPrefix) {
 		return fmt.Errorf("%w: unit %q lacks prefix %q", ErrPolicyDenied, a.Name, r.unitPrefix)
+	}
+	return nil
+}
+
+// checkReleaseSwitch verifies that both the release directory and the
+// current symlink target of release.switch lie under a writable prefix.
+func (r *Registry) checkReleaseSwitch(args json.RawMessage) error {
+	var a struct {
+		Release string `json:"release"`
+		Current string `json:"current"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil {
+		return fmt.Errorf("%w: parse release.switch args: %v", ErrPolicyDenied, err)
+	}
+	for _, target := range []string{a.Release, a.Current} {
+		if target == "" {
+			return fmt.Errorf("%w: module requires release and current", ErrPolicyDenied)
+		}
+		if !r.writableContains(target) {
+			return fmt.Errorf("%w: %q outside writable paths", ErrPolicyDenied, target)
+		}
+	}
+	return nil
+}
+
+// checkCompose verifies that the compose file of compose.up/down lies
+// under a writable prefix.
+func (r *Registry) checkCompose(args json.RawMessage) error {
+	var a struct {
+		File string `json:"file"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil {
+		return fmt.Errorf("%w: parse compose args: %v", ErrPolicyDenied, err)
+	}
+	if a.File == "" {
+		return fmt.Errorf("%w: module requires file", ErrPolicyDenied)
+	}
+	if !r.writableContains(a.File) {
+		return fmt.Errorf("%w: %q outside writable paths", ErrPolicyDenied, a.File)
 	}
 	return nil
 }
