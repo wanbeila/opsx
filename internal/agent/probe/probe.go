@@ -1,0 +1,407 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package probe executes preflight probes on the agent host. Each probe
+// item runs independently: a failing item never prevents the remaining
+// items from running, and every item produces exactly one outcome.
+package probe
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+)
+
+// errUnsupportedPlatform is returned by the non-Linux system hooks; the
+// affected probes pass with a skip notice instead of failing, so a
+// preflight can still run on development machines.
+var errUnsupportedPlatform = errors.New("非 Linux 平台跳过")
+
+// System hooks are package-level variables so tests can mock them on any
+// platform. probe_linux.go installs the real implementations;
+// probe_other.go installs stubs.
+var (
+	// statfsFn reports the bytes available to unprivileged users on the
+	// filesystem containing path.
+	statfsFn func(path string) (availBytes uint64, err error)
+	// unameFn reports the kernel release string (e.g. "5.15.0-91-generic").
+	unameFn func() (release string, err error)
+	// cgroupExistsFn reports whether a cgroup marker path exists.
+	cgroupExistsFn func(path string) (exists bool, err error)
+	// packageInstalledFn reports whether an OS package is installed
+	// (rpm -q / dpkg -s on Linux).
+	packageInstalledFn func(name string) (installed bool, err error)
+)
+
+// httpTimeout bounds the http probe's GET request.
+const httpTimeout = 5 * time.Second
+
+// Run executes every item in req and returns one outcome per item, in
+// order. AgentTime is the agent's wall clock in Unix milliseconds; the
+// control plane uses it to compute clock skew. Run never returns nil.
+func Run(ctx context.Context, req *agentv1.ProbeRequest) *agentv1.ProbeResult {
+	res := &agentv1.ProbeResult{AgentTime: time.Now().UnixMilli()}
+	for _, item := range req.GetItems() {
+		ok, msg := false, ""
+		if err := ctx.Err(); err != nil {
+			msg = err.Error()
+		} else {
+			ok, msg = runItem(ctx, item)
+		}
+		res.Outcomes = append(res.Outcomes, &agentv1.ProbeOutcome{
+			Id:      item.GetId(),
+			Ok:      ok,
+			Message: msg,
+		})
+	}
+	return res
+}
+
+// runItem dispatches one probe item. Parse and execution errors are
+// reported as a failed outcome, never propagated to the caller.
+func runItem(ctx context.Context, item *agentv1.ProbeItem) (bool, string) {
+	switch item.GetType() {
+	case "port_free":
+		return probePortFree(item.GetArgs())
+	case "disk_free":
+		return probeDiskFree(item.GetArgs())
+	case "kernel":
+		return probeKernel(item.GetArgs())
+	case "cgroup":
+		return probeCgroup(item.GetArgs())
+	case "conflicts":
+		return probeConflicts(item.GetArgs())
+	case "clock":
+		// Always ok: the control plane computes skew from AgentTime.
+		return true, "agent time reported"
+	case "http":
+		return probeHTTP(ctx, item.GetArgs())
+	default:
+		return false, fmt.Sprintf("unknown probe type %q", item.GetType())
+	}
+}
+
+// probePortFree passes when a TCP listen on the port succeeds; the
+// listener is closed immediately so the probe itself does not occupy it.
+func probePortFree(raw json.RawMessage) (bool, string) {
+	var a struct {
+		Port int `json:"port"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return false, fmt.Sprintf("port_free: parse args: %v", err)
+	}
+	if a.Port < 1 || a.Port > 65535 {
+		return false, fmt.Sprintf("port_free: invalid port %d", a.Port)
+	}
+	ln, err := net.Listen("tcp", ":"+strconv.Itoa(a.Port))
+	if err != nil {
+		return false, fmt.Sprintf("port %d is in use: %v", a.Port, err)
+	}
+	_ = ln.Close()
+	return true, fmt.Sprintf("port %d is free", a.Port)
+}
+
+// probeDiskFree passes when the filesystem containing path has at least
+// min bytes available. min accepts Ki/Mi/Gi/Ti suffixes (1024-based) or
+// a plain byte count.
+func probeDiskFree(raw json.RawMessage) (bool, string) {
+	var a struct {
+		Path string `json:"path"`
+		Min  string `json:"min"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return false, fmt.Sprintf("disk_free: parse args: %v", err)
+	}
+	if a.Path == "" {
+		return false, "disk_free: path is required"
+	}
+	minBytes, err := parseSize(a.Min)
+	if err != nil {
+		return false, fmt.Sprintf("disk_free: %v", err)
+	}
+	avail, err := statfsFn(a.Path)
+	if errors.Is(err, errUnsupportedPlatform) {
+		return true, errUnsupportedPlatform.Error()
+	}
+	if err != nil {
+		return false, fmt.Sprintf("disk_free: %v", err)
+	}
+	if avail < minBytes {
+		return false, fmt.Sprintf("%s: %d bytes available, need %d (%s)", a.Path, avail, minBytes, a.Min)
+	}
+	return true, fmt.Sprintf("%s: %d bytes available (>= %s)", a.Path, avail, a.Min)
+}
+
+// parseSize parses a byte size with an optional Ki/Mi/Gi/Ti suffix
+// (1024-based); a bare number is bytes. Fractional values are allowed.
+func parseSize(s string) (uint64, error) {
+	orig := s
+	s = strings.TrimSpace(s)
+	mult := float64(1)
+	for _, u := range []struct {
+		suffix string
+		mult   float64
+	}{
+		{"Ti", 1024 * 1024 * 1024 * 1024},
+		{"Gi", 1024 * 1024 * 1024},
+		{"Mi", 1024 * 1024},
+		{"Ki", 1024},
+	} {
+		if strings.HasSuffix(s, u.suffix) {
+			mult = u.mult
+			s = strings.TrimSpace(strings.TrimSuffix(s, u.suffix))
+			break
+		}
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("invalid size %q", orig)
+	}
+	return uint64(v * mult), nil
+}
+
+// probeKernel compares the first two numeric segments of the kernel
+// release (e.g. 5.15.0-91 → 5.15) against a constraint such as ">=4.18".
+// Supported operators: >= > <= < = (== is accepted as =).
+func probeKernel(raw json.RawMessage) (bool, string) {
+	var a struct {
+		Constraint string `json:"constraint"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return false, fmt.Sprintf("kernel: parse args: %v", err)
+	}
+	op, want, err := parseKernelConstraint(a.Constraint)
+	if err != nil {
+		return false, fmt.Sprintf("kernel: %v", err)
+	}
+	release, err := unameFn()
+	if errors.Is(err, errUnsupportedPlatform) {
+		return true, errUnsupportedPlatform.Error()
+	}
+	if err != nil {
+		return false, fmt.Sprintf("kernel: %v", err)
+	}
+	got, err := parseKernelVersion(release)
+	if err != nil {
+		return false, fmt.Sprintf("kernel: parse release %q: %v", release, err)
+	}
+	cmp := compareKernelVersion(got, want)
+	ok := false
+	switch op {
+	case ">=":
+		ok = cmp >= 0
+	case ">":
+		ok = cmp > 0
+	case "<=":
+		ok = cmp <= 0
+	case "<":
+		ok = cmp < 0
+	case "=":
+		ok = cmp == 0
+	}
+	if !ok {
+		return false, fmt.Sprintf("kernel %s does not satisfy %s", release, a.Constraint)
+	}
+	return true, fmt.Sprintf("kernel %s satisfies %s", release, a.Constraint)
+}
+
+// kernelVersion is the major.minor pair used for constraint checks.
+type kernelVersion struct{ major, minor int }
+
+// parseKernelConstraint splits an operator prefix from the version.
+func parseKernelConstraint(s string) (string, kernelVersion, error) {
+	s = strings.TrimSpace(s)
+	for _, op := range []string{">=", "<=", "==", ">", "<", "="} {
+		if strings.HasPrefix(s, op) {
+			v, err := parseKernelVersion(strings.TrimSpace(strings.TrimPrefix(s, op)))
+			if err != nil {
+				return "", kernelVersion{}, fmt.Errorf("invalid constraint %q: %v", s, err)
+			}
+			if op == "==" {
+				op = "="
+			}
+			return op, v, nil
+		}
+	}
+	return "", kernelVersion{}, fmt.Errorf("invalid constraint %q (want >= > <= < = followed by a version)", s)
+}
+
+// parseKernelVersion extracts the first two dot-separated numeric
+// segments, ignoring any trailing non-numeric text ("0-91-generic").
+// A missing minor segment defaults to 0.
+func parseKernelVersion(s string) (kernelVersion, error) {
+	var v kernelVersion
+	parts := strings.Split(strings.TrimSpace(s), ".")
+	major, err := leadingInt(parts[0])
+	if err != nil {
+		return v, fmt.Errorf("invalid version %q", s)
+	}
+	v.major = major
+	if len(parts) > 1 {
+		minor, err := leadingInt(parts[1])
+		if err != nil {
+			return v, fmt.Errorf("invalid version %q", s)
+		}
+		v.minor = minor
+	}
+	return v, nil
+}
+
+// leadingInt parses the leading decimal digits of s.
+func leadingInt(s string) (int, error) {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return 0, fmt.Errorf("no leading number in %q", s)
+	}
+	return strconv.Atoi(s[:i])
+}
+
+// compareKernelVersion orders by major, then minor.
+func compareKernelVersion(a, b kernelVersion) int {
+	if a.major != b.major {
+		if a.major > b.major {
+			return 1
+		}
+		return -1
+	}
+	if a.minor != b.minor {
+		if a.minor > b.minor {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
+// cgroup marker paths: the controllers file only exists on the unified
+// (v2) hierarchy; the cpu directory only on the legacy (v1) hierarchy.
+const (
+	cgroupV2Marker = "/sys/fs/cgroup/cgroup.controllers"
+	cgroupV1Marker = "/sys/fs/cgroup/cpu"
+)
+
+// probeCgroup detects the cgroup hierarchy and matches it against mode:
+// "v2_or_v1" (the default) accepts either, "v2"/"v1" require an exact
+// match.
+func probeCgroup(raw json.RawMessage) (bool, string) {
+	var a struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return false, fmt.Sprintf("cgroup: parse args: %v", err)
+	}
+	if a.Mode == "" {
+		a.Mode = "v2_or_v1"
+	}
+	if a.Mode != "v2_or_v1" && a.Mode != "v2" && a.Mode != "v1" {
+		return false, fmt.Sprintf("cgroup: unknown mode %q (want v2_or_v1, v2 or v1)", a.Mode)
+	}
+	v2, err := cgroupExistsFn(cgroupV2Marker)
+	if errors.Is(err, errUnsupportedPlatform) {
+		return true, errUnsupportedPlatform.Error()
+	}
+	if err != nil {
+		return false, fmt.Sprintf("cgroup: %v", err)
+	}
+	detected := ""
+	if v2 {
+		detected = "v2"
+	} else {
+		v1, err := cgroupExistsFn(cgroupV1Marker)
+		if errors.Is(err, errUnsupportedPlatform) {
+			return true, errUnsupportedPlatform.Error()
+		}
+		if err != nil {
+			return false, fmt.Sprintf("cgroup: %v", err)
+		}
+		if v1 {
+			detected = "v1"
+		}
+	}
+	ok := detected != "" && (a.Mode == "v2_or_v1" || a.Mode == detected)
+	if !ok {
+		if detected == "" {
+			return false, fmt.Sprintf("cgroup: no hierarchy detected (mode %s)", a.Mode)
+		}
+		return false, fmt.Sprintf("cgroup: detected %s, want %s", detected, a.Mode)
+	}
+	return true, fmt.Sprintf("cgroup %s detected (mode %s)", detected, a.Mode)
+}
+
+// probeConflicts fails when any listed package is installed, naming the
+// offenders in the message.
+func probeConflicts(raw json.RawMessage) (bool, string) {
+	var a struct {
+		Packages []string `json:"packages"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return false, fmt.Sprintf("conflicts: parse args: %v", err)
+	}
+	var installed []string
+	for _, name := range a.Packages {
+		ok, err := packageInstalledFn(name)
+		if err != nil {
+			return false, fmt.Sprintf("conflicts: check package %s: %v", name, err)
+		}
+		if ok {
+			installed = append(installed, name)
+		}
+	}
+	if len(installed) > 0 {
+		return false, "conflicting packages installed: " + strings.Join(installed, ", ")
+	}
+	return true, "no conflicting packages installed"
+}
+
+// probeHTTP passes on a 2xx response to a GET of url, bounded by
+// httpTimeout and the caller's context.
+func probeHTTP(ctx context.Context, raw json.RawMessage) (bool, string) {
+	var a struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return false, fmt.Sprintf("http: parse args: %v", err)
+	}
+	if a.URL == "" {
+		return false, "http: url is required"
+	}
+	ctx, cancel := context.WithTimeout(ctx, httpTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.URL, nil)
+	if err != nil {
+		return false, fmt.Sprintf("http: %v", err)
+	}
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		return false, fmt.Sprintf("http: GET %s: %v", a.URL, err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return false, fmt.Sprintf("http: GET %s: status %d", a.URL, resp.StatusCode)
+	}
+	return true, fmt.Sprintf("http: GET %s: status %d", a.URL, resp.StatusCode)
+}

@@ -1,0 +1,88 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build linux
+
+package probe
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func init() {
+	statfsFn = linuxStatfs
+	unameFn = linuxUname
+	cgroupExistsFn = linuxCgroupExists
+	packageInstalledFn = linuxPackageInstalled
+}
+
+// packageCheckTimeout bounds each rpm/dpkg invocation.
+const packageCheckTimeout = 5 * time.Second
+
+// linuxStatfs reports the bytes available to unprivileged users
+// (Bavail, not Bfree) on the filesystem containing path.
+func linuxStatfs(path string) (uint64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return 0, fmt.Errorf("statfs %s: %w", path, err)
+	}
+	return st.Bavail * uint64(st.Bsize), nil
+}
+
+// linuxUname returns the kernel release string.
+func linuxUname() (string, error) {
+	var u unix.Utsname
+	if err := unix.Uname(&u); err != nil {
+		return "", fmt.Errorf("uname: %w", err)
+	}
+	return unix.ByteSliceToString(u.Release[:]), nil
+}
+
+// linuxCgroupExists reports whether a cgroup marker path exists.
+func linuxCgroupExists(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return false, fmt.Errorf("stat %s: %w", path, err)
+}
+
+// linuxPackageInstalled checks rpm first, then dpkg. rpm -q exits 0
+// only for installed packages; dpkg -s must additionally report
+// "install ok installed" (a removed package may keep config files).
+func linuxPackageInstalled(name string) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), packageCheckTimeout)
+	defer cancel()
+	if _, err := exec.LookPath("rpm"); err == nil {
+		return exec.CommandContext(ctx, "rpm", "-q", name).Run() == nil, nil
+	}
+	if _, err := exec.LookPath("dpkg"); err == nil {
+		out, err := exec.CommandContext(ctx, "dpkg", "-s", name).Output()
+		if err != nil {
+			return false, nil
+		}
+		return strings.Contains(string(out), "install ok installed"), nil
+	}
+	return false, fmt.Errorf("neither rpm nor dpkg found")
+}
