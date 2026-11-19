@@ -106,28 +106,39 @@ func (p *Pusher) round(ctx context.Context) {
 	if batch == nil || len(batch.Samples) == 0 {
 		return
 	}
-	if err := p.push(ctx, *batch); err != nil {
-		if werr := p.wal.Write(*batch); werr != nil {
-			p.log.Error("metrics: WAL write failed, batch dropped", "err", werr)
-		}
+	if err := p.PushTarget(ctx, *batch, "agent"); err != nil {
 		if ctx.Err() == nil {
 			p.log.Warn("metrics: push failed, batch buffered in WAL", "err", err)
 		}
 		return
 	}
+}
+
+// PushTarget sends one batch on a PushMetrics stream tagged with target
+// for the control plane's per-target series limit. A failed send is
+// written to the WAL. A successful send with a non-empty WAL starts a
+// backfill. Host collection uses the target "agent".
+func (p *Pusher) PushTarget(ctx context.Context, b Batch, target string) error {
+	if err := p.push(ctx, b, target); err != nil {
+		if werr := p.wal.Write(b); werr != nil {
+			p.log.Error("metrics: WAL write failed, batch dropped", "err", werr)
+		}
+		return err
+	}
 	if p.wal.TotalBytes() > 0 {
 		p.startBackfill(ctx)
 	}
+	return nil
 }
 
 // push opens a fresh PushMetrics stream, sends one batch and waits for
 // the server's Ack, which implies the batch was fully processed.
-func (p *Pusher) push(ctx context.Context, b Batch) error {
+func (p *Pusher) push(ctx context.Context, b Batch, target string) error {
 	stream, err := p.client.PushMetrics(ctx)
 	if err != nil {
 		return fmt.Errorf("open stream: %w", err)
 	}
-	msg := &agentv1.MetricsBatch{Timeseries: toWireSeries(ToTimeSeries(b))}
+	msg := &agentv1.MetricsBatch{Timeseries: toWireSeries(ToTimeSeries(b)), Target: target}
 	p.attachBacklog(msg)
 	if err := stream.Send(msg); err != nil {
 		_ = stream.CloseSend()

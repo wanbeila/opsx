@@ -449,7 +449,13 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 		grpc.MaxRecvMsgSize(wire.MaxMessageBytes),
 		grpc.MaxSendMsgSize(wire.MaxMessageBytes),
 	)
-	agentv1.RegisterAgentServiceServer(agentSrv, &agentService{Service: taskSvc, collector: r.opts.Facts})
+	pusher := metrics.NewPusher(control, r.collector, r.wal, r.opts.MetricsInterval, r.log)
+	nodeID := ""
+	if r.cert != nil && r.cert.Leaf != nil {
+		nodeID = r.cert.Leaf.Subject.CommonName
+	}
+	scraper := metrics.NewScraper(nodeID, pusher, r.log)
+	agentv1.RegisterAgentServiceServer(agentSrv, &agentService{Service: taskSvc, collector: r.opts.Facts, scraper: scraper})
 	go func() { _ = agentSrv.Serve(sess) }()
 	defer agentSrv.Stop()
 
@@ -481,15 +487,18 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 
 	// Metrics: push live batches every MetricsInterval and replay any
 	// WAL backlog left by an outage (or a previous run) over a separate
-	// rate-limited stream. Both stop when this session ends; the WAL
-	// itself survives reconnects.
-	pusher := metrics.NewPusher(control, r.collector, r.wal, r.opts.MetricsInterval, r.log)
+	// rate-limited stream. The scraper uses the same pusher, so a failed
+	// scrape push lands in the same WAL. Both stop when this session ends.
 	pushCtx, pushCancel := context.WithCancel(ctx)
 	var pushWG sync.WaitGroup
-	pushWG.Add(1)
+	pushWG.Add(2)
 	go func() {
 		defer pushWG.Done()
 		_ = pusher.Run(pushCtx)
+	}()
+	go func() {
+		defer pushWG.Done()
+		_ = scraper.Run(pushCtx)
 	}()
 	if r.wal.TotalBytes() > 0 {
 		pushWG.Add(1)
@@ -673,6 +682,16 @@ func (r *runner) renewIfDue(ctx context.Context, control agentv1.ControlServiceC
 type agentService struct {
 	*task.Service
 	collector facts.Collector
+	scraper   *metrics.Scraper
+}
+
+// ReloadScrapeTargets replaces the agent's scrape set. An empty list
+// stops scraping.
+func (s *agentService) ReloadScrapeTargets(_ context.Context, req *agentv1.ScrapeTargets) (*agentv1.Ack, error) {
+	if s.scraper != nil {
+		s.scraper.Replace(req.GetTargets())
+	}
+	return &agentv1.Ack{}, nil
 }
 
 func (s *agentService) GetFacts(ctx context.Context, _ *agentv1.FactsRequest) (*agentv1.Facts, error) {
