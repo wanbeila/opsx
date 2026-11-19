@@ -255,6 +255,28 @@ func (s *Store) ListDeploymentNodes(ctx context.Context, deploymentID string) ([
 	return nodes, nil
 }
 
+// ListDeploymentNodesByStatus returns rollout rows in one status.
+func (s *Store) ListDeploymentNodesByStatus(ctx context.Context, status string) ([]DeploymentNode, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+deploymentNodeColumns+` FROM deployment_nodes WHERE status = ? ORDER BY node_id`, status)
+	if err != nil {
+		return nil, fmt.Errorf("store: list deployment nodes status %q: %w", status, err)
+	}
+	defer rows.Close()
+	nodes := make([]DeploymentNode, 0)
+	for rows.Next() {
+		n, err := scanDeploymentNode(rows)
+		if err != nil {
+			return nil, err
+		}
+		nodes = append(nodes, n)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list deployment nodes status %q: %w", status, err)
+	}
+	return nodes, nil
+}
+
 // scanDeployment decodes one deployments row. It accepts both *sql.Row
 // and *sql.Rows.
 func scanDeployment(row interface{ Scan(dest ...any) error }) (DeploymentRecord, error) {

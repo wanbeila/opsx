@@ -104,6 +104,19 @@ func VerifyChain(ctx context.Context, st *store.Store) error {
 	return nil
 }
 
+// ListAction returns audit records of one action with timestamp strictly
+// after since, oldest first.
+func ListAction(ctx context.Context, st *store.Store, action string, since time.Time) ([]StoredEntry, error) {
+	rows, err := st.DB().QueryContext(ctx,
+		`SELECT `+auditColumns+` FROM audit_logs WHERE action = ? AND timestamp > ? ORDER BY id ASC`,
+		action, since.UnixMilli())
+	if err != nil {
+		return nil, fmt.Errorf("audit: list action %q: %w", action, err)
+	}
+	defer rows.Close()
+	return scanEntries(rows)
+}
+
 // List returns records with start <= timestamp <= end, newest first
 // (ties broken by descending id). A limit <= 0 means no limit.
 func List(ctx context.Context, st *store.Store, start, end time.Time, limit int) ([]StoredEntry, error) {

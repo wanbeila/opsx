@@ -1,0 +1,328 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package alert evaluates builtin rules against the store and the TSDB.
+package alert
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"log/slog"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/promql"
+
+	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/tsdb"
+)
+
+// Notifier is called when an alert becomes firing. Task 8 replaces the
+// test counter with real channels.
+type Notifier interface {
+	Notify(ctx context.Context, alert store.Alert) error
+}
+
+// Evaluator runs one pass of the builtin rules.
+type Evaluator struct {
+	store    *store.Store
+	db       *tsdb.DB
+	notifier Notifier
+	log      *slog.Logger
+
+	mu      sync.Mutex
+	pending map[string]time.Time
+}
+
+// NewEvaluator builds an evaluator. A nil logger uses slog.Default.
+// A nil notifier records alerts without sending.
+func NewEvaluator(st *store.Store, db *tsdb.DB, notifier Notifier, logger *slog.Logger) *Evaluator {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Evaluator{store: st, db: db, notifier: notifier, log: logger, pending: map[string]time.Time{}}
+}
+
+// BuiltinRules are the spec 07 section 4.1 rules. backup_failed and
+// license_expiry stay disabled until those records exist.
+func BuiltinRules() []store.Rule {
+	return []store.Rule{
+		{ID: "agent_offline", Name: "agent 离线", Kind: "offline", Enabled: true, Builtin: true},
+		{ID: "disk_usage", Name: "磁盘使用率", Kind: "promql", Expr: `max by (node_id, mountpoint) (100 * disk_used_bytes / disk_total_bytes) > 85`, Enabled: true, Builtin: true},
+		{ID: "service_unhealthy", Name: "服务不健康", Kind: "unhealthy", Expr: "up == 0", For: 60 * time.Second, Enabled: true, Builtin: true},
+		{ID: "service_restarts", Name: "服务反复重启", Kind: "promql", Expr: "changes(process_start_time_seconds[10m]) > 3", Enabled: true, Builtin: true},
+		{ID: "backup_failed", Name: "备份失败", Kind: "backup", Enabled: false, Builtin: true},
+		{ID: "cert_expiry", Name: "证书即将过期", Kind: "cert", Threshold: "30d", Enabled: true, Builtin: true},
+		{ID: "license_expiry", Name: "产品授权即将过期", Kind: "license", Enabled: false, Builtin: true},
+		{ID: "clock_skew", Name: "时间偏差", Kind: "clock", Threshold: "2s", Enabled: true, Builtin: true},
+		{ID: "policy_denial", Name: "agent 拒绝了越权请求", Kind: "policy", Enabled: true, Builtin: true},
+		{ID: "series_dropped", Name: "指标序列超限", Kind: "series", Enabled: true, Builtin: true},
+	}
+}
+
+// RunOnce evaluates enabled rules at now. A rule whose PromQL does not
+// parse is logged and skipped. The pass still returns nil.
+func (e *Evaluator) RunOnce(ctx context.Context, now time.Time) error {
+	if err := e.store.SeedBuiltinRules(ctx, BuiltinRules()); err != nil {
+		return err
+	}
+	rules, err := e.store.ListAlertRules(ctx)
+	if err != nil {
+		return err
+	}
+	for _, rule := range rules {
+		if !rule.Enabled || rule.Kind == "series" || rule.Kind == "backup" || rule.Kind == "license" {
+			continue
+		}
+		if err := e.evalRule(ctx, rule, now); err != nil {
+			e.log.Warn("alert: rule skipped", "rule", rule.ID, "err", err)
+		}
+	}
+	return nil
+}
+
+// NoteSeriesDrop opens one firing alert per node and target. Repeating
+// the same pair does not create another row.
+func (e *Evaluator) NoteSeriesDrop(nodeID, target string, dropped int) {
+	if dropped <= 0 {
+		return
+	}
+	labels := map[string]string{"node_id": nodeID, "target": target}
+	fp := fingerprint("series_dropped", labels)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	e.fire(ctx, "series_dropped", fp, labels, map[string]string{"dropped": strconv.Itoa(dropped)}, time.Now())
+}
+
+func (e *Evaluator) evalRule(ctx context.Context, rule store.Rule, now time.Time) error {
+	switch rule.Kind {
+	case "offline":
+		return e.evalOffline(ctx, rule, now)
+	case "clock":
+		return e.evalClock(ctx, rule, now)
+	case "cert":
+		return e.evalCert(ctx, rule, now)
+	case "policy":
+		return e.evalPolicy(ctx, rule, now)
+	case "promql":
+		return e.evalPromQL(ctx, rule, now, rule.For)
+	case "unhealthy":
+		if err := e.evalFailedNodes(ctx, rule, now); err != nil {
+			return err
+		}
+		return e.evalPromQL(ctx, rule, now, rule.For)
+	default:
+		return nil
+	}
+}
+
+func (e *Evaluator) evalOffline(ctx context.Context, rule store.Rule, now time.Time) error {
+	nodes, err := e.store.ListNodes(ctx)
+	if err != nil {
+		return err
+	}
+	active := map[string]map[string]string{}
+	for _, n := range nodes {
+		if n.Status != store.StatusOffline {
+			continue
+		}
+		labels := map[string]string{"node_id": n.ID}
+		active[fingerprint(rule.ID, labels)] = labels
+	}
+	return e.sync(ctx, rule.ID, active, now)
+}
+
+func (e *Evaluator) evalClock(ctx context.Context, rule store.Rule, now time.Time) error {
+	nodes, err := e.store.ListNodes(ctx)
+	if err != nil {
+		return err
+	}
+	active := map[string]map[string]string{}
+	for _, n := range nodes {
+		skew := n.ClockSkew
+		if skew < 0 {
+			skew = -skew
+		}
+		if skew <= 2*time.Second {
+			continue
+		}
+		labels := map[string]string{"node_id": n.ID}
+		active[fingerprint(rule.ID, labels)] = labels
+	}
+	return e.sync(ctx, rule.ID, active, now)
+}
+
+func (e *Evaluator) evalCert(ctx context.Context, rule store.Rule, now time.Time) error {
+	nodes, err := e.store.ListNodes(ctx)
+	if err != nil {
+		return err
+	}
+	active := map[string]map[string]string{}
+	for _, n := range nodes {
+		if n.CertNotAfter.IsZero() || n.CertNotAfter.UnixMilli() == 0 {
+			continue
+		}
+		if n.CertNotAfter.After(now.Add(30 * 24 * time.Hour)) {
+			continue
+		}
+		labels := map[string]string{"node_id": n.ID}
+		active[fingerprint(rule.ID, labels)] = labels
+	}
+	return e.sync(ctx, rule.ID, active, now)
+}
+
+func (e *Evaluator) evalFailedNodes(ctx context.Context, rule store.Rule, now time.Time) error {
+	nodes, err := e.store.ListDeploymentNodesByStatus(ctx, store.DeploymentNodeStatusFailed)
+	if err != nil {
+		return err
+	}
+	for _, n := range nodes {
+		labels := map[string]string{"deployment": n.DeploymentID, "node_id": n.NodeID}
+		e.fire(ctx, rule.ID, fingerprint(rule.ID, labels), labels, nil, now)
+	}
+	return nil
+}
+
+func (e *Evaluator) evalPolicy(ctx context.Context, rule store.Rule, now time.Time) error {
+	cursor, err := e.store.AlertCursor(ctx, rule.ID)
+	if err != nil {
+		return err
+	}
+	entries, err := audit.ListAction(ctx, e.store, "policy.denial", time.UnixMilli(cursor))
+	if err != nil {
+		return err
+	}
+	var maxTS int64
+	for _, entry := range entries {
+		nodeID := strings.TrimPrefix(entry.Actor, "node:")
+		labels := map[string]string{"node_id": nodeID, "audit_id": strconv.FormatInt(entry.ID, 10)}
+		e.fire(ctx, rule.ID, fingerprint(rule.ID, labels), labels, nil, now)
+		if ts := entry.Timestamp.UnixMilli(); ts > maxTS {
+			maxTS = ts
+		}
+	}
+	if maxTS > cursor {
+		return e.store.SetAlertCursor(ctx, rule.ID, maxTS)
+	}
+	return nil
+}
+
+func (e *Evaluator) evalPromQL(ctx context.Context, rule store.Rule, now time.Time, hold time.Duration) error {
+	if e.db == nil || rule.Expr == "" {
+		return nil
+	}
+	val, err := e.db.InstantQuery(ctx, rule.Expr, now)
+	if err != nil {
+		return err
+	}
+	vec, ok := val.(promql.Vector)
+	if !ok {
+		return nil
+	}
+	active := map[string]map[string]string{}
+	for _, sample := range vec {
+		lbls := map[string]string{}
+		sample.Metric.Range(func(l labels.Label) {
+			if l.Name != "__name__" {
+				lbls[l.Name] = l.Value
+			}
+		})
+		fp := fingerprint(rule.ID, lbls)
+		if hold > 0 && !e.held(rule.ID, fp, now, hold) {
+			continue
+		}
+		active[fp] = lbls
+	}
+	if hold > 0 {
+		for fp, lbls := range active {
+			e.fire(ctx, rule.ID, fp, lbls, nil, now)
+		}
+		return nil
+	}
+	return e.sync(ctx, rule.ID, active, now)
+}
+
+func (e *Evaluator) held(ruleID, fp string, now time.Time, hold time.Duration) bool {
+	key := ruleID + "|" + fp
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	first, ok := e.pending[key]
+	if !ok {
+		e.pending[key] = now
+		return false
+	}
+	return !now.Before(first.Add(hold))
+}
+
+func (e *Evaluator) sync(ctx context.Context, ruleID string, active map[string]map[string]string, now time.Time) error {
+	for fp, lbls := range active {
+		e.fire(ctx, ruleID, fp, lbls, nil, now)
+	}
+	firing, err := e.store.ListAlertsByRule(ctx, ruleID, store.AlertFiring)
+	if err != nil {
+		return err
+	}
+	for _, alert := range firing {
+		if _, ok := active[alert.Fingerprint]; ok {
+			continue
+		}
+		if err := e.store.ResolveAlert(ctx, alert.ID, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Evaluator) fire(ctx context.Context, ruleID, fp string, lbls, ann map[string]string, now time.Time) {
+	raw, _ := json.Marshal(lbls)
+	annRaw := []byte("{}")
+	if ann != nil {
+		annRaw, _ = json.Marshal(ann)
+	}
+	created, err := e.store.UpsertFiringAlert(ctx, store.Alert{
+		ID: fp, RuleID: ruleID, Fingerprint: fp, Labels: string(raw), Annotations: string(annRaw), StartsAt: now,
+	})
+	if err != nil {
+		e.log.Warn("alert: store firing", "rule", ruleID, "err", err)
+		return
+	}
+	if !created || e.notifier == nil {
+		return
+	}
+	_ = e.notifier.Notify(ctx, store.Alert{ID: fp, RuleID: ruleID, Fingerprint: fp, State: store.AlertFiring, Labels: string(raw), StartsAt: now})
+}
+
+func fingerprint(ruleID string, lbls map[string]string) string {
+	keys := make([]string, 0, len(lbls))
+	for k := range lbls {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	h.Write([]byte(ruleID))
+	for _, k := range keys {
+		h.Write([]byte(k))
+		h.Write([]byte{0})
+		h.Write([]byte(lbls[k]))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}

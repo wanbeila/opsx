@@ -36,6 +36,7 @@ import (
 	"time"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/alert"
 	"github.com/suaniao-tech/opsx/internal/api"
 	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/change"
@@ -231,6 +232,9 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		walBacklog: make(map[string]WALBacklog),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	ev := alert.NewEvaluator(st, db, nil, o.Logger)
+	s.OnSeriesDrop = ev.NoteSeriesDrop
+	go s.runAlerts(ev)
 	s.tasks = task.NewService(st, taskSessionLookup{srv: s}, o.Logger, task.WithReconcileWindow(o.ReconcileWindow))
 	s.artifacts = artifact.NewService(filepath.Join(o.DataDir, "artifacts"), st)
 	s.importer = pkgimport.NewImporter(st, s.artifacts, o.AllowUnsignedPackages)
@@ -490,7 +494,37 @@ func (s *Server) InitToken() string {
 	return s.initToken
 }
 
-// Session returns the node's current live session, if any.
+// runAlerts evaluates builtin rules until the server context is cancelled.
+// The interval is read each round from settings key alert_interval (seconds,
+// minimum 15) and defaults to 30.
+func (s *Server) runAlerts(ev *alert.Evaluator) {
+	timer := time.NewTimer(s.alertInterval())
+	defer timer.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-timer.C:
+			if err := ev.RunOnce(s.ctx, time.Now()); err != nil && s.ctx.Err() == nil {
+				s.logger.Warn("server: alert evaluation", "err", err)
+			}
+			timer.Reset(s.alertInterval())
+		}
+	}
+}
+
+func (s *Server) alertInterval() time.Duration {
+	const fallback = 30 * time.Second
+	raw, err := s.store.GetSetting(context.Background(), "alert_interval")
+	if err != nil || raw == "" {
+		return fallback
+	}
+	seconds, err := strconv.Atoi(raw)
+	if err != nil || seconds < 15 {
+		return fallback
+	}
+	return time.Duration(seconds) * time.Second
+}
 func (s *Server) Session(nodeID string) (*Session, bool) {
 	return s.sessions.get(nodeID)
 }
