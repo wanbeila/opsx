@@ -206,6 +206,7 @@ func putExternal(t *testing.T, st *store.Store, name, provides, version string) 
 // stubOpts controls the generated stub package manifest.
 type stubOpts struct {
 	rollback    string   // upgrade.rollback strategy ("" omits the section)
+	before      []string // upgrade.before actions, e.g. backup (D-35)
 	readyCmd    string   // health readiness exec command (default "true")
 	routes      []string // gateway route paths (port rendered from a literal)
 	paramsYAML  string   // full params block override
@@ -270,8 +271,14 @@ func putStubPackage(t *testing.T, st *store.Store, arts *artifact.Service, name,
 		gateway = b.String()
 	}
 	upgrade := ""
-	if o.rollback != "" {
-		upgrade = "upgrade:\n  rollback: " + o.rollback + "\n"
+	if o.rollback != "" || len(o.before) > 0 {
+		upgrade = "upgrade:\n"
+		if len(o.before) > 0 {
+			upgrade += "  before: [" + strings.Join(o.before, ", ") + "]\n"
+		}
+		if o.rollback != "" {
+			upgrade += "  rollback: " + o.rollback + "\n"
+		}
 	}
 	manifest := "apiVersion: opsx.suaniao.tech/v1alpha1\n" +
 		"kind: Package\n" +

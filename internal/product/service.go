@@ -131,7 +131,7 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 	pkgIDs := make(map[string]string, len(deployable))
 	for _, comp := range deployable {
 		bc := bundle.Components[comp]
-		id, pkg, err := loadComponentPackage(allPkgs, bc.Package, bc.Version)
+		id, pkg, _, err := loadComponentPackage(allPkgs, bc.Package, bc.Version)
 		if err != nil {
 			return nil, fmt.Errorf("product: component %q: %w", comp, err)
 		}
@@ -455,19 +455,29 @@ func checkIndependentRollback(comp string, independent bool, pkg *pkgformat.Pack
 	return nil
 }
 
-// checkRouteConflicts adds registered custom routes to the package-declared
-// entries and rejects identical-path conflicts (D-32). Prefix nesting only
-// warns and needs operator confirmation at the gateway layer (P6).
-func (s *Service) checkRouteConflicts(ctx context.Context, entries []pkgformat.RouteEntry) error {
+// withCustomRoutes adds the registered custom gateway routes to the
+// package-declared entries, forming the full route set of a precheck.
+func (s *Service) withCustomRoutes(ctx context.Context, entries []pkgformat.RouteEntry) ([]pkgformat.RouteEntry, error) {
 	custom, err := s.store.ListGatewayRoutes(ctx)
 	if err != nil {
-		return fmt.Errorf("product: list gateway routes: %w", err)
+		return nil, fmt.Errorf("product: list gateway routes: %w", err)
 	}
 	for _, r := range custom {
 		entries = append(entries, pkgformat.RouteEntry{Host: r.Host, Path: r.Path, Source: r.Name})
 	}
+	return entries, nil
+}
+
+// checkRouteConflicts rejects identical-path conflicts over the package
+// entries plus registered custom routes (D-32). Prefix nesting only warns
+// and needs operator confirmation at the gateway layer (P6).
+func (s *Service) checkRouteConflicts(ctx context.Context, entries []pkgformat.RouteEntry) error {
+	all, err := s.withCustomRoutes(ctx, entries)
+	if err != nil {
+		return err
+	}
 	var blocking []string
-	for _, c := range pkgformat.CheckRouteConflicts(entries) {
+	for _, c := range pkgformat.CheckRouteConflicts(all) {
 		if c.Nested {
 			s.log.Warn("product: nested gateway routes (operator confirmation required)", "a", c.A, "b", c.B)
 			continue
@@ -520,8 +530,10 @@ func allocatePlacement(topo pkgformat.Topology, deployable []string, provided ma
 }
 
 // loadComponentPackage finds the highest-revision library package matching
-// name/version and parses its manifest.
-func loadComponentPackage(all []store.PackageRecord, name, version string) (string, *pkgformat.Package, error) {
+// name/version, parses its manifest and also returns the raw manifest bytes
+// (upgrade.go parses upgrade.before from them, a field pkgformat does not
+// model).
+func loadComponentPackage(all []store.PackageRecord, name, version string) (string, *pkgformat.Package, []byte, error) {
 	var best *store.PackageRecord
 	for i := range all {
 		if all[i].Name == name && all[i].Version == version {
@@ -531,13 +543,13 @@ func loadComponentPackage(all []store.PackageRecord, name, version string) (stri
 		}
 	}
 	if best == nil {
-		return "", nil, fmt.Errorf("package %s %s not found in library", name, version)
+		return "", nil, nil, fmt.Errorf("package %s %s not found in library", name, version)
 	}
 	pkg, err := pkgformat.ParsePackage(best.Manifest)
 	if err != nil {
-		return "", nil, fmt.Errorf("parse manifest of %s: %w", best.ID, err)
+		return "", nil, nil, fmt.Errorf("parse manifest of %s: %w", best.ID, err)
 	}
-	return best.ID, pkg, nil
+	return best.ID, pkg, best.Manifest, nil
 }
 
 // selectRuntime prefers systemd and falls back to compose.

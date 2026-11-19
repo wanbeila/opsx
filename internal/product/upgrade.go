@@ -67,6 +67,9 @@ func (s *Service) Upgrade(ctx context.Context, productName, newVersion string) e
 	if err != nil {
 		return err
 	}
+	if err := s.checkRouteConflicts(ctx, run.routeEntries); err != nil {
+		return err
+	}
 	return s.runUpgradeStages(ctx, run, 0)
 }
 
@@ -98,6 +101,9 @@ func (s *Service) Resume(ctx context.Context, productName string) error {
 	}
 	run, err := s.prepareUpgrade(ctx, &p, target)
 	if err != nil {
+		return err
+	}
+	if err := s.checkRouteConflicts(ctx, run.routeEntries); err != nil {
 		return err
 	}
 	startIdx := 0
@@ -156,22 +162,26 @@ func (s *Service) RollbackComponent(ctx context.Context, productName, component 
 // upgradeRun carries the validated inputs of one upgrade execution shared
 // by Upgrade and Resume.
 type upgradeRun struct {
-	prod        *store.InstalledProduct
-	target      string // target bundle version
-	bundle      *pkgformat.Bundle
-	pkgs        map[string]*pkgformat.Package
-	pkgIDs      map[string]string
-	replaced    map[string]string
-	compState   map[string]store.ProductComponent
-	boundaryIdx int // -1 when no boundary is declared
+	prod         *store.InstalledProduct
+	target       string // target bundle version
+	bundle       *pkgformat.Bundle
+	pkgs         map[string]*pkgformat.Package
+	pkgIDs       map[string]string
+	replaced     map[string]string
+	compState    map[string]store.ProductComponent
+	boundaryIdx  int                    // -1 when no boundary is declared
+	befores      map[string][]string    // component -> package upgrade.before actions
+	routeEntries []pkgformat.RouteEntry // post-upgrade package routes for the conflict precheck
 }
 
 // prepareUpgrade validates the target bundle against the installed product
 // without changing any state: from constraint (OR list), component set
 // equality (P3 does not add/remove components during an upgrade), external
-// replacements, library packages with the independent_rollback => switch
-// recheck (spec 03 section 20.8) and the gateway route conflict precheck
-// over the new route set plus registered custom routes.
+// replacements and library packages with the independent_rollback => switch
+// recheck (spec 03 section 20.8). It also collects each package's
+// upgrade.before actions (D-35) and the post-upgrade gateway route entries;
+// the route conflict check itself runs in the callers (Upgrade/Resume/
+// ConfirmBackup reject conflicts, Plan reports them).
 func (s *Service) prepareUpgrade(ctx context.Context, p *store.InstalledProduct, targetVersion string) (*upgradeRun, error) {
 	rec, err := s.store.GetProductBundle(ctx, p.Name, targetVersion)
 	if err != nil {
@@ -234,24 +244,30 @@ func (s *Service) prepareUpgrade(ctx context.Context, p *store.InstalledProduct,
 	}
 	pkgs := make(map[string]*pkgformat.Package, len(bundle.Components))
 	pkgIDs := make(map[string]string, len(bundle.Components))
+	befores := make(map[string][]string, len(bundle.Components))
 	for _, comp := range sortedKeys(bundle.Components) {
 		if _, ok := replaced[comp]; ok {
 			continue
 		}
 		bc := bundle.Components[comp]
-		id, pkg, err := loadComponentPackage(allPkgs, bc.Package, bc.Version)
+		id, pkg, manifest, err := loadComponentPackage(allPkgs, bc.Package, bc.Version)
 		if err != nil {
 			return nil, fmt.Errorf("product: component %q: %w", comp, err)
 		}
 		if err := checkIndependentRollback(comp, bc.IndependentRollback, pkg); err != nil {
 			return nil, err
 		}
+		before, err := parseUpgradeBefore(manifest)
+		if err != nil {
+			return nil, fmt.Errorf("product: component %q: %w", comp, err)
+		}
 		pkgs[comp] = pkg
 		pkgIDs[comp] = id
+		befores[comp] = before
 	}
 
-	// Route precheck over the post-upgrade route set: the new packages'
-	// routes plus the registered custom routes (D-32).
+	// Post-upgrade route set: the new packages' routes; the callers add
+	// the registered custom routes and run the conflict precheck (D-32).
 	var entries []pkgformat.RouteEntry
 	for _, comp := range sortedKeys(pkgs) {
 		routes, err := packageRoutes(comp, pkgs[comp])
@@ -260,19 +276,18 @@ func (s *Service) prepareUpgrade(ctx context.Context, p *store.InstalledProduct,
 		}
 		entries = append(entries, routes...)
 	}
-	if err := s.checkRouteConflicts(ctx, entries); err != nil {
-		return nil, err
-	}
 
 	return &upgradeRun{
-		prod:        p,
-		target:      targetVersion,
-		bundle:      bundle,
-		pkgs:        pkgs,
-		pkgIDs:      pkgIDs,
-		replaced:    replaced,
-		compState:   compState,
-		boundaryIdx: boundaryStageIndex(bundle),
+		prod:         p,
+		target:       targetVersion,
+		bundle:       bundle,
+		pkgs:         pkgs,
+		pkgIDs:       pkgIDs,
+		replaced:     replaced,
+		compState:    compState,
+		boundaryIdx:  boundaryStageIndex(bundle),
+		befores:      befores,
+		routeEntries: entries,
 	}, nil
 }
 
@@ -280,8 +295,10 @@ func (s *Service) prepareUpgrade(ctx context.Context, p *store.InstalledProduct,
 // upgrading each component synchronously through deployment.Upgrade.
 // Components already running the target version (unchanged version, or a
 // resumed stage's earlier successes) are skipped without dispatching a
-// task. A component failure triggers the boundary rollback and persists
-// the product failed; full success advances BundleVersion to the target.
+// task. A stage whose components need external backup confirmation pauses
+// the product in awaiting_backup and returns nil (D-35, backup.go); a
+// component failure triggers the boundary rollback and persists the
+// product failed; full success advances BundleVersion to the target.
 func (s *Service) runUpgradeStages(ctx context.Context, run *upgradeRun, startIdx int) error {
 	p := run.prod
 	p.Status = store.ProductStatusUpgrading
@@ -292,6 +309,15 @@ func (s *Service) runUpgradeStages(ctx context.Context, run *upgradeRun, startId
 		p.UpdatedAt = time.Now()
 		if err := s.store.UpdateInstalledProduct(ctx, *p); err != nil {
 			return err
+		}
+		// D-35: pause before executing any component of a stage whose
+		// external databases still need backup confirmation.
+		paused, err := s.pauseForBackups(ctx, run, i)
+		if err != nil {
+			return err
+		}
+		if paused {
+			return nil
 		}
 		for _, comp := range stage.Components {
 			if _, ok := run.replaced[comp]; ok {
