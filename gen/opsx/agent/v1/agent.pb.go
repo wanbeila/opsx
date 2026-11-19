@@ -734,6 +734,7 @@ type MetricsBatch struct {
 	Timeseries    []*TimeSeries          `protobuf:"bytes,1,rep,name=timeseries,proto3" json:"timeseries,omitempty"`
 	WalBytes      int64                  `protobuf:"varint,2,opt,name=wal_bytes,json=walBytes,proto3" json:"wal_bytes,omitempty"`            // agent 积压量（字节）
 	WalOldestTs   int64                  `protobuf:"varint,3,opt,name=wal_oldest_ts,json=walOldestTs,proto3" json:"wal_oldest_ts,omitempty"` // 最旧积压样本时间戳（Unix 毫秒）
+	Target        string                 `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`                                 // 序列限额的 target 键；空则控制面按 "agent"
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -787,6 +788,13 @@ func (x *MetricsBatch) GetWalOldestTs() int64 {
 		return x.WalOldestTs
 	}
 	return 0
+}
+
+func (x *MetricsBatch) GetTarget() string {
+	if x != nil {
+		return x.Target
+	}
+	return ""
 }
 
 type TimeSeries struct {
@@ -1777,15 +1785,102 @@ func (*TerminalOutput) Descriptor() ([]byte, []int) {
 	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{29}
 }
 
+// ScrapeTarget 是控制面下发给 agent 的一个本机抓取目标。
+type ScrapeTarget struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Id              string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Url             string                 `protobuf:"bytes,2,opt,name=url,proto3" json:"url,omitempty"`
+	Job             string                 `protobuf:"bytes,3,opt,name=job,proto3" json:"job,omitempty"`
+	Instance        string                 `protobuf:"bytes,4,opt,name=instance,proto3" json:"instance,omitempty"`
+	Version         string                 `protobuf:"bytes,5,opt,name=version,proto3" json:"version,omitempty"`
+	IntervalSeconds int32                  `protobuf:"varint,6,opt,name=interval_seconds,json=intervalSeconds,proto3" json:"interval_seconds,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ScrapeTarget) Reset() {
+	*x = ScrapeTarget{}
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ScrapeTarget) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ScrapeTarget) ProtoMessage() {}
+
+func (x *ScrapeTarget) ProtoReflect() protoreflect.Message {
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ScrapeTarget.ProtoReflect.Descriptor instead.
+func (*ScrapeTarget) Descriptor() ([]byte, []int) {
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *ScrapeTarget) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *ScrapeTarget) GetUrl() string {
+	if x != nil {
+		return x.Url
+	}
+	return ""
+}
+
+func (x *ScrapeTarget) GetJob() string {
+	if x != nil {
+		return x.Job
+	}
+	return ""
+}
+
+func (x *ScrapeTarget) GetInstance() string {
+	if x != nil {
+		return x.Instance
+	}
+	return ""
+}
+
+func (x *ScrapeTarget) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+func (x *ScrapeTarget) GetIntervalSeconds() int32 {
+	if x != nil {
+		return x.IntervalSeconds
+	}
+	return 0
+}
+
+// ScrapeTargets 整表替换 agent 当前的抓取目标。
 type ScrapeTargets struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	Targets       []*ScrapeTarget        `protobuf:"bytes,1,rep,name=targets,proto3" json:"targets,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ScrapeTargets) Reset() {
 	*x = ScrapeTargets{}
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[30]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1797,7 +1892,7 @@ func (x *ScrapeTargets) String() string {
 func (*ScrapeTargets) ProtoMessage() {}
 
 func (x *ScrapeTargets) ProtoReflect() protoreflect.Message {
-	mi := &file_opsx_agent_v1_agent_proto_msgTypes[30]
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1810,7 +1905,14 @@ func (x *ScrapeTargets) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScrapeTargets.ProtoReflect.Descriptor instead.
 func (*ScrapeTargets) Descriptor() ([]byte, []int) {
-	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{30}
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *ScrapeTargets) GetTargets() []*ScrapeTarget {
+	if x != nil {
+		return x.Targets
+	}
+	return nil
 }
 
 var File_opsx_agent_v1_agent_proto protoreflect.FileDescriptor
@@ -1870,13 +1972,14 @@ const file_opsx_agent_v1_agent_proto_rawDesc = "" +
 	"\rRenewResponse\x12\x19\n" +
 	"\bcert_der\x18\x01 \x01(\fR\acertDer\"\x05\n" +
 	"\x03Ack\"\x0e\n" +
-	"\fFactsRequest\"\x8a\x01\n" +
+	"\fFactsRequest\"\xa2\x01\n" +
 	"\fMetricsBatch\x129\n" +
 	"\n" +
 	"timeseries\x18\x01 \x03(\v2\x19.opsx.agent.v1.TimeSeriesR\n" +
 	"timeseries\x12\x1b\n" +
 	"\twal_bytes\x18\x02 \x01(\x03R\bwalBytes\x12\"\n" +
-	"\rwal_oldest_ts\x18\x03 \x01(\x03R\vwalOldestTs\"k\n" +
+	"\rwal_oldest_ts\x18\x03 \x01(\x03R\vwalOldestTs\x12\x16\n" +
+	"\x06target\x18\x04 \x01(\tR\x06target\"k\n" +
 	"\n" +
 	"TimeSeries\x12,\n" +
 	"\x06labels\x18\x01 \x03(\v2\x14.opsx.agent.v1.LabelR\x06labels\x12/\n" +
@@ -1944,8 +2047,16 @@ const file_opsx_agent_v1_agent_proto_rawDesc = "" +
 	"\x06stream\x18\x02 \x01(\tR\x06stream\x12\x18\n" +
 	"\amessage\x18\x03 \x01(\tR\amessage\"\x0f\n" +
 	"\rTerminalInput\"\x10\n" +
-	"\x0eTerminalOutput\"\x0f\n" +
-	"\rScrapeTargets2\xbf\x04\n" +
+	"\x0eTerminalOutput\"\xa3\x01\n" +
+	"\fScrapeTarget\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x10\n" +
+	"\x03url\x18\x02 \x01(\tR\x03url\x12\x10\n" +
+	"\x03job\x18\x03 \x01(\tR\x03job\x12\x1a\n" +
+	"\binstance\x18\x04 \x01(\tR\binstance\x12\x18\n" +
+	"\aversion\x18\x05 \x01(\tR\aversion\x12)\n" +
+	"\x10interval_seconds\x18\x06 \x01(\x05R\x0fintervalSeconds\"F\n" +
+	"\rScrapeTargets\x125\n" +
+	"\atargets\x18\x01 \x03(\v2\x1b.opsx.agent.v1.ScrapeTargetR\atargets2\xbf\x04\n" +
 	"\x0eControlService\x12B\n" +
 	"\x05Hello\x12\x1b.opsx.agent.v1.HelloRequest\x1a\x1c.opsx.agent.v1.HelloResponse\x12N\n" +
 	"\tHeartbeat\x12\x1f.opsx.agent.v1.HeartbeatRequest\x1a .opsx.agent.v1.HeartbeatResponse\x127\n" +
@@ -1977,7 +2088,7 @@ func file_opsx_agent_v1_agent_proto_rawDescGZIP() []byte {
 	return file_opsx_agent_v1_agent_proto_rawDescData
 }
 
-var file_opsx_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
+var file_opsx_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
 var file_opsx_agent_v1_agent_proto_goTypes = []any{
 	(*HelloRequest)(nil),          // 0: opsx.agent.v1.HelloRequest
 	(*PolicySummary)(nil),         // 1: opsx.agent.v1.PolicySummary
@@ -2009,13 +2120,14 @@ var file_opsx_agent_v1_agent_proto_goTypes = []any{
 	(*LogLine)(nil),               // 27: opsx.agent.v1.LogLine
 	(*TerminalInput)(nil),         // 28: opsx.agent.v1.TerminalInput
 	(*TerminalOutput)(nil),        // 29: opsx.agent.v1.TerminalOutput
-	(*ScrapeTargets)(nil),         // 30: opsx.agent.v1.ScrapeTargets
-	(*timestamppb.Timestamp)(nil), // 31: google.protobuf.Timestamp
+	(*ScrapeTarget)(nil),          // 30: opsx.agent.v1.ScrapeTarget
+	(*ScrapeTargets)(nil),         // 31: opsx.agent.v1.ScrapeTargets
+	(*timestamppb.Timestamp)(nil), // 32: google.protobuf.Timestamp
 }
 var file_opsx_agent_v1_agent_proto_depIdxs = []int32{
 	1,  // 0: opsx.agent.v1.HelloRequest.policy:type_name -> opsx.agent.v1.PolicySummary
-	31, // 1: opsx.agent.v1.HeartbeatRequest.agent_time:type_name -> google.protobuf.Timestamp
-	31, // 2: opsx.agent.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
+	32, // 1: opsx.agent.v1.HeartbeatRequest.agent_time:type_name -> google.protobuf.Timestamp
+	32, // 2: opsx.agent.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
 	6,  // 3: opsx.agent.v1.Facts.disks:type_name -> opsx.agent.v1.Disk
 	7,  // 4: opsx.agent.v1.Facts.nics:type_name -> opsx.agent.v1.Nic
 	13, // 5: opsx.agent.v1.MetricsBatch.timeseries:type_name -> opsx.agent.v1.TimeSeries
@@ -2024,41 +2136,42 @@ var file_opsx_agent_v1_agent_proto_depIdxs = []int32{
 	17, // 8: opsx.agent.v1.TaskSpec.steps:type_name -> opsx.agent.v1.Step
 	23, // 9: opsx.agent.v1.ProbeRequest.items:type_name -> opsx.agent.v1.ProbeItem
 	25, // 10: opsx.agent.v1.ProbeResult.outcomes:type_name -> opsx.agent.v1.ProbeOutcome
-	0,  // 11: opsx.agent.v1.ControlService.Hello:input_type -> opsx.agent.v1.HelloRequest
-	3,  // 12: opsx.agent.v1.ControlService.Heartbeat:input_type -> opsx.agent.v1.HeartbeatRequest
-	5,  // 13: opsx.agent.v1.ControlService.ReportFacts:input_type -> opsx.agent.v1.Facts
-	12, // 14: opsx.agent.v1.ControlService.PushMetrics:input_type -> opsx.agent.v1.MetricsBatch
-	18, // 15: opsx.agent.v1.ControlService.ReportTaskEvents:input_type -> opsx.agent.v1.TaskEvent
-	21, // 16: opsx.agent.v1.ControlService.ReportAudit:input_type -> opsx.agent.v1.LocalAuditRecord
-	20, // 17: opsx.agent.v1.ControlService.ReportPolicyDenial:input_type -> opsx.agent.v1.PolicyDenial
-	8,  // 18: opsx.agent.v1.ControlService.RenewCertificate:input_type -> opsx.agent.v1.RenewRequest
-	16, // 19: opsx.agent.v1.AgentService.RunTask:input_type -> opsx.agent.v1.TaskSpec
-	19, // 20: opsx.agent.v1.AgentService.CancelTask:input_type -> opsx.agent.v1.CancelRequest
-	11, // 21: opsx.agent.v1.AgentService.GetFacts:input_type -> opsx.agent.v1.FactsRequest
-	26, // 22: opsx.agent.v1.AgentService.TailLogs:input_type -> opsx.agent.v1.LogRequest
-	28, // 23: opsx.agent.v1.AgentService.OpenTerminal:input_type -> opsx.agent.v1.TerminalInput
-	22, // 24: opsx.agent.v1.AgentService.Probe:input_type -> opsx.agent.v1.ProbeRequest
-	30, // 25: opsx.agent.v1.AgentService.ReloadScrapeTargets:input_type -> opsx.agent.v1.ScrapeTargets
-	2,  // 26: opsx.agent.v1.ControlService.Hello:output_type -> opsx.agent.v1.HelloResponse
-	4,  // 27: opsx.agent.v1.ControlService.Heartbeat:output_type -> opsx.agent.v1.HeartbeatResponse
-	10, // 28: opsx.agent.v1.ControlService.ReportFacts:output_type -> opsx.agent.v1.Ack
-	10, // 29: opsx.agent.v1.ControlService.PushMetrics:output_type -> opsx.agent.v1.Ack
-	10, // 30: opsx.agent.v1.ControlService.ReportTaskEvents:output_type -> opsx.agent.v1.Ack
-	10, // 31: opsx.agent.v1.ControlService.ReportAudit:output_type -> opsx.agent.v1.Ack
-	10, // 32: opsx.agent.v1.ControlService.ReportPolicyDenial:output_type -> opsx.agent.v1.Ack
-	9,  // 33: opsx.agent.v1.ControlService.RenewCertificate:output_type -> opsx.agent.v1.RenewResponse
-	18, // 34: opsx.agent.v1.AgentService.RunTask:output_type -> opsx.agent.v1.TaskEvent
-	10, // 35: opsx.agent.v1.AgentService.CancelTask:output_type -> opsx.agent.v1.Ack
-	5,  // 36: opsx.agent.v1.AgentService.GetFacts:output_type -> opsx.agent.v1.Facts
-	27, // 37: opsx.agent.v1.AgentService.TailLogs:output_type -> opsx.agent.v1.LogLine
-	29, // 38: opsx.agent.v1.AgentService.OpenTerminal:output_type -> opsx.agent.v1.TerminalOutput
-	24, // 39: opsx.agent.v1.AgentService.Probe:output_type -> opsx.agent.v1.ProbeResult
-	10, // 40: opsx.agent.v1.AgentService.ReloadScrapeTargets:output_type -> opsx.agent.v1.Ack
-	26, // [26:41] is the sub-list for method output_type
-	11, // [11:26] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	30, // 11: opsx.agent.v1.ScrapeTargets.targets:type_name -> opsx.agent.v1.ScrapeTarget
+	0,  // 12: opsx.agent.v1.ControlService.Hello:input_type -> opsx.agent.v1.HelloRequest
+	3,  // 13: opsx.agent.v1.ControlService.Heartbeat:input_type -> opsx.agent.v1.HeartbeatRequest
+	5,  // 14: opsx.agent.v1.ControlService.ReportFacts:input_type -> opsx.agent.v1.Facts
+	12, // 15: opsx.agent.v1.ControlService.PushMetrics:input_type -> opsx.agent.v1.MetricsBatch
+	18, // 16: opsx.agent.v1.ControlService.ReportTaskEvents:input_type -> opsx.agent.v1.TaskEvent
+	21, // 17: opsx.agent.v1.ControlService.ReportAudit:input_type -> opsx.agent.v1.LocalAuditRecord
+	20, // 18: opsx.agent.v1.ControlService.ReportPolicyDenial:input_type -> opsx.agent.v1.PolicyDenial
+	8,  // 19: opsx.agent.v1.ControlService.RenewCertificate:input_type -> opsx.agent.v1.RenewRequest
+	16, // 20: opsx.agent.v1.AgentService.RunTask:input_type -> opsx.agent.v1.TaskSpec
+	19, // 21: opsx.agent.v1.AgentService.CancelTask:input_type -> opsx.agent.v1.CancelRequest
+	11, // 22: opsx.agent.v1.AgentService.GetFacts:input_type -> opsx.agent.v1.FactsRequest
+	26, // 23: opsx.agent.v1.AgentService.TailLogs:input_type -> opsx.agent.v1.LogRequest
+	28, // 24: opsx.agent.v1.AgentService.OpenTerminal:input_type -> opsx.agent.v1.TerminalInput
+	22, // 25: opsx.agent.v1.AgentService.Probe:input_type -> opsx.agent.v1.ProbeRequest
+	31, // 26: opsx.agent.v1.AgentService.ReloadScrapeTargets:input_type -> opsx.agent.v1.ScrapeTargets
+	2,  // 27: opsx.agent.v1.ControlService.Hello:output_type -> opsx.agent.v1.HelloResponse
+	4,  // 28: opsx.agent.v1.ControlService.Heartbeat:output_type -> opsx.agent.v1.HeartbeatResponse
+	10, // 29: opsx.agent.v1.ControlService.ReportFacts:output_type -> opsx.agent.v1.Ack
+	10, // 30: opsx.agent.v1.ControlService.PushMetrics:output_type -> opsx.agent.v1.Ack
+	10, // 31: opsx.agent.v1.ControlService.ReportTaskEvents:output_type -> opsx.agent.v1.Ack
+	10, // 32: opsx.agent.v1.ControlService.ReportAudit:output_type -> opsx.agent.v1.Ack
+	10, // 33: opsx.agent.v1.ControlService.ReportPolicyDenial:output_type -> opsx.agent.v1.Ack
+	9,  // 34: opsx.agent.v1.ControlService.RenewCertificate:output_type -> opsx.agent.v1.RenewResponse
+	18, // 35: opsx.agent.v1.AgentService.RunTask:output_type -> opsx.agent.v1.TaskEvent
+	10, // 36: opsx.agent.v1.AgentService.CancelTask:output_type -> opsx.agent.v1.Ack
+	5,  // 37: opsx.agent.v1.AgentService.GetFacts:output_type -> opsx.agent.v1.Facts
+	27, // 38: opsx.agent.v1.AgentService.TailLogs:output_type -> opsx.agent.v1.LogLine
+	29, // 39: opsx.agent.v1.AgentService.OpenTerminal:output_type -> opsx.agent.v1.TerminalOutput
+	24, // 40: opsx.agent.v1.AgentService.Probe:output_type -> opsx.agent.v1.ProbeResult
+	10, // 41: opsx.agent.v1.AgentService.ReloadScrapeTargets:output_type -> opsx.agent.v1.Ack
+	27, // [27:42] is the sub-list for method output_type
+	12, // [12:27] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_opsx_agent_v1_agent_proto_init() }
@@ -2072,7 +2185,7 @@ func file_opsx_agent_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_opsx_agent_v1_agent_proto_rawDesc), len(file_opsx_agent_v1_agent_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   31,
+			NumMessages:   32,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

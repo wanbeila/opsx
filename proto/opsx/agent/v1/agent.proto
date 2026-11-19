@@ -108,6 +108,7 @@ message MetricsBatch {
   repeated TimeSeries timeseries = 1;
   int64 wal_bytes = 2;      // agent 积压量（字节）
   int64 wal_oldest_ts = 3;  // 最旧积压样本时间戳（Unix 毫秒）
+  string target = 4;        // 序列限额的 target 键；空则控制面按 "agent"
 }
 
 message TimeSeries {
@@ -206,10 +207,24 @@ message LogLine {
   string message = 3;
 }
 
-// ===== 其他消息（本计划定义为空，后续计划补字段） =====
+// ===== 其他消息 =====
+// TerminalInput / TerminalOutput 仍为空，留给后续计划。
 
 message TerminalInput {}
 
 message TerminalOutput {}
 
-message ScrapeTargets {}
+// ScrapeTarget 是控制面下发给 agent 的一个本机抓取目标。
+message ScrapeTarget {
+  string id = 1;
+  string url = 2;
+  string job = 3;
+  string instance = 4;
+  string version = 5;
+  int32 interval_seconds = 6;
+}
+
+// ScrapeTargets 整表替换 agent 当前的抓取目标。
+message ScrapeTargets {
+  repeated ScrapeTarget targets = 1;
+}
