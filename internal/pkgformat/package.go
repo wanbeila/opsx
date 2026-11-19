@@ -33,7 +33,7 @@ const (
 )
 
 // Package is the modeled subset of a package.yaml manifest. Unmodeled
-// fields (jobs, gateway, hooks, ...) are ignored on parse.
+// fields (jobs, hooks, ...) are ignored on parse.
 type Package struct {
 	APIVersion string `yaml:"apiVersion"`
 	Kind       string `yaml:"kind"`
@@ -45,6 +45,8 @@ type Package struct {
 	} `yaml:"metadata"`
 	Platforms []string               `yaml:"platforms"`
 	Scope     string                 `yaml:"scope"`     // instance (default) or node
+	Role      string                 `yaml:"role"`      // gateway marks the site gateway package (spec 12)
+	Gateway   *GatewaySpec           `yaml:"gateway"`   // routes contributed to the site gateway (spec 12)
 	Provides  StringList             `yaml:"provides"`  // capability names; empty defaults to the package name at consumption
 	Requires  map[string]RequireSpec `yaml:"requires"`  // dependencies bound at deploy time (spec 9.1)
 	Uses      []string               `yaml:"uses"`      // referenced config groups (spec 8)
