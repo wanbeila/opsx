@@ -36,6 +36,7 @@ import (
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/config"
+	"github.com/suaniao-tech/opsx/internal/gateway"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/sitesecret"
 	"github.com/suaniao-tech/opsx/internal/store"
@@ -192,8 +193,15 @@ func discardLogger() *slog.Logger {
 // store and sessions, with a millisecond poll interval so tests settle fast.
 func newTestService(t *testing.T, st *store.Store, sessions task.SessionLookup) (*Service, *task.Service) {
 	t.Helper()
+	return newTestServiceWithLogger(t, st, sessions, discardLogger())
+}
+
+// newTestServiceWithLogger is newTestService with a caller-supplied logger
+// so tests can assert on warning output (e.g. nested route overlaps).
+func newTestServiceWithLogger(t *testing.T, st *store.Store, sessions task.SessionLookup, logger *slog.Logger) (*Service, *task.Service) {
+	t.Helper()
 	tasks := task.NewService(st, sessions, discardLogger())
-	svc := NewService(st, tasks, sessions, nil, nil, nil, discardLogger())
+	svc := NewService(st, tasks, sessions, nil, nil, nil, logger)
 	svc.PollInterval = 5 * time.Millisecond
 	return svc, tasks
 }
@@ -1092,4 +1100,289 @@ func TestDepHealthPreflight(t *testing.T) {
 	list, err := svc.tasks.List(ctx, "n1", "")
 	require.NoError(t, err)
 	require.Empty(t, list)
+}
+
+// --- gateway route precheck (spec 03 section 12, D-32) ---
+
+// putGatewayPackage stores a systemd package declaring one gateway route
+// whose port renders from the http_port param (default 8080).
+func putGatewayPackage(t *testing.T, st *store.Store, arts *artifact.Service, name, version, routePath string) string {
+	t.Helper()
+	return putGatewayPackagePort(t, st, arts, name, version, routePath, "{{ .Params.http_port }}")
+}
+
+// putGatewayPackagePort is putGatewayPackage with an explicit port template
+// so tests can exercise unresolvable ports.
+func putGatewayPackagePort(t *testing.T, st *store.Store, arts *artifact.Service, name, version, routePath, portTmpl string) string {
+	t.Helper()
+	artName := "app-" + version + ".tgz"
+	meta, err := arts.Put(context.Background(), artName, bytes.NewReader([]byte("fake app binaries "+version)))
+	require.NoError(t, err)
+	lockBytes, err := yaml.Marshal(pkgformat.Lock{Artifacts: map[string]pkgformat.LockEntry{
+		artName: {SHA256: meta.SHA256, Size: meta.Size, Arch: "amd64"},
+	}})
+	require.NoError(t, err)
+	manifest := []byte(`apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata:
+  name: ` + name + `
+  version: ` + version + `
+  revision: 1
+platforms: [linux/amd64]
+scope: instance
+params:
+  type: object
+  properties:
+    http_port: { type: integer, default: 8080 }
+runtimes:
+  systemd:
+    artifacts:
+      - src: "app-{{ .Version }}.tgz"
+        dest: bin/
+        extract: true
+    unit:
+      name: opsx-` + name + `
+      exec: "{{ .Instance.Current }}/bin/app"
+gateway:
+  routes:
+    - path: ` + routePath + `
+      port: "` + portTmpl + `"
+preflight:
+  - clock: {}
+health:
+  readiness:
+    exec:
+      command: ["true"]
+`)
+	id := name + "-" + version + "-1"
+	require.NoError(t, st.PutPackage(context.Background(), store.PackageRecord{
+		ID: id, Name: name, Version: version, Revision: 1,
+		Manifest: manifest, Lock: lockBytes,
+		Trust: "unsigned", CreatedAt: time.Now(),
+	}))
+	return id
+}
+
+// registerCustomRoute registers a customer-defined gateway route through
+// the real parser + gateway service, mirroring the API layer's flow.
+func registerCustomRoute(t *testing.T, gw *gateway.Service, name, path string, port int) {
+	t.Helper()
+	m, err := pkgformat.ParseGatewayRoute([]byte(`apiVersion: opsx.suaniao.tech/v1alpha1
+kind: GatewayRoute
+metadata: { name: ` + name + ` }
+path: ` + path + `
+port: ` + strconv.Itoa(port) + `
+`))
+	require.NoError(t, err)
+	require.NoError(t, gw.Register(context.Background(), m))
+}
+
+// deployGatewayFixture creates one online node and a deployment of the
+// given package, returning the deployment id.
+func deployGatewayFixture(t *testing.T, st *store.Store, svc *Service, depID, name, pkgID string) {
+	t.Helper()
+	ctx := context.Background()
+	createNode(t, st, "node-1", "prod")
+	saveFacts(t, st, "node-1", "linux", "amd64")
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: depID, Name: name, PackageID: pkgID, Runtime: "systemd",
+		Targets: `{"nodes":["node-1"]}`,
+	}))
+}
+
+func TestDeployRouteConflictFailsNode(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	pkgA := putGatewayPackage(t, st, arts, "appa", "1.0.0", "/system-api/")
+	pkgB := putGatewayPackage(t, st, arts, "appb", "1.0.0", "/system-api")
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	svc, tasks := newTestServiceWithLogger(t, st, fakeSessions{"node-1": &fakeAgent{}}, logger)
+	svc.SetGateway(gateway.NewService(st))
+	ctx := context.Background()
+
+	deployGatewayFixture(t, st, svc, "dep-1", "appa", pkgA)
+	require.NoError(t, svc.Deploy(ctx, "dep-1"))
+	require.Equal(t, store.DeploymentNodeStatusRunning, nodeState(t, st, "dep-1", "node-1").Status)
+
+	// The second deployment serves the identical path (trailing slash
+	// normalized): its node fails before anything is dispatched, and the
+	// node failure error names the conflicting pair.
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-2", Name: "appb", PackageID: pkgB, Runtime: "systemd",
+		Targets: `{"nodes":["node-1"]}`,
+	}))
+	require.Error(t, svc.Deploy(ctx, "dep-2"))
+	require.Equal(t, store.DeploymentNodeStatusFailed, nodeState(t, st, "dep-2", "node-1").Status)
+	require.Contains(t, buf.String(), "gateway route conflict")
+	require.Contains(t, buf.String(), "appa")
+	require.Contains(t, buf.String(), "appb")
+
+	list, err := tasks.List(ctx, "node-1", "")
+	require.NoError(t, err)
+	require.Len(t, list, 1, "the conflicting deployment must not create a task")
+	require.Equal(t, "appa", list[0].Instance)
+}
+
+func TestDeployNestedRouteWarns(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	pkgA := putGatewayPackage(t, st, arts, "appa", "1.0.0", "/system/")
+	pkgB := putGatewayPackage(t, st, arts, "appb", "1.0.0", "/system/api/")
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	svc, tasks := newTestServiceWithLogger(t, st, fakeSessions{"node-1": &fakeAgent{}}, logger)
+	svc.SetGateway(gateway.NewService(st))
+	ctx := context.Background()
+
+	deployGatewayFixture(t, st, svc, "dep-1", "appa", pkgA)
+	require.NoError(t, svc.Deploy(ctx, "dep-1"))
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-2", Name: "appb", PackageID: pkgB, Runtime: "systemd",
+		Targets: `{"nodes":["node-1"]}`,
+	}))
+
+	// Prefix nesting only warns: the deploy succeeds and the node runs.
+	require.NoError(t, svc.Deploy(ctx, "dep-2"))
+	require.Equal(t, store.DeploymentNodeStatusRunning, nodeState(t, st, "dep-2", "node-1").Status)
+	require.Contains(t, buf.String(), "nested overlap")
+
+	// The warning is also recorded as a task event of the new release.
+	list, err := tasks.List(ctx, "node-1", "")
+	require.NoError(t, err)
+	require.Len(t, list, 2)
+	var taskID string
+	for _, tk := range list {
+		if tk.Instance == "appb" {
+			taskID = tk.ID
+		}
+	}
+	require.NotEmpty(t, taskID)
+	_, evs, err := tasks.Get(ctx, taskID)
+	require.NoError(t, err)
+	var warned bool
+	for _, ev := range evs {
+		if ev.Type != "warning" {
+			continue
+		}
+		warned = true
+		require.Contains(t, ev.Message, "appa")
+		require.Contains(t, ev.Message, "appb")
+	}
+	require.True(t, warned, "nested route overlap must surface as a task warning event")
+}
+
+func TestDeployNoGatewayNilSafe(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	pkgA := putGatewayPackage(t, st, arts, "appa", "1.0.0", "/system-api/")
+	pkgB := putGatewayPackage(t, st, arts, "appb", "1.0.0", "/system-api/")
+	// No SetGateway: the route precheck is skipped entirely (legacy behavior).
+	svc, _ := newTestService(t, st, fakeSessions{"node-1": &fakeAgent{}})
+	ctx := context.Background()
+
+	deployGatewayFixture(t, st, svc, "dep-1", "appa", pkgA)
+	require.NoError(t, svc.Deploy(ctx, "dep-1"))
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-2", Name: "appb", PackageID: pkgB, Runtime: "systemd",
+		Targets: `{"nodes":["node-1"]}`,
+	}))
+	require.NoError(t, svc.Deploy(ctx, "dep-2"))
+	require.Equal(t, store.DeploymentNodeStatusRunning, nodeState(t, st, "dep-1", "node-1").Status)
+	require.Equal(t, store.DeploymentNodeStatusRunning, nodeState(t, st, "dep-2", "node-1").Status)
+}
+
+func TestDeployCustomRouteConflictFailsNode(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	pkgA := putGatewayPackage(t, st, arts, "appa", "1.0.0", "/system-api/")
+	gw := gateway.NewService(st)
+	registerCustomRoute(t, gw, "legacy-report", "/system-api/", 9000)
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	svc, tasks := newTestServiceWithLogger(t, st, fakeSessions{"node-1": &fakeAgent{}}, logger)
+	svc.SetGateway(gw)
+	ctx := context.Background()
+
+	// A registered custom route participates in the same check: the
+	// package route colliding with it fails the node before dispatch.
+	deployGatewayFixture(t, st, svc, "dep-1", "appa", pkgA)
+	require.Error(t, svc.Deploy(ctx, "dep-1"))
+	require.Equal(t, store.DeploymentNodeStatusFailed, nodeState(t, st, "dep-1", "node-1").Status)
+	require.Contains(t, buf.String(), "legacy-report")
+	require.Contains(t, buf.String(), "appa")
+
+	list, err := tasks.List(ctx, "node-1", "")
+	require.NoError(t, err)
+	require.Empty(t, list)
+}
+
+func TestDeployWithoutRoutesSkipsCheck(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	pkgID := putSystemdPackage(t, st, arts, "plainapp")
+	gw := gateway.NewService(st)
+	registerCustomRoute(t, gw, "legacy-report", "/system-api/", 9000)
+	svc, _ := newTestService(t, st, fakeSessions{"node-1": &fakeAgent{}})
+	svc.SetGateway(gw)
+	ctx := context.Background()
+
+	// A package without gateway routes is unaffected by registered routes.
+	deployGatewayFixture(t, st, svc, "dep-1", "plainapp", pkgID)
+	require.NoError(t, svc.Deploy(ctx, "dep-1"))
+	require.Equal(t, store.DeploymentNodeStatusRunning, nodeState(t, st, "dep-1", "node-1").Status)
+}
+
+func TestDeployRoutePortRenderFailsNode(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	pkgID := putGatewayPackagePort(t, st, arts, "appa", "1.0.0", "/system-api/", "{{ .Params.nonexistent }}")
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	svc, tasks := newTestServiceWithLogger(t, st, fakeSessions{"node-1": &fakeAgent{}}, logger)
+	svc.SetGateway(gateway.NewService(st))
+	ctx := context.Background()
+
+	// An unresolvable port template fails the node before dispatch.
+	deployGatewayFixture(t, st, svc, "dep-1", "appa", pkgID)
+	require.Error(t, svc.Deploy(ctx, "dep-1"))
+	require.Equal(t, store.DeploymentNodeStatusFailed, nodeState(t, st, "dep-1", "node-1").Status)
+	require.Contains(t, buf.String(), "port")
+
+	list, err := tasks.List(ctx, "node-1", "")
+	require.NoError(t, err)
+	require.Empty(t, list)
+}
+
+func TestUpgradeRouteConflictFailsNode(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	pkgA1 := putGatewayPackage(t, st, arts, "appa", "1.0.0", "/a/")
+	pkgA2 := putGatewayPackage(t, st, arts, "appa", "2.0.0", "/b/")
+	pkgB := putGatewayPackage(t, st, arts, "appb", "1.0.0", "/b/")
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	svc, _ := newTestServiceWithLogger(t, st, fakeSessions{"node-1": &fakeAgent{}}, logger)
+	svc.SetGateway(gateway.NewService(st))
+	ctx := context.Background()
+
+	deployGatewayFixture(t, st, svc, "dep-1", "appa", pkgA1)
+	require.NoError(t, svc.Deploy(ctx, "dep-1"))
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-2", Name: "appb", PackageID: pkgB, Runtime: "systemd",
+		Targets: `{"nodes":["node-1"]}`,
+	}))
+	require.NoError(t, svc.Deploy(ctx, "dep-2"))
+	prev := nodeState(t, st, "dep-1", "node-1")
+
+	// Upgrading appa onto appb's path fails before dispatch: the node keeps
+	// its old release (nothing ran, no rollback needed).
+	require.Error(t, svc.Upgrade(ctx, "dep-1", pkgA2))
+	n := nodeState(t, st, "dep-1", "node-1")
+	require.Equal(t, store.DeploymentNodeStatusFailed, n.Status)
+	require.Equal(t, prev.CurrentVersion, n.CurrentVersion)
+	require.Equal(t, prev.ReleaseDir, n.ReleaseDir)
+	require.Contains(t, buf.String(), "gateway route conflict")
+	require.Contains(t, buf.String(), "appa")
+	require.Contains(t, buf.String(), "appb")
 }

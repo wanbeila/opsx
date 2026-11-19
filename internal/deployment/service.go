@@ -50,6 +50,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/config"
 	"github.com/suaniao-tech/opsx/internal/deploy"
 	"github.com/suaniao-tech/opsx/internal/external"
+	"github.com/suaniao-tech/opsx/internal/gateway"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
@@ -83,8 +84,21 @@ type Service struct {
 	cfg     *config.Service
 	ext     *external.Service
 
+	// gw backs the gateway route conflict precheck (spec 03 section 12,
+	// D-32). It is injected via SetGateway after construction; nil keeps
+	// the legacy behavior of skipping the route precheck entirely.
+	gw *gateway.Service
+
 	// PollInterval is the task-status polling cadence used by Deploy.
 	PollInterval time.Duration
+}
+
+// SetGateway injects the gateway route service used by the deploy/upgrade
+// route conflict precheck. Passing nil disables the precheck (legacy
+// behavior). It is a setter rather than a NewService parameter so existing
+// call sites keep compiling while the wiring lands.
+func (s *Service) SetGateway(gw *gateway.Service) {
+	s.gw = gw
 }
 
 // NewService creates a deployment service. A nil logger falls back to
@@ -257,22 +271,25 @@ func (s *Service) Deploy(ctx context.Context, depID string) error {
 
 // nodeBuild holds the per-node inputs of one release task: the instance
 // layout, the built step sequence, the fully resolved template context
-// shared with the package preflight, and the secret plaintexts used while
-// rendering (registered with the task for log masking).
+// shared with the package preflight, the secret plaintexts used while
+// rendering (registered with the task for log masking), and the gateway
+// route precheck's nested-overlap warnings (recorded as task events once
+// the task exists).
 type nodeBuild struct {
-	layout  deploy.Layout
-	steps   []*agentv1.Step
-	ctxData render.ValidateContext
-	secrets []string
+	layout        deploy.Layout
+	steps         []*agentv1.Step
+	ctxData       render.ValidateContext
+	secrets       []string
+	routeWarnings []string
 }
 
 // buildNode resolves the node platform and the full rendering context
 // (secret params, config groups, dependency outputs and needs), checks the
-// health of bound external services, then builds the step sequence for the
-// deployment's runtime against that context. It is shared by Deploy and
-// Upgrade; it settles no node state. A resolution or dependency-health
-// failure returns an error so the caller marks the node failed without
-// dispatching anything.
+// health of bound external services and the gateway route conflicts, then
+// builds the step sequence for the deployment's runtime against that
+// context. It is shared by Deploy and Upgrade; it settles no node state. A
+// resolution, dependency-health or route-conflict failure returns an error
+// so the caller marks the node failed without dispatching anything.
 func (s *Service) buildNode(ctx context.Context, rec store.DeploymentRecord, dp *deployPackage, nodeID string, values map[string]any) (*nodeBuild, error) {
 	layout := deploy.NewLayout(dp.pkg, rec.Name)
 
@@ -295,6 +312,10 @@ func (s *Service) buildNode(ctx context.Context, rec store.DeploymentRecord, dp 
 	if err := s.checkDependencyHealth(ctx, rec, dp.pkg); err != nil {
 		return nil, err
 	}
+	routeWarnings, err := s.checkRouteConflicts(ctx, rec, dp.pkg, rctx)
+	if err != nil {
+		return nil, err
+	}
 
 	opts := deploy.BuildOptions{Arch: rctx.Arch, Instance: rec.Name, Context: &rctx}
 	var steps []*agentv1.Step
@@ -307,7 +328,7 @@ func (s *Service) buildNode(ctx context.Context, rec store.DeploymentRecord, dp 
 	if err != nil {
 		return nil, err
 	}
-	return &nodeBuild{layout: layout, steps: steps, ctxData: rctx, secrets: secrets}, nil
+	return &nodeBuild{layout: layout, steps: steps, ctxData: rctx, secrets: secrets, routeWarnings: routeWarnings}, nil
 }
 
 // checkDependencyHealth revalidates the connectivity of every bound
@@ -351,6 +372,123 @@ func (s *Service) checkDependencyHealth(ctx context.Context, rec store.Deploymen
 	return nil
 }
 
+// checkRouteConflicts runs the gateway route precheck (spec 03 section 12,
+// D-32) before a release is dispatched: this deployment's package routes
+// (ports rendered against the resolved context) are checked against every
+// other running deployment's package routes and the registered custom
+// routes. A non-nested (identical path) conflict involving this deployment
+// rejects the build so the node fails without dispatching; prefix nesting
+// only warns — the returned messages are recorded as task events by the
+// caller. A nil gateway service or a package without gateway routes skips
+// the check (legacy behavior).
+func (s *Service) checkRouteConflicts(ctx context.Context, rec store.DeploymentRecord, pkg *pkgformat.Package, rctx render.ValidateContext) ([]string, error) {
+	if s.gw == nil || pkg.Gateway == nil || len(pkg.Gateway.Routes) == 0 {
+		return nil, nil
+	}
+	mine := make([]pkgformat.RouteEntry, 0, len(pkg.Gateway.Routes))
+	for _, route := range pkg.Gateway.Routes {
+		if _, err := render.Render(route.Port, rctx); err != nil {
+			return nil, fmt.Errorf("deployment %s: gateway route %q port: %w", rec.Name, route.Path, err)
+		}
+		mine = append(mine, pkgformat.RouteEntry{Path: route.Path, Source: rec.Name})
+	}
+	others, err := s.otherDeploymentRoutes(ctx, rec.ID)
+	if err != nil {
+		return nil, err
+	}
+	custom, err := s.gw.Entries(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("deployment %s: gateway routes: %w", rec.Name, err)
+	}
+	entries := make([]pkgformat.RouteEntry, 0, len(mine)+len(others)+len(custom))
+	entries = append(entries, mine...)
+	entries = append(entries, others...)
+	entries = append(entries, custom...)
+
+	var warnings, blocking []string
+	for _, c := range pkgformat.CheckRouteConflicts(entries) {
+		if c.A != rec.Name && c.B != rec.Name {
+			continue // an overlap between other components does not block this deployment
+		}
+		if c.Nested {
+			s.log.Warn("deployment: gateway route nested overlap, operator confirmation required",
+				"deployment", rec.Name, "a", c.A, "b", c.B)
+			warnings = append(warnings, fmt.Sprintf("gateway route nesting: %q and %q overlap, operator confirmation required", c.A, c.B))
+			continue
+		}
+		blocking = append(blocking, fmt.Sprintf("%q and %q", c.A, c.B))
+	}
+	if len(blocking) > 0 {
+		return nil, fmt.Errorf("deployment %s: gateway route conflict (identical path): %s", rec.Name, strings.Join(blocking, "; "))
+	}
+	return warnings, nil
+}
+
+// otherDeploymentRoutes collects the gateway routes of every other running
+// deployment site-wide (the gateway serves the whole site, not one node).
+// Each provider's port templates render against its own defaults overlaid
+// with its deployment values; a deployment contributes its routes once
+// regardless of how many nodes run it. A provider whose package cannot be
+// loaded or rendered rejects the check (fail closed, matching binding
+// resolution) rather than silently ignoring unknown routes.
+func (s *Service) otherDeploymentRoutes(ctx context.Context, excludeID string) ([]pkgformat.RouteEntry, error) {
+	deployments, err := s.store.ListDeployments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var entries []pkgformat.RouteEntry
+	for _, dep := range deployments {
+		if dep.ID == excludeID {
+			continue // this deployment's own routes are collected separately
+		}
+		running, err := s.runningNodes(ctx, dep.ID)
+		if err != nil {
+			return nil, err
+		}
+		if len(running) == 0 {
+			continue
+		}
+		dp, err := s.loadPackage(ctx, dep.PackageID, dep.Runtime)
+		if err != nil {
+			return nil, fmt.Errorf("gateway route precheck: %w", err)
+		}
+		if dp.pkg.Gateway == nil {
+			continue
+		}
+		pctx, err := s.providerContext(ctx, dep, dp, running[0].NodeID)
+		if err != nil {
+			return nil, fmt.Errorf("gateway route precheck: deployment %s: %w", dep.Name, err)
+		}
+		for _, route := range dp.pkg.Gateway.Routes {
+			if _, err := render.Render(route.Port, pctx); err != nil {
+				return nil, fmt.Errorf("gateway route precheck: deployment %s route %q port: %w", dep.Name, route.Path, err)
+			}
+			entries = append(entries, pkgformat.RouteEntry{Path: route.Path, Source: dep.Name})
+		}
+	}
+	return entries, nil
+}
+
+// recordRouteWarnings attaches the route precheck's nested-overlap
+// warnings to the created task as one non-status-driving warning event.
+// Seq 0 precedes the agent's events (which start at seq 1) and cannot
+// collide with them; a write failure only logs, it never fails the deploy.
+func (s *Service) recordRouteWarnings(nodeID, taskID string, warnings []string) {
+	if len(warnings) == 0 {
+		return
+	}
+	ev := &agentv1.TaskEvent{
+		TaskId:    taskID,
+		Seq:       0,
+		Type:      "warning",
+		Timestamp: time.Now().UnixMilli(),
+		Message:   strings.Join(warnings, "; "),
+	}
+	if err := s.tasks.IngestEvents(nodeID, []*agentv1.TaskEvent{ev}); err != nil {
+		s.log.Warn("deployment: record route warning event", "task_id", taskID, "err", err)
+	}
+}
+
 // deployNode builds and runs the deployment task of one node, settling its
 // DeploymentNode state. It returns nil when the node reaches running, or an
 // error describing the failure (unsupported platform, build error, preflight
@@ -377,6 +515,7 @@ func (s *Service) deployNode(ctx context.Context, rec store.DeploymentRecord, dp
 		}
 		return err
 	}
+	s.recordRouteWarnings(nodeID, t.ID, nb.routeWarnings)
 
 	final, err := s.waitForTask(ctx, t.ID)
 	if err != nil {
@@ -544,6 +683,7 @@ func (s *Service) upgradeNode(ctx context.Context, rec store.DeploymentRecord, n
 		}
 		return err
 	}
+	s.recordRouteWarnings(nodeID, t.ID, nb.routeWarnings)
 
 	final, err := s.waitForTask(ctx, t.ID)
 	if err != nil {
