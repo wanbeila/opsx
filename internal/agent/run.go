@@ -219,6 +219,10 @@ func Run(ctx context.Context, o Options) error {
 	reg.Register(task.NewReleaseSwitch())
 	reg.Register(task.NewComposeUp())
 	reg.Register(task.NewComposeDown())
+	// Drift detection (M3-P4): read-only expected-hash comparison of
+	// managed config files. Like the write modules it is gated by
+	// mode=manage, Modules.Allow and the writable path prefixes.
+	reg.Register(task.NewDriftCheck())
 	maxConcurrent := p.MaxConcurrentTasks
 	if maxConcurrent <= 0 {
 		maxConcurrent = 2

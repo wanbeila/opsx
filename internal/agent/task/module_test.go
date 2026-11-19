@@ -181,3 +181,58 @@ func TestRegistryPolicyGate(t *testing.T) {
 		}
 	})
 }
+
+func TestDriftCheckPolicyDenied(t *testing.T) {
+	dir := t.TempDir()
+	r := NewRegistry("manage", nil, []string{dir}, "opsx-")
+	const anySHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	driftArgs := func(paths ...string) json.RawMessage {
+		files := make([]map[string]string, 0, len(paths))
+		for _, p := range paths {
+			files = append(files, map[string]string{"path": p, "sha256": anySHA})
+		}
+		return mustArgs(t, map[string]any{"files": files})
+	}
+
+	inside := filepath.Join(dir, "apps", "x", "current", "shared", "env")
+	if err := r.CheckPolicy("drift.check", driftArgs(inside)); err != nil {
+		t.Errorf("path inside writable dir denied: %v", err)
+	}
+	if err := r.CheckPolicy("drift.check", driftArgs(inside, filepath.Join(dir, "b.env"))); err != nil {
+		t.Errorf("multiple paths inside writable dir denied: %v", err)
+	}
+
+	// Read-only does not mean unrestricted: every path must stay under
+	// a writable prefix, including ".." escapes and boundary lookalikes.
+	outside := []string{
+		filepath.Join(t.TempDir(), "elsewhere.env"),
+		filepath.Join(dir, "..", "evil.env"),
+		filepath.Join(dir, "sub", "..", "..", "evil.env"),
+		dir + "-evil" + string(filepath.Separator) + "x.env",
+	}
+	for _, p := range outside {
+		if err := r.CheckPolicy("drift.check", driftArgs(p)); !errors.Is(err, ErrPolicyDenied) {
+			t.Errorf("path %q = %v, want ErrPolicyDenied", p, err)
+		}
+	}
+	if err := r.CheckPolicy("drift.check", driftArgs(inside, outside[0])); !errors.Is(err, ErrPolicyDenied) {
+		t.Errorf("one outside path among valid ones = %v, want ErrPolicyDenied", err)
+	}
+
+	// Malformed args, empty file lists and empty paths fail closed.
+	for _, args := range []json.RawMessage{
+		json.RawMessage(`{`),
+		json.RawMessage(`{}`),
+		json.RawMessage(`{"files":[]}`),
+		driftArgs(""),
+	} {
+		if err := r.CheckPolicy("drift.check", args); !errors.Is(err, ErrPolicyDenied) {
+			t.Errorf("args %s = %v, want ErrPolicyDenied", args, err)
+		}
+	}
+
+	monitor := NewRegistry("monitor", nil, []string{dir}, "opsx-")
+	if err := monitor.CheckPolicy("drift.check", driftArgs(inside)); !errors.Is(err, ErrPolicyDenied) {
+		t.Errorf("monitor drift.check = %v, want ErrPolicyDenied", err)
+	}
+}

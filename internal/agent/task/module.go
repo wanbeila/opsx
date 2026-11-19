@@ -106,6 +106,9 @@ func (r *Registry) Get(name string) (Module, error) {
 //   - a non-empty allowlist must contain name;
 //   - file.* targets (path/dest) and artifact.fetch dest must lie under
 //     a writable prefix;
+//   - drift.check files[].path must lie under a writable prefix (the
+//     module is read-only, but unrestricted paths would allow reading
+//     arbitrary host files);
 //   - systemd.install src must lie under a writable prefix and its
 //     name must carry the configured unit prefix;
 //   - systemd.* units must carry the configured unit prefix;
@@ -126,6 +129,8 @@ func (r *Registry) CheckPolicy(name string, args json.RawMessage) error {
 	switch {
 	case strings.HasPrefix(name, "file."), name == "artifact.fetch", name == "docker.load":
 		return r.checkFilePaths(args)
+	case name == "drift.check":
+		return r.checkDriftPaths(args)
 	case name == "systemd.install":
 		return r.checkInstall(args)
 	case strings.HasPrefix(name, "systemd."):
@@ -163,6 +168,33 @@ func (r *Registry) checkFilePaths(args json.RawMessage) error {
 	for _, target := range targets {
 		if !r.writableContains(target) {
 			return fmt.Errorf("%w: %q outside writable paths", ErrPolicyDenied, target)
+		}
+	}
+	return nil
+}
+
+// checkDriftPaths verifies that every files[].path of drift.check lies
+// under a writable prefix. The module only reads, but unrestricted
+// paths would let a task read arbitrary host files. Unparseable args,
+// an empty file list or empty paths are denied.
+func (r *Registry) checkDriftPaths(args json.RawMessage) error {
+	var a struct {
+		Files []struct {
+			Path string `json:"path"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil {
+		return fmt.Errorf("%w: parse drift args: %v", ErrPolicyDenied, err)
+	}
+	if len(a.Files) == 0 {
+		return fmt.Errorf("%w: module requires files", ErrPolicyDenied)
+	}
+	for _, f := range a.Files {
+		if f.Path == "" {
+			return fmt.Errorf("%w: drift file requires path", ErrPolicyDenied)
+		}
+		if !r.writableContains(f.Path) {
+			return fmt.Errorf("%w: %q outside writable paths", ErrPolicyDenied, f.Path)
 		}
 	}
 	return nil
