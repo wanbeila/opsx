@@ -121,14 +121,7 @@ func TestRouteNestedWarns(t *testing.T) {
 		{A: "system-server", B: "system-web", Nested: true},
 	}, conflicts)
 
-	// The root path nests every other path on the same host.
-	conflicts = CheckRouteConflicts([]RouteEntry{
-		{Path: "/", Source: "catch-all"},
-		{Path: "/system/", Source: "system-web"},
-	})
-	require.Equal(t, []RouteConflict{
-		{A: "catch-all", B: "system-web", Nested: true},
-	}, conflicts)
+	// Root "/" fallback nesting is covered by TestRouteRootFallbackNotNested.
 }
 
 func TestRouteDistinctHostsOK(t *testing.T) {
@@ -182,6 +175,22 @@ func TestRoutePrefixBoundaryIsNested(t *testing.T) {
 	require.Equal(t, []RouteConflict{
 		{A: "system-server", B: "system-web", Nested: true},
 	}, conflicts)
+}
+
+func TestRouteRootFallbackNotNested(t *testing.T) {
+	// The root "/" is a static fallback shadowing everything by design;
+	// nesting against it must not warn, but two roots still conflict.
+	conflicts := CheckRouteConflicts([]RouteEntry{
+		{Path: "/", Source: "system-web"},
+		{Path: "/system-api/", Source: "system-server"},
+	})
+	require.Empty(t, conflicts)
+
+	conflicts = CheckRouteConflicts([]RouteEntry{
+		{Path: "/", Source: "a"},
+		{Path: "/", Source: "b"},
+	})
+	require.Equal(t, []RouteConflict{{A: "a", B: "b", Nested: false}}, conflicts)
 }
 
 func TestRouteConflictDeterministicOrder(t *testing.T) {

@@ -121,8 +121,10 @@ func normalizeRoutePath(path string) string {
 // host = default). After trailing-slash normalization, identical paths
 // conflict (Nested=false) and prefix nesting warns (Nested=true); all
 // other combinations pass. Prefix matching follows nginx location
-// semantics, so "/system" also shadows "/system-api". Results are sorted
-// by source pair, independent of input order.
+// semantics, so "/system" also shadows "/system-api". The root path "/"
+// is a static fallback that shadows everything by design, so nesting
+// against it never warns (two roots still conflict as identical).
+// Results are sorted by source pair, independent of input order.
 func CheckRouteConflicts(entries []RouteEntry) []RouteConflict {
 	sorted := make([]RouteEntry, len(entries))
 	copy(sorted, entries)
@@ -149,6 +151,9 @@ func CheckRouteConflicts(entries []RouteEntry) []RouteConflict {
 			case pa == pb:
 				nested = false
 			case strings.HasPrefix(pa, pb) || strings.HasPrefix(pb, pa):
+				if pa == "/" || pb == "/" {
+					continue
+				}
 				nested = true
 			default:
 				continue
