@@ -4,12 +4,177 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>配置漂移 · opsx</title>
-<link rel="stylesheet" href="../assets/opsx.css">
 <style>
-  /* 仅 diff 高亮需要少量扩展 */
-  .codeblock .hl-add, .codeblock .hl-del { display: block; margin: 0 -16px; padding: 0 16px; }
-  .codeblock .hl-add { background: rgba(16, 185, 129, .12); color: #34d399; }
-  .codeblock .hl-del { background: rgba(239, 68, 68, .12); color: #f87171; }
+:root{
+  --bg:#f7f8fa; --surface:#ffffff; --surface-2:#f3f4f6;
+  --border:#e5e7eb; --border-soft:#eef0f3;
+  --text-1:#18181b; --text-2:#6b7280; --text-3:#9ca3af;
+  --accent:#5e6ad2; --accent-soft:#eef0fb;
+  --success:#16a34a; --success-soft:#e9f7ef;
+  --warning:#d97706; --warning-soft:#fdf3e7;
+  --error:#dc2626; --error-soft:#fdecec;
+  --mono:'JetBrains Mono Variable',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text-1);
+  font-family:'Inter Variable',-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;font-size:14px}
+h1,h2,h3{letter-spacing:-.02em;margin:0}
+code,.mono,pre{font-family:var(--mono)}
+a{color:var(--accent);text-decoration:none}
+*{scrollbar-width:thin;scrollbar-color:#d1d5db transparent}
+*::-webkit-scrollbar{width:8px;height:8px}
+*::-webkit-scrollbar-thumb{background:#d1d5db;border-radius:8px}
+*::-webkit-scrollbar-track{background:transparent}
+.ico{display:inline-block;vertical-align:-3px;flex:none}
+
+/* layout */
+.layout{display:flex;height:100vh;overflow:hidden}
+.sidebar{width:220px;flex:none;background:var(--surface);border-right:1px solid var(--border-soft);overflow-y:auto;display:flex;flex-direction:column}
+.brand{padding:20px 20px 16px;display:flex;align-items:center;gap:10px}
+.brand .logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#5e6ad2,#8b5cf6);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:15px;box-shadow:0 2px 6px rgba(94,106,210,.35)}
+.brand .name{font-size:17px;font-weight:650;letter-spacing:-.02em}
+.brand .ver{margin-left:auto;font-size:11px;color:var(--text-3)}
+.nav{padding:4px 12px 20px}
+.nav-group{margin-bottom:14px}
+.nav-group-title{font-size:11px;color:var(--text-3);font-weight:600;letter-spacing:.04em;padding:6px 10px}
+.nav-item{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;color:var(--text-2);font-size:13px;font-weight:500;margin-bottom:1px;transition:.12s}
+.nav-item:hover{background:var(--surface-2);color:var(--text-1)}
+.nav-item.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.nav-item .badge{margin-left:auto;background:var(--error);color:#fff;font-size:10px;font-weight:600;border-radius:9px;padding:1px 6px}
+.main{flex:1;display:flex;flex-direction:column;min-width:0;height:100vh}
+.header{height:60px;flex:none;background:var(--surface);border-bottom:1px solid var(--border-soft);padding:0 24px;display:flex;align-items:center;justify-content:space-between}
+.header .title{font-size:16px;font-weight:600;letter-spacing:-.01em}
+.header-right{display:flex;align-items:center;gap:8px}
+.icon-btn{width:36px;height:36px;border-radius:8px;border:1px solid var(--border-soft);background:#fff;color:var(--text-2);cursor:pointer;display:flex;align-items:center;justify-content:center;position:relative}
+.icon-btn:hover{background:var(--surface-2)}
+.icon-btn .dot{position:absolute;top:8px;right:9px;width:6px;height:6px;border-radius:50%;background:var(--error)}
+.avatar{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,#5e6ad2,#8b5cf6);display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:600;color:#fff;cursor:pointer}
+.content{padding:24px;flex:1;min-height:0;overflow-y:auto}
+
+/* primitives */
+.page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:16px}
+.page-head h1{font-size:20px;font-weight:650}
+.page-head .sub{color:var(--text-2);font-size:13px;margin-top:5px}
+.card{background:var(--surface);border:1px solid var(--border-soft);border-radius:10px;box-shadow:0 1px 2px rgba(16,24,40,.04)}
+.card-pad{padding:16px}
+.mb-16{margin-bottom:16px}.mt-16{margin-top:16px}.mt-12{margin-top:12px}.mt-8{margin-top:8px}.mb-8{margin-bottom:8px}
+.row{display:flex;align-items:center;gap:10px}.row.wrap{flex-wrap:wrap}
+.row-between{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.spacer{flex:1}
+.dim{color:var(--text-2)}.small{font-size:12px}.muted{color:var(--text-3)}
+.btn{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 14px;border-radius:8px;border:1px solid var(--border);background:#fff;color:var(--text-1);font-size:13px;font-weight:500;cursor:pointer;font-family:inherit;transition:.12s;white-space:nowrap}
+.btn:hover{background:var(--surface-2)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn-primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn-primary:hover{background:#4f5bc4}
+.btn-danger{background:var(--error);border-color:var(--error);color:#fff}
+.btn-danger:hover{background:#b91c1c}
+.btn-sm{height:28px;padding:0 10px;font-size:12px}
+.btn-link{border:none;background:none;color:var(--accent);height:auto;padding:2px 6px;font-weight:500}
+.btn-link:hover{background:var(--accent-soft)}
+.btn-link.danger{color:var(--error)}.btn-link.danger:hover{background:var(--error-soft)}
+.btn-link:disabled{color:var(--text-3);background:none}
+.input{height:34px;padding:0 12px;border-radius:8px;border:1px solid var(--border);background:#fff;color:var(--text-1);font-size:13px;font-family:inherit;outline:none;transition:.12s;width:100%}
+.input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+select.input{cursor:pointer}
+.tag{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:500;border-radius:6px;padding:2px 8px;line-height:1.6;white-space:nowrap}
+.tag .dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.tag-green{background:var(--success-soft);color:var(--success)}
+.tag-blue{background:var(--accent-soft);color:var(--accent)}
+.tag-gray{background:var(--surface-2);color:var(--text-2)}
+.tag-amber{background:var(--warning-soft);color:var(--warning)}
+.tag-red{background:var(--error-soft);color:var(--error)}
+.tag-purple{background:#f3eefe;color:#7c3aed}
+.alert{display:flex;gap:10px;align-items:flex-start;border-radius:10px;padding:12px 14px;font-size:13px;line-height:1.6;border:1px solid}
+.alert .ico{margin-top:2px}
+.alert-info{background:var(--accent-soft);border-color:#dfe3f8;color:#3f4796}
+.alert-warn{background:var(--warning-soft);border-color:#f6e2c8;color:#92600a}
+.alert-success{background:var(--success-soft);border-color:#cdeed8;color:#15803d}
+.alert-error{background:var(--error-soft);border-color:#f6d5d5;color:#b91c1c}
+
+/* table */
+.table-wrap{overflow:auto}
+.tbl{width:100%;border-collapse:collapse;font-size:13px}
+.tbl thead th{text-align:left;font-size:12px;font-weight:600;color:var(--text-2);background:#fafbfc;padding:10px 16px;border-bottom:1px solid var(--border-soft);white-space:nowrap}
+.tbl tbody td{padding:12px 16px;border-bottom:1px solid var(--border-soft);vertical-align:middle}
+.tbl tbody tr:last-child td{border-bottom:none}
+.tbl tbody tr.clickable{cursor:pointer}
+.tbl tbody tr.clickable:hover{background:#fafbfc}
+.tbl .num{font-family:var(--mono);font-size:12.5px}
+.cell-sub{font-size:12px;color:var(--text-3);margin-top:3px}
+
+/* stats */
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.stat-card{padding:16px 18px;display:flex;flex-direction:column;gap:7px}
+.stat-top{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--text-2);font-weight:500}
+.stat-val{font-size:28px;font-weight:650;letter-spacing:-.02em;line-height:1.1}
+.stat-val.red{color:var(--error)}.stat-val.green{color:var(--success)}.stat-val.accent{color:var(--accent)}
+.stat-sub{font-size:12px;color:var(--text-3)}
+
+/* tabs */
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--border-soft);margin-bottom:18px}
+.tab{padding:9px 14px;font-size:13px;font-weight:500;color:var(--text-2);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px;display:flex;align-items:center;gap:7px}
+.tab:hover{color:var(--text-1)}
+.tab.active{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
+.tab .cnt{font-size:11px;font-weight:600;background:var(--surface-2);color:var(--text-2);border-radius:9px;padding:1px 7px}
+.tab.active .cnt{background:var(--accent-soft);color:var(--accent)}
+.tabpane{display:none}.tabpane.active{display:block}
+
+/* drawer */
+.drawer-mask{position:fixed;inset:0;background:rgba(15,23,42,.4);display:none;z-index:1000}
+.drawer-mask.open{display:block}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:780px;max-width:96vw;background:#fff;z-index:1001;display:flex;flex-direction:column;transform:translateX(100%);transition:transform .22s ease;box-shadow:0 12px 40px rgba(16,24,40,.18)}
+.drawer.open{transform:translateX(0)}
+.drawer-head{padding:18px 22px;border-bottom:1px solid var(--border-soft);display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.drawer-body{padding:22px;overflow-y:auto;flex:1}
+.drawer-foot{padding:16px 22px;border-top:1px solid var(--border-soft);display:flex;align-items:center;justify-content:space-between;gap:10px}
+.modal-close{border:none;background:none;color:var(--text-3);cursor:pointer;width:30px;height:30px;border-radius:7px;display:flex;align-items:center;justify-content:center}
+.modal-close:hover{background:var(--surface-2);color:var(--text-1)}
+
+/* kv */
+.kv{display:flex;justify-content:space-between;gap:16px;padding:7px 0;font-size:13px;border-bottom:1px dashed var(--border-soft)}
+.kv:last-child{border-bottom:none}
+.kv .k{color:var(--text-2)}
+.kv .v{font-weight:500;text-align:right}
+
+/* diff */
+.diff{border:1px solid var(--border-soft);border-radius:9px;overflow:hidden;font-family:var(--mono);font-size:12px}
+.diff-head{display:grid;grid-template-columns:1fr 1fr;background:#fafbfc;border-bottom:1px solid var(--border-soft)}
+.diff-head>div{padding:7px 12px;font-family:'Inter Variable',-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;font-size:12px;font-weight:600;color:var(--text-2);display:flex;align-items:center;gap:6px}
+.diff-head>div+div{border-left:1px solid var(--border-soft)}
+.diff-rows{max-height:360px;overflow:auto}
+.drow{display:grid;grid-template-columns:1fr 1fr}
+.dcell{display:flex;white-space:pre;line-height:1.75;min-height:21px;border-left:1px solid var(--border-soft)}
+.dcell:first-child{border-left:none}
+.dcell .ln{flex:none;width:36px;text-align:right;padding-right:8px;color:var(--text-3);background:#fafbfc;border-right:1px solid var(--border-soft);user-select:none}
+.dcell .lc{padding:0 10px;flex:1;color:var(--text-1)}
+.dcell.del{background:var(--error-soft)}.dcell.del .lc{color:#b91c1c}
+.dcell.add{background:var(--success-soft)}.dcell.add .lc{color:#15803d}
+.dcell.nil{background:#fafbfc}
+.diff-legend{display:flex;align-items:center;gap:16px;font-size:12px;color:var(--text-2);flex-wrap:wrap}
+.diff-legend .sw{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.sw-del{background:var(--error-soft);border:1px solid #f6d5d5}
+.sw-add{background:var(--success-soft);border:1px solid #cdeed8}
+.sha-line{font-family:var(--mono);font-size:12px;display:flex;align-items:center;gap:6px}
+.sha-line .lbl{color:var(--text-3);font-family:'Inter Variable',sans-serif}
+
+/* popconfirm */
+.popconfirm{position:fixed;z-index:1200;background:#fff;border:1px solid var(--border-soft);border-radius:10px;box-shadow:0 8px 28px rgba(16,24,40,.16);width:300px;padding:14px}
+.pop-body{display:flex;gap:10px}
+.pop-ico{color:var(--warning);margin-top:1px}
+.pop-title{font-size:13px;font-weight:600;line-height:1.5}
+.pop-desc{font-size:12px;color:var(--text-2);margin-top:5px;line-height:1.6}
+.pop-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+
+/* toast */
+.toast{position:fixed;top:20px;left:50%;transform:translateX(-50%) translateY(-16px);z-index:1300;background:#fff;border:1px solid var(--border-soft);border-radius:10px;box-shadow:0 8px 28px rgba(16,24,40,.16);padding:11px 16px;display:flex;align-items:center;gap:9px;font-size:13px;font-weight:500;opacity:0;transition:.25s;max-width:90vw}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.toast-success .ico{color:var(--success)}
+.toast-error .ico{color:var(--error)}
+.toast-info .ico{color:var(--accent)}
+.empty{padding:40px;text-align:center;color:var(--text-3);font-size:13px}
 </style>
 </head>
 <body data-page="drift" data-title="配置漂移">
@@ -18,290 +183,490 @@
   <div class="page-head">
     <div>
       <h1>配置漂移</h1>
-      <div class="sub">期望配置（包模板渲染）vs 节点实际状态 · 每 6 小时全量扫描</div>
+      <div class="sub">检测周期 5m · 只告警不自动覆盖（D-29）· 接受 = 存为补丁，后续部署保留</div>
     </div>
     <div class="row">
-      <button class="btn">⬇ 导出报告</button>
-      <button class="btn btn-primary">↻ 立即扫描</button>
+      <a class="btn" href="instances.html"><span data-ico="box" data-size="15"></span>实例管理</a>
+      <button class="btn btn-primary" onclick="checkNow(this)"><span data-ico="refresh-cw" data-size="15"></span>立即检测</button>
     </div>
   </div>
 
-  <div class="alert alert-info mb-16">ℹ 漂移检测将包声明的配置文件（按实例参数渲染的期望值）与节点上的实际内容、权限逐字节比对。修复 = 重新渲染并写回期望配置；<strong>prod 分组的修复需两人审批（M4 审批中心）</strong>，其余分组可直接执行。</div>
+  <div class="alert alert-info mb-16">
+    <span data-ico="info" data-size="16"></span>
+    <div>平台定期把节点上的实际文件与控制面期望内容（按当前部署配置重渲染）逐字节比对。发现手工改动<strong>只告警，由你决定</strong>：<strong>接受</strong>把改动存为补丁、后续部署保留；<strong>覆盖回去</strong>触发配置-only 重部署恢复期望。未处理的漂移会一直显示在实例页，下次部署预览会明确列出哪些手工改动将被覆盖。</div>
+  </div>
 
-  <div id="fixAlert" class="alert alert-success mb-16" style="display:none"></div>
+  <div class="alert alert-success mb-16" id="checkAlert" style="display:none"></div>
 
-  <!-- 概览统计 -->
-  <div class="grid grid-4 mb-24">
-    <div class="card stat">
-      <div class="label">检测配置项</div><div class="value" style="color:var(--cyan)">24</div>
-      <div class="delta dim">24 台节点 × 1 项 · 覆盖率 100%</div>
-      <div class="spark" id="spTotal"></div>
+  <!-- 统计卡 -->
+  <div class="stats mb-16">
+    <div class="card stat-card">
+      <div class="stat-top"><span data-ico="alert-circle" data-size="15"></span>未处理漂移（open）</div>
+      <div class="stat-val red" id="statOpen">0</div>
+      <div class="stat-sub">需人工决定接受或覆盖</div>
     </div>
-    <div class="card stat">
-      <div class="label">当前漂移</div><div class="value" style="color:var(--danger)" id="statDrift">3</div>
-      <div class="delta down">内容变更 1 · 缺失 1 · 权限 1</div>
-      <div class="spark" id="spDrift"></div>
+    <div class="card stat-card">
+      <div class="stat-top"><span data-ico="server" data-size="15"></span>涉及节点</div>
+      <div class="stat-val accent" id="statNodes">0</div>
+      <div class="stat-sub">存在 open 漂移的节点数</div>
     </div>
-    <div class="card stat">
-      <div class="label">累计已修复</div><div class="value" style="color:var(--success)">12</div>
-      <div class="delta up">自动 9 · 审批修复 3</div>
-      <div class="spark" id="spFixed"></div>
+    <div class="card stat-card">
+      <div class="stat-top"><span data-ico="file-code" data-size="15"></span>补丁</div>
+      <div class="stat-val green" id="statPatches">0</div>
+      <div class="stat-sub">已接受 · 部署时保留</div>
     </div>
-    <div class="card stat">
-      <div class="label">上次扫描</div><div class="value">12:00</div>
-      <div class="delta dim">今天 · 耗时 4.2s · 下次 18:00</div>
-    </div>
+  </div>
+
+  <!-- tabs -->
+  <div class="tabs">
+    <div class="tab active" data-tab="drift" onclick="switchTab('drift')"><span data-ico="scan" data-size="15"></span>漂移列表 <span class="cnt" id="tabDriftCnt">0</span></div>
+    <div class="tab" data-tab="patches" onclick="switchTab('patches')"><span data-ico="file-code" data-size="15"></span>补丁管理 <span class="cnt" id="tabPatchCnt">0</span></div>
   </div>
 
   <!-- 漂移列表 -->
-  <div class="card mb-24">
-    <div class="card-title" style="padding:20px 20px 0">漂移列表
-      <div class="row">
-        <select class="input" style="max-width:150px"><option>全部类型</option><option>内容变更</option><option>缺失</option><option>权限不符</option></select>
-        <select class="input" style="max-width:140px"><option>全部分组</option><option>prod</option><option>edge</option></select>
+  <div class="tabpane active" id="pane-drift">
+    <div class="card card-pad mb-16">
+      <div class="row wrap">
+        <div style="position:relative;width:250px">
+          <input class="input" id="dSearch" placeholder="搜索节点 / 实例 / 路径" style="padding-left:34px" oninput="renderList()">
+          <span data-ico="search" data-size="15" style="position:absolute;left:11px;top:9px;color:var(--text-3)"></span>
+        </div>
+        <select class="input" id="dStatus" style="width:150px" onchange="renderList()">
+          <option value="">全部状态</option><option value="open">open · 未处理</option><option value="accepted">accepted · 已接受</option><option value="overwritten">overwritten · 已覆盖</option>
+        </select>
+        <select class="input" id="dNode" style="width:160px" onchange="renderList()">
+          <option value="">全部节点</option><option>agora-app-01</option><option>agora-app-02</option><option>agora-app-03</option>
+        </select>
+        <div class="spacer"></div>
+        <span class="dim small">上次检测 <span id="lastCheck" class="mono">今天 12:45:10</span> · 周期 5m</span>
       </div>
     </div>
-    <div class="table-wrap mt-16">
+
+    <div class="card table-wrap">
       <table class="tbl">
         <thead><tr>
-          <th>节点</th><th>配置项</th><th>漂移类型</th><th>期望 vs 实际</th><th>检测时间</th><th>操作</th>
+          <th>节点</th><th>实例</th><th>文件路径</th><th>期望 vs 实际</th><th>检测时间</th><th>状态</th><th style="width:120px">操作</th>
         </tr></thead>
-        <tbody>
-          <tr id="row-web03">
-            <td><strong>web-03</strong> <span class="tag tag-blue">prod</span></td>
-            <td class="mono small">/etc/docker/daemon.json<div class="dim small">docker-engine@web-03 · 29.9.2-1</div></td>
-            <td id="type-web03"><span class="tag tag-yellow">内容变更</span></td>
-            <td>
-              <div class="mono small"><span style="color:var(--success)">期望</span> "max-size": "100m"</div>
-              <div class="mono small"><span style="color:var(--danger)">实际</span> "max-size": "50m"</div>
-            </td>
-            <td class="dim small">今天 12:00:14</td>
-            <td id="act-web03">
-              <button class="btn btn-sm" onclick="openDiff('web03')">diff</button>
-              <button class="btn btn-sm btn-primary" onclick="openDiff('web03')">修复</button>
-              <button class="btn btn-sm btn-ghost" onclick="ignoreDrift('web03')">忽略</button>
-            </td>
-          </tr>
-          <tr id="row-db02">
-            <td><strong>db-02</strong> <span class="tag tag-blue">prod</span></td>
-            <td class="mono small">/etc/docker/daemon.json<div class="dim small">docker-engine@db-02 · 29.9.2-1</div></td>
-            <td id="type-db02"><span class="tag tag-red">缺失</span></td>
-            <td>
-              <div class="mono small"><span style="color:var(--success)">期望</span> 文件存在（渲染 11 行）</div>
-              <div class="mono small"><span style="color:var(--danger)">实际</span> 文件不存在</div>
-            </td>
-            <td class="dim small">今天 12:00:14</td>
-            <td id="act-db02">
-              <button class="btn btn-sm" onclick="openDiff('db02')">diff</button>
-              <button class="btn btn-sm btn-primary" onclick="openDiff('db02')">修复</button>
-              <button class="btn btn-sm btn-ghost" onclick="ignoreDrift('db02')">忽略</button>
-            </td>
-          </tr>
-          <tr id="row-edge02">
-            <td><strong>edge-sh-02</strong> <span class="tag tag-purple">edge</span></td>
-            <td class="mono small">/etc/docker/daemon.json<div class="dim small">docker-engine@edge-sh-02 · 29.9.2-1</div></td>
-            <td id="type-edge02"><span class="tag tag-purple">权限不符</span></td>
-            <td>
-              <div class="mono small"><span style="color:var(--success)">期望</span> 0600 root:root</div>
-              <div class="mono small"><span style="color:var(--danger)">实际</span> 0644 root:root</div>
-            </td>
-            <td class="dim small">今天 12:00:14</td>
-            <td id="act-edge02">
-              <button class="btn btn-sm" onclick="openDiff('edge02')">diff</button>
-              <button class="btn btn-sm btn-primary" onclick="openDiff('edge02')">修复</button>
-              <button class="btn btn-sm btn-ghost" onclick="ignoreDrift('edge02')">忽略</button>
-            </td>
-          </tr>
-        </tbody>
+        <tbody id="driftTbody"></tbody>
       </table>
+    </div>
+    <div class="row-between mt-12">
+      <span class="dim small" id="driftCount"></span>
+      <a href="audit.html">查看审计日志 →</a>
     </div>
   </div>
 
-  <!-- 最近修复记录 -->
-  <div class="card">
-    <div class="card-title" style="padding:20px 20px 0">最近修复记录<span class="dim small">近 30 天 · 共 12 条</span></div>
-    <div class="table-wrap mt-16">
+  <!-- 补丁管理 -->
+  <div class="tabpane" id="pane-patches">
+    <div class="alert alert-info mb-16">
+      <span data-ico="info" data-size="16"></span>
+      <div>补丁是「接受」漂移时保存的手工改动内容。下次部署渲染该文件时，用补丁替换平台默认内容，从而<strong>保留改动</strong>。删除补丁后，<strong>下次部署将恢复平台渲染</strong>。补丁内容中的密钥同样以 <code>******</code> 掩码展示。</div>
+    </div>
+    <div class="card table-wrap">
       <table class="tbl">
-        <thead><tr><th>节点</th><th>配置项</th><th>漂移类型</th><th>修复方式</th><th>操作人</th><th>时间</th><th>结果</th></tr></thead>
-        <tbody>
-          <tr>
-            <td><strong>web-02</strong></td><td class="mono small">/etc/docker/daemon.json</td>
-            <td><span class="tag tag-yellow">内容变更</span></td>
-            <td>自动修复（staging 验证后放行）</td><td>admin</td>
-            <td class="dim small">11-16 09:12</td><td><span class="tag tag-green">成功</span></td>
-          </tr>
-          <tr>
-            <td><strong>cache-01</strong></td><td class="mono small">/etc/docker/daemon.json</td>
-            <td><span class="tag tag-purple">权限不符</span></td>
-            <td>审批修复 <span class="dim small mono">apr-0027 · 2/2</span></td><td>李婧 → 王强</td>
-            <td class="dim small">11-13 15:40</td><td><span class="tag tag-green">成功</span></td>
-          </tr>
-          <tr>
-            <td><strong>build-01</strong></td><td class="mono small">/etc/docker/daemon.json</td>
-            <td><span class="tag tag-red">缺失</span></td>
-            <td>自动修复</td><td>admin</td>
-            <td class="dim small">11-10 12:05</td><td><span class="tag tag-green">成功</span></td>
-          </tr>
-        </tbody>
+        <thead><tr>
+          <th>实例</th><th>文件路径</th><th>接受人</th><th>接受时间</th><th style="width:150px">操作</th>
+        </tr></thead>
+        <tbody id="patchTbody"></tbody>
       </table>
+    </div>
+    <div class="row-between mt-12">
+      <span class="dim small" id="patchCount"></span>
+      <a href="deployments.html">部署编排 →</a>
     </div>
   </div>
 
-  <div class="row-between mt-16">
-    <span class="dim small">忽略的漂移不再告警，但仍会在每次扫描中记录 · 可在审计日志中追溯</span>
-    <a href="audit.html">查看审计日志 →</a>
-  </div>
-
-  <!-- diff 模态框 -->
-  <div id="diffMask" class="modal-mask" style="display:none">
-    <div class="modal lg">
-      <div class="modal-head"><h3 id="diffTitle">配置 diff</h3><button class="modal-close" onclick="closeDiff()">✕</button></div>
-      <div class="modal-body">
-        <div class="row wrap mb-16">
-          <span id="diffType" class="tag tag-yellow">内容变更</span>
-          <span class="mono small" id="diffPath">/etc/docker/daemon.json</span>
-          <div class="spacer"></div>
-          <span class="dim small" id="diffMeta"></span>
-        </div>
-
-        <div id="diffMode" class="grid grid-2 mb-16" style="display:none">
-          <div class="card card-pad">
-            <div class="dim small mb-8">期望权限</div>
-            <div class="mono" style="color:var(--success)" id="modeExp">-rw------- (0600) root:root</div>
-          </div>
-          <div class="card card-pad">
-            <div class="dim small mb-8">实际权限</div>
-            <div class="mono" style="color:var(--danger)" id="modeAct">-rw-r--r-- (0644) root:root</div>
-          </div>
-        </div>
-
-        <div class="grid grid-2 mb-16">
-          <div>
-            <div class="row-between mb-8"><strong class="small">期望配置（渲染）</strong><span class="dim small">包模板 × 实例参数</span></div>
-            <div class="codeblock" id="diffExp"></div>
-          </div>
-          <div>
-            <div class="row-between mb-8"><strong class="small">实际配置（节点）</strong><span class="dim small" id="diffActNode"></span></div>
-            <div class="codeblock" id="diffAct"></div>
-          </div>
-        </div>
-
-        <div id="diffApproval" class="alert alert-warn">⚠ 修复将以期望配置覆盖节点文件并重启 opsx-docker（约 5–10 秒，live-restore 保持容器运行）。该节点属于 <strong>prod</strong> 分组：修复需<strong>两人审批（M4）</strong>，点击「修复」将创建审批单，第二人批准后由 agent 执行。</div>
-        <div id="diffNoApproval" class="alert alert-info" style="display:none">ℹ 修复将重新写入期望权限（chmod 0600），不改动文件内容、不重启服务。edge 分组无需审批，确认后立即执行。</div>
+  <!-- 详情 Drawer -->
+  <div class="drawer-mask" id="driftMask" onclick="closeDrawer()"></div>
+  <div class="drawer" id="driftDrawer">
+    <div class="drawer-head">
+      <div>
+        <div class="row"><strong id="dInstance" class="mono" style="font-size:16px"></strong><span id="dStatusTag"></span></div>
+        <div class="dim small mono" id="dPath" style="margin-top:6px"></div>
       </div>
-      <div class="modal-foot">
-        <button class="btn btn-ghost" onclick="ignoreFromModal()">忽略此漂移</button>
-        <div class="spacer"></div>
-        <button class="btn" onclick="closeDiff()">取消</button>
-        <button class="btn btn-primary" onclick="fixDrift()">▶ 修复</button>
+      <button class="modal-close" onclick="closeDrawer()"><span data-ico="x" data-size="18"></span></button>
+    </div>
+    <div class="drawer-body">
+      <div class="card card-pad mb-16" id="dMeta"></div>
+
+      <div class="row-between mb-8">
+        <strong class="small" style="display:flex;align-items:center;gap:6px"><span data-ico="git-compare" data-size="15"></span>文件差异</strong>
+        <span class="dim small">密钥值已掩码 <code>******</code></span>
+      </div>
+      <div class="diff-legend mb-8">
+        <span><span class="sw sw-del"></span>期望值（被手工改走）</span>
+        <span><span class="sw sw-add"></span>节点实际值</span>
+        <span class="muted">左 = 期望（平台重渲染）· 右 = 实际（节点回传）</span>
+      </div>
+      <div class="diff">
+        <div class="diff-head"><div>期望 · 平台重渲染</div><div>实际 · 节点回传</div></div>
+        <div class="diff-rows" id="diffRows"></div>
+      </div>
+      <div class="alert alert-warn mt-12" id="truncNote" style="display:none">
+        <span data-ico="alert-triangle" data-size="16"></span>
+        <div>实际内容超过单文件上限 <code>256 KiB</code>，已截断展示；完整内容以节点为准，覆盖回去不受截断影响。</div>
+      </div>
+      <div class="alert alert-success mt-12" id="resolvedNote" style="display:none"></div>
+    </div>
+    <div class="drawer-foot">
+      <span class="dim small" id="dFootHint">只告警，不自动覆盖（D-29）</span>
+      <div class="row">
+        <button class="btn" onclick="closeDrawer()">关闭</button>
+        <button class="btn" id="dOverwrite" onclick="askOverwrite(this)"><span data-ico="rotate-cw" data-size="15"></span>覆盖回去</button>
+        <button class="btn btn-primary" id="dAccept" onclick="askAccept(this)"><span data-ico="check" data-size="15"></span>接受为补丁</button>
       </div>
     </div>
   </div>
 
 </main>
-<script src="../assets/opsx.js"></script>
+
 <script>
-  const el = id => document.getElementById(id);
+/* ===== 共享 shell：图标 / 侧边栏 / 顶栏 / 通用交互 ===== */
+const ICONS={
+server:'<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>',
+'key-round':'<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>',
+layers:'<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+'layout-dashboard':'<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>',
+'scroll-text':'<path d="M15 12h-5"/><path d="M15 8h-5"/><path d="M19 17V5a2 2 0 0 0-2-2H4"/><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"/>',
+activity:'<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+filter:'<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
+package:'<path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
+rocket:'<path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/>',
+box:'<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
+'list-checks':'<path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>',
+scan:'<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/>',
+'shield-check':'<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+'pen-line':'<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+users:'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+terminal:'<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
+database:'<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/>',
+settings:'<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+'sliders-horizontal':'<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
+plug:'<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>',
+lock:'<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+plus:'<path d="M5 12h14"/><path d="M12 5v14"/>',
+search:'<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+'refresh-cw':'<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+x:'<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+check:'<path d="M20 6 9 17l-5-5"/>',
+'check-circle':'<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
+'alert-triangle':'<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+'alert-circle':'<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>',
+info:'<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+'rotate-cw':'<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
+'trash-2':'<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
+'file-code':'<path d="M10 12.5 8 15l2 2.5"/><path d="m14 12.5 2 2.5-2 2.5"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/>',
+'git-compare':'<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><path d="M11 18H8a2 2 0 0 1-2-2V9"/>',
+clock:'<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+'arrow-right':'<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
+bell:'<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+'book-open':'<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>'
+};
+function ico(n,s=16,c=''){return '<svg class="ico '+c+'" width="'+s+'" height="'+s+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(ICONS[n]||'')+'</svg>';}
+function hydrateIcons(root){(root||document).querySelectorAll('[data-ico]').forEach(function(el){el.innerHTML=ico(el.getAttribute('data-ico'),+(el.getAttribute('data-size')||16));el.removeAttribute('data-ico');});}
+const NAV=[
+{group:'纳管',items:[{page:'nodes',icon:'server',label:'服务器',href:'nodes.html'},{page:'tokens',icon:'key-round',label:'加入令牌',href:'tokens.html'},{page:'baseline',icon:'layers',label:'服务器基线',href:'baseline.html'}]},
+{group:'监控',items:[{page:'dashboard',icon:'layout-dashboard',label:'主机看板',href:'dashboard.html'},{page:'logs',icon:'scroll-text',label:'实时日志',href:'logs.html'},{page:'alerts',icon:'activity',label:'告警中心',href:'alerts.html',badge:'3'},{page:'alert-rules',icon:'filter',label:'告警规则',href:'alert-rules.html'}]},
+{group:'交付',items:[{page:'packages',icon:'package',label:'安装包',href:'packages.html'},{page:'deployments',icon:'rocket',label:'部署编排',href:'deployments.html'},{page:'instances',icon:'box',label:'实例管理',href:'instances.html'},{page:'config-groups',icon:'sliders-horizontal',label:'配置组',href:'config-groups.html'},{page:'external-services',icon:'plug',label:'外部服务',href:'external-services.html'},{page:'site-secrets',icon:'lock',label:'站点密钥',href:'site-secrets.html'},{page:'tasks',icon:'list-checks',label:'任务',href:'tasks.html'},{page:'drift',icon:'scan',label:'配置漂移',href:'drift.html'}]},
+{group:'治理',items:[{page:'audit',icon:'shield-check',label:'审计日志',href:'audit.html'},{page:'approvals',icon:'pen-line',label:'审批中心',href:'approvals.html',badge:'2'},{page:'users',icon:'users',label:'用户与角色',href:'users.html'},{page:'terminal',icon:'terminal',label:'Web 终端',href:'terminal.html'}]},
+{group:'系统',items:[{page:'backup',icon:'database',label:'备份恢复',href:'backup.html'},{page:'settings',icon:'settings',label:'系统设置',href:'settings.html'}]}
+];
+function buildShell(){
+  const page=document.body.dataset.page||'',title=document.body.dataset.title||'';
+  const content=document.querySelector('main.content');
+  const navHtml=NAV.map(g=>'<div class="nav-group"><div class="nav-group-title">'+g.group+'</div>'+g.items.map(it=>'<a class="nav-item '+(it.page===page?'active':'')+'" href="'+it.href+'">'+ico(it.icon,16)+'<span>'+it.label+'</span>'+(it.badge?'<span class="badge">'+it.badge+'</span>':'')+'</a>').join('')+'</div>').join('');
+  const sidebar=document.createElement('aside');sidebar.className='sidebar';
+  sidebar.innerHTML='<div class="brand"><div class="logo">o</div><div class="name">opsx</div><div class="ver">v0.2</div></div><nav class="nav">'+navHtml+'</nav>';
+  const header=document.createElement('header');header.className='header';
+  header.innerHTML='<div class="title">'+title+'</div><div class="header-right"><button class="icon-btn" title="告警">'+ico('bell',16)+'<span class="dot"></span></button><button class="icon-btn" title="文档">'+ico('book-open',16)+'</button><div class="avatar" title="admin">A</div></div>';
+  const main=document.createElement('div');main.className='main';
+  const layout=document.createElement('div');layout.className='layout';
+  document.body.innerHTML='';main.appendChild(header);if(content)main.appendChild(content);
+  layout.appendChild(sidebar);layout.appendChild(main);document.body.appendChild(layout);
+  hydrateIcons();
+}
+function toast(msg,type){type=type||'success';const t=document.createElement('div');t.className='toast toast-'+type;t.innerHTML=ico(type==='success'?'check-circle':type==='error'?'alert-circle':'info',16)+'<span>'+msg+'</span>';document.body.appendChild(t);requestAnimationFrame(()=>t.classList.add('show'));setTimeout(()=>{t.classList.remove('show');setTimeout(()=>t.remove(),300);},3400);}
+let popEl=null;
+function closePop(){if(popEl){popEl.remove();popEl=null;document.removeEventListener('click',outsidePop);}}
+function outsidePop(e){if(popEl&&!popEl.contains(e.target))closePop();}
+function popconfirm(anchor,o){
+  closePop();const r=anchor.getBoundingClientRect();
+  popEl=document.createElement('div');popEl.className='popconfirm';
+  popEl.innerHTML='<div class="pop-body">'+ico('alert-triangle',16,'pop-ico')+'<div><div class="pop-title">'+o.title+'</div>'+(o.description?'<div class="pop-desc">'+o.description+'</div>':'')+'</div></div><div class="pop-foot"><button class="btn btn-sm" data-act="cancel">取消</button><button class="btn btn-sm '+(o.danger?'btn-danger':'btn-primary')+'" data-act="ok">'+(o.okText||'确认')+'</button></div>';
+  document.body.appendChild(popEl);
+  const pw=popEl.offsetWidth,ph=popEl.offsetHeight;
+  let left=Math.max(12,Math.min(r.left+r.width/2-pw/2,innerWidth-pw-12));
+  let top=r.top-ph-10;if(top<12)top=r.bottom+10;
+  popEl.style.left=left+'px';popEl.style.top=top+'px';
+  popEl.querySelector('[data-act=cancel]').onclick=closePop;
+  popEl.querySelector('[data-act=ok]').onclick=function(){closePop();o.onOk&&o.onOk();};
+  setTimeout(()=>document.addEventListener('click',outsidePop),0);
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){closePop();closeDrawer();}});
+document.addEventListener('DOMContentLoaded',buildShell);
 
-  spark(el('spTotal'), series(3, 24, 24, 1.5), '#06b6d4');
-  spark(el('spDrift'), series(5, 24, 3, 3), '#ef4444');
-  spark(el('spFixed'), series(9, 24, 12, 4), '#10b981');
+/* ===== 页面数据（文件漂移语义 · D-29） ===== */
+const ENV_EXP=[
+'# managed by opsx · system-server 1.4.0 · 请勿手工修改',
+'APP_NAME=system-server',
+'JAVA_HOME=/opt/opsx/apps/system-server/current/jre',
+'JVM_HEAP=768m',
+'JVM_OPTS=-XX:+UseG1GC -XX:MaxGCPauseMillis=200',
+'SERVER_PORT=8080',
+'SPRING_PROFILES_ACTIVE=prod',
+'DB_URL=jdbc:postgresql://10.20.0.15:5432/agora',
+'DB_PASSWORD=******',
+'REDIS_ADDR=10.20.0.16:6379',
+'LOG_LEVEL=info'
+].join('\n');
+const envAct=heap=>ENV_EXP.replace('JVM_HEAP=768m','JVM_HEAP='+heap);
+const YML_EXP=[
+'server:',
+'  port: 8080',
+'logging:',
+'  level:',
+'    root: info',
+'spring:',
+'  datasource:',
+'    url: jdbc:postgresql://10.20.0.15:5432/agora',
+'    password: ******'
+].join('\n');
+const YML_ACT=YML_EXP.replace('root: info','root: debug');
+const NGX_EXP=[
+'upstream system_server {',
+'    server 10.20.1.11:8080 weight=10;',
+'    server 10.20.1.12:8080 weight=10;',
+'    keepalive 32;',
+'}'
+].join('\n');
+const NGX_ACT=[
+'upstream system_server {',
+'    server 10.20.1.11:8080 weight=20;',
+'    server 10.20.1.12:8080 weight=10;',
+'    server 10.20.1.13:8080 backup;',
+'    keepalive 32;',
+'}',
+'# …… 以下 300+ 行 location 路由配置 ……',
+'# …… 内容过长已截断（完整 312 KiB）……'
+].join('\n');
+const REDIS_EXP=[
+'# managed by opsx · redis 6.2.14',
+'bind 127.0.0.1',
+'port 6379',
+'maxmemory 512mb',
+'maxmemory-policy allkeys-lru',
+'appendonly yes'
+].join('\n');
+const REDIS_ACT=REDIS_EXP.replace('maxmemory 512mb','maxmemory 1gb');
 
-  const EXP_PROD = `{
-  "data-root": "/data/docker",
-  "registry-mirrors": [
-    "https://mirror.opsx.internal"
-  ],
-  "log-driver": "json-file",
-  "log-opts": {
-@@MAXSIZE@@
-    "max-file": "3"
+const DRIFT=[
+{id:'d-20261119-001',node:'agora-app-02',group:'prod',instance:'system-server@agora-app-02',deployment:'dep-0148',
+ path:'/opt/opsx/apps/system-server/current/shared/env',expectedSHA:'a3f9c2e8b1d407aa',actualSHA:'7b21d4f0c9e25b13',
+ expected:ENV_EXP,actual:envAct('1024m'),truncated:false,status:'open',detected:'今天 12:45:10',resolvedAt:'',resolvedBy:''},
+{id:'d-20261119-002',node:'agora-app-01',group:'prod',instance:'system-server@agora-app-01',deployment:'dep-0148',
+ path:'/opt/opsx/apps/system-server/current/shared/env',expectedSHA:'a3f9c2e8b1d407aa',actualSHA:'c48a1e6f30b9d275',
+ expected:ENV_EXP,actual:envAct('1536m'),truncated:false,status:'open',detected:'今天 12:45:10',resolvedAt:'',resolvedBy:''},
+{id:'d-20261119-003',node:'agora-app-03',group:'prod',instance:'agora-edge@agora-app-03',deployment:'dep-0148',
+ path:'/opt/opsx/apps/agora-edge/current/shared/nginx/upstreams.conf',expectedSHA:'e5b07d3a9c1f4268',actualSHA:'9f3c62a0d7e18b44',
+ expected:NGX_EXP,actual:NGX_ACT,truncated:true,status:'open',detected:'今天 12:45:11',resolvedAt:'',resolvedBy:''},
+{id:'d-20261118-014',node:'agora-app-02',group:'prod',instance:'system-server@agora-app-02',deployment:'dep-0148',
+ path:'/opt/opsx/apps/system-server/current/shared/application.yml',expectedSHA:'b7d21f0a4e8c3956',actualSHA:'2a9e57c1f60d83b0',
+ expected:YML_EXP,actual:YML_ACT,truncated:false,status:'accepted',detected:'11-18 16:12:40',resolvedAt:'11-18 16:20',resolvedBy:'李婧'},
+{id:'d-20261117-006',node:'agora-app-01',group:'prod',instance:'redis@agora-app-01',deployment:'dep-0148',
+ path:'/opt/opsx/apps/redis/current/shared/redis.conf',expectedSHA:'d19c4b7e2a05f836',actualSHA:'6e0f83a2c9b41d75',
+ expected:REDIS_EXP,actual:REDIS_ACT,truncated:false,status:'overwritten',detected:'11-17 09:02:11',resolvedAt:'11-17 09:10',resolvedBy:'admin'}
+];
+const PATCHES=[
+{deployment:'dep-0148',instance:'system-server@agora-app-02',path:'/opt/opsx/apps/system-server/current/shared/application.yml',content:YML_ACT,acceptedBy:'李婧',createdAt:'11-18 16:20'}
+];
+const STATUS_META={open:{label:'open · 未处理',cls:'tag-red'},accepted:{label:'accepted · 已接受',cls:'tag-green'},overwritten:{label:'overwritten · 已覆盖',cls:'tag-gray'}};
+let curId=null;
+
+/* ===== 工具 ===== */
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function sha7(s){return s.slice(0,7);}
+function getDrift(id){return DRIFT.find(d=>d.id===id);}
+function kv(k,v){return '<div class="kv"><span class="k">'+k+'</span><span class="v">'+v+'</span></div>';}
+
+/* 逐行 LCS diff（不引库），输出对齐的双栏行 */
+function diffRows(aText,bText){
+  const a=aText.split('\n'),b=bText.split('\n'),m=a.length,n=b.length;
+  const dp=[];for(let i=0;i<=m;i++){dp.push(new Array(n+1).fill(0));}
+  for(let i=m-1;i>=0;i--)for(let j=n-1;j>=0;j--)dp[i][j]=a[i]===b[j]?dp[i+1][j+1]+1:Math.max(dp[i+1][j],dp[i][j+1]);
+  const raw=[];let i=0,j=0;
+  while(i<m&&j<n){
+    if(a[i]===b[j]){raw.push({t:'same',l:{text:a[i],ln:i+1},r:{text:b[j],rn:j+1}});i++;j++;}
+    else if(dp[i+1][j]>=dp[i][j+1]){raw.push({t:'del',l:{text:a[i],ln:i+1},r:null});i++;}
+    else{raw.push({t:'add',l:null,r:{text:b[j],rn:j+1}});j++;}
   }
-}`;
-  const EXP_EDGE = `{
-  "data-root": "/data/docker",
-  "registry-mirrors": [],
-  "log-driver": "json-file",
-  "log-opts": {
-    "max-size": "100m",
-    "max-file": "3"
+  while(i<m){raw.push({t:'del',l:{text:a[i],ln:i+1},r:null});i++;}
+  while(j<n){raw.push({t:'add',l:null,r:{text:b[j],rn:j+1}});j++;}
+  /* 相邻 del+add 配对为「变更行」，左右对齐 */
+  const out=[];let k=0;
+  while(k<raw.length){
+    if(raw[k].t==='del'){
+      const dels=[],adds=[];
+      while(k<raw.length&&raw[k].t==='del'){dels.push(raw[k]);k++;}
+      while(k<raw.length&&raw[k].t==='add'){adds.push(raw[k]);k++;}
+      const max=Math.max(dels.length,adds.length);
+      for(let x=0;x<max;x++)out.push({t:'change',l:dels[x]?dels[x].l:null,r:adds[x]?adds[x].r:null});
+    }else{out.push(raw[k]);k++;}
   }
-}`;
-  const line = (cls, txt) => '<span class="' + cls + '">' + txt + '</span>';
-
-  const DRIFT = {
-    web03: {
-      node: 'web-03', group: 'prod', approval: true,
-      type: ['tag-yellow', '内容变更'],
-      meta: 'docker-engine@web-03 · 29.9.2-1 · 今天 12:00:14 检出',
-      exp: EXP_PROD.replace('@@MAXSIZE@@', line('hl-add', '    "max-size": "100m",')),
-      act: EXP_PROD.replace('@@MAXSIZE@@', line('hl-del', '    "max-size": "50m",')),
-      mode: null
-    },
-    db02: {
-      node: 'db-02', group: 'prod', approval: true,
-      type: ['tag-red', '缺失'],
-      meta: 'docker-engine@db-02 · 29.9.2-1 · 今天 12:00:14 检出',
-      exp: EXP_PROD.replace('@@MAXSIZE@@', '    "max-size": "100m",'),
-      act: '<span class="dim">（文件不存在）\n\n节点上未找到 /etc/docker/daemon.json，\n可能已被人工删除。\ndockerd 当前以缺省配置运行。</span>',
-      mode: null
-    },
-    edge02: {
-      node: 'edge-sh-02', group: 'edge', approval: false,
-      type: ['tag-purple', '权限不符'],
-      meta: 'docker-engine@edge-sh-02 · 29.9.2-1 · 今天 12:00:14 检出',
-      exp: EXP_EDGE, act: EXP_EDGE,
-      mode: ['-rw------- (0600) root:root', '-rw-r--r-- (0644) root:root']
-    }
+  return out;
+}
+function renderDiff(d){
+  const rows=diffRows(d.expected,d.actual);
+  const cell=(side,node,cls)=>{
+    if(!node)return '<div class="dcell nil"><span class="ln"></span><span class="lc"></span></div>';
+    const ln=side==='l'?node.ln:node.rn;
+    return '<div class="dcell '+cls+'"><span class="ln">'+ln+'</span><span class="lc">'+esc(node.text)+'</span></div>';
   };
+  document.getElementById('diffRows').innerHTML=rows.map(row=>{
+    const lc=cell('l',row.l,row.t==='change'?'del':'');
+    const rc=cell('r',row.r,row.t==='change'?'add':'');
+    return '<div class="drow">'+lc+rc+'</div>';
+  }).join('');
+}
 
-  let curKey = null;
-  function openDiff(key){
-    const d = DRIFT[key]; curKey = key;
-    el('diffTitle').textContent = '配置 diff · ' + d.node;
-    el('diffType').className = 'tag ' + d.type[0];
-    el('diffType').textContent = d.type[1];
-    el('diffPath').textContent = '/etc/docker/daemon.json';
-    el('diffMeta').textContent = d.meta;
-    el('diffActNode').textContent = d.node + ' · 12:00:14 采集';
-    el('diffExp').innerHTML = d.exp;
-    el('diffAct').innerHTML = d.act;
-    el('diffMode').style.display = d.mode ? 'grid' : 'none';
-    if (d.mode){ el('modeExp').textContent = d.mode[0]; el('modeAct').textContent = d.mode[1]; }
-    el('diffApproval').style.display = d.approval ? 'flex' : 'none';
-    el('diffNoApproval').style.display = d.approval ? 'none' : 'flex';
-    el('diffMask').style.display = 'flex';
-  }
-  function closeDiff(){ el('diffMask').style.display = 'none'; }
+/* ===== 统计 / 列表 ===== */
+function refreshStats(){
+  const open=DRIFT.filter(d=>d.status==='open');
+  const nodes=new Set(open.map(d=>d.node));
+  document.getElementById('statOpen').textContent=open.length;
+  document.getElementById('statNodes').textContent=nodes.size;
+  document.getElementById('statPatches').textContent=PATCHES.length;
+  document.getElementById('tabDriftCnt').textContent=DRIFT.length;
+  document.getElementById('tabPatchCnt').textContent=PATCHES.length;
+}
+function renderList(){
+  const q=(document.getElementById('dSearch').value||'').trim().toLowerCase();
+  const fs=document.getElementById('dStatus').value;
+  const fn=document.getElementById('dNode').value;
+  const rows=DRIFT.filter(d=>{
+    if(fs&&d.status!==fs)return false;
+    if(fn&&d.node!==fn)return false;
+    if(q&&(d.node+' '+d.instance+' '+d.path).toLowerCase().indexOf(q)<0)return false;
+    return true;
+  });
+  document.getElementById('driftTbody').innerHTML=rows.map(d=>{
+    const sm=STATUS_META[d.status];
+    const actStyle=d.status==='open'?'color:var(--error);font-weight:600':'color:var(--text-1)';
+    const op=d.status==='open'
+      ?'<button class="btn-link btn-sm" onclick="event.stopPropagation();openDrawer(\''+d.id+'\')">查看差异</button>'
+      :'<button class="btn-link btn-sm" onclick="event.stopPropagation();openDrawer(\''+d.id+'\')">详情</button>';
+    return '<tr class="clickable" onclick="openDrawer(\''+d.id+'\')">'
+      +'<td><strong>'+d.node+'</strong> <span class="tag tag-blue">'+d.group+'</span></td>'
+      +'<td><span class="mono small">'+d.instance+'</span><div class="cell-sub mono">'+d.deployment+'</div></td>'
+      +'<td><span class="mono small">'+d.path+'</span>'+(d.truncated?'<div class="cell-sub">'+ico('alert-triangle',12)+' 已截断</div>':'')+'</td>'
+      +'<td><div class="sha-line"><span class="lbl">期望</span>'+sha7(d.expectedSHA)+'</div><div class="sha-line"><span class="lbl">实际</span><span style="'+actStyle+'">'+sha7(d.actualSHA)+'</span></div></td>'
+      +'<td class="dim small">'+d.detected+'</td>'
+      +'<td><span class="tag '+sm.cls+'"><span class="dot"></span>'+sm.label+'</span></td>'
+      +'<td onclick="event.stopPropagation()">'+op+'</td>'
+      +'</tr>';
+  }).join('')||'<tr><td colspan="7"><div class="empty">没有匹配的漂移记录</div></td></tr>';
+  document.getElementById('driftCount').textContent='显示 '+rows.length+' 条，共 '+DRIFT.length+' 条 · 期望 sha 以当前部署配置重渲染为基准';
+  refreshStats();
+}
+function renderPatches(){
+  document.getElementById('patchTbody').innerHTML=PATCHES.map((p,idx)=>{
+    return '<tr>'
+      +'<td><span class="mono small">'+p.instance+'</span><div class="cell-sub mono">'+p.deployment+'</div></td>'
+      +'<td><span class="mono small">'+p.path+'</span></td>'
+      +'<td>'+p.acceptedBy+'</td>'
+      +'<td class="dim small">'+p.createdAt+'</td>'
+      +'<td><button class="btn-link btn-sm" onclick="viewPatch('+idx+')">查看内容</button>'
+      +'<button class="btn-link btn-sm danger" onclick="askDeletePatch(this,'+idx+')">删除</button></td>'
+      +'</tr>';
+  }).join('')||'<tr><td colspan="5"><div class="empty">暂无补丁 · 在漂移列表「接受为补丁」后生成</div></td></tr>';
+  document.getElementById('patchCount').textContent='共 '+PATCHES.length+' 个补丁 · 部署渲染时按 (部署, 路径) 匹配替换';
+  refreshStats();
+}
+function switchTab(t){
+  document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.dataset.tab===t));
+  document.querySelectorAll('.tabpane').forEach(x=>x.classList.remove('active'));
+  document.getElementById('pane-'+t).classList.add('active');
+  if(t==='patches')renderPatches();else renderList();
+}
 
-  function bumpDrift(n){
-    const s = el('statDrift');
-    s.textContent = Math.max(0, parseInt(s.textContent) + n);
-  }
-  function showFixAlert(html){
-    el('fixAlert').innerHTML = html;
-    el('fixAlert').style.display = 'flex';
-    window.scrollTo({top: 0});
-  }
-  function fixDrift(){
-    const d = DRIFT[curKey]; closeDiff();
-    if (d.approval){
-      el('act-' + curKey).innerHTML = '<span class="tag tag-purple">审批已提交</span> <span class="dim small mono">apr-0031</span>';
-      showFixAlert('✓ 修复审批单 <strong>apr-0031</strong> 已创建（' + d.node + ' · /etc/docker/daemon.json）。M4 两人审批：admin 已发起，等待第二人批准后自动执行。');
-    } else {
-      el('type-' + curKey).innerHTML = '<span class="tag tag-green">已修复</span>';
-      el('act-' + curKey).innerHTML = '<span class="dim small">今天 12:48 · chmod 0600 · 内容未变更</span>';
-      bumpDrift(-1);
-      showFixAlert('✓ ' + d.node + ' 权限已修复为 0600 root:root，未重启服务。下次扫描 18:00 复核。');
-    }
-  }
-  function ignoreDrift(key){
-    const d = DRIFT[key];
-    el('type-' + key).innerHTML = '<span class="tag tag-gray">已忽略</span>';
-    el('act-' + key).innerHTML = '<span class="dim small">不再告警 · 扫描仍记录</span>';
-    bumpDrift(-1);
-  }
-  function ignoreFromModal(){ const k = curKey; closeDiff(); ignoreDrift(k); }
+/* ===== Drawer ===== */
+function openDrawer(id){
+  const d=getDrift(id);if(!d)return;curId=id;
+  const sm=STATUS_META[d.status];
+  document.getElementById('dInstance').textContent=d.instance;
+  document.getElementById('dStatusTag').innerHTML='<span class="tag '+sm.cls+'"><span class="dot"></span>'+sm.label+'</span>';
+  document.getElementById('dPath').textContent=d.path;
+  document.getElementById('dMeta').innerHTML=
+    kv('节点',d.node+' <span class="tag tag-blue">'+d.group+'</span>')
+    +kv('部署','<span class="mono">'+d.deployment+'</span>')
+    +kv('期望 SHA','<span class="mono">'+sha7(d.expectedSHA)+'…</span>')
+    +kv('实际 SHA','<span class="mono">'+sha7(d.actualSHA)+'…</span>')
+    +kv('检测时间',d.detected)
+    +kv('内容截断',d.truncated?'<span class="tag tag-amber">是 · 超 256 KiB</span>':'否');
+  renderDiff(d);
+  document.getElementById('truncNote').style.display=d.truncated?'flex':'none';
+  const rn=document.getElementById('resolvedNote');
+  if(d.status==='accepted'){rn.style.display='flex';rn.innerHTML=ico('check-circle',16)+'<div>已接受为补丁 · '+d.resolvedBy+' · '+d.resolvedAt+'。后续部署将保留此手工改动，可在「补丁管理」查看或删除。</div>';}
+  else if(d.status==='overwritten'){rn.style.display='flex';rn.innerHTML=ico('check-circle',16)+'<div>已覆盖回去 · '+d.resolvedBy+' · '+d.resolvedAt+'。节点文件已恢复为平台渲染内容（配置-only 重部署）。</div>';}
+  else rn.style.display='none';
+  const actionable=d.status==='open';
+  document.getElementById('dAccept').disabled=!actionable;
+  document.getElementById('dOverwrite').disabled=!actionable;
+  document.getElementById('dFootHint').textContent=actionable?'只告警，不自动覆盖（D-29）':'该漂移已处理';
+  document.getElementById('driftMask').classList.add('open');
+  document.getElementById('driftDrawer').classList.add('open');
+  hydrateIcons(document.getElementById('driftDrawer'));
+}
+function closeDrawer(){document.getElementById('driftMask').classList.remove('open');document.getElementById('driftDrawer').classList.remove('open');}
+
+/* ===== 处置：接受 / 覆盖（D-29 文案） ===== */
+function askAccept(btn){
+  const d=getDrift(curId);if(!d||d.status!=='open')return;
+  popconfirm(btn,{title:'接受为补丁？',description:'将把节点当前内容保存为补丁，<strong>后续部署将保留此手工改动</strong>。漂移标记为 accepted。',okText:'接受为补丁',onOk:function(){doAccept(d.id);}});
+}
+function doAccept(id){
+  const d=getDrift(id);if(!d)return;
+  d.status='accepted';d.resolvedBy='admin';d.resolvedAt='今天 12:48';
+  const exist=PATCHES.find(p=>p.deployment===d.deployment&&p.path===d.path);
+  if(exist){exist.content=d.actual;exist.acceptedBy='admin';exist.createdAt='今天 12:48';}
+  else PATCHES.push({deployment:d.deployment,instance:d.instance,path:d.path,content:d.actual,acceptedBy:'admin',createdAt:'今天 12:48'});
+  toast('已接受为补丁 · 后续部署将保留 '+d.path);
+  renderList();renderPatches();openDrawer(id);
+}
+function askOverwrite(btn){
+  const d=getDrift(curId);if(!d||d.status!=='open')return;
+  popconfirm(btn,{title:'覆盖回去？',description:'<strong>将触发配置-only 重部署</strong>，用平台渲染内容覆盖节点文件并恢复期望，手工改动将丢失。',okText:'覆盖回去',danger:true,onOk:function(){doOverwrite(d.id);}});
+}
+function doOverwrite(id){
+  const d=getDrift(id);if(!d)return;
+  d.status='overwritten';d.resolvedBy='admin';d.resolvedAt='今天 12:48';
+  toast('已提交覆盖任务 t-20261119-0110 · 配置-only 重部署中（202）','info');
+  renderList();renderPatches();openDrawer(id);
+}
+
+/* ===== 补丁管理 ===== */
+function viewPatch(idx){
+  const p=PATCHES[idx];if(!p)return;
+  toast('补丁内容（掩码）：'+p.path,'info');
+}
+function askDeletePatch(btn,idx){
+  const p=PATCHES[idx];if(!p)return;
+  popconfirm(btn,{title:'删除补丁？',description:'删除后<strong>下次部署将恢复平台渲染</strong>，该文件的手工改动不再保留。此操作不可撤销。',okText:'删除',danger:true,onOk:function(){
+    PATCHES.splice(idx,1);toast('补丁已删除 · 下次部署恢复平台渲染','info');renderPatches();
+  }});
+}
+
+/* ===== 立即检测 ===== */
+function checkNow(btn){
+  document.getElementById('lastCheck').textContent='今天 12:48:32';
+  const a=document.getElementById('checkAlert');
+  a.style.display='flex';
+  a.innerHTML=ico('check-circle',16)+'<div>已下发立即检测任务 <span class="mono">t-20261119-0110</span>（202）· 对在线且空闲节点执行只读 <span class="mono">drift.check</span>。检测周期 5m · 只告警不自动覆盖（D-29）。</div>';
+  toast('立即检测已触发 · 只读比对，不改动节点文件');
+}
+
+/* ===== init ===== */
+function init(){renderList();renderPatches();}
+document.addEventListener('DOMContentLoaded',init);
 </script>
 </body>
 </html>
