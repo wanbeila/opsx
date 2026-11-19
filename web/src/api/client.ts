@@ -960,4 +960,99 @@ export function deletePatch(deploymentID: string, path: string) {
   return client.delete(`/deployments/${encodeURIComponent(deploymentID)}/patches${rel}`)
 }
 
+// ---- Alerts, silences, channels, maintenance (M3-P5) ----
+
+export interface AlertView {
+  id: string
+  rule_id: string
+  state: string
+  labels: Record<string, string>
+  annotations: Record<string, string>
+  starts_at: string
+}
+
+export interface SilenceView {
+  id: string
+  matchers: Record<string, string>
+  comment: string
+  created_by: string
+  starts_at: string
+  ends_at: string
+}
+
+export interface AlertChannelView {
+  id: string
+  kind: string
+  name: string
+  config: Record<string, string>
+  match_labels: Record<string, string>
+}
+
+export interface MaintenanceView {
+  target_type: string
+  target_id: string
+  until: string
+  reason: string
+}
+
+export function listAlerts() {
+  return client.get<{ alerts: AlertView[] }>('/alerts')
+}
+
+export function listSilences() {
+  return client.get<{ silences: SilenceView[] }>('/alert-silences')
+}
+
+export function createSilence(body: { matchers: Record<string, string>; comment: string; ends_at: string }) {
+  return client.post<{ id: string }>('/alert-silences', body)
+}
+
+export function deleteSilence(id: string) {
+  return client.delete(`/alert-silences/${encodeURIComponent(id)}`)
+}
+
+export function listAlertChannels() {
+  return client.get<{ channels: AlertChannelView[] }>('/alert-channels')
+}
+
+export function createAlertChannel(body: {
+  kind: string
+  name: string
+  config: Record<string, string>
+  match_labels?: Record<string, string>
+}) {
+  return client.post<{ id: string }>('/alert-channels', body)
+}
+
+export function updateAlertChannel(
+  id: string,
+  body: { kind: string; name: string; config: Record<string, string>; match_labels?: Record<string, string> },
+) {
+  return client.put(`/alert-channels/${encodeURIComponent(id)}`, body)
+}
+
+export function deleteAlertChannel(id: string) {
+  return client.delete(`/alert-channels/${encodeURIComponent(id)}`)
+}
+
+export function listMaintenance() {
+  return client.get<{ maintenance: MaintenanceView[] }>('/maintenance')
+}
+
+export function setNodeMaintenance(id: string, until: string, reason: string) {
+  return client.post(`/nodes/${encodeURIComponent(id)}/maintenance`, { until, reason })
+}
+
+export function clearNodeMaintenance(id: string) {
+  return client.delete(`/nodes/${encodeURIComponent(id)}/maintenance`)
+}
+
+export function setDeploymentMaintenance(id: string, until: string, reason: string) {
+  return client.post(`/deployments/${encodeURIComponent(id)}/maintenance`, { until, reason })
+}
+
+export function clearDeploymentMaintenance(id: string) {
+  return client.delete(`/deployments/${encodeURIComponent(id)}/maintenance`)
+}
+
 export default client

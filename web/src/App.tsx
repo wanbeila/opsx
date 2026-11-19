@@ -1,5 +1,6 @@
 import { Navigate, Route, Routes } from 'react-router-dom'
 import AppLayout from './components/AppLayout'
+import Alerts from './pages/Alerts'
 import Audit from './pages/Audit'
 import Backup from './pages/Backup'
 import Baseline from './pages/Baseline'
@@ -33,6 +34,7 @@ export default function App() {
         <Route path="/tokens" element={<Tokens />} />
         <Route path="/baseline" element={<Baseline />} />
         <Route path="/dashboard" element={<Dashboard />} />
+        <Route path="/alerts" element={<Alerts />} />
         <Route path="/tasks" element={<Tasks />} />
         <Route path="/logs" element={<Logs />} />
         <Route path="/packages" element={<Packages />} />

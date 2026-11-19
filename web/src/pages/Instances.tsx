@@ -15,6 +15,7 @@ import {
   Select,
   Space,
   Spin,
+  Switch,
   Table,
   Tag,
   Tooltip,
@@ -33,9 +34,12 @@ import {
   getPackage,
   listDeployments,
   listExternalServices,
+  listMaintenance,
   listNodes,
   listPackages,
   rollbackDeployment,
+  setDeploymentMaintenance,
+  clearDeploymentMaintenance,
   upgradeDeployment,
   type DeploymentPreview,
   type DeploymentView,
@@ -445,6 +449,7 @@ function PreviewView({ preview }: { preview: DeploymentPreview }) {
 export default function Instances() {
   const navigate = useNavigate()
   const [deployments, setDeployments] = useState<DeploymentView[]>([])
+  const [maintenance, setMaintenance] = useState<Record<string, string>>({})
   const [packages, setPackages] = useState<PackageView[]>([])
   const [nodes, setNodes] = useState<NodeView[]>([])
   const [loading, setLoading] = useState(false)
@@ -511,6 +516,12 @@ export default function Instances() {
     try {
       const res = await listDeployments()
       setDeployments(res.data.deployments ?? [])
+      const maint = await listMaintenance()
+      const next: Record<string, string> = {}
+      for (const row of maint.data.maintenance ?? []) {
+        if (row.target_type === 'deployment') next[row.target_id] = row.until
+      }
+      setMaintenance(next)
       setLastRefresh(new Date())
     } catch (err) {
       if (!quiet) message.error(apiErrorMessage(err, '加载实例列表失败'))
@@ -1002,6 +1013,40 @@ export default function Instances() {
           </Tooltip>
         )
       },
+    },
+    {
+      title: '维护',
+      key: 'maintenance',
+      width: 150,
+      render: (_: unknown, d) => (
+        <span onClick={(e) => e.stopPropagation()}>
+          <Space size={6}>
+            <Switch
+              size="small"
+              checked={Boolean(maintenance[d.id])}
+              onChange={(on) => {
+                const run = async () => {
+                  if (on) {
+                    const until = new Date(Date.now() + 60 * 60 * 1000).toISOString()
+                    await setDeploymentMaintenance(d.id, until, 'manual')
+                    message.success('已开启 1 小时维护')
+                  } else {
+                    await clearDeploymentMaintenance(d.id)
+                    message.success('已关闭维护')
+                  }
+                  void refresh(true)
+                }
+                void run().catch((err) => message.error(apiErrorMessage(err, '更新维护模式失败')))
+              }}
+            />
+            <span style={{ fontSize: 12, color: '#6b7280' }}>
+              {maintenance[d.id]
+                ? `至 ${new Date(maintenance[d.id]).toLocaleTimeString('zh-CN', { hour12: false })}`
+                : '关闭'}
+            </span>
+          </Space>
+        </span>
+      ),
     },
     {
       title: '操作',

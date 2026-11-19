@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Badge, Button, Popconfirm, Select, Space, Table, Tag, message } from 'antd'
+import { Badge, Button, Popconfirm, Select, Space, Switch, Table, Tag, message } from 'antd'
 import type { TableProps } from 'antd'
-import { apiErrorMessage, deleteNode, listNodes, type NodeView } from '../api/client'
+import {
+  apiErrorMessage,
+  clearNodeMaintenance,
+  deleteNode,
+  listMaintenance,
+  listNodes,
+  setNodeMaintenance,
+  type NodeView,
+} from '../api/client'
 import { TABLE_SCROLL_Y } from '../layout'
 
 // relativeTime renders last_seen the way the prototype does ("2 分钟前").
@@ -25,12 +33,19 @@ export default function Nodes() {
   const [loading, setLoading] = useState(false)
   const [statusFilter, setStatusFilter] = useState('all')
   const [groupFilter, setGroupFilter] = useState('all')
+  const [maintenance, setMaintenance] = useState<Record<string, string>>({})
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
       const res = await listNodes()
       setNodes(res.data.nodes)
+      const maint = await listMaintenance()
+      const next: Record<string, string> = {}
+      for (const row of maint.data.maintenance ?? []) {
+        if (row.target_type === 'node') next[row.target_id] = row.until
+      }
+      setMaintenance(next)
     } catch (err) {
       messageApi.error(apiErrorMessage(err, '加载服务器列表失败'))
     } finally {
@@ -64,6 +79,22 @@ export default function Nodes() {
       void load()
     } catch (err) {
       messageApi.error(apiErrorMessage(err, '删除服务器失败'))
+    }
+  }
+
+  const toggleMaintenance = async (id: string, on: boolean) => {
+    try {
+      if (on) {
+        const until = new Date(Date.now() + 60 * 60 * 1000).toISOString()
+        await setNodeMaintenance(id, until, 'manual')
+        messageApi.success('已开启 1 小时维护')
+      } else {
+        await clearNodeMaintenance(id)
+        messageApi.success('已关闭维护')
+      }
+      void load()
+    } catch (err) {
+      messageApi.error(apiErrorMessage(err, '更新维护模式失败'))
     }
   }
 
@@ -111,6 +142,25 @@ export default function Nodes() {
         if (node.suspected_copy) flags.push(<Tag key="copy" color="error">疑似克隆</Tag>)
         return flags.length > 0 ? <Space size={4}>{flags}</Space> : '-'
       },
+    },
+    {
+      title: '维护',
+      key: 'maintenance',
+      width: 150,
+      render: (_, node) => (
+        <Space size={6}>
+          <Switch
+            size="small"
+            checked={Boolean(maintenance[node.id])}
+            onChange={(on) => void toggleMaintenance(node.id, on)}
+          />
+          <span style={{ fontSize: 12, color: '#6b7280' }}>
+            {maintenance[node.id]
+              ? `至 ${new Date(maintenance[node.id]).toLocaleTimeString('zh-CN', { hour12: false })}`
+              : '关闭'}
+          </span>
+        </Space>
+      ),
     },
     {
       title: '操作',

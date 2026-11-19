@@ -35,6 +35,31 @@ const TRENDS = [
   },
 ] as const
 
+const BOARD_OPTIONS = ['主机', 'JVM', 'Postgres', 'Redis', 'Nginx'] as const
+type Board = (typeof BOARD_OPTIONS)[number]
+
+const BOARD_CHARTS: Record<
+  Exclude<Board, '主机'>,
+  readonly { title: string; unit: string; name: string; query: string; color: string }[]
+> = {
+  JVM: [
+    { title: 'JVM 内存', unit: 'B', name: 'jvm_memory_used_bytes', query: 'jvm_memory_used_bytes', color: '#5e6ad2' },
+    { title: '进程 CPU', unit: '', name: 'process_cpu_usage', query: 'process_cpu_usage', color: '#7c3aed' },
+  ],
+  Postgres: [
+    { title: 'Postgres 存活', unit: '', name: 'pg_up', query: 'pg_up', color: '#5e6ad2' },
+    { title: '连接数', unit: '', name: 'pg_stat_activity_count', query: 'pg_stat_activity_count', color: '#16a34a' },
+  ],
+  Redis: [
+    { title: 'Redis 存活', unit: '', name: 'redis_up', query: 'redis_up', color: '#dc2626' },
+    { title: '内存', unit: 'B', name: 'redis_memory_used_bytes', query: 'redis_memory_used_bytes', color: '#d97706' },
+  ],
+  Nginx: [
+    { title: 'Nginx 存活', unit: '', name: 'nginx_up', query: 'nginx_up', color: '#0891b2' },
+    { title: '活跃连接', unit: '', name: 'nginx_connections_active', query: 'nginx_connections_active', color: '#5e6ad2' },
+  ],
+}
+
 const RANGES = [
   { label: '近 1 小时', seconds: 3600, step: '60s' },
   { label: '近 6 小时', seconds: 6 * 3600, step: '300s' },
@@ -188,6 +213,7 @@ export default function Dashboard() {
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
   const [metricsDisabled, setMetricsDisabled] = useState(false)
   const [rangeIdx, setRangeIdx] = useState(0)
+  const [board, setBoard] = useState<Board>('主机')
   const warnedRef = useRef(false)
 
   const load = useCallback(async () => {
@@ -262,6 +288,7 @@ export default function Dashboard() {
       >
         <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>系统概览</h1>
         <Space wrap>
+          <Segmented options={[...BOARD_OPTIONS]} value={board} onChange={(v) => setBoard(v as Board)} />
           <Segmented
             options={RANGES.map((r) => r.label)}
             value={RANGES[rangeIdx].label}
@@ -286,6 +313,22 @@ export default function Dashboard() {
         />
       )}
 
+      {board !== '主机' ? (
+        <Row gutter={[16, 16]}>
+          {BOARD_CHARTS[board].map((chart) => (
+            <Col xs={24} lg={12} key={chart.query}>
+              <TrendChart
+                title={chart.title}
+                unit={chart.unit}
+                series={[{ name: chart.name, query: chart.query, color: chart.color }]}
+                rangeSeconds={range.seconds}
+                step={range.step}
+              />
+            </Col>
+          ))}
+        </Row>
+      ) : (
+        <>
       <Row gutter={[16, 16]}>
         <Col xs={24} sm={12} lg={6}>
           <Card>
@@ -325,6 +368,8 @@ export default function Dashboard() {
           </Col>
         ))}
       </Row>
+        </>
+      )}
     </div>
   )
 }

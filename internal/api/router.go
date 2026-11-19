@@ -202,6 +202,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Delete("/api-tokens/{id}", deleteAPITokenHandler(st))
 
 		r.Get("/alerts", listAlertsHandler(st))
+		r.Get("/maintenance", listMaintenanceHandler(st))
 		r.Post("/alert-channels", createAlertChannelHandler(st))
 		r.Get("/alert-channels", listAlertChannelsHandler(st))
 		r.Put("/alert-channels/{id}", updateAlertChannelHandler(st))

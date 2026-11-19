@@ -21,6 +21,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -91,6 +92,7 @@ func updateAlertChannelHandler(st *store.Store) http.HandlerFunc {
 			return
 		}
 		keepChannelPassword(prev.Config, req.Config)
+		keepMaskedURL(prev.Config, req.Config)
 		ch, err := channelFromRequest(id, req)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -169,6 +171,25 @@ func keepChannelPassword(oldRaw string, cfg map[string]any) {
 	}
 	if oldPw, ok := old["password"].(string); ok && oldPw != "" {
 		cfg["password"] = oldPw
+	}
+}
+
+// keepMaskedURL leaves the stored URL in place when the form sends back the
+// masked query or an empty URL.
+func keepMaskedURL(oldRaw string, cfg map[string]any) {
+	if cfg == nil {
+		return
+	}
+	rawURL, _ := cfg["url"].(string)
+	if rawURL != "" && !strings.Contains(rawURL, "******") {
+		return
+	}
+	var old map[string]any
+	if json.Unmarshal([]byte(oldRaw), &old) != nil {
+		return
+	}
+	if oldURL, ok := old["url"].(string); ok && oldURL != "" {
+		cfg["url"] = oldURL
 	}
 }
 
@@ -285,6 +306,26 @@ func deleteSilenceHandler(st *store.Store) http.HandlerFunc {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func listMaintenanceHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rows, err := st.ListActiveMaintenance(r.Context(), time.Now())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "list maintenance")
+			return
+		}
+		out := make([]map[string]any, 0, len(rows))
+		for _, m := range rows {
+			out = append(out, map[string]any{
+				"target_type": m.TargetType,
+				"target_id":   m.TargetID,
+				"until":       m.Until.Format(time.RFC3339),
+				"reason":      m.Reason,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"maintenance": out})
 	}
 }
 
