@@ -30,6 +30,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/config"
 	"github.com/suaniao-tech/opsx/internal/deployment"
+	"github.com/suaniao-tech/opsx/internal/drift"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/gateway"
@@ -105,6 +106,9 @@ type RouterOptions struct {
 	// lookup for the TailLogs SSE stream). When nil, that endpoint
 	// returns 501 until the session registry is wired in.
 	Sessions task.SessionLookup
+	// Drift backs the configuration-drift and file-patch endpoints.
+	// When nil, they return 501 until the drift service is wired in.
+	Drift *drift.Service
 	// DataDir is the control-plane data directory, used by the backup
 	// endpoints to locate opsx.db/tsdb and store backup archives. When
 	// empty, the backup endpoints return 501.
@@ -207,10 +211,19 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/deployments", listDeploymentsHandler(opts.Deployments))
 		r.Get("/deployments/{id}", getDeploymentHandler(opts.Deployments))
 		r.Delete("/deployments/{id}", deleteDeploymentHandler(opts.Deployments))
-		r.Post("/deployments/{id}/deploy", deployDeploymentHandler(opts.Deployments))
-		r.Post("/deployments/{id}/upgrade", upgradeDeploymentHandler(opts.Deployments, opts.ExternalServices))
-		r.Post("/deployments/{id}/rollback", rollbackDeploymentHandler(opts.Deployments))
+		r.Post("/deployments/{id}/deploy", deployDeploymentHandler(opts.Deployments, st))
+		r.Post("/deployments/{id}/upgrade", upgradeDeploymentHandler(opts.Deployments, opts.ExternalServices, st))
+		r.Post("/deployments/{id}/rollback", rollbackDeploymentHandler(opts.Deployments, st))
 		r.Get("/deployments/{id}/preview", deploymentPreviewHandler(opts.Deployments))
+		r.Get("/deployments/{id}/patches", listPatchesHandler(opts.Drift, opts.Deployments))
+		r.Delete("/deployments/{id}/patches/*", deletePatchHandler(opts.Drift))
+		// Configuration drift: list and detail are read-only; accept is
+		// synchronous (204); overwrite and check-now answer 202.
+		r.Get("/drift", listDriftHandler(opts.Drift, opts.Deployments))
+		r.Post("/drift/check-now", checkDriftHandler(opts.Drift))
+		r.Get("/drift/{id}", getDriftHandler(opts.Drift, opts.Deployments))
+		r.Post("/drift/{id}/accept", acceptDriftHandler(opts.Drift))
+		r.Post("/drift/{id}/overwrite", overwriteDriftHandler(opts.Drift))
 		// Product versions (Bundles): the bundle list is store-backed;
 		// install expands a bundle synchronously (201), upgrade/resume/
 		// component rollback run asynchronously (202) and the UI polls
@@ -218,11 +231,11 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		// pending-backups/confirm-backup drive the D-35 backup pause.
 		r.Get("/bundles", listBundlesHandler(st))
 		r.Get("/products", listProductsHandler(opts.Products))
-		r.Post("/products/install", installProductHandler(opts.Products))
+		r.Post("/products/install", installProductHandler(opts.Products, st))
 		r.Get("/products/{name}", getProductHandler(opts.Products))
 		r.Delete("/products/{name}", deleteProductHandler(opts.Products))
 		r.Post("/products/{name}/upgrade", upgradeProductHandler(opts.Products, st))
-		r.Post("/products/{name}/resume", resumeProductHandler(opts.Products))
+		r.Post("/products/{name}/resume", resumeProductHandler(opts.Products, st))
 		r.Get("/products/{name}/plan", productPlanHandler(opts.Products))
 		r.Get("/products/{name}/pending-backups", pendingBackupsHandler(opts.Products))
 		r.Post("/products/{name}/confirm-backup", confirmProductBackupHandler(opts.Products, st))
@@ -241,7 +254,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/config-groups/{name}", getConfigGroupHandler(opts.ConfigGroups))
 		r.Put("/config-groups/{name}", updateConfigGroupHandler(opts.ConfigGroups))
 		r.Delete("/config-groups/{name}", deleteConfigGroupHandler(opts.ConfigGroups))
-		r.Post("/config-groups/{name}/apply", applyConfigGroupHandler(opts.ConfigGroups, opts.Deployments))
+		r.Post("/config-groups/{name}/apply", applyConfigGroupHandler(opts.ConfigGroups, opts.Deployments, st))
 		// External services: register validates with plaintext secrets
 		// before sealing; outputs are masked in every response. Check
 		// revalidates on demand; sql-script generates the DBA provisioning

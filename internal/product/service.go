@@ -75,6 +75,12 @@ func (s *Service) enforceChange(ctx context.Context) error {
 	return s.changeGate(ctx)
 }
 
+// CheckChange runs the change-window and freeze gate. A nil gate allows
+// the change.
+func (s *Service) CheckChange(ctx context.Context) error {
+	return s.enforceChange(ctx)
+}
+
 // InstallOptions carries the operator's install choices. Topology selects a
 // scale template from the bundle. Placement overrides the template's
 // automatic node allocation per component. Replacements substitutes

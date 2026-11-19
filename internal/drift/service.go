@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -42,6 +43,10 @@ const (
 	driftStepID   = "drift.check"
 	driftModule   = "drift.check"
 )
+
+// ErrDriftNotOpen is returned by Accept and Overwrite when the record
+// is no longer open.
+var ErrDriftNotOpen = errors.New("drift is not open")
 
 // Service detects configuration drift and applies an operator's choice
 // to accept it as a patch or overwrite it with a redeploy.
@@ -72,6 +77,35 @@ func NewService(st *store.Store, tasks *task.Service, sessions task.SessionLooku
 		log:          logger,
 		PollInterval: 200 * time.Millisecond,
 	}
+}
+
+// CheckNow runs one drift.check. An empty nodeID checks every online
+// idle node (RunOnce). A named node is checked only when it is online
+// and idle; the caller is responsible for running this off the request
+// goroutine when the API has already answered 202.
+func (s *Service) CheckNow(ctx context.Context, nodeID string) error {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return s.RunOnce(ctx)
+	}
+	if !s.online(nodeID) {
+		return fmt.Errorf("node %s is offline", nodeID)
+	}
+	busy, err := s.busy(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	if busy {
+		return fmt.Errorf("node %s has a task in progress", nodeID)
+	}
+	files, err := s.store.ListExpectedFiles(ctx, "", nodeID)
+	if err != nil {
+		return err
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	return s.checkNode(ctx, nodeID, files)
 }
 
 // RunOnce checks every online node that has expected files and no
@@ -137,6 +171,11 @@ func (s *Service) List(ctx context.Context, filter store.DriftFilter) ([]store.D
 	return s.store.ListDriftRecords(ctx, filter)
 }
 
+// Get returns one drift record.
+func (s *Service) Get(ctx context.Context, id string) (store.DriftRecord, error) {
+	return s.store.GetDriftRecord(ctx, id)
+}
+
 // Accept turns an open drift into a whole-file patch of the actual
 // content and marks the record accepted. Later deploys keep that content.
 func (s *Service) Accept(ctx context.Context, driftID, operator string) error {
@@ -145,7 +184,7 @@ func (s *Service) Accept(ctx context.Context, driftID, operator string) error {
 		return err
 	}
 	if rec.Status != store.DriftStatusOpen {
-		return fmt.Errorf("drift %s is %s", driftID, rec.Status)
+		return fmt.Errorf("%w: %s is %s", ErrDriftNotOpen, driftID, rec.Status)
 	}
 	if err := s.store.UpsertFilePatch(ctx, store.FilePatch{
 		DeploymentID: rec.DeploymentID,
@@ -169,7 +208,7 @@ func (s *Service) Overwrite(ctx context.Context, driftID, operator string) error
 		return err
 	}
 	if rec.Status != store.DriftStatusOpen {
-		return fmt.Errorf("drift %s is %s", driftID, rec.Status)
+		return fmt.Errorf("%w: %s is %s", ErrDriftNotOpen, driftID, rec.Status)
 	}
 	if s.deps == nil {
 		return fmt.Errorf("drift %s: deployment service is not configured", driftID)

@@ -16,8 +16,10 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/suaniao-tech/opsx/internal/store"
@@ -37,6 +39,9 @@ var settingDefaults = map[string]string{
 	"cert_ttl":                "30d",
 	"audit_retention":         "180d",
 	"session_idle_timeout":    "30m",
+	"change_window":           `{"enabled":false,"days":[0,1,2,3,4,5,6],"start":"22:00","end":"06:00"}`,
+	"change_freeze":           `{"frozen":false,"reason":""}`,
+	"drift_interval":          "300",
 }
 
 // getSettingsHandler serves GET /api/v1/settings: the current effective
@@ -76,6 +81,10 @@ func putSettingsHandler(st *store.Store) http.HandlerFunc {
 				writeError(w, http.StatusBadRequest, "setting value must not be empty: "+key)
 				return
 			}
+			if err := validateSetting(key, strings.TrimSpace(val)); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		for key, val := range body.Settings {
 			if err := st.PutSetting(r.Context(), key, strings.TrimSpace(val)); err != nil {
@@ -94,4 +103,22 @@ func putSettingsHandler(st *store.Store) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"settings": current, "defaults": settingDefaults})
 	}
+}
+
+// validateSetting checks the values of the change-management keys.
+// Other known keys keep the historical non-empty rule only.
+func validateSetting(key, val string) error {
+	switch key {
+	case "drift_interval":
+		n, err := strconv.Atoi(val)
+		if err != nil || n < 30 {
+			return fmt.Errorf("drift_interval must be an integer number of seconds >= 30")
+		}
+	case "change_window", "change_freeze":
+		var raw map[string]any
+		if err := json.Unmarshal([]byte(val), &raw); err != nil {
+			return fmt.Errorf("%s must be a JSON object", key)
+		}
+	}
+	return nil
 }

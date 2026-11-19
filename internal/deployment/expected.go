@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"path"
 	"sort"
 	"strings"
@@ -26,6 +27,7 @@ import (
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/deploy"
+	"github.com/suaniao-tech/opsx/internal/render"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -232,6 +234,84 @@ func fileWriteIdempotencyKey(module string, args []byte) string {
 	h.Write([]byte{0})
 	h.Write(args)
 	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// ExpectedFileContent re-renders one managed file from the deployment's
+// current package and values, before accepted patches are applied. The
+// path is the stable current/shared path stored on drift records. A
+// render failure is returned so the API can show an empty expected side
+// with a hint instead of a guessed diff.
+func (s *Service) ExpectedFileContent(ctx context.Context, depID, stablePath string) (string, error) {
+	rec, err := s.store.GetDeployment(ctx, depID)
+	if err != nil {
+		return "", err
+	}
+	steps, layout, err := s.unpatchedSteps(ctx, rec)
+	if err != nil {
+		return "", err
+	}
+	for _, step := range steps {
+		writePath, content, ok := fileWritePathContent(step)
+		if !ok {
+			continue
+		}
+		got, ok := stableWritePath(layout, writePath)
+		if ok && got == stablePath {
+			return content, nil
+		}
+	}
+	return "", fmt.Errorf("deployment %s: %s is not a rendered file", rec.Name, stablePath)
+}
+
+// unpatchedSteps builds the file.write steps of a deployment the same way
+// Preview does, and does not apply accepted patches.
+func (s *Service) unpatchedSteps(ctx context.Context, rec store.DeploymentRecord) ([]*agentv1.Step, deploy.Layout, error) {
+	dp, err := s.loadPackage(ctx, rec.PackageID, rec.Runtime)
+	if err != nil {
+		return nil, deploy.Layout{}, err
+	}
+	group, nodeIDs, err := parseTargets(rec.Targets)
+	if err != nil {
+		return nil, deploy.Layout{}, err
+	}
+	targets, err := s.expandTargets(ctx, group, nodeIDs)
+	if err != nil {
+		return nil, deploy.Layout{}, err
+	}
+	platform := defaultPlatform
+	if len(targets) > 0 {
+		platform, _ = s.nodePlatform(ctx, targets[0])
+	}
+	arch := platformArch(platform)
+	var rctx render.ValidateContext
+	if len(targets) > 0 {
+		node, nerr := s.store.GetNode(ctx, targets[0])
+		if nerr != nil {
+			return nil, deploy.Layout{}, nerr
+		}
+		rctx, _, err = s.resolveContext(ctx, rec, node, dp.pkg)
+		if err != nil {
+			return nil, deploy.Layout{}, err
+		}
+	} else {
+		values, verr := parseValues(rec.Values)
+		if verr != nil {
+			return nil, deploy.Layout{}, verr
+		}
+		rctx = renderContext(dp.pkg, arch, mergeParams(dp.pkg, arch, values), rec.Name)
+	}
+	opts := deploy.BuildOptions{Arch: arch, Instance: rec.Name, Context: &rctx}
+	var steps []*agentv1.Step
+	switch rec.Runtime {
+	case "compose":
+		steps, _, err = deploy.BuildComposeSteps(dp.pkg, dp.lock, dp.templates, opts)
+	default:
+		steps, _, err = deploy.BuildSystemdSteps(dp.pkg, dp.lock, dp.templates, opts)
+	}
+	if err != nil {
+		return nil, deploy.Layout{}, err
+	}
+	return steps, deploy.NewLayout(dp.pkg, rec.Name), nil
 }
 
 func hashContent(content string) string {

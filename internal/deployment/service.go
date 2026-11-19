@@ -118,6 +118,13 @@ func (s *Service) enforceChange(ctx context.Context) error {
 	return s.changeGate(ctx)
 }
 
+// CheckChange runs the change-window and freeze gate. A nil gate allows
+// the change. The API calls this before answering 202 so a freeze or a
+// closed window is a 403 rather than a logged failure after the fact.
+func (s *Service) CheckChange(ctx context.Context) error {
+	return s.enforceChange(ctx)
+}
+
 // NewService creates a deployment service. A nil logger falls back to
 // slog.Default(). sessions is retained for node-session lookups; the
 // deploy/upgrade/rollback flows dispatch through the task service. secrets,

@@ -2793,6 +2793,116 @@ const openAPISpec = `{
         }
       }
     },
+    "/api/v1/drift": {
+      "get": {
+        "tags": ["drift"],
+        "summary": "列出配置漂移",
+        "operationId": "listDrift",
+        "parameters": [
+          { "name": "deployment_id", "in": "query", "schema": { "type": "string" } },
+          { "name": "node_id", "in": "query", "schema": { "type": "string" } },
+          { "name": "status", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "{ drift: [DriftRecord] }，actual_content 已掩码" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "501": { "description": "漂移服务未配置" }
+        }
+      }
+    },
+    "/api/v1/drift/check-now": {
+      "post": {
+        "tags": ["drift"],
+        "summary": "立即检测漂移",
+        "operationId": "checkDriftNow",
+        "responses": {
+          "202": { "description": "{ status: checking }" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "501": { "description": "漂移服务未配置" }
+        }
+      }
+    },
+    "/api/v1/drift/{id}": {
+      "get": {
+        "tags": ["drift"],
+        "summary": "读取一条漂移并重渲染期望内容",
+        "operationId": "getDrift",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "DriftRecord，含 expected_content 或 expected_hint" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "记录不存在" },
+          "501": { "description": "漂移服务未配置" }
+        }
+      }
+    },
+    "/api/v1/drift/{id}/accept": {
+      "post": {
+        "tags": ["drift"],
+        "summary": "接受漂移为补丁",
+        "operationId": "acceptDrift",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "204": { "description": "已接受" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "记录不存在" },
+          "409": { "description": "记录不是 open" },
+          "501": { "description": "漂移服务未配置" }
+        }
+      }
+    },
+    "/api/v1/drift/{id}/overwrite": {
+      "post": {
+        "tags": ["drift"],
+        "summary": "覆盖回去并重部署",
+        "operationId": "overwriteDrift",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "202": { "description": "{ status: overwriting }" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "记录不存在" },
+          "501": { "description": "漂移服务未配置" }
+        }
+      }
+    },
+    "/api/v1/deployments/{id}/patches": {
+      "get": {
+        "tags": ["drift"],
+        "summary": "列出已接受补丁",
+        "operationId": "listPatches",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "{ patches: [...] }，content 已掩码" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "501": { "description": "漂移服务未配置" }
+        }
+      }
+    },
+    "/api/v1/deployments/{id}/patches/{path}": {
+      "delete": {
+        "tags": ["drift"],
+        "summary": "删除已接受补丁",
+        "operationId": "deletePatch",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "path", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "204": { "description": "已删除" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "description": "补丁不存在" },
+          "501": { "description": "漂移服务未配置" }
+        }
+      }
+    },
     "/api/v1/settings": {
       "get": {
         "tags": ["settings"],

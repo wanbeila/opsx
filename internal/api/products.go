@@ -310,10 +310,14 @@ func getProductHandler(svc *product.Service) http.HandlerFunc {
 //
 // The AuditLog middleware already records product.install for this
 // route; the handler must not write an audit entry itself.
-func installProductHandler(svc *product.Service) http.HandlerFunc {
+func installProductHandler(svc *product.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "product service not configured")
+			return
+		}
+		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", "")
+		if !ok {
 			return
 		}
 		var req installProductRequest
@@ -336,7 +340,7 @@ func installProductHandler(svc *product.Service) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "topology is required")
 			return
 		}
-		p, err := svc.Install(r.Context(), req.Bundle, req.Version, product.InstallOptions{
+		p, err := svc.Install(ctx, req.Bundle, req.Version, product.InstallOptions{
 			Topology:     req.Topology,
 			Placement:    req.Placement,
 			Replacements: req.Replacements,
@@ -474,8 +478,12 @@ func upgradeProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 				return
 			}
 		}
+		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
+		if !ok {
+			return
+		}
 		go func() {
-			if err := svc.Upgrade(context.WithoutCancel(r.Context()), name, req.Version); err != nil {
+			if err := svc.Upgrade(context.WithoutCancel(ctx), name, req.Version); err != nil {
 				slog.Error("api: product upgrade failed", "product", name, "version", req.Version, "error", err)
 			}
 		}()
@@ -539,7 +547,7 @@ func mergeUpgradeValues(ctx context.Context, st *store.Store, comps []store.Prod
 //
 // The AuditLog middleware already records product.resume for this
 // route; the handler must not write an audit entry itself.
-func resumeProductHandler(svc *product.Service) http.HandlerFunc {
+func resumeProductHandler(svc *product.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "product service not configured")
@@ -564,8 +572,12 @@ func resumeProductHandler(svc *product.Service) http.HandlerFunc {
 			writeError(w, http.StatusConflict, fmt.Sprintf("product: cannot resume %q in status %q; only failed products may be resumed", name, p.Status))
 			return
 		}
+		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
+		if !ok {
+			return
+		}
 		go func() {
-			if err := svc.Resume(context.WithoutCancel(r.Context()), name); err != nil {
+			if err := svc.Resume(context.WithoutCancel(ctx), name); err != nil {
 				slog.Error("api: product resume failed", "product", name, "error", err)
 			}
 		}()
@@ -661,6 +673,11 @@ func confirmProductBackupHandler(svc *product.Service, st *store.Store) http.Han
 			return
 		}
 		name := chi.URLParam(r, "name")
+		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
+		if !ok {
+			return
+		}
+		r = r.WithContext(ctx)
 		operator := ""
 		if sess := SessionFromContext(r.Context()); sess != nil {
 			operator = sess.Username

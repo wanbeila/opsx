@@ -30,6 +30,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,10 +38,12 @@ import (
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/api"
 	"github.com/suaniao-tech/opsx/internal/artifact"
+	"github.com/suaniao-tech/opsx/internal/change"
 	"github.com/suaniao-tech/opsx/internal/config"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/deployment"
+	"github.com/suaniao-tech/opsx/internal/drift"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/gateway"
@@ -254,6 +257,13 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	gw := gateway.NewService(st)
 	s.deployments.SetGateway(gw)
 	products := product.NewService(st, s.deployments, o.Logger)
+	changeGate := func(ctx context.Context) error {
+		return change.CheckOverride(ctx, st, time.Now())
+	}
+	s.deployments.SetChangeGate(changeGate)
+	products.SetChangeGate(changeGate)
+	driftSvc := drift.NewService(st, s.tasks, taskSessionLookup{srv: s}, s.deployments, o.Logger)
+	go driftSvc.Start(s.ctx, driftInterval(ctx, st))
 
 	ca, err := loadOrCreateCA(ctx, st, key)
 	if err != nil {
@@ -320,6 +330,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		Tasks:            s.tasks,
 		Deployments:      s.deployments,
 		Products:         products,
+		Drift:            driftSvc,
 		GatewayRoutes:    gw,
 		ConfigGroups:     cfgSvc,
 		ExternalServices: extSvc,
@@ -356,6 +367,22 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	s.handler = mux
 
 	return s, nil
+}
+
+// driftInterval reads the drift_interval setting (seconds). A missing or
+// invalid value falls back to five minutes; the drift service raises
+// anything under 30s to that floor.
+func driftInterval(ctx context.Context, st *store.Store) time.Duration {
+	const fallback = 5 * time.Minute
+	raw, err := st.GetSetting(ctx, "drift_interval")
+	if err != nil {
+		return fallback
+	}
+	sec, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || sec <= 0 {
+		return fallback
+	}
+	return time.Duration(sec) * time.Second
 }
 
 // newUIHandler serves the embedded frontend from internal/ui. Real static

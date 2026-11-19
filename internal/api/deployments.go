@@ -439,7 +439,7 @@ func deleteDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
 //
 // The AuditLog middleware already records deployment.deploy for this
 // route; the handler must not write an audit entry itself.
-func deployDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
+func deployDeploymentHandler(svc *deployment.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
@@ -455,8 +455,12 @@ func deployDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "deployment", id)
+		if !ok {
+			return
+		}
 		go func() {
-			if err := svc.Deploy(context.WithoutCancel(r.Context()), id); err != nil {
+			if err := svc.Deploy(context.WithoutCancel(ctx), id); err != nil {
 				slog.Error("api: deployment rollout failed", "deployment_id", id, "error", err)
 			}
 		}()
@@ -475,7 +479,7 @@ func deployDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
 //
 // The AuditLog middleware already records deployment.upgrade for this
 // route; the handler must not write an audit entry itself.
-func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service) http.HandlerFunc {
+func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
@@ -516,8 +520,12 @@ func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service) ht
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "deployment", id)
+		if !ok {
+			return
+		}
 		go func() {
-			if err := svc.Upgrade(context.WithoutCancel(r.Context()), id, req.PackageID); err != nil {
+			if err := svc.Upgrade(context.WithoutCancel(ctx), id, req.PackageID); err != nil {
 				slog.Error("api: deployment upgrade failed", "deployment_id", id, "package_id", req.PackageID, "error", err)
 			}
 		}()
@@ -535,7 +543,7 @@ func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service) ht
 //
 // The AuditLog middleware already records deployment.rollback for this
 // route; the handler must not write an audit entry itself.
-func rollbackDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
+func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
@@ -568,8 +576,12 @@ func rollbackDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
 			writeError(w, http.StatusConflict, "no previous version to roll back to")
 			return
 		}
+		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "deployment", id)
+		if !ok {
+			return
+		}
 		go func() {
-			if err := svc.Rollback(context.WithoutCancel(r.Context()), id); err != nil {
+			if err := svc.Rollback(context.WithoutCancel(ctx), id); err != nil {
 				slog.Error("api: deployment rollback failed", "deployment_id", id, "error", err)
 			}
 		}()

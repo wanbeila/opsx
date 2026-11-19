@@ -328,7 +328,7 @@ func deleteConfigGroupHandler(svc *config.Service) http.HandlerFunc {
 //
 // The AuditLog middleware already records configgroup.apply for this
 // route; the handler must not write an audit entry itself.
-func applyConfigGroupHandler(svc *config.Service, depSvc *deployment.Service) http.HandlerFunc {
+func applyConfigGroupHandler(svc *config.Service, depSvc *deployment.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "config service not configured")
@@ -354,12 +354,16 @@ func applyConfigGroupHandler(svc *config.Service, depSvc *deployment.Service) ht
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		ctx, ok := authorizeChange(w, r, st, depSvc.CheckChange, "config_group", name)
+		if !ok {
+			return
+		}
 		names := make([]string, 0, len(affected))
 		for _, dep := range affected {
 			names = append(names, dep.Name)
 			id := dep.ID
 			go func() {
-				if err := depSvc.Deploy(context.WithoutCancel(r.Context()), id); err != nil {
+				if err := depSvc.Deploy(context.WithoutCancel(ctx), id); err != nil {
 					slog.Error("api: config group apply rollout failed",
 						"config_group", name, "deployment_id", id, "error", err)
 				}

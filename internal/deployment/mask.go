@@ -78,6 +78,36 @@ func maskStepArgs(args json.RawMessage, secrets []string) json.RawMessage {
 	return blob
 }
 
+// MaskKnownSecrets replaces known secret plaintexts inside content with
+// secretMask. The plaintexts are the deployment's secret parameter
+// values (spec 03 section 5). Content is returned unchanged when the
+// deployment or its package cannot be loaded — there is then no known
+// secret to mask. An empty content is returned as-is.
+func (s *Service) MaskKnownSecrets(ctx context.Context, depID, content string) string {
+	if content == "" {
+		return content
+	}
+	rec, err := s.store.GetDeployment(ctx, depID)
+	if err != nil {
+		return content
+	}
+	names, err := s.secretParamNames(ctx, rec.PackageID)
+	if err != nil || len(names) == 0 {
+		return content
+	}
+	var values map[string]any
+	if err := json.Unmarshal([]byte(rec.Values), &values); err != nil {
+		return content
+	}
+	secrets := make([]string, 0, len(names))
+	for name := range names {
+		if v, ok := values[name].(string); ok && v != "" {
+			secrets = append(secrets, v)
+		}
+	}
+	return maskSecretStrings(content, secrets)
+}
+
 // MaskSecrets returns a copy of rec with every secret parameter value in
 // Values replaced by secretMask. Secret params are write-only (spec 03
 // section 5): the API never echoes their plaintext. Non-secret values pass
