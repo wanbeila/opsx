@@ -47,6 +47,10 @@ type Service struct {
 	store *store.Store
 	deps  *deployment.Service
 	log   *slog.Logger
+
+	// changeGate, when set, rejects Install/Upgrade/Resume/ConfirmBackup.
+	// Nil keeps the previous behavior.
+	changeGate func(context.Context) error
 }
 
 // NewService creates a product service. A nil logger falls back to
@@ -56,6 +60,19 @@ func NewService(st *store.Store, deps *deployment.Service, logger *slog.Logger) 
 		logger = slog.Default()
 	}
 	return &Service{store: st, deps: deps, log: logger}
+}
+
+// SetChangeGate installs the change-window and freeze check. A nil gate
+// disables it.
+func (s *Service) SetChangeGate(gate func(context.Context) error) {
+	s.changeGate = gate
+}
+
+func (s *Service) enforceChange(ctx context.Context) error {
+	if s.changeGate == nil {
+		return nil
+	}
+	return s.changeGate(ctx)
 }
 
 // InstallOptions carries the operator's install choices. Topology selects a
@@ -80,6 +97,9 @@ type InstallOptions struct {
 // is persisted as failed (already-deployed components kept) and a non-nil
 // error is returned. Validation failures leave no product behind.
 func (s *Service) Install(ctx context.Context, bundleName, version string, opts InstallOptions) (*store.InstalledProduct, error) {
+	if err := s.enforceChange(ctx); err != nil {
+		return nil, err
+	}
 	// Step 1: load and parse the bundle.
 	rec, err := s.store.GetProductBundle(ctx, bundleName, version)
 	if err != nil {

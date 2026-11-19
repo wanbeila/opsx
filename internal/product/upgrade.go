@@ -56,6 +56,9 @@ import (
 // On success the product is running on newVersion; on a stage failure the
 // boundary rollback applies and the product is persisted failed.
 func (s *Service) Upgrade(ctx context.Context, productName, newVersion string) error {
+	if err := s.enforceChange(ctx); err != nil {
+		return err
+	}
 	p, err := s.store.GetInstalledProduct(ctx, productName)
 	if err != nil {
 		return err
@@ -81,6 +84,9 @@ func (s *Service) Upgrade(ctx context.Context, productName, newVersion string) e
 // without any upgraded component (install failure or fully rolled-back
 // upgrade) has no recoverable target: re-run Upgrade instead.
 func (s *Service) Resume(ctx context.Context, productName string) error {
+	if err := s.enforceChange(ctx); err != nil {
+		return err
+	}
 	p, err := s.store.GetInstalledProduct(ctx, productName)
 	if err != nil {
 		return err

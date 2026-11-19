@@ -1,0 +1,198 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package change decides whether a site is allowed to change right now.
+// A manual freeze blocks every change, including an explicit override.
+// A change window blocks changes outside its hours unless the caller
+// carries WithOverride. Two-person approval is left to M4 RBAC.
+package change
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/suaniao-tech/opsx/internal/store"
+)
+
+const (
+	settingWindow = "change_window"
+	settingFreeze = "change_freeze"
+
+	// ErrOutsideWindow is the reason CheckOverride returns when the
+	// current time is outside an enabled window and the context has no
+	// override mark.
+	outsideWindow = "变更窗口外，需 override"
+)
+
+type overrideKey struct{}
+
+// Decision is the outcome of Check. NeedsOverride is set only for a
+// window miss; a freeze is a hard deny and an override does not clear it.
+type Decision struct {
+	Allowed       bool
+	Reason        string
+	NeedsOverride bool
+}
+
+type windowSetting struct {
+	Enabled bool   `json:"enabled"`
+	Days    []int  `json:"days"`
+	Start   string `json:"start"`
+	End     string `json:"end"`
+}
+
+type freezeSetting struct {
+	Frozen bool   `json:"frozen"`
+	Reason string `json:"reason"`
+}
+
+// WithOverride marks ctx so CheckOverride allows a change that is only
+// outside the window. A freeze still rejects the call.
+func WithOverride(ctx context.Context) context.Context {
+	return context.WithValue(ctx, overrideKey{}, true)
+}
+
+func hasOverride(ctx context.Context) bool {
+	v, _ := ctx.Value(overrideKey{}).(bool)
+	return v
+}
+
+// Check reads the site freeze and change window. A missing setting allows
+// the change. A malformed setting fails closed.
+func Check(ctx context.Context, st *store.Store, now time.Time) Decision {
+	freeze, err := loadFreeze(ctx, st)
+	if err != nil {
+		return Decision{Reason: err.Error()}
+	}
+	if freeze.Frozen {
+		reason := strings.TrimSpace(freeze.Reason)
+		if reason == "" {
+			reason = "变更已冻结"
+		}
+		return Decision{Reason: reason}
+	}
+	window, err := loadWindow(ctx, st)
+	if err != nil {
+		return Decision{Reason: err.Error()}
+	}
+	if window == nil || !window.Enabled {
+		return Decision{Allowed: true}
+	}
+	if insideWindow(*window, now) {
+		return Decision{Allowed: true}
+	}
+	return Decision{NeedsOverride: true, Reason: outsideWindow}
+}
+
+// CheckOverride is the gate used by deploy and product services. A freeze
+// is returned even when ctx carries WithOverride. A window miss is
+// returned only when the override mark is absent.
+func CheckOverride(ctx context.Context, st *store.Store, now time.Time) error {
+	d := Check(ctx, st, now)
+	if d.Allowed {
+		return nil
+	}
+	if d.NeedsOverride && hasOverride(ctx) {
+		return nil
+	}
+	if d.Reason == "" {
+		return errors.New("变更被拒绝")
+	}
+	return errors.New(d.Reason)
+}
+
+func loadFreeze(ctx context.Context, st *store.Store) (freezeSetting, error) {
+	raw, err := st.GetSetting(ctx, settingFreeze)
+	if errors.Is(err, store.ErrNotFound) {
+		return freezeSetting{}, nil
+	}
+	if err != nil {
+		return freezeSetting{}, err
+	}
+	var f freezeSetting
+	if err := json.Unmarshal([]byte(raw), &f); err != nil {
+		return freezeSetting{}, fmt.Errorf("change_freeze: %w", err)
+	}
+	return f, nil
+}
+
+func loadWindow(ctx context.Context, st *store.Store) (*windowSetting, error) {
+	raw, err := st.GetSetting(ctx, settingWindow)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var w windowSetting
+	if err := json.Unmarshal([]byte(raw), &w); err != nil {
+		return nil, fmt.Errorf("change_window: %w", err)
+	}
+	return &w, nil
+}
+
+// insideWindow reports whether now falls in the window. Hours may cross
+// midnight (22:00–06:00). The end minute is exclusive. An empty days list
+// means every weekday. Equal start and end means the window is closed.
+func insideWindow(w windowSetting, now time.Time) bool {
+	if len(w.Days) > 0 && !containsDay(w.Days, int(now.Weekday())) {
+		return false
+	}
+	start, ok := clockMinutes(w.Start)
+	if !ok {
+		return false
+	}
+	end, ok := clockMinutes(w.End)
+	if !ok {
+		return false
+	}
+	if start == end {
+		return false
+	}
+	mins := now.Hour()*60 + now.Minute()
+	if start < end {
+		return mins >= start && mins < end
+	}
+	return mins >= start || mins < end
+}
+
+func containsDay(days []int, day int) bool {
+	for _, d := range days {
+		if d == day {
+			return true
+		}
+	}
+	return false
+}
+
+func clockMinutes(hhmm string) (int, bool) {
+	parts := strings.Split(hhmm, ":")
+	if len(parts) != 2 {
+		return 0, false
+	}
+	hour, err := strconv.Atoi(parts[0])
+	if err != nil || hour < 0 || hour > 23 {
+		return 0, false
+	}
+	min, err := strconv.Atoi(parts[1])
+	if err != nil || min < 0 || min > 59 {
+		return 0, false
+	}
+	return hour*60 + min, true
+}

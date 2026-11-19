@@ -91,6 +91,10 @@ type Service struct {
 
 	// PollInterval is the task-status polling cadence used by Deploy.
 	PollInterval time.Duration
+
+	// changeGate, when set, rejects Deploy/Upgrade/Rollback. Nil keeps
+	// the previous behavior so existing callers and tests are unchanged.
+	changeGate func(context.Context) error
 }
 
 // SetGateway injects the gateway route service used by the deploy/upgrade
@@ -99,6 +103,19 @@ type Service struct {
 // call sites keep compiling while the wiring lands.
 func (s *Service) SetGateway(gw *gateway.Service) {
 	s.gw = gw
+}
+
+// SetChangeGate installs the change-window and freeze check. A nil gate
+// disables it.
+func (s *Service) SetChangeGate(gate func(context.Context) error) {
+	s.changeGate = gate
+}
+
+func (s *Service) enforceChange(ctx context.Context) error {
+	if s.changeGate == nil {
+		return nil
+	}
+	return s.changeGate(ctx)
 }
 
 // NewService creates a deployment service. A nil logger falls back to
@@ -187,6 +204,9 @@ func (s *Service) Nodes(ctx context.Context, depID string) ([]store.DeploymentNo
 // remaining batches are skipped and those nodes stay pending. A non-nil error
 // summarizes any failed nodes; a cancelled context aborts the rollout.
 func (s *Service) Deploy(ctx context.Context, depID string) error {
+	if err := s.enforceChange(ctx); err != nil {
+		return err
+	}
 	rec, err := s.store.GetDeployment(ctx, depID)
 	if err != nil {
 		return err
@@ -551,6 +571,9 @@ func (s *Service) deployNode(ctx context.Context, rec store.DeploymentRecord, dp
 // left untouched keep their old state. A non-nil error summarizes nodes
 // that did not reach the new version (rolled_back included).
 func (s *Service) Upgrade(ctx context.Context, depID, newPackageID string) error {
+	if err := s.enforceChange(ctx); err != nil {
+		return err
+	}
 	rec, err := s.store.GetDeployment(ctx, depID)
 	if err != nil {
 		return err
@@ -808,6 +831,9 @@ func (s *Service) runRollbackTask(ctx context.Context, rec store.DeploymentRecor
 // compose file identity. This is correct while upgrades stay within one
 // package name; cross-package rollback boundaries are deferred to P3.
 func (s *Service) Rollback(ctx context.Context, depID string) error {
+	if err := s.enforceChange(ctx); err != nil {
+		return err
+	}
 	rec, err := s.store.GetDeployment(ctx, depID)
 	if err != nil {
 		return err
