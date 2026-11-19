@@ -160,7 +160,7 @@ func (s *Store) DeleteDeployment(ctx context.Context, id string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM deployment_nodes WHERE deployment_id = ?`, id); err != nil {
 		return fmt.Errorf("store: delete deployment %q: %w", id, err)
 	}
-	for _, table := range []string{"expected_files", "drift_records", "file_patches"} {
+	for _, table := range []string{"expected_files", "drift_records", "file_patches", "scrape_targets"} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE deployment_id = ?`, id); err != nil {
 			return fmt.Errorf("store: delete deployment %q: %w", id, err)
 		}

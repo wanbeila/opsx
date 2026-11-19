@@ -56,10 +56,44 @@ type Package struct {
 	Resources yaml.Node              `yaml:"resources"` // memory/cpu request+limit (spec 7.3); stored, not validated in M2
 	Preflight []yaml.Node            `yaml:"preflight"`
 	Health    map[string]yaml.Node   `yaml:"health"`
+	Metrics   []MetricTarget         `yaml:"metrics"` // scrape targets (spec 03); nil when the key is absent
 	Upgrade   struct {
 		From     string `yaml:"from"`
 		Rollback string `yaml:"rollback"`
 	} `yaml:"upgrade"`
+}
+
+// MetricTarget is one scrape target declared by a package. Port is kept
+// as a string because manifests use either a template or a bare integer
+// (spec 03 section 17). Path is empty when omitted; the caller supplies
+// the default /metrics.
+type MetricTarget struct {
+	Port      string `yaml:"port"`
+	Path      string `yaml:"path"`
+	Companion string `yaml:"companion"`
+}
+
+// UnmarshalYAML accepts a string or integer port. A bare integer such as
+// 9187 is the form used by companion exporter examples.
+func (m *MetricTarget) UnmarshalYAML(node *yaml.Node) error {
+	var raw struct {
+		Port      yaml.Node `yaml:"port"`
+		Path      string    `yaml:"path"`
+		Companion string    `yaml:"companion"`
+	}
+	if err := node.Decode(&raw); err != nil {
+		return fmt.Errorf("pkgformat: metrics target: %w", err)
+	}
+	switch raw.Port.Kind {
+	case 0:
+	case yaml.ScalarNode:
+		m.Port = raw.Port.Value
+	default:
+		return fmt.Errorf("pkgformat: metrics.port must be a string or integer")
+	}
+	m.Path = raw.Path
+	m.Companion = raw.Companion
+	return nil
 }
 
 // ID returns the package identity name-version-revision, for example
