@@ -643,13 +643,29 @@ func (s *Service) Upgrade(ctx context.Context, depID, newPackageID string) error
 	if err != nil {
 		return err
 	}
+	prev, prevErr := s.store.GetMaintenance(ctx, "deployment", depID)
+	if prevErr != nil && !errors.Is(prevErr, store.ErrNotFound) {
+		return prevErr
+	}
+	had := prevErr == nil
+	until := time.Now().Add(time.Hour)
+	reason := "upgrade"
+	if had && prev.Until.After(until) {
+		until = prev.Until
+		reason = prev.Reason
+	}
 	if err := s.store.UpsertMaintenance(ctx, store.Maintenance{
-		TargetType: "deployment", TargetID: depID, Until: time.Now().Add(time.Hour), Reason: "upgrade",
+		TargetType: "deployment", TargetID: depID, Until: until, Reason: reason,
 	}); err != nil {
 		return err
 	}
 	defer func() {
-		_ = s.store.ClearMaintenance(context.WithoutCancel(ctx), "deployment", depID)
+		bg := context.WithoutCancel(ctx)
+		if had {
+			_ = s.store.UpsertMaintenance(bg, prev)
+			return
+		}
+		_ = s.store.ClearMaintenance(bg, "deployment", depID)
 	}()
 	group, nodeIDs, err := parseTargets(rec.Targets)
 	if err != nil {

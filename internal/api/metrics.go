@@ -15,7 +15,9 @@
 package api
 
 import (
+	"math"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/prometheus/prometheus/promql"
@@ -90,9 +92,9 @@ func metricsQueryRangeHandler(db *tsdb.DB) http.HandlerFunc {
 		}
 		step := time.Minute
 		if v := q.Get("step"); v != "" {
-			d, err := time.ParseDuration(v)
-			if err != nil || d <= 0 {
-				writeError(w, http.StatusBadRequest, `step must be a positive duration such as "1m"`)
+			d, err := parsePromStep(v)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, `step must be a positive duration such as "1m" or seconds`)
 				return
 			}
 			step = d
@@ -118,12 +120,38 @@ func timeParam(w http.ResponseWriter, r *http.Request, name string, def time.Tim
 	if v == "" {
 		return def, true
 	}
-	t, err := time.Parse(time.RFC3339, v)
+	t, err := parsePromTime(v)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, name+" must be an RFC3339 timestamp")
+		writeError(w, http.StatusBadRequest, name+" must be an RFC3339 timestamp or unix time")
 		return time.Time{}, false
 	}
 	return t, true
+}
+
+func parsePromTime(v string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339, v); err == nil {
+		return t, nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return time.Time{}, err
+	}
+	sec, frac := math.Modf(f)
+	return time.Unix(int64(sec), int64(frac*1e9)).UTC(), nil
+}
+
+func parsePromStep(v string) (time.Duration, error) {
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return d, nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || f <= 0 {
+		if err == nil {
+			err = strconv.ErrRange
+		}
+		return 0, err
+	}
+	return time.Duration(f * float64(time.Second)), nil
 }
 
 // writeQueryResult renders a PromQL value in the Prometheus HTTP API

@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -193,6 +194,9 @@ func (s *Scraper) ScrapeOnce(ctx context.Context, t *agentv1.ScrapeTarget) (Batc
 				"job": t.GetJob(), "instance": t.GetInstance(),
 				"version": t.GetVersion(), "target": t.GetId(),
 			}
+			if dep, ok := deploymentFromTargetID(t.GetId()); ok {
+				labels["deployment"] = dep
+			}
 			for _, lp := range m.GetLabel() {
 				if lp.GetName() == "" || lp.GetName() == "node_id" {
 					continue
@@ -208,6 +212,16 @@ func (s *Scraper) ScrapeOnce(ctx context.Context, t *agentv1.ScrapeTarget) (Batc
 		}
 	}
 	return batch, nil
+}
+
+// deploymentFromTargetID reads the deployment id from a target id of the
+// form deployment/node/index. Other ids stay unlabeled.
+func deploymentFromTargetID(id string) (string, bool) {
+	dep, rest, ok := strings.Cut(id, "/")
+	if !ok || dep == "" || !strings.Contains(rest, "/") {
+		return "", false
+	}
+	return dep, true
 }
 
 func scrapeValue(m *dto.Metric) (float64, bool) {

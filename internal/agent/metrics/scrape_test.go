@@ -49,6 +49,19 @@ func TestScrapeText(t *testing.T) {
 	}, sample.Labels)
 }
 
+func TestScrapeStampsDeployment(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("# TYPE up gauge\nup 1\n"))
+	}))
+	t.Cleanup(srv.Close)
+	s := NewScraper("n1", nil, nil)
+	got, err := s.ScrapeOnce(context.Background(), &agentv1.ScrapeTarget{
+		Id: "dep-1/n1/0", Url: srv.URL, Job: "app", Instance: "myapp", Version: "1.0.0",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "dep-1", got.Samples[0].Labels["deployment"])
+}
+
 func TestScrapeRejectsNonLoopback(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {

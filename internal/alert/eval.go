@@ -125,10 +125,7 @@ func (e *Evaluator) evalRule(ctx context.Context, rule store.Rule, now time.Time
 	case "promql":
 		return e.evalPromQL(ctx, rule, now, rule.For)
 	case "unhealthy":
-		if err := e.evalFailedNodes(ctx, rule, now); err != nil {
-			return err
-		}
-		return e.evalPromQL(ctx, rule, now, rule.For)
+		return e.evalUnhealthy(ctx, rule, now)
 	default:
 		return nil
 	}
@@ -189,16 +186,40 @@ func (e *Evaluator) evalCert(ctx context.Context, rule store.Rule, now time.Time
 	return e.sync(ctx, rule.ID, active, now)
 }
 
-func (e *Evaluator) evalFailedNodes(ctx context.Context, rule store.Rule, now time.Time) error {
-	nodes, err := e.store.ListDeploymentNodesByStatus(ctx, store.DeploymentNodeStatusFailed)
+func (e *Evaluator) evalUnhealthy(ctx context.Context, rule store.Rule, now time.Time) error {
+	failed, err := e.failedLabels(ctx, rule)
 	if err != nil {
 		return err
 	}
+	active, seen, ok, err := e.promMatches(ctx, rule, now, rule.For)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		active = map[string]map[string]string{}
+		seen = map[string]struct{}{}
+	}
+	for fp, lbls := range failed {
+		active[fp] = lbls
+		seen[fp] = struct{}{}
+	}
+	if rule.For > 0 {
+		e.prunePending(rule.ID, seen)
+	}
+	return e.sync(ctx, rule.ID, active, now)
+}
+
+func (e *Evaluator) failedLabels(ctx context.Context, rule store.Rule) (map[string]map[string]string, error) {
+	nodes, err := e.store.ListDeploymentNodesByStatus(ctx, store.DeploymentNodeStatusFailed)
+	if err != nil {
+		return nil, err
+	}
+	active := map[string]map[string]string{}
 	for _, n := range nodes {
 		labels := map[string]string{"deployment": n.DeploymentID, "node_id": n.NodeID}
-		e.fire(ctx, rule.ID, fingerprint(rule.ID, labels), labels, nil, now)
+		active[fingerprint(rule.ID, labels)] = labels
 	}
-	return nil
+	return active, nil
 }
 
 func (e *Evaluator) evalPolicy(ctx context.Context, rule store.Rule, now time.Time) error {
@@ -226,18 +247,30 @@ func (e *Evaluator) evalPolicy(ctx context.Context, rule store.Rule, now time.Ti
 }
 
 func (e *Evaluator) evalPromQL(ctx context.Context, rule store.Rule, now time.Time, hold time.Duration) error {
+	active, seen, ok, err := e.promMatches(ctx, rule, now, hold)
+	if err != nil || !ok {
+		return err
+	}
+	if hold > 0 {
+		e.prunePending(rule.ID, seen)
+	}
+	return e.sync(ctx, rule.ID, active, now)
+}
+
+func (e *Evaluator) promMatches(ctx context.Context, rule store.Rule, now time.Time, hold time.Duration) (map[string]map[string]string, map[string]struct{}, bool, error) {
+	active := map[string]map[string]string{}
+	seen := map[string]struct{}{}
 	if e.db == nil || rule.Expr == "" {
-		return nil
+		return active, seen, false, nil
 	}
 	val, err := e.db.InstantQuery(ctx, rule.Expr, now)
 	if err != nil {
-		return err
+		return nil, nil, false, err
 	}
 	vec, ok := val.(promql.Vector)
 	if !ok {
-		return nil
+		return active, seen, false, nil
 	}
-	active := map[string]map[string]string{}
 	for _, sample := range vec {
 		lbls := map[string]string{}
 		sample.Metric.Range(func(l labels.Label) {
@@ -246,18 +279,27 @@ func (e *Evaluator) evalPromQL(ctx context.Context, rule store.Rule, now time.Ti
 			}
 		})
 		fp := fingerprint(rule.ID, lbls)
+		seen[fp] = struct{}{}
 		if hold > 0 && !e.held(rule.ID, fp, now, hold) {
 			continue
 		}
 		active[fp] = lbls
 	}
-	if hold > 0 {
-		for fp, lbls := range active {
-			e.fire(ctx, rule.ID, fp, lbls, nil, now)
+	return active, seen, true, nil
+}
+
+func (e *Evaluator) prunePending(ruleID string, seen map[string]struct{}) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	prefix := ruleID + "|"
+	for key := range e.pending {
+		if !strings.HasPrefix(key, prefix) {
+			continue
 		}
-		return nil
+		if _, ok := seen[strings.TrimPrefix(key, prefix)]; !ok {
+			delete(e.pending, key)
+		}
 	}
-	return e.sync(ctx, rule.ID, active, now)
 }
 
 func (e *Evaluator) held(ruleID, fp string, now time.Time, hold time.Duration) bool {
@@ -285,14 +327,23 @@ func (e *Evaluator) sync(ctx context.Context, ruleID string, active map[string]m
 			if _, ok := active[alert.Fingerprint]; ok {
 				continue
 			}
+			prev := alert.State
+			notified := !alert.NotifiedAt.IsZero()
 			alert.State = store.AlertResolved
 			alert.EndsAt = now
 			if err := e.store.PutAlert(ctx, alert); err != nil {
 				return err
 			}
-			if e.notifier != nil {
-				_ = e.notifier.Notify(ctx, alert)
+			if e.notifier == nil || prev != store.AlertFiring || !notified {
+				continue
 			}
+			var lbls map[string]string
+			_ = json.Unmarshal([]byte(alert.Labels), &lbls)
+			sup, supErr := e.isSuppressed(ctx, lbls, now)
+			if supErr != nil || sup {
+				continue
+			}
+			_ = e.notifier.Notify(ctx, alert)
 		}
 	}
 	return nil

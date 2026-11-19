@@ -179,3 +179,42 @@ func TestUpZeroHoldsFor(t *testing.T) {
 	require.NoError(t, ev.RunOnce(context.Background(), ts.Add(61*time.Second)))
 	require.NotEmpty(t, firing(t, st, "service_unhealthy"))
 }
+
+func TestUpZeroResolvesAndHoldsAgain(t *testing.T) {
+	st := openAlertStore(t)
+	db := openAlertTSDB(t)
+	ts := time.Now().Truncate(time.Second)
+	lbls := map[string]string{"job": "app"}
+	writeSeries(t, db, "up", lbls, ts, 0)
+	ev := NewEvaluator(st, db, nil, nil)
+	require.NoError(t, ev.RunOnce(context.Background(), ts))
+	require.Empty(t, firing(t, st, "service_unhealthy"))
+	require.NoError(t, ev.RunOnce(context.Background(), ts.Add(61*time.Second)))
+	require.NotEmpty(t, firing(t, st, "service_unhealthy"))
+	writeSeries(t, db, "up", lbls, ts.Add(70*time.Second), 1)
+	require.NoError(t, ev.RunOnce(context.Background(), ts.Add(70*time.Second)))
+	require.Empty(t, firing(t, st, "service_unhealthy"))
+	writeSeries(t, db, "up", lbls, ts.Add(80*time.Second), 0)
+	require.NoError(t, ev.RunOnce(context.Background(), ts.Add(80*time.Second)))
+	require.Empty(t, firing(t, st, "service_unhealthy"))
+	require.NoError(t, ev.RunOnce(context.Background(), ts.Add(141*time.Second)))
+	require.NotEmpty(t, firing(t, st, "service_unhealthy"))
+}
+
+func TestSuppressedResolveDoesNotNotify(t *testing.T) {
+	st := openAlertStore(t)
+	putNode(t, st, "n1", store.StatusOffline)
+	until := time.Now().Add(time.Hour)
+	require.NoError(t, st.UpsertMaintenance(context.Background(), store.Maintenance{
+		TargetType: "node", TargetID: "n1", Until: until, Reason: "work",
+	}))
+	n := &countNotifier{}
+	ev := NewEvaluator(st, nil, n, nil)
+	require.NoError(t, ev.RunOnce(context.Background(), time.Now()))
+	require.Equal(t, 0, n.n)
+	_, err := st.DB().ExecContext(context.Background(), `UPDATE nodes SET status = ? WHERE id = ?`, store.StatusOnline, "n1")
+	require.NoError(t, err)
+	require.NoError(t, ev.RunOnce(context.Background(), time.Now()))
+	require.Equal(t, 0, n.n)
+	require.Empty(t, firing(t, st, "agent_offline"))
+}

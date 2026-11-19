@@ -98,6 +98,9 @@ func updateAlertChannelHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if req.MatchLabels == nil && prev.MatchLabels != "" {
+			ch.MatchLabels = prev.MatchLabels
+		}
 		if err := st.UpdateAlertChannel(r.Context(), ch); err != nil {
 			writeError(w, http.StatusInternalServerError, "store channel")
 			return
@@ -210,17 +213,42 @@ func maskChannelConfig(raw string) map[string]any {
 	if json.Unmarshal([]byte(raw), &cfg) != nil || cfg == nil {
 		return map[string]any{}
 	}
-	if pw, ok := cfg["password"].(string); ok && pw != "" {
-		cfg["password"] = "******"
-	}
-	if rawURL, ok := cfg["url"].(string); ok {
-		parsed, err := url.Parse(rawURL)
-		if err == nil && parsed.RawQuery != "" {
-			parsed.RawQuery = "******"
-			cfg["url"] = parsed.String()
+	for k, v := range cfg {
+		s, ok := v.(string)
+		if !ok || s == "" {
+			continue
+		}
+		if k == "url" {
+			cfg[k] = maskURLSecrets(s)
+			continue
+		}
+		if isSecretKey(k) {
+			cfg[k] = "******"
 		}
 	}
 	return cfg
+}
+
+// maskURLSecrets hides userinfo passwords, query strings, and long final
+// path segments that carry a bot token.
+func maskURLSecrets(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return raw
+	}
+	if parsed.User != nil {
+		name := parsed.User.Username()
+		if _, has := parsed.User.Password(); has {
+			parsed.User = url.UserPassword(name, "******")
+		}
+	}
+	if parsed.RawQuery != "" {
+		parsed.RawQuery = "******"
+	}
+	if i := strings.LastIndex(parsed.Path, "/"); i >= 0 && len(parsed.Path[i+1:]) >= 16 {
+		parsed.Path = parsed.Path[:i+1] + "******"
+	}
+	return parsed.String()
 }
 
 type silenceRequest struct {

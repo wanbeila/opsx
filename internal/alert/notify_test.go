@@ -84,3 +84,14 @@ func TestLabelRoute(t *testing.T) {
 	}))
 	require.Zero(t, hits)
 }
+
+func TestEmailRespectsContext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := sendEmail(ctx, map[string]any{
+		"host": "192.0.2.1", "port": "2525", "from": "a@example", "to": "b@example",
+	}, store.Alert{State: store.AlertFiring, Labels: `{}`, Annotations: `{}`})
+	require.Error(t, err)
+	require.Less(t, time.Since(start), time.Second)
+}

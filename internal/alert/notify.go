@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/smtp"
 	"strings"
@@ -101,7 +102,7 @@ func (n *Dispatcher) sendOne(ctx context.Context, ch store.AlertChannel, alert s
 		}
 		return n.postJSON(ctx, stringField(cfg, "url"), body)
 	case "email":
-		return sendEmail(cfg, alert)
+		return sendEmail(ctx, cfg, alert)
 	default:
 		return fmt.Errorf("alert: unknown channel kind %q", ch.Kind)
 	}
@@ -128,7 +129,7 @@ func (n *Dispatcher) postJSON(ctx context.Context, url string, body []byte) erro
 	return nil
 }
 
-func sendEmail(cfg map[string]any, alert store.Alert) error {
+func sendEmail(ctx context.Context, cfg map[string]any, alert store.Alert) error {
 	host := stringField(cfg, "host")
 	from := stringField(cfg, "from")
 	to := stringField(cfg, "to")
@@ -143,8 +144,45 @@ func sendEmail(cfg map[string]any, alert store.Alert) error {
 	if user := stringField(cfg, "username"); user != "" {
 		auth = smtp.PlainAuth("", user, stringField(cfg, "password"), host)
 	}
+	d := net.Dialer{Timeout: 10 * time.Second}
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = conn.SetDeadline(deadline)
+	client, err := smtp.NewClient(conn, host)
+	if err != nil {
+		conn.Close()
+		return err
+	}
+	defer client.Close()
+	if auth != nil {
+		if err := client.Auth(auth); err != nil {
+			return err
+		}
+	}
+	if err := client.Mail(from); err != nil {
+		return err
+	}
+	if err := client.Rcpt(to); err != nil {
+		return err
+	}
+	w, err := client.Data()
+	if err != nil {
+		return err
+	}
 	msg := []byte("To: " + to + "\r\nSubject: opsx alert\r\n\r\n" + alertText(alert) + "\r\n")
-	return smtp.SendMail(host+":"+port, auth, from, []string{to}, msg)
+	if _, err := w.Write(msg); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	return client.Quit()
 }
 
 func alertText(alert store.Alert) string {

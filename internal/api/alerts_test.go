@@ -31,7 +31,7 @@ func TestChannelSecretMasked(t *testing.T) {
 	sess := newSession(t, st)
 	csrf := newCSRFToken(t)
 
-	body := []byte(`{"kind":"webhook","name":"ops","config":{"url":"https://hooks.example/abc?token=super-secret","password":"s3cret"}}`)
+	body := []byte(`{"kind":"feishu","name":"ops","config":{"url":"https://bot:hookpass@open.feishu.cn/open-apis/bot/v2/hook/aaaaaaaaaaaaaaaaaaaa?token=super-secret","password":"s3cret","secret":"sign-key"}}`)
 	req := withCSRF(withSession(httptest.NewRequest(http.MethodPost, "/api/v1/alert-channels", bytes.NewReader(body)), sess), csrf)
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -44,6 +44,9 @@ func TestChannelSecretMasked(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.NotContains(t, w.Body.String(), "super-secret")
 	require.NotContains(t, w.Body.String(), "s3cret")
+	require.NotContains(t, w.Body.String(), "hookpass")
+	require.NotContains(t, w.Body.String(), "sign-key")
+	require.NotContains(t, w.Body.String(), "aaaaaaaaaaaaaaaaaaaa")
 	require.Contains(t, w.Body.String(), "******")
 }
 
@@ -83,4 +86,53 @@ func TestChannelUpdateKeepsPassword(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.NotContains(t, w.Body.String(), "s3cret")
 	require.Contains(t, w.Body.String(), "******")
+}
+
+func TestChannelUpdateKeepsMatchLabels(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true})
+	sess := newSession(t, st)
+	csrf := newCSRFToken(t)
+	body := []byte(`{"kind":"webhook","name":"ops","config":{"url":"https://hooks.example/h"},"match_labels":{"job":"postgres"}}`)
+	req := withCSRF(withSession(httptest.NewRequest(http.MethodPost, "/api/v1/alert-channels", bytes.NewReader(body)), sess), csrf)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	var created struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
+
+	update := []byte(`{"kind":"webhook","name":"ops-2","config":{"url":"https://hooks.example/h","password":""}}`)
+	req = withCSRF(withSession(httptest.NewRequest(http.MethodPut, "/api/v1/alert-channels/"+created.ID, bytes.NewReader(update)), sess), csrf)
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "postgres")
+
+	var stored string
+	require.NoError(t, st.DB().QueryRowContext(context.Background(), `SELECT match_labels FROM alert_channels WHERE id = ?`, created.ID).Scan(&stored))
+	require.Contains(t, stored, "postgres")
+}
+
+func TestChannelURLNotInAudit(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true})
+	sess := newSession(t, st)
+	csrf := newCSRFToken(t)
+	body := []byte(`{"kind":"webhook","name":"ops","config":{"url":"https://hooks.example/h?token=querytok","password":"s3cret"}}`)
+	req := withCSRF(withSession(httptest.NewRequest(http.MethodPost, "/api/v1/alert-channels", bytes.NewReader(body)), sess), csrf)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+
+	req = withSession(httptest.NewRequest(http.MethodGet, "/api/v1/audit/logs", nil), sess)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NotContains(t, w.Body.String(), "querytok")
+	require.NotContains(t, w.Body.String(), "s3cret")
 }

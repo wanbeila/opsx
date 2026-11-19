@@ -244,6 +244,36 @@ func queryMetric(t *testing.T, h http.Handler, st *store.Store, metric string, t
 	return w.Body.String()
 }
 
+func TestPromQueryAcceptsUnixTime(t *testing.T) {
+	st := openTestStore(t)
+	db := openTestTSDB(t)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, TSDB: db, Limiter: tsdb.NewSeriesLimiter(0, 0)})
+	sess := newSession(t, st)
+	body := `{"name":"read","scope":"metrics.read","expires_at":"` + time.Now().Add(time.Hour).Format(time.RFC3339) + `"}`
+	req := withCSRF(withSession(httptest.NewRequest(http.MethodPost, "/api/v1/api-tokens", strings.NewReader(body)), sess), newCSRFToken(t))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	var created struct {
+		Token string `json:"token"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
+
+	get := func(raw string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, raw, nil)
+		req.Header.Set("Authorization", "Bearer "+created.Token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	w = get("/api/v1/prom/api/v1/query?query=up&time=1700000000")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	w = get("/api/v1/prom/api/v1/query_range?query=up&start=1700000000&end=1700003600&step=15")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
 func snappyWrite(t *testing.T, metric, job string, value float64) []byte {
 	t.Helper()
 	return snappySeries(t, time.Now(), map[string]float64{metric: value}, job)

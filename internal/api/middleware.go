@@ -382,9 +382,15 @@ func maskValue(v any) {
 		for k, val := range t {
 			if isSecretKey(k) {
 				t[k] = "***"
-			} else {
-				maskValue(val)
+				continue
 			}
+			if k == "url" {
+				if s, ok := val.(string); ok {
+					t[k] = maskURLSecrets(s)
+					continue
+				}
+			}
+			maskValue(val)
 		}
 	case []any:
 		for _, val := range t {

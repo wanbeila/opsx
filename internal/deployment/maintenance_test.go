@@ -95,3 +95,27 @@ func TestUpgradeMaintenanceSuppresses(t *testing.T) {
 	require.NoError(t, ev.RunOnce(ctx, ts.Add(time.Minute)))
 	require.Equal(t, int32(1), hits.Load())
 }
+
+func TestUpgradeKeepsOperatorMaintenance(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	v1 := putSystemdPackage(t, st, arts, "testapp")
+	v2 := putSystemdPackageOpts(t, st, arts, "testapp", "2.0.0", "switch", "true")
+	svc, _ := newTestService(t, st, fakeSessions{"node-1": &fakeAgent{}})
+	ctx := context.Background()
+	createNode(t, st, "node-1", "prod")
+	saveFacts(t, st, "node-1", "linux", "amd64")
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-1", Name: "myapp", PackageID: v1, Runtime: "systemd",
+		Targets: `{"nodes":["node-1"]}`,
+	}))
+	until := time.Now().Add(3 * time.Hour).Truncate(time.Second)
+	require.NoError(t, st.UpsertMaintenance(ctx, store.Maintenance{
+		TargetType: "deployment", TargetID: "dep-1", Until: until, Reason: "manual",
+	}))
+	require.Error(t, svc.Upgrade(ctx, "dep-1", v2))
+	got, err := st.GetMaintenance(ctx, "deployment", "dep-1")
+	require.NoError(t, err)
+	require.Equal(t, "manual", got.Reason)
+	require.WithinDuration(t, until, got.Until, time.Second)
+}
