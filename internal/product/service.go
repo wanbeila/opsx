@@ -135,12 +135,8 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 		if err != nil {
 			return nil, fmt.Errorf("product: component %q: %w", comp, err)
 		}
-		strategy := pkg.Upgrade.Rollback
-		if strategy == "" {
-			strategy = "switch"
-		}
-		if bc.IndependentRollback && strategy != "switch" {
-			return nil, fmt.Errorf("product: component %q: independent_rollback requires rollback: switch, got %q (spec 03 section 20.8)", comp, pkg.Upgrade.Rollback)
+		if err := checkIndependentRollback(comp, bc.IndependentRollback, pkg); err != nil {
+			return nil, err
 		}
 		pkgs[comp] = pkg
 		pkgIDs[comp] = id
@@ -380,6 +376,19 @@ func (s *Service) upsertComponent(ctx context.Context, product, comp, depID, sta
 	})
 }
 
+// upsertComponentVersion writes one component's rollout state including the
+// previous version (upgrade/rollback bookkeeping, upgrade.go).
+func (s *Service) upsertComponentVersion(ctx context.Context, product, comp, depID, status, currentVersion, previousVersion string) error {
+	return s.store.UpsertProductComponent(ctx, store.ProductComponent{
+		ProductName:     product,
+		Component:       comp,
+		DeploymentID:    depID,
+		CurrentVersion:  currentVersion,
+		PreviousVersion: previousVersion,
+		Status:          status,
+	})
+}
+
 // collectRoutesAndValidateParams enforces required parameters (Required with
 // no default and no generator must be supplied) and value schemas for each
 // deployable component, and gathers the gateway routes they contribute
@@ -404,17 +413,46 @@ func (s *Service) collectRoutesAndValidateParams(ctx context.Context, bundle *pk
 		if err := pkgformat.ValidateValues(pkg.Params, vals); err != nil {
 			return nil, fmt.Errorf("product: component %q: %w", comp, err)
 		}
-		if pkg.Gateway != nil {
-			vctx := render.NewValidateContext(pkg, "amd64")
-			for _, route := range pkg.Gateway.Routes {
-				if _, err := render.Render(route.Port, vctx); err != nil {
-					return nil, fmt.Errorf("product: component %q: render route port for %q: %w", comp, route.Path, err)
-				}
-				entries = append(entries, pkgformat.RouteEntry{Host: "", Path: route.Path, Source: comp})
-			}
+		routes, err := packageRoutes(comp, pkg)
+		if err != nil {
+			return nil, err
 		}
+		entries = append(entries, routes...)
 	}
 	return entries, nil
+}
+
+// packageRoutes renders one component package's gateway route ports against
+// its default parameters and returns the route entries it contributes to
+// the conflict precheck (empty when the package declares no gateway).
+func packageRoutes(comp string, pkg *pkgformat.Package) ([]pkgformat.RouteEntry, error) {
+	if pkg.Gateway == nil {
+		return nil, nil
+	}
+	vctx := render.NewValidateContext(pkg, "amd64")
+	entries := make([]pkgformat.RouteEntry, 0, len(pkg.Gateway.Routes))
+	for _, route := range pkg.Gateway.Routes {
+		if _, err := render.Render(route.Port, vctx); err != nil {
+			return nil, fmt.Errorf("product: component %q: render route port for %q: %w", comp, route.Path, err)
+		}
+		entries = append(entries, pkgformat.RouteEntry{Host: "", Path: route.Path, Source: comp})
+	}
+	return entries, nil
+}
+
+// checkIndependentRollback enforces independent_rollback => rollback: switch
+// (spec 03 section 20.8) when loading a component package for install or
+// upgrade. An omitted upgrade.rollback defaults to switch, matching the
+// deployment engine's interpretation.
+func checkIndependentRollback(comp string, independent bool, pkg *pkgformat.Package) error {
+	strategy := pkg.Upgrade.Rollback
+	if strategy == "" {
+		strategy = "switch"
+	}
+	if independent && strategy != "switch" {
+		return fmt.Errorf("product: component %q: independent_rollback requires rollback: switch, got %q (spec 03 section 20.8)", comp, pkg.Upgrade.Rollback)
+	}
+	return nil
 }
 
 // checkRouteConflicts adds registered custom routes to the package-declared
