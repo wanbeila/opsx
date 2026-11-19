@@ -3,517 +3,155 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>告警中心 · opsx</title>
-<link rel="stylesheet" href="../assets/opsx.css">
+<title>告警 · opsx</title>
+<style>
+:root{
+  --bg:#f7f8fa; --surface:#ffffff; --surface-2:#f3f4f6;
+  --border:#e5e7eb; --border-soft:#eef0f3;
+  --text-1:#18181b; --text-2:#6b7280; --text-3:#9ca3af;
+  --accent:#5e6ad2; --accent-soft:#eef0fb;
+  --success:#16a34a; --success-soft:#e9f7ef;
+  --warning:#d97706; --warning-soft:#fdf3e7;
+  --error:#dc2626; --error-soft:#fdecec;
+  --mono:'JetBrains Mono Variable',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text-1);
+  font-family:'Inter Variable',-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  font-size:14px}
+h1,h2{letter-spacing:-.02em;margin:0}
+code,.mono{font-family:var(--mono)}
+a{color:var(--accent);text-decoration:none}
+.layout{display:flex;height:100vh;overflow:hidden}
+.sidebar{width:220px;flex:none;background:var(--surface);border-right:1px solid var(--border-soft);display:flex;flex-direction:column}
+.brand{padding:20px 20px 16px;display:flex;align-items:center;gap:10px}
+.brand .logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#5e6ad2,#8b5cf6);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700}
+.brand .name{font-size:17px;font-weight:650}
+.brand .ver{margin-left:auto;font-size:11px;color:var(--text-3)}
+.nav{padding:4px 12px}
+.nav-item{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;color:var(--text-2);font-size:13px;font-weight:500;margin-bottom:2px}
+.nav-item.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.main{flex:1;display:flex;flex-direction:column;min-width:0}
+.header{height:60px;flex:none;background:var(--surface);border-bottom:1px solid var(--border-soft);padding:0 24px;display:flex;align-items:center;justify-content:space-between}
+.header .title{font-size:16px;font-weight:600}
+.header-right{display:flex;align-items:center;gap:8px}
+.icon-btn{width:36px;height:36px;border-radius:8px;border:1px solid var(--border-soft);background:#fff;color:var(--text-2);position:relative}
+.icon-btn .dot{position:absolute;top:8px;right:9px;width:6px;height:6px;border-radius:50%;background:var(--error)}
+.avatar{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,#5e6ad2,#8b5cf6);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:600}
+.content{padding:24px;overflow:auto}
+.page-head{margin-bottom:16px}
+.page-head h1{font-size:20px;font-weight:650}
+.page-head .sub{color:var(--text-2);font-size:13px;margin-top:5px}
+.card{background:var(--surface);border:1px solid var(--border-soft);border-radius:10px;box-shadow:0 1px 2px rgba(16,24,40,.04)}
+.card-pad{padding:16px}
+.mb-16{margin-bottom:16px}
+.section-title{font-size:15px;font-weight:650;margin-bottom:12px}
+.alert{display:flex;gap:10px;border-radius:10px;padding:12px 14px;font-size:13px;line-height:1.6;border:1px solid;background:var(--accent-soft);border-color:#dfe3f8;color:#3f4796}
+.tbl{width:100%;border-collapse:collapse;font-size:13px}
+.tbl th{text-align:left;font-size:12px;font-weight:600;color:var(--text-2);background:#fafbfc;padding:10px 16px;border-bottom:1px solid var(--border-soft)}
+.tbl td{padding:12px 16px;border-bottom:1px solid var(--border-soft);vertical-align:middle}
+.tbl tr:last-child td{border-bottom:none}
+.tag{display:inline-flex;align-items:center;font-size:12px;font-weight:500;border-radius:6px;padding:2px 8px}
+.tag-red{background:var(--error-soft);color:var(--error)}
+.tag-amber{background:var(--warning-soft);color:var(--warning)}
+.tag-gray{background:var(--surface-2);color:var(--text-2)}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.input{height:34px;padding:0 12px;border-radius:8px;border:1px solid var(--border);background:#fff;font-size:13px;font-family:inherit}
+.btn{height:34px;padding:0 14px;border-radius:8px;border:1px solid var(--accent);background:var(--accent);color:#fff;font-size:13px;font-weight:500;font-family:inherit}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.form{padding:16px;border-top:1px solid var(--border-soft);background:#fafbfc}
+label.fld{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-2)}
+</style>
 </head>
-<body data-page="alerts" data-title="告警中心">
-<main class="content">
-
-  <div class="page-head">
-    <div>
-      <h1>告警中心</h1>
-      <div class="sub">触发中 3 · 已确认 2 · 今日新增 8 · 规则评估间隔 30 秒</div>
-    </div>
-    <div class="row">
-      <a class="btn" href="alert-rules.html">⚙ 告警规则</a>
-      <a class="btn" href="channels.html">📣 通知渠道</a>
-    </div>
-  </div>
-
-  <!-- 概览统计 -->
-  <div class="grid grid-4 mb-24">
-    <div class="card stat">
-      <div class="label">触发中</div>
-      <div class="value" style="color:var(--danger)">3</div>
-      <div class="delta down">2 critical · 1 warning</div>
-      <div class="spark" id="sparkFiring"></div>
-    </div>
-    <div class="card stat">
-      <div class="label">已确认</div>
-      <div class="value" style="color:var(--warning)">2</div>
-      <div class="delta dim">等待处理 · 已暂停重复通知</div>
-      <div class="spark" id="sparkAcked"></div>
-    </div>
-    <div class="card stat">
-      <div class="label">今日新增</div>
-      <div class="value" style="color:var(--primary)">8</div>
-      <div class="delta down">↑ 3 较昨日</div>
-      <div class="spark" id="sparkNew"></div>
-    </div>
-    <div class="card stat">
-      <div class="label">今日已恢复</div>
-      <div class="value" style="color:var(--success)">15</div>
-      <div class="delta up">平均恢复时长 21 分钟</div>
-      <div class="spark" id="sparkResolved"></div>
-    </div>
-  </div>
-
-  <!-- 选项卡 -->
-  <div class="tabs">
-    <div class="tab active" id="tab-current" onclick="showTab('current')">当前告警 <span class="tag tag-red" style="margin-left:6px">5</span></div>
-    <div class="tab" id="tab-history" onclick="showTab('history')">历史告警</div>
-  </div>
-
-  <!-- 当前告警 -->
-  <div id="pane-current">
-    <div class="card card-pad mb-16">
-      <div class="row wrap">
-        <input class="input" style="max-width:250px" placeholder="🔍 搜索告警名 / 节点 / 规则 ID">
-        <select class="input" style="max-width:140px"><option>全部级别</option><option>critical</option><option>warning</option><option>info</option></select>
-        <select class="input" style="max-width:140px"><option>全部状态</option><option>触发中</option><option>已确认</option><option>已静默</option></select>
-        <select class="input" style="max-width:150px"><option>全部节点</option><option>db-01</option><option>web-02</option><option>cache-02</option></select>
-        <div class="spacer"></div>
-        <span class="dim small">每 30 秒自动刷新 · 上次 12:45:10</span>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand"><div class="logo">o</div><div class="name">opsx</div><div class="ver">v0.2</div></div>
+    <nav class="nav">
+      <a class="nav-item" href="dashboard.html">看板</a>
+      <a class="nav-item active" href="alerts.html">告警</a>
+    </nav>
+  </aside>
+  <div class="main">
+    <header class="header">
+      <div class="title">告警</div>
+      <div class="header-right">
+        <button class="icon-btn" title="告警" type="button">🔔<span class="dot"></span></button>
+        <div class="avatar" title="admin">A</div>
       </div>
-    </div>
-
-    <div class="card table-wrap">
-      <table class="tbl">
-        <thead><tr>
-          <th>严重级别</th><th>告警名</th><th>节点</th><th>表达式摘要</th>
-          <th>触发时间</th><th>持续时长</th><th>状态</th><th>操作</th>
-        </tr></thead>
-        <tbody>
-          <tr id="row-a1">
-            <td><span class="tag tag-red"><span class="dot"></span>critical</span></td>
-            <td><strong>CPU 过高</strong><div class="dim small mono">cpu-high</div></td>
-            <td><strong>db-01</strong><div class="dim small mono">10.0.1.21</div></td>
-            <td class="mono small">cpu_usage &gt; 80% · 当前 92.4%</td>
-            <td class="small">今天 11:32:05</td>
-            <td class="num">1h 13m</td>
-            <td id="st-a1"><span class="tag tag-red"><span class="dot"></span>触发中</span></td>
-            <td id="act-a1"><div class="row">
-              <button class="btn btn-sm" onclick="ack('a1')">确认</button>
-              <button class="btn btn-sm" onclick="openSilence('a1')">静默</button>
-              <button class="btn btn-sm btn-primary" onclick="openDetail('a1')">详情</button>
-            </div></td>
-          </tr>
-          <tr id="row-a2">
-            <td><span class="tag tag-red"><span class="dot"></span>critical</span></td>
-            <td><strong>节点离线</strong><div class="dim small mono">node-down</div></td>
-            <td><strong>cache-02</strong><div class="dim small mono">10.0.1.32</div></td>
-            <td class="mono small">up == 0 · 心跳丢失</td>
-            <td class="small">今天 10:47:22</td>
-            <td class="num">1h 58m</td>
-            <td id="st-a2"><span class="tag tag-red"><span class="dot"></span>触发中</span></td>
-            <td id="act-a2"><div class="row">
-              <button class="btn btn-sm" onclick="ack('a2')">确认</button>
-              <button class="btn btn-sm" onclick="openSilence('a2')">静默</button>
-              <button class="btn btn-sm btn-primary" onclick="openDetail('a2')">详情</button>
-            </div></td>
-          </tr>
-          <tr id="row-a3">
-            <td><span class="tag tag-yellow"><span class="dot"></span>warning</span></td>
-            <td><strong>磁盘将满</strong><div class="dim small mono">disk-full</div></td>
-            <td><strong>db-01</strong><div class="dim small mono">10.0.1.21</div></td>
-            <td class="mono small">/data 使用率 &gt; 85% · 当前 88.6%</td>
-            <td class="small">今天 12:05:41</td>
-            <td class="num">40m</td>
-            <td id="st-a3"><span class="tag tag-red"><span class="dot"></span>触发中</span></td>
-            <td id="act-a3"><div class="row">
-              <button class="btn btn-sm" onclick="ack('a3')">确认</button>
-              <button class="btn btn-sm" onclick="openSilence('a3')">静默</button>
-              <button class="btn btn-sm btn-primary" onclick="openDetail('a3')">详情</button>
-            </div></td>
-          </tr>
-          <tr id="row-a4">
-            <td><span class="tag tag-red"><span class="dot"></span>critical</span></td>
-            <td><strong>内存不足</strong><div class="dim small mono">mem-low</div></td>
-            <td><strong>db-01</strong><div class="dim small mono">10.0.1.21</div></td>
-            <td class="mono small">mem_usage &gt; 90% · 当前 93.1%</td>
-            <td class="small">今天 09:18:36</td>
-            <td class="num">3h 27m</td>
-            <td id="st-a4"><span class="tag tag-yellow"><span class="dot"></span>已确认 · admin</span></td>
-            <td id="act-a4"><div class="row">
-              <button class="btn btn-sm" onclick="openSilence('a4')">静默</button>
-              <button class="btn btn-sm btn-primary" onclick="openDetail('a4')">详情</button>
-            </div></td>
-          </tr>
-          <tr id="row-a5">
-            <td><span class="tag tag-red"><span class="dot"></span>critical</span></td>
-            <td><strong>CPU 过高</strong><div class="dim small mono">cpu-high</div></td>
-            <td><strong>web-02</strong><div class="dim small mono">10.0.1.12</div></td>
-            <td class="mono small">cpu_usage &gt; 80% · 当前 84.2%</td>
-            <td class="small">今天 12:11:02</td>
-            <td class="num">34m</td>
-            <td id="st-a5"><span class="tag tag-yellow"><span class="dot"></span>已确认 · liqiang</span></td>
-            <td id="act-a5"><div class="row">
-              <button class="btn btn-sm" onclick="openSilence('a5')">静默</button>
-              <button class="btn btn-sm btn-primary" onclick="openDetail('a5')">详情</button>
-            </div></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <div class="row-between mt-16">
-      <span class="dim small">显示 1–5 条，共 5 条 · 确认后暂停重复通知，静默期内不再产生新告警</span>
-      <div class="row">
-        <button class="btn btn-sm">‹</button>
-        <button class="btn btn-sm btn-primary">1</button>
-        <button class="btn btn-sm">›</button>
+    </header>
+    <main class="content">
+      <div class="page-head">
+        <h1>告警</h1>
+        <div class="sub">评估间隔 30 秒 · 维护模式在服务器页和实例页开关，不单独成页</div>
       </div>
-    </div>
-  </div>
 
-  <!-- 历史告警 -->
-  <div id="pane-history" style="display:none">
-    <div class="card card-pad mb-16">
-      <div class="row wrap">
-        <input class="input" style="max-width:250px" placeholder="🔍 搜索告警名 / 节点">
-        <select class="input" style="max-width:140px"><option>全部级别</option><option>critical</option><option>warning</option><option>info</option></select>
-        <select class="input" style="max-width:150px"><option>今天</option><option>近 7 天</option><option>近 30 天</option></select>
-        <div class="spacer"></div>
-        <span class="dim small">历史记录保留 30 天</span>
+      <div class="alert mb-16">维护模式开启后，命中该服务器或实例的告警仍会记下，但在到期前不发送通知。静默同样必须填写到期时间。</div>
+
+      <h2 class="section-title">正在告警</h2>
+      <div class="card table-wrap mb-16">
+        <table class="tbl">
+          <thead><tr><th>名称</th><th>状态</th><th>标签</th><th>开始时间</th></tr></thead>
+          <tbody>
+            <tr>
+              <td>磁盘使用率</td>
+              <td><span class="tag tag-red">firing</span></td>
+              <td class="mono">node_id=agora-app-01, mountpoint=/</td>
+              <td class="mono">2026-11-19 16:02:11</td>
+            </tr>
+            <tr>
+              <td>服务不健康</td>
+              <td><span class="tag tag-amber">suppressed</span></td>
+              <td class="mono">deployment=myapp, node_id=agora-app-01</td>
+              <td class="mono">2026-11-19 15:40:02</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-    </div>
 
-    <div class="card table-wrap">
-      <table class="tbl">
-        <thead><tr>
-          <th>严重级别</th><th>告警名</th><th>节点</th><th>触发时间</th>
-          <th>恢复时间</th><th>持续时长</th><th>状态</th><th>操作</th>
-        </tr></thead>
-        <tbody>
-          <tr>
-            <td><span class="tag tag-yellow"><span class="dot"></span>warning</span></td>
-            <td><strong>磁盘将满</strong><div class="dim small mono">disk-full</div></td>
-            <td><strong>web-01</strong><div class="dim small mono">10.0.1.11</div></td>
-            <td class="small">今天 08:52:10</td>
-            <td class="small">今天 09:14:33</td>
-            <td class="num">22m</td>
-            <td><span class="tag tag-green"><span class="dot"></span>已恢复</span></td>
-            <td><button class="btn btn-sm btn-primary" onclick="openDetail('h1')">详情</button></td>
-          </tr>
-          <tr>
-            <td><span class="tag tag-red"><span class="dot"></span>critical</span></td>
-            <td><strong>CPU 过高</strong><div class="dim small mono">cpu-high</div></td>
-            <td><strong>build-01</strong><div class="dim small mono">10.3.0.8</div></td>
-            <td class="small">今天 08:22:41</td>
-            <td class="small">今天 08:41:05</td>
-            <td class="num">18m</td>
-            <td><span class="tag tag-green"><span class="dot"></span>已恢复</span></td>
-            <td><button class="btn btn-sm btn-primary" onclick="openDetail('h2')">详情</button></td>
-          </tr>
-          <tr>
-            <td><span class="tag tag-yellow"><span class="dot"></span>warning</span></td>
-            <td><strong>负载过高</strong><div class="dim small mono">load-high</div></td>
-            <td><strong>web-02</strong><div class="dim small mono">10.0.1.12</div></td>
-            <td class="small">今天 07:55:12</td>
-            <td class="small">今天 08:10:47</td>
-            <td class="num">15m</td>
-            <td><span class="tag tag-green"><span class="dot"></span>已恢复</span></td>
-            <td><button class="btn btn-sm btn-primary" onclick="openDetail('h3')">详情</button></td>
-          </tr>
-          <tr>
-            <td><span class="tag tag-red"><span class="dot"></span>critical</span></td>
-            <td><strong>内存不足</strong><div class="dim small mono">mem-low</div></td>
-            <td><strong>cache-01</strong><div class="dim small mono">10.0.1.31</div></td>
-            <td class="small">今天 06:40:22</td>
-            <td class="small">今天 07:25:10</td>
-            <td class="num">45m</td>
-            <td><span class="tag tag-green"><span class="dot"></span>已恢复</span></td>
-            <td><button class="btn btn-sm btn-primary" onclick="openDetail('h4')">详情</button></td>
-          </tr>
-          <tr>
-            <td><span class="tag tag-red"><span class="dot"></span>critical</span></td>
-            <td><strong>节点离线</strong><div class="dim small mono">node-down</div></td>
-            <td><strong>edge-sh-03</strong><div class="dim small mono">10.2.0.33</div></td>
-            <td class="small">今天 03:12:44</td>
-            <td class="small">今天 03:26:18</td>
-            <td class="num">13m</td>
-            <td><span class="tag tag-green"><span class="dot"></span>已恢复</span></td>
-            <td><button class="btn btn-sm btn-primary" onclick="openDetail('h5')">详情</button></td>
-          </tr>
-          <tr>
-            <td><span class="tag tag-yellow"><span class="dot"></span>warning</span></td>
-            <td><strong>磁盘 IO 饱和</strong><div class="dim small mono">disk-io-sat</div></td>
-            <td><strong>build-01</strong><div class="dim small mono">10.3.0.8</div></td>
-            <td class="small">昨天 23:41:09</td>
-            <td class="small">今天 00:02:51</td>
-            <td class="num">22m</td>
-            <td><span class="tag tag-green"><span class="dot"></span>已恢复</span></td>
-            <td><button class="btn btn-sm btn-primary" onclick="openDetail('h6')">详情</button></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <div class="row-between mt-16">
-      <span class="dim small">显示 1–6 条，共 15 条（今日已恢复）</span>
-      <div class="row">
-        <button class="btn btn-sm">‹</button>
-        <button class="btn btn-sm btn-primary">1</button>
-        <button class="btn btn-sm">2</button>
-        <button class="btn btn-sm">3</button>
-        <button class="btn btn-sm">›</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- 告警详情模态框 -->
-  <div id="detailModal" class="modal-mask" style="display:none">
-    <div class="modal lg">
-      <div class="modal-head">
-        <h3 id="dTitle">告警详情</h3>
-        <button class="modal-close" onclick="closeDetail()">✕</button>
-      </div>
-      <div class="modal-body">
-        <div class="row-between mb-16">
-          <div class="row wrap" id="dTags"></div>
-          <span class="dim small mono" id="dId"></span>
-        </div>
-
-        <div class="grid grid-2 mb-16">
-          <div class="card card-pad">
-            <div class="card-title">触发表达式（PromQL）</div>
-            <div class="codeblock" id="dExpr"></div>
+      <h2 class="section-title">静默</h2>
+      <div class="card mb-16">
+        <table class="tbl">
+          <thead><tr><th>匹配条件</th><th>到期时间</th><th>备注</th></tr></thead>
+          <tbody>
+            <tr>
+              <td class="mono">job=postgres</td>
+              <td class="mono">2026-11-20 09:00:00</td>
+              <td>例行维护</td>
+            </tr>
+          </tbody>
+        </table>
+        <form class="form" onsubmit="return false">
+          <div class="row">
+            <label class="fld">匹配条件<input class="input" value="job=nginx"></label>
+            <label class="fld">到期时间（必填）<input class="input" id="ends" type="datetime-local" oninput="syncSilence()"></label>
+            <label class="fld">备注<input class="input" placeholder="原因"></label>
+            <button class="btn" id="createSilence" type="button" disabled style="margin-top:18px">新建静默</button>
           </div>
-          <div class="card card-pad">
-            <div class="card-title">当前值</div>
-            <div class="value" id="dValue" style="font-size:30px;font-weight:700;letter-spacing:-.5px"></div>
-            <div class="kv mt-8"><span class="k">阈值</span><span class="v mono" id="dThreshold"></span></div>
-            <div class="kv"><span class="k">触发时间</span><span class="v" id="dFired"></span></div>
-            <div class="kv"><span class="k">持续时长</span><span class="v mono" id="dDur"></span></div>
-            <div class="kv"><span class="k">关联规则</span><span class="v mono" id="dRule"></span></div>
-          </div>
-        </div>
-
-        <div class="card card-pad mb-16">
-          <div class="card-title">指标趋势（近 1 小时）<span class="dim small">采样间隔 30 秒</span></div>
-          <div class="chart" id="dChart" style="height:180px"></div>
-          <div class="legend mt-8" id="dLegend"></div>
-        </div>
-
-        <div class="grid grid-2">
-          <div class="card card-pad">
-            <div class="card-title">标签</div>
-            <div id="dLabels"></div>
-          </div>
-          <div class="card card-pad">
-            <div class="card-title">通知与处理记录</div>
-            <div class="timeline" id="dTimeline"></div>
-          </div>
-        </div>
+        </form>
       </div>
-      <div class="modal-foot">
-        <button class="btn" id="dSilenceBtn" onclick="openSilence(currentAlert)">🔕 静默</button>
-        <button class="btn btn-primary" id="dAckBtn" onclick="ack(currentAlert);openDetail(currentAlert)">✓ 确认告警</button>
-        <button class="btn" onclick="closeDetail()">关闭</button>
+
+      <h2 class="section-title">通知渠道</h2>
+      <div class="card">
+        <table class="tbl">
+          <thead><tr><th>类型</th><th>名称</th><th>地址</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><span class="tag tag-gray">webhook</span></td>
+              <td>运维群</td>
+              <td class="mono">https://hooks.example/abc?******</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
-    </div>
+    </main>
   </div>
-
-  <!-- 静默模态框 -->
-  <div id="silenceModal" class="modal-mask" style="display:none">
-    <div class="modal">
-      <div class="modal-head"><h3>静默告警</h3><button class="modal-close" onclick="closeSilence()">✕</button></div>
-      <div class="modal-body">
-        <div class="alert alert-warn mb-16">⚠ 静默期内该告警不再发送通知；若指标恢复后再次越限，将产生新的告警。</div>
-        <div class="field"><label>告警</label><input class="input" id="sName" disabled></div>
-        <div class="field"><label>静默时长</label>
-          <select class="input" id="sDur"><option>30 分钟</option><option selected>2 小时</option><option>4 小时</option><option>24 小时</option></select>
-        </div>
-        <div class="field"><label>静默原因</label>
-          <textarea class="input" id="sReason" placeholder="例如：计划内维护窗口 / 已知问题处理中">已知问题处理中，等待扩容审批</textarea>
-        </div>
-      </div>
-      <div class="modal-foot">
-        <button class="btn" onclick="closeSilence()">取消</button>
-        <button class="btn btn-primary" onclick="confirmSilence()">确认静默</button>
-      </div>
-    </div>
-  </div>
-
-</main>
-<script src="../assets/opsx.js"></script>
+</div>
 <script>
-  const el = id => document.getElementById(id);
-  const SEV_TAG = { critical:'tag-red', warning:'tag-yellow', info:'tag-blue' };
-  const SEV_COLOR = { critical:'#ef4444', warning:'#f59e0b', info:'#3b82f6' };
-  const STATUS_TAG = {
-    firing:  '<span class="tag tag-red"><span class="dot"></span>触发中</span>',
-    acked:   '<span class="tag tag-yellow"><span class="dot"></span>已确认</span>',
-    silenced:'<span class="tag tag-gray"><span class="dot"></span>已静默</span>',
-    resolved:'<span class="tag tag-green"><span class="dot"></span>已恢复</span>'
-  };
-
-  /* 告警数据（当前 5 条 + 历史 6 条） */
-  const ALERTS = {
-    a1:{ name:'CPU 过高', rule:'cpu-high', sev:'critical', node:'db-01', ip:'10.0.1.21', group:'prod',
-      expr:'avg by(instance) (rate(node_cpu_seconds_total{mode!="idle"}[5m])) * 100 > 80',
-      value:'92.4%', threshold:'> 80%', fired:'今天 11:32:05', dur:'1h 13m', status:'firing',
-      channels:['钉钉','邮件'], seed:11, base:86, amp:12, max:100, th:80, id:'alt-20261118-0031' },
-    a2:{ name:'节点离线', rule:'node-down', sev:'critical', node:'cache-02', ip:'10.0.1.32', group:'prod',
-      expr:'up{job="node-exporter"} == 0',
-      value:'0（离线）', threshold:'== 0', fired:'今天 10:47:22', dur:'1h 58m', status:'firing',
-      channels:['钉钉','邮件'], offline:true, id:'alt-20261118-0027' },
-    a3:{ name:'磁盘将满', rule:'disk-full', sev:'warning', node:'db-01', ip:'10.0.1.21', group:'prod',
-      expr:'(1 - node_filesystem_avail_bytes{mountpoint="/data"} / node_filesystem_size_bytes{mountpoint="/data"}) * 100 > 85',
-      value:'88.6%', threshold:'> 85%', fired:'今天 12:05:41', dur:'40m', status:'firing',
-      channels:['钉钉'], seed:29, base:84, amp:8, max:100, th:85, id:'alt-20261118-0034' },
-    a4:{ name:'内存不足', rule:'mem-low', sev:'critical', node:'db-01', ip:'10.0.1.21', group:'prod',
-      expr:'(1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 > 90',
-      value:'93.1%', threshold:'> 90%', fired:'今天 09:18:36', dur:'3h 27m', status:'acked',
-      ackBy:'admin', ackAt:'09:25:14', channels:['钉钉','短信'], seed:41, base:90, amp:7, max:100, th:90, id:'alt-20261118-0019' },
-    a5:{ name:'CPU 过高', rule:'cpu-high', sev:'critical', node:'web-02', ip:'10.0.1.12', group:'prod',
-      expr:'avg by(instance) (rate(node_cpu_seconds_total{mode!="idle"}[5m])) * 100 > 80',
-      value:'84.2%', threshold:'> 80%', fired:'今天 12:11:02', dur:'34m', status:'acked',
-      ackBy:'liqiang', ackAt:'12:18:40', channels:['钉钉','邮件'], seed:53, base:80, amp:10, max:100, th:80, id:'alt-20261118-0035' },
-    h1:{ name:'磁盘将满', rule:'disk-full', sev:'warning', node:'web-01', ip:'10.0.1.11', group:'prod',
-      expr:'(1 - node_filesystem_avail_bytes{mountpoint="/data"} / node_filesystem_size_bytes{mountpoint="/data"}) * 100 > 85',
-      value:'71.3%（已回落）', threshold:'> 85%', fired:'今天 08:52:10', resolvedAt:'今天 09:14:33', dur:'22m', status:'resolved',
-      channels:['钉钉'], seed:61, base:84, amp:8, max:100, th:85, recovered:true, id:'alt-20261118-0012' },
-    h2:{ name:'CPU 过高', rule:'cpu-high', sev:'critical', node:'build-01', ip:'10.3.0.8', group:'staging',
-      expr:'avg by(instance) (rate(node_cpu_seconds_total{mode!="idle"}[5m])) * 100 > 80',
-      value:'46.8%（已回落）', threshold:'> 80%', fired:'今天 08:22:41', resolvedAt:'今天 08:41:05', dur:'18m', status:'resolved',
-      channels:['钉钉','邮件'], seed:71, base:85, amp:12, max:100, th:80, recovered:true, id:'alt-20261118-0009' },
-    h3:{ name:'负载过高', rule:'load-high', sev:'warning', node:'web-02', ip:'10.0.1.12', group:'prod',
-      expr:'node_load1 / count without(cpu, mode) (node_cpu_seconds_total{mode="idle"}) > 2',
-      value:'1.1（已回落）', threshold:'> 2', fired:'今天 07:55:12', resolvedAt:'今天 08:10:47', dur:'15m', status:'resolved',
-      channels:['邮件'], seed:83, base:2.3, amp:1.2, max:4, th:2, recovered:true, id:'alt-20261118-0006' },
-    h4:{ name:'内存不足', rule:'mem-low', sev:'critical', node:'cache-01', ip:'10.0.1.31', group:'prod',
-      expr:'(1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 > 90',
-      value:'76.5%（已回落）', threshold:'> 90%', fired:'今天 06:40:22', resolvedAt:'今天 07:25:10', dur:'45m', status:'resolved',
-      channels:['钉钉','短信'], seed:97, base:90, amp:7, max:100, th:90, recovered:true, id:'alt-20261118-0003' },
-    h5:{ name:'节点离线', rule:'node-down', sev:'critical', node:'edge-sh-03', ip:'10.2.0.33', group:'edge',
-      expr:'up{job="node-exporter"} == 0',
-      value:'1（已恢复）', threshold:'== 0', fired:'今天 03:12:44', resolvedAt:'今天 03:26:18', dur:'13m', status:'resolved',
-      channels:['钉钉','邮件'], offline:true, recovered:true, id:'alt-20261118-0001' },
-    h6:{ name:'磁盘 IO 饱和', rule:'disk-io-sat', sev:'warning', node:'build-01', ip:'10.3.0.8', group:'staging',
-      expr:'rate(node_disk_io_time_seconds_total[5m]) * 100 > 90',
-      value:'38.2%（已回落）', threshold:'> 90%', fired:'昨天 23:41:09', resolvedAt:'今天 00:02:51', dur:'22m', status:'resolved',
-      channels:['Webhook'], seed:103, base:88, amp:14, max:100, th:90, recovered:true, id:'alt-20261117-0042' }
-  };
-
-  /* 统计卡 sparkline */
-  spark(el('sparkFiring'),   series(21, 24, 3, 2.4), '#ef4444');
-  spark(el('sparkAcked'),    series(33, 24, 2, 1.6), '#f59e0b');
-  spark(el('sparkNew'),      series(45, 24, 8, 5),   '#3b82f6');
-  spark(el('sparkResolved'), series(57, 24, 15, 6),  '#10b981');
-
-  function showTab(which){
-    el('pane-current').style.display = which === 'current' ? '' : 'none';
-    el('pane-history').style.display = which === 'history' ? '' : 'none';
-    el('tab-current').classList.toggle('active', which === 'current');
-    el('tab-history').classList.toggle('active', which === 'history');
-  }
-
-  /* ---- 详情模态框 ---- */
-  let currentAlert = null;
-
-  function metricPoints(a){
-    if(a.offline){
-      const down = a.recovered
-        ? Array(14).fill(1).concat(Array(16).fill(0), Array(10).fill(1))
-        : Array(18).fill(1).concat(Array(22).fill(0));
-      return down;
-    }
-    const pts = series(a.seed, a.recovered ? 28 : 40, a.base, a.amp);
-    if(a.recovered) return pts.concat(series(a.seed + 1, 12, a.base * 0.55, a.amp * 0.4));
-    return pts;
-  }
-
-  function addSec(hms, sec){
-    const p = hms.split(':').map(Number);
-    let t = p[0] * 3600 + p[1] * 60 + p[2] + sec;
-    const h = Math.floor(t / 3600) % 24, m = Math.floor(t % 3600 / 60), s = t % 60;
-    return [h, m, s].map(v => String(v).padStart(2, '0')).join(':');
-  }
-
-  function timelineFor(a){
-    const firedClock = a.fired.replace(/^(今天|昨天)\s*/, '');
-    const items = [{ t:firedClock, cls:'err', title:'告警触发', body:`${a.name} · ${a.node} · 当前值 ${a.value}` }];
-    a.channels.forEach((c, i) => items.push({
-      t:addSec(firedClock, 3 + i), cls:'ok', title:`${c}通知已发送`,
-      body: c === '钉钉' ? '群「ops-oncall」· @值班工程师'
-          : c === '邮件' ? 'ops***@example.com'
-          : c === '短信' ? '138****8000（值班手机）'
-          : 'POST https://hooks.example.com/alert · 200'
-    }));
-    if(a.ackBy) items.push({ t:a.ackAt, cls:'ok', title:`${a.ackBy} 已确认`, body:'重复通知已暂停，等待处理' });
-    if(a.silence) items.push({ t:'12:45:10', cls:'ok', title:`已静默 ${a.silence}`, body:'静默期内不再发送通知' });
-    if(a.status === 'firing') items.push({ t:'12:42:05', cls:'run', title:'重复提醒', body:'未确认，每 5 分钟重复通知一次' });
-    if(a.resolvedAt){
-      const rc = a.resolvedAt.replace(/^(今天|昨天)\s*/, '');
-      items.push({ t:rc, cls:'ok', title:'告警恢复', body:`指标回到正常区间 · 持续 ${a.dur}` });
-      items.push({ t:addSec(rc, 2), cls:'ok', title:'恢复通知已发送', body:a.channels.join(' / ') });
-    }
-    return items;
-  }
-
-  function openDetail(id){
-    const a = ALERTS[id]; if(!a) return;
-    currentAlert = id;
-    el('dTitle').textContent = '告警详情';
-    el('dTags').innerHTML =
-      `<strong style="font-size:15px">${a.name}</strong>` +
-      `<span class="tag ${SEV_TAG[a.sev]}"><span class="dot"></span>${a.sev}</span>` +
-      STATUS_TAG[a.status] +
-      `<span class="tag tag-gray">${a.node}</span>`;
-    el('dId').textContent = a.id;
-    el('dExpr').textContent = a.expr;
-    el('dValue').innerHTML = `<span style="color:${SEV_COLOR[a.sev]}">${a.value}</span>`;
-    el('dThreshold').textContent = a.threshold;
-    el('dFired').textContent = a.fired;
-    el('dDur').textContent = a.dur;
-    el('dRule').textContent = a.rule;
-
-    const pts = metricPoints(a);
-    const th = a.offline ? 0 : a.th;
-    lineChart(el('dChart'), [
-      { color:SEV_COLOR[a.sev], points:pts },
-      { color:'#64748b', points:Array(pts.length).fill(th) }
-    ], { area:true, max:a.offline ? 1.2 : a.max, min:0 });
-    el('dLegend').innerHTML =
-      `<span><i style="background:${SEV_COLOR[a.sev]}"></i>${a.offline ? 'up（1 = 在线）' : '当前值'}</span>` +
-      `<span><i style="background:#64748b"></i>阈值 ${a.threshold}</span>`;
-
-    el('dLabels').innerHTML = [
-      ['instance', `${a.ip}:9100`], ['job', 'node-exporter'], ['group', a.group],
-      ['severity', a.sev], ['rule_id', a.rule], ['alertname', a.name]
-    ].map(([k, v]) => `<div class="kv"><span class="k mono">${k}</span><span class="v mono">${v}</span></div>`).join('');
-
-    el('dTimeline').innerHTML = timelineFor(a).map(it => `
-      <div class="tl-item ${it.cls}">
-        <div class="tl-head"><strong class="small">${it.title}</strong><span class="tl-time mono">${it.t}</span></div>
-        <div class="tl-body">${it.body}</div>
-      </div>`).join('');
-
-    el('dAckBtn').style.display = a.status === 'firing' ? '' : 'none';
-    el('dSilenceBtn').style.display = (a.status === 'firing' || a.status === 'acked') ? '' : 'none';
-    el('detailModal').style.display = 'flex';
-  }
-  function closeDetail(){ el('detailModal').style.display = 'none'; }
-
-  /* ---- 确认 / 静默 ---- */
-  function ack(id){
-    const a = ALERTS[id]; if(!a || a.status !== 'firing') return;
-    a.status = 'acked'; a.ackBy = 'admin'; a.ackAt = '12:45:10';
-    const st = el('st-' + id), act = el('act-' + id);
-    if(st) st.innerHTML = '<span class="tag tag-yellow"><span class="dot"></span>已确认 · admin</span>';
-    if(act) act.innerHTML = `<div class="row">
-      <button class="btn btn-sm" onclick="openSilence('${id}')">静默</button>
-      <button class="btn btn-sm btn-primary" onclick="openDetail('${id}')">详情</button></div>`;
-  }
-
-  let silenceTarget = null;
-  function openSilence(id){
-    const a = ALERTS[id]; if(!a) return;
-    silenceTarget = id;
-    el('sName').value = `${a.name} · ${a.node}（${a.id}）`;
-    el('silenceModal').style.display = 'flex';
-  }
-  function closeSilence(){ el('silenceModal').style.display = 'none'; }
-  function confirmSilence(){
-    const id = silenceTarget, a = ALERTS[id];
-    a.status = 'silenced'; a.silence = el('sDur').value;
-    const st = el('st-' + id), act = el('act-' + id);
-    if(st) st.innerHTML = `<span class="tag tag-gray"><span class="dot"></span>已静默 · ${a.silence}</span>`;
-    if(act) act.innerHTML = `<div class="row"><button class="btn btn-sm btn-primary" onclick="openDetail('${id}')">详情</button></div>`;
-    closeSilence();
-    if(currentAlert === id && el('detailModal').style.display === 'flex') openDetail(id);
-  }
+function syncSilence(){
+  document.getElementById('createSilence').disabled = !document.getElementById('ends').value;
+}
 </script>
 </body>
 </html>
