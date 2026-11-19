@@ -116,6 +116,11 @@ type RouterOptions struct {
 	// MasterKeyFile is the master key path, used by the key-escrow status
 	// endpoint. When empty, that endpoint returns 501.
 	MasterKeyFile string
+	// Limiter enforces D-20 on remote_write. Nil writes every series.
+	Limiter *tsdb.SeriesLimiter
+	// OnSeriesDrop is called when a remote_write or agent batch drops
+	// series. Nil only logs at the caller.
+	OnSeriesDrop func(nodeID, target string, dropped int)
 }
 
 // NewRouter assembles the management REST API. The middleware chain is
@@ -160,6 +165,13 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 	// Chi matches this static route before the group's catch-all mount.
 	r.Get("/api/v1/openapi.json", openAPIHandler)
 
+	ingest := &ingestAPI{st: st, db: opts.TSDB, limiter: opts.Limiter, onDrop: opts.OnSeriesDrop}
+	r.Post("/api/v1/remote_write", ingest.remoteWrite)
+	r.Get("/api/v1/prom/api/v1/query", ingest.promQuery)
+	r.Post("/api/v1/prom/api/v1/query", ingest.promQuery)
+	r.Get("/api/v1/prom/api/v1/query_range", ingest.promQueryRange)
+	r.Post("/api/v1/prom/api/v1/query_range", ingest.promQueryRange)
+
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Use(CSRF(opts.CSRFEnabled))
 		r.Use(SessionAuth(st, idleTimeout))
@@ -183,6 +195,10 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/tokens", createTokenHandler(opts.Enroll))
 		r.Get("/tokens", listTokensHandler(st))
 		r.Delete("/tokens/{id}", deleteTokenHandler(st))
+
+		r.Post("/api-tokens", createAPITokenHandler(st))
+		r.Get("/api-tokens", listAPITokensHandler(st))
+		r.Delete("/api-tokens/{id}", deleteAPITokenHandler(st))
 
 		r.Get("/metrics/query", metricsQueryHandler(opts.TSDB))
 		r.Get("/metrics/query_range", metricsQueryRangeHandler(opts.TSDB))

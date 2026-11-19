@@ -170,6 +170,10 @@ type Server struct {
 	walMu      sync.Mutex // guards walBacklog
 	walBacklog map[string]WALBacklog
 
+	// OnSeriesDrop is invoked when a metric batch exceeds D-20. Nil
+	// drops the series without an alert; the alert evaluator installs it.
+	OnSeriesDrop func(nodeID, target string, dropped int)
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup // serve loop, deny sweep and session goroutines
@@ -340,6 +344,12 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		Sessions:         taskSessionLookup{srv: s},
 		DataDir:          o.DataDir,
 		MasterKeyFile:    o.MasterKeyFile,
+		Limiter:          s.limiter,
+		OnSeriesDrop: func(nodeID, target string, dropped int) {
+			if s.OnSeriesDrop != nil {
+				s.OnSeriesDrop(nodeID, target, dropped)
+			}
+		},
 	}))
 
 	if *o.UIEnabled {

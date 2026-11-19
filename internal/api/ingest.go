@@ -1,0 +1,147 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package api
+
+import (
+	"io"
+	"net/http"
+
+	"github.com/golang/snappy"
+	"github.com/prometheus/prometheus/prompb"
+
+	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/tsdb"
+)
+
+const remoteNodeKey = "remote"
+
+type ingestAPI struct {
+	st      *store.Store
+	db      *tsdb.DB
+	limiter *tsdb.SeriesLimiter
+	onDrop  func(nodeID, target string, dropped int)
+}
+
+func (a *ingestAPI) remoteWrite(w http.ResponseWriter, r *http.Request) {
+	scope, status := bearerScope(r, a.st)
+	if status != 0 {
+		writeError(w, status, "unauthorized")
+		return
+	}
+	if scope != store.APITokenScopeWrite {
+		writeError(w, http.StatusForbidden, "metrics.write scope required")
+		return
+	}
+	if r.Header.Get("Content-Type") != "application/x-protobuf" {
+		writeError(w, http.StatusUnsupportedMediaType, "content type must be application/x-protobuf")
+		return
+	}
+	if a.db == nil {
+		writeError(w, http.StatusNotImplemented, "metrics storage not configured")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "read body")
+		return
+	}
+	decoded, err := snappy.Decode(nil, body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "snappy decode")
+		return
+	}
+	var req prompb.WriteRequest
+	if err := req.Unmarshal(decoded); err != nil {
+		writeError(w, http.StatusBadRequest, "decode write request")
+		return
+	}
+	series := make([]*prompb.TimeSeries, 0, len(req.Timeseries))
+	for i := range req.Timeseries {
+		series = append(series, &req.Timeseries[i])
+	}
+	target := "remote_write"
+	if len(series) > 0 {
+		for _, l := range series[0].Labels {
+			if l.Name == "job" && l.Value != "" {
+				target = l.Value
+				break
+			}
+		}
+	}
+	dropped := 0
+	if a.limiter != nil {
+		series, dropped = a.limiter.Check(remoteNodeKey, target, series)
+	}
+	if dropped > 0 && a.onDrop != nil {
+		a.onDrop(remoteNodeKey, target, dropped)
+	}
+	if err := a.db.Write(series); err != nil {
+		writeError(w, http.StatusInternalServerError, "write metrics")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *ingestAPI) promQuery(w http.ResponseWriter, r *http.Request) {
+	if !a.allowRead(w, r) {
+		return
+	}
+	if err := mergeForm(r); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid form")
+		return
+	}
+	metricsQueryHandler(a.db)(w, r)
+}
+
+func (a *ingestAPI) promQueryRange(w http.ResponseWriter, r *http.Request) {
+	if !a.allowRead(w, r) {
+		return
+	}
+	if err := mergeForm(r); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid form")
+		return
+	}
+	metricsQueryRangeHandler(a.db)(w, r)
+}
+
+func mergeForm(r *http.Request) error {
+	if err := r.ParseForm(); err != nil {
+		return err
+	}
+	q := r.URL.Query()
+	for k, vs := range r.PostForm {
+		if q.Get(k) != "" {
+			continue
+		}
+		for _, v := range vs {
+			q.Add(k, v)
+		}
+	}
+	r.URL.RawQuery = q.Encode()
+	return nil
+}
+
+func (a *ingestAPI) allowRead(w http.ResponseWriter, r *http.Request) bool {
+	scope, status := bearerScope(r, a.st)
+	if status != 0 {
+		writeError(w, status, "unauthorized")
+		return false
+	}
+	if scope != store.APITokenScopeRead {
+		writeError(w, http.StatusForbidden, "metrics.read scope required")
+		return false
+	}
+	return true
+}

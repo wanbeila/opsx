@@ -134,7 +134,14 @@ func (c *controlService) PushMetrics(stream agentv1.ControlService_PushMetricsSe
 		for _, ts := range batch.GetTimeseries() {
 			series = append(series, toPromTimeSeries(ts))
 		}
-		allowed, _ := c.srv.limiter.Check(c.sess.NodeID, "agent", series)
+		target := batch.GetTarget()
+		if target == "" {
+			target = "agent"
+		}
+		allowed, dropped := c.srv.limiter.Check(c.sess.NodeID, target, series)
+		if dropped > 0 && c.srv.OnSeriesDrop != nil {
+			c.srv.OnSeriesDrop(c.sess.NodeID, target, dropped)
+		}
 		if err := c.srv.tsdb.Write(allowed); err != nil {
 			return status.Errorf(codes.Internal, "write metrics: %v", err)
 		}
