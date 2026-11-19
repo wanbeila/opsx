@@ -643,6 +643,14 @@ func (s *Service) Upgrade(ctx context.Context, depID, newPackageID string) error
 	if err != nil {
 		return err
 	}
+	if err := s.store.UpsertMaintenance(ctx, store.Maintenance{
+		TargetType: "deployment", TargetID: depID, Until: time.Now().Add(time.Hour), Reason: "upgrade",
+	}); err != nil {
+		return err
+	}
+	defer func() {
+		_ = s.store.ClearMaintenance(context.WithoutCancel(ctx), "deployment", depID)
+	}()
 	group, nodeIDs, err := parseTargets(rec.Targets)
 	if err != nil {
 		return err

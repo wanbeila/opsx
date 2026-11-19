@@ -232,7 +232,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		walBacklog: make(map[string]WALBacklog),
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
-	ev := alert.NewEvaluator(st, db, nil, o.Logger)
+	ev := alert.NewEvaluator(st, db, alert.NewNotifier(st), o.Logger)
 	s.OnSeriesDrop = ev.NoteSeriesDrop
 	go s.runAlerts(ev)
 	s.tasks = task.NewService(st, taskSessionLookup{srv: s}, o.Logger, task.WithReconcileWindow(o.ReconcileWindow))

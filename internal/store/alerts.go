@@ -40,7 +40,7 @@ type Rule struct {
 // Alert is one firing, resolved, or suppressed instance.
 type Alert struct {
 	ID, RuleID, Fingerprint, State, Labels, Annotations string
-	StartsAt, EndsAt                                    time.Time
+	StartsAt, EndsAt, NotifiedAt                        time.Time
 }
 
 // SeedBuiltinRules inserts rules that are not already present. An existing
@@ -116,7 +116,7 @@ func (s *Store) UpsertFiringAlert(ctx context.Context, alert Alert) (created boo
 // ListAlertsByRule returns alerts of one rule in one state.
 func (s *Store) ListAlertsByRule(ctx context.Context, ruleID, state string) ([]Alert, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, rule_id, fingerprint, state, labels, annotations, starts_at, ends_at
+		`SELECT id, rule_id, fingerprint, state, labels, annotations, starts_at, ends_at, notified_at
 		 FROM alerts WHERE rule_id = ? AND state = ? ORDER BY starts_at`, ruleID, state)
 	if err != nil {
 		return nil, fmt.Errorf("store: list alerts %q: %w", ruleID, err)
@@ -175,13 +175,16 @@ type alertScanner interface {
 
 func scanAlert(row alertScanner) (Alert, error) {
 	var alert Alert
-	var starts, ends int64
-	if err := row.Scan(&alert.ID, &alert.RuleID, &alert.Fingerprint, &alert.State, &alert.Labels, &alert.Annotations, &starts, &ends); err != nil {
-		return Alert{}, fmt.Errorf("store: scan alert: %w", err)
+	var starts, ends, notified int64
+	if err := row.Scan(&alert.ID, &alert.RuleID, &alert.Fingerprint, &alert.State, &alert.Labels, &alert.Annotations, &starts, &ends, &notified); err != nil {
+		return Alert{}, err
 	}
 	alert.StartsAt = time.UnixMilli(starts)
 	if ends > 0 {
 		alert.EndsAt = time.UnixMilli(ends)
+	}
+	if notified > 0 {
+		alert.NotifiedAt = time.UnixMilli(notified)
 	}
 	return alert, nil
 }

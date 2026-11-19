@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"sort"
 	"strconv"
@@ -35,9 +36,8 @@ import (
 	"github.com/suaniao-tech/opsx/internal/tsdb"
 )
 
-// Notifier is called when an alert becomes firing. Task 8 replaces the
-// test counter with real channels.
-type Notifier interface {
+// AlertSender is called when an alert should be delivered.
+type AlertSender interface {
 	Notify(ctx context.Context, alert store.Alert) error
 }
 
@@ -45,7 +45,7 @@ type Notifier interface {
 type Evaluator struct {
 	store    *store.Store
 	db       *tsdb.DB
-	notifier Notifier
+	notifier AlertSender
 	log      *slog.Logger
 
 	mu      sync.Mutex
@@ -54,7 +54,7 @@ type Evaluator struct {
 
 // NewEvaluator builds an evaluator. A nil logger uses slog.Default.
 // A nil notifier records alerts without sending.
-func NewEvaluator(st *store.Store, db *tsdb.DB, notifier Notifier, logger *slog.Logger) *Evaluator {
+func NewEvaluator(st *store.Store, db *tsdb.DB, notifier AlertSender, logger *slog.Logger) *Evaluator {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -276,16 +276,23 @@ func (e *Evaluator) sync(ctx context.Context, ruleID string, active map[string]m
 	for fp, lbls := range active {
 		e.fire(ctx, ruleID, fp, lbls, nil, now)
 	}
-	firing, err := e.store.ListAlertsByRule(ctx, ruleID, store.AlertFiring)
-	if err != nil {
-		return err
-	}
-	for _, alert := range firing {
-		if _, ok := active[alert.Fingerprint]; ok {
-			continue
-		}
-		if err := e.store.ResolveAlert(ctx, alert.ID, now); err != nil {
+	for _, state := range []string{store.AlertFiring, store.AlertSuppressed} {
+		rows, err := e.store.ListAlertsByRule(ctx, ruleID, state)
+		if err != nil {
 			return err
+		}
+		for _, alert := range rows {
+			if _, ok := active[alert.Fingerprint]; ok {
+				continue
+			}
+			alert.State = store.AlertResolved
+			alert.EndsAt = now
+			if err := e.store.PutAlert(ctx, alert); err != nil {
+				return err
+			}
+			if e.notifier != nil {
+				_ = e.notifier.Notify(ctx, alert)
+			}
 		}
 	}
 	return nil
@@ -297,17 +304,72 @@ func (e *Evaluator) fire(ctx context.Context, ruleID, fp string, lbls, ann map[s
 	if ann != nil {
 		annRaw, _ = json.Marshal(ann)
 	}
-	created, err := e.store.UpsertFiringAlert(ctx, store.Alert{
-		ID: fp, RuleID: ruleID, Fingerprint: fp, Labels: string(raw), Annotations: string(annRaw), StartsAt: now,
-	})
+	sup, err := e.isSuppressed(ctx, lbls, now)
 	if err != nil {
+		e.log.Warn("alert: suppression lookup", "rule", ruleID, "err", err)
+		return
+	}
+	existing, err := e.store.GetAlertByFingerprint(ctx, fp)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		e.log.Warn("alert: load firing", "rule", ruleID, "err", err)
+		return
+	}
+	found := err == nil
+	alert := store.Alert{
+		ID: fp, RuleID: ruleID, Fingerprint: fp, Labels: string(raw), Annotations: string(annRaw), StartsAt: now,
+	}
+	if found && existing.State != store.AlertResolved {
+		alert.StartsAt = existing.StartsAt
+		alert.NotifiedAt = existing.NotifiedAt
+	}
+	if sup {
+		alert.State = store.AlertSuppressed
+		if err := e.store.PutAlert(ctx, alert); err != nil {
+			e.log.Warn("alert: store suppressed", "rule", ruleID, "err", err)
+		}
+		return
+	}
+	alert.State = store.AlertFiring
+	send := !found || existing.State != store.AlertFiring || existing.NotifiedAt.IsZero() || !now.Before(existing.NotifiedAt.Add(notifyRepeat))
+	if send {
+		alert.NotifiedAt = now
+	}
+	if err := e.store.PutAlert(ctx, alert); err != nil {
 		e.log.Warn("alert: store firing", "rule", ruleID, "err", err)
 		return
 	}
-	if !created || e.notifier == nil {
-		return
+	if send && e.notifier != nil {
+		_ = e.notifier.Notify(ctx, alert)
 	}
-	_ = e.notifier.Notify(ctx, store.Alert{ID: fp, RuleID: ruleID, Fingerprint: fp, State: store.AlertFiring, Labels: string(raw), StartsAt: now})
+}
+
+func (e *Evaluator) isSuppressed(ctx context.Context, lbls map[string]string, now time.Time) (bool, error) {
+	silences, err := e.store.ListActiveSilences(ctx, now)
+	if err != nil {
+		return false, err
+	}
+	for _, sil := range silences {
+		if labelMatch(sil.Matchers, lbls) {
+			return true, nil
+		}
+	}
+	windows, err := e.store.ListActiveMaintenance(ctx, now)
+	if err != nil {
+		return false, err
+	}
+	for _, m := range windows {
+		switch m.TargetType {
+		case "node":
+			if lbls["node_id"] == m.TargetID {
+				return true, nil
+			}
+		case "deployment":
+			if lbls["deployment"] == m.TargetID {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func fingerprint(ruleID string, lbls map[string]string) string {

@@ -83,14 +83,30 @@ type fakeAgent struct {
 	failIf    func(*agentv1.TaskSpec) bool
 	reloads   []*agentv1.ScrapeTargets
 	reloadErr error
+	// blockOn, when positive, makes the Nth RunTask signal entered and
+	// wait for hold before returning. Both channels are optional.
+	blockOn int
+	entered chan struct{}
+	hold    chan struct{}
 }
 
 func (f *fakeAgent) RunTask(ctx context.Context, in *agentv1.TaskSpec, _ ...grpc.CallOption) (grpc.ServerStreamingClient[agentv1.TaskEvent], error) {
 	f.mu.Lock()
 	f.spec = in
 	f.specs = append(f.specs, in)
+	n := len(f.specs)
 	fail := f.failTask || (f.failIf != nil && f.failIf(in))
+	block := f.blockOn > 0 && n == f.blockOn
+	entered, hold := f.entered, f.hold
 	f.mu.Unlock()
+	if block {
+		if entered != nil {
+			close(entered)
+		}
+		if hold != nil {
+			<-hold
+		}
+	}
 	terminal := task.EventTaskSucceeded
 	if fail {
 		terminal = task.EventTaskFailed
