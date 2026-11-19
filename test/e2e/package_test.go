@@ -370,8 +370,9 @@ func runPackageAgent(t *testing.T, e *taskEnv, workDir, cacheDir string) {
 		agentDone <- agent.Run(agentCtx, agent.Options{
 			Config: e.cfg,
 			Policy: agent.Policy{
-				Mode:  agent.ModeManage,
-				Paths: agent.Paths{Writable: []string{workDir}},
+				Mode:    agent.ModeManage,
+				Paths:   agent.Paths{Writable: []string{workDir}},
+				Systemd: agent.Systemd{UnitPrefix: "opsx-"},
 			},
 			Timing:                wire.Timing{Interval: 100 * time.Millisecond},
 			MetricsInterval:       time.Hour,
