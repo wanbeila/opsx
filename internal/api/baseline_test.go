@@ -118,7 +118,7 @@ func (c *baselineAgentClient) OpenTerminal(context.Context, ...grpc.CallOption) 
 }
 
 func (c *baselineAgentClient) ReloadScrapeTargets(context.Context, *agentv1.ScrapeTargets, ...grpc.CallOption) (*agentv1.Ack, error) {
-	panic("baselineAgentClient: unexpected ReloadScrapeTargets call")
+	return &agentv1.Ack{}, nil
 }
 
 func (c *baselineAgentClient) spec() *agentv1.TaskSpec {

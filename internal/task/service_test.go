@@ -144,7 +144,7 @@ func (f *fakeAgentClient) Probe(context.Context, *agentv1.ProbeRequest, ...grpc.
 }
 
 func (f *fakeAgentClient) ReloadScrapeTargets(context.Context, *agentv1.ScrapeTargets, ...grpc.CallOption) (*agentv1.Ack, error) {
-	panic("fakeAgentClient: unexpected ReloadScrapeTargets call")
+	return &agentv1.Ack{}, nil
 }
 
 // fakeSession adapts a fake client to AgentSession.

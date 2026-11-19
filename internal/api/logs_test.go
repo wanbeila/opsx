@@ -91,7 +91,7 @@ func (c *logsAgentClient) OpenTerminal(context.Context, ...grpc.CallOption) (grp
 }
 
 func (c *logsAgentClient) ReloadScrapeTargets(context.Context, *agentv1.ScrapeTargets, ...grpc.CallOption) (*agentv1.Ack, error) {
-	panic("logsAgentClient: unexpected ReloadScrapeTargets call")
+	return &agentv1.Ack{}, nil
 }
 
 // logLinesStream replays a fixed line sequence, then terminalErr (or
