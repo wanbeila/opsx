@@ -63,6 +63,14 @@ func (c *controlService) Hello(ctx context.Context, req *agentv1.HelloRequest) (
 	}); err != nil {
 		return nil, status.Errorf(codes.Internal, "record hello: %v", err)
 	}
+	if c.srv.deployments != nil {
+		nodeID := c.sess.NodeID
+		go func() {
+			pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			_ = c.srv.deployments.PushScrapeTargets(pushCtx, nodeID)
+		}()
+	}
 	return &agentv1.HelloResponse{
 		NodeId:        c.sess.NodeID,
 		ServerVersion: c.srv.opts.Version,

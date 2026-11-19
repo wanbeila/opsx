@@ -60,6 +60,7 @@ type testAgent struct {
 	sess    *yamux.Session
 	cc      *grpc.ClientConn
 	control agentv1.ControlServiceClient
+	agent   agentv1.AgentServiceServer
 }
 
 // testNode enrolls a fresh node directly through enroll.Service and builds
@@ -120,7 +121,11 @@ func (ta *testAgent) connect(t *testing.T, srv *Server) {
 	cc, err := wire.ClientConn(sess)
 	require.NoError(t, err)
 	agentSrv := grpc.NewServer()
-	agentv1.RegisterAgentServiceServer(agentSrv, &fakeAgentService{hostname: ta.hostname})
+	agent := ta.agent
+	if agent == nil {
+		agent = &fakeAgentService{hostname: ta.hostname}
+	}
+	agentv1.RegisterAgentServiceServer(agentSrv, agent)
 	go func() { _ = agentSrv.Serve(sess) }()
 	t.Cleanup(func() {
 		agentSrv.Stop()
@@ -135,11 +140,23 @@ func (ta *testAgent) connect(t *testing.T, srv *Server) {
 // fakeAgentService implements only GetFacts, returning a fixed hostname.
 type fakeAgentService struct {
 	agentv1.UnimplementedAgentServiceServer
-	hostname string
+	hostname  string
+	reloadErr error
+	reloaded  chan *agentv1.ScrapeTargets
 }
 
 func (f *fakeAgentService) GetFacts(context.Context, *agentv1.FactsRequest) (*agentv1.Facts, error) {
 	return &agentv1.Facts{Hostname: f.hostname}, nil
+}
+
+func (f *fakeAgentService) ReloadScrapeTargets(_ context.Context, req *agentv1.ScrapeTargets) (*agentv1.Ack, error) {
+	if f.reloaded != nil {
+		f.reloaded <- proto.Clone(req).(*agentv1.ScrapeTargets)
+	}
+	if f.reloadErr != nil {
+		return nil, f.reloadErr
+	}
+	return &agentv1.Ack{}, nil
 }
 
 // requireNodeStatus polls until the node reaches the wanted status.

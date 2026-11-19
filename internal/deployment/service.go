@@ -51,6 +51,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/deploy"
 	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/gateway"
+	"github.com/suaniao-tech/opsx/internal/metrics"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
@@ -74,6 +75,7 @@ type Service struct {
 	tasks    *task.Service
 	sessions task.SessionLookup
 	log      *slog.Logger
+	scrape   *metrics.Sync
 
 	// secrets, cfg and ext back binding resolution (resolveContext): site-
 	// and instance-level secret injection, referenced config groups and
@@ -142,6 +144,7 @@ func NewService(st *store.Store, tasks *task.Service, sessions task.SessionLooku
 		cfg:          cfg,
 		ext:          ext,
 		log:          logger,
+		scrape:       metrics.NewSync(st, sessions, logger),
 		PollInterval: DefaultPollInterval,
 	}
 }
@@ -192,9 +195,60 @@ func (s *Service) List(ctx context.Context) ([]store.DeploymentRecord, error) {
 	return records, nil
 }
 
-// Delete removes the deployment and its per-node state.
+// Delete removes the deployment and its per-node state, then tells each
+// former target node to drop this deployment's scrape targets.
 func (s *Service) Delete(ctx context.Context, id string) error {
-	return s.store.DeleteDeployment(ctx, id)
+	nodes, err := s.store.ListDeploymentNodes(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := s.store.DeleteDeployment(ctx, id); err != nil {
+		return err
+	}
+	for _, n := range nodes {
+		_ = s.PushScrapeTargets(ctx, n.NodeID)
+	}
+	return nil
+}
+
+// PushScrapeTargets sends the node's stored scrape targets. Offline nodes
+// and RPC failures are logged inside the sync and do not fail the caller.
+func (s *Service) PushScrapeTargets(ctx context.Context, nodeID string) error {
+	return s.scrape.Push(ctx, nodeID)
+}
+
+// recordScrapeTargets renders the package metrics block and replaces the
+// node's stored targets, then pushes them. A bad port or a failed push is
+// logged and does not change the node status.
+func (s *Service) recordScrapeTargets(ctx context.Context, rec store.DeploymentRecord, pkg *pkgformat.Package, nodeID string, rctx render.ValidateContext) {
+	targets := make([]store.ScrapeTarget, 0, len(pkg.Metrics))
+	for i, m := range pkg.Metrics {
+		port, err := render.Render(m.Port, rctx)
+		if err != nil {
+			s.log.Warn("deployment: render scrape port", "deployment", rec.Name, "err", err)
+			continue
+		}
+		url, err := metrics.RenderScrapeURL(port, m.Path)
+		if err != nil {
+			s.log.Warn("deployment: scrape url", "deployment", rec.Name, "port", port, "err", err)
+			continue
+		}
+		targets = append(targets, store.ScrapeTarget{
+			ID:              fmt.Sprintf("%s/%s/%d", rec.ID, nodeID, i),
+			DeploymentID:    rec.ID,
+			NodeID:          nodeID,
+			Job:             metrics.ScrapeJob(pkg.Metadata.Name, m.Companion),
+			Instance:        rec.Name,
+			Version:         pkg.Metadata.Version,
+			URL:             url,
+			IntervalSeconds: 15,
+		})
+	}
+	if err := s.store.ReplaceScrapeTargets(ctx, rec.ID, nodeID, targets); err != nil {
+		s.log.Warn("deployment: store scrape targets", "deployment", rec.Name, "node", nodeID, "err", err)
+		return
+	}
+	_ = s.PushScrapeTargets(ctx, nodeID)
 }
 
 // Nodes returns the per-node rollout state of a deployment, ordered by node id.
@@ -555,7 +609,11 @@ func (s *Service) deployNode(ctx context.Context, rec store.DeploymentRecord, dp
 		return err
 	}
 	if final.Status == store.TaskStatusSucceeded {
-		return s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusRunning, dp.pkg.Metadata.Version, nb.layout.Release)
+		if err := s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusRunning, dp.pkg.Metadata.Version, nb.layout.Release); err != nil {
+			return err
+		}
+		s.recordScrapeTargets(ctx, rec, dp.pkg, nodeID, nb.ctxData)
+		return nil
 	}
 	if err := s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusFailed, "", nb.layout.Release); err != nil {
 		return err
@@ -726,11 +784,15 @@ func (s *Service) upgradeNode(ctx context.Context, rec store.DeploymentRecord, n
 		return err
 	}
 	if final.Status == store.TaskStatusSucceeded {
-		return s.upsertNode(ctx, store.DeploymentNode{
+		if err := s.upsertNode(ctx, store.DeploymentNode{
 			DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusRunning,
 			CurrentVersion: newDP.pkg.Metadata.Version, ReleaseDir: nb.layout.Release,
 			PreviousVersion: prevVersion, PreviousReleaseDir: prevRelease,
-		})
+		}); err != nil {
+			return err
+		}
+		s.recordScrapeTargets(ctx, rec, newDP.pkg, nodeID, nb.ctxData)
+		return nil
 	}
 	return s.failUpgrade(ctx, rec, newDP, oldDP, nodeID, values, prevVersion, prevRelease, nb.layout.Release,
 		fmt.Errorf("task %s ended with status %s", t.ID, final.Status))

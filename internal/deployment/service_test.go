@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -75,11 +76,13 @@ func (f *fakeStream) RecvMsg(any) error            { return nil }
 // reports every item ok with a current agent clock so the package preflight
 // passes. The remaining methods are unused stubs.
 type fakeAgent struct {
-	mu       sync.Mutex
-	spec     *agentv1.TaskSpec
-	specs    []*agentv1.TaskSpec
-	failTask bool
-	failIf   func(*agentv1.TaskSpec) bool
+	mu        sync.Mutex
+	spec      *agentv1.TaskSpec
+	specs     []*agentv1.TaskSpec
+	failTask  bool
+	failIf    func(*agentv1.TaskSpec) bool
+	reloads   []*agentv1.ScrapeTargets
+	reloadErr error
 }
 
 func (f *fakeAgent) RunTask(ctx context.Context, in *agentv1.TaskSpec, _ ...grpc.CallOption) (grpc.ServerStreamingClient[agentv1.TaskEvent], error) {
@@ -115,7 +118,14 @@ func (f *fakeAgent) GetFacts(context.Context, *agentv1.FactsRequest, ...grpc.Cal
 	return &agentv1.Facts{}, nil
 }
 
-func (f *fakeAgent) ReloadScrapeTargets(context.Context, *agentv1.ScrapeTargets, ...grpc.CallOption) (*agentv1.Ack, error) {
+func (f *fakeAgent) ReloadScrapeTargets(_ context.Context, in *agentv1.ScrapeTargets, _ ...grpc.CallOption) (*agentv1.Ack, error) {
+	f.mu.Lock()
+	f.reloads = append(f.reloads, in)
+	err := f.reloadErr
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	return &agentv1.Ack{}, nil
 }
 
@@ -1385,4 +1395,62 @@ func TestUpgradeRouteConflictFailsNode(t *testing.T) {
 	require.Contains(t, buf.String(), "gateway route conflict")
 	require.Contains(t, buf.String(), "appa")
 	require.Contains(t, buf.String(), "appb")
+}
+
+func TestRunningDeployPushesTargets(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	pkgID := putSystemdPackage(t, st, arts, "testapp")
+	rec, err := st.GetPackage(context.Background(), pkgID)
+	require.NoError(t, err)
+	rec.Manifest = append(rec.Manifest, []byte("\nmetrics:\n  - port: \"9187\"\n    path: /metrics\n")...)
+	require.NoError(t, st.PutPackage(context.Background(), rec))
+
+	agent := &fakeAgent{}
+	svc, _ := newTestService(t, st, fakeSessions{"node-1": agent})
+	ctx := context.Background()
+	createNode(t, st, "node-1", "prod")
+	saveFacts(t, st, "node-1", "linux", "amd64")
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-1", Name: "myapp", PackageID: pkgID, Runtime: "systemd",
+		Targets: `{"nodes":["node-1"]}`,
+	}))
+	require.NoError(t, svc.Deploy(ctx, "dep-1"))
+	require.Equal(t, store.DeploymentNodeStatusRunning, nodeState(t, st, "dep-1", "node-1").Status)
+
+	rows, err := st.ListScrapeTargetsByNode(ctx, "node-1")
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "http://127.0.0.1:9187/metrics", rows[0].URL)
+
+	agent.mu.Lock()
+	defer agent.mu.Unlock()
+	require.Len(t, agent.reloads, 1)
+	require.Len(t, agent.reloads[0].GetTargets(), 1)
+	require.Equal(t, "http://127.0.0.1:9187/metrics", agent.reloads[0].GetTargets()[0].GetUrl())
+}
+
+func TestScrapePushFailureDoesNotFailDeploy(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	pkgID := putSystemdPackage(t, st, arts, "testapp")
+	rec, err := st.GetPackage(context.Background(), pkgID)
+	require.NoError(t, err)
+	rec.Manifest = append(rec.Manifest, []byte("\nmetrics:\n  - port: \"9187\"\n")...)
+	require.NoError(t, st.PutPackage(context.Background(), rec))
+
+	agent := &fakeAgent{reloadErr: errors.New("reload failed")}
+	svc, _ := newTestService(t, st, fakeSessions{"node-1": agent})
+	ctx := context.Background()
+	createNode(t, st, "node-1", "prod")
+	saveFacts(t, st, "node-1", "linux", "amd64")
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-1", Name: "myapp", PackageID: pkgID, Runtime: "systemd",
+		Targets: `{"nodes":["node-1"]}`,
+	}))
+	require.NoError(t, svc.Deploy(ctx, "dep-1"))
+	require.Equal(t, store.DeploymentNodeStatusRunning, nodeState(t, st, "dep-1", "node-1").Status)
+	agent.mu.Lock()
+	defer agent.mu.Unlock()
+	require.Len(t, agent.reloads, 1)
 }
