@@ -32,7 +32,9 @@ import (
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/external"
+	"github.com/suaniao-tech/opsx/internal/gateway"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
+	"github.com/suaniao-tech/opsx/internal/product"
 	"github.com/suaniao-tech/opsx/internal/sitesecret"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
@@ -70,6 +72,16 @@ type RouterOptions struct {
 	// (create/list/get/delete, deploy/upgrade/rollback, preview). When
 	// nil, they return 501 until the deployment service is wired in.
 	Deployments *deployment.Service
+	// Products backs the installed-product endpoints (list/get/install/
+	// delete, upgrade/resume/plan, pending-backups/confirm-backup and
+	// per-component rollback). When nil, they return 501 until the
+	// product service is wired in. The bundle list is store-backed and
+	// works without it.
+	Products *product.Service
+	// GatewayRoutes backs the custom gateway route endpoints (list/
+	// register/delete, check-conflicts). When nil, they return 501 until
+	// the gateway route service is wired in.
+	GatewayRoutes *gateway.Service
 	// ConfigGroups backs the config group endpoints (CRUD plus apply).
 	// When nil, they return 501 until the config service is wired in;
 	// apply additionally requires Deployments.
@@ -118,7 +130,9 @@ type RouterOptions struct {
 // external service and site secret endpoints require
 // RouterOptions.ConfigGroups, RouterOptions.ExternalServices and
 // RouterOptions.SiteSecrets respectively (config group apply additionally
-// requires RouterOptions.Deployments).
+// requires RouterOptions.Deployments). The installed-product endpoints
+// require RouterOptions.Products (the bundle list is store-backed) and
+// the custom gateway route endpoints require RouterOptions.GatewayRoutes.
 func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 	idleTimeout := opts.SessionIdleTimeout
 	if idleTimeout <= 0 {
@@ -197,6 +211,29 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/deployments/{id}/upgrade", upgradeDeploymentHandler(opts.Deployments, opts.ExternalServices))
 		r.Post("/deployments/{id}/rollback", rollbackDeploymentHandler(opts.Deployments))
 		r.Get("/deployments/{id}/preview", deploymentPreviewHandler(opts.Deployments))
+		// Product versions (Bundles): the bundle list is store-backed;
+		// install expands a bundle synchronously (201), upgrade/resume/
+		// component rollback run asynchronously (202) and the UI polls
+		// the product state. Plan previews an upgrade read-only;
+		// pending-backups/confirm-backup drive the D-35 backup pause.
+		r.Get("/bundles", listBundlesHandler(st))
+		r.Get("/products", listProductsHandler(opts.Products))
+		r.Post("/products/install", installProductHandler(opts.Products))
+		r.Get("/products/{name}", getProductHandler(opts.Products))
+		r.Delete("/products/{name}", deleteProductHandler(opts.Products))
+		r.Post("/products/{name}/upgrade", upgradeProductHandler(opts.Products, st))
+		r.Post("/products/{name}/resume", resumeProductHandler(opts.Products))
+		r.Get("/products/{name}/plan", productPlanHandler(opts.Products))
+		r.Get("/products/{name}/pending-backups", pendingBackupsHandler(opts.Products))
+		r.Post("/products/{name}/confirm-backup", confirmProductBackupHandler(opts.Products, st))
+		r.Post("/products/{name}/components/{component}/rollback", rollbackProductComponentHandler(opts.Products, st))
+		// Custom gateway routes: register parses the GatewayRoute YAML
+		// manifest (nested overlaps warn via the response's warnings
+		// field); check-conflicts previews the pairwise route overlap.
+		r.Get("/gateway-routes", listGatewayRoutesHandler(opts.GatewayRoutes))
+		r.Post("/gateway-routes", registerGatewayRouteHandler(opts.GatewayRoutes))
+		r.Delete("/gateway-routes/{name}", deleteGatewayRouteHandler(opts.GatewayRoutes))
+		r.Post("/gateway-routes/check-conflicts", checkGatewayRouteConflictsHandler(opts.GatewayRoutes))
 		// Shared configuration groups: CRUD plus apply, which redeploys
 		// every affected deployment asynchronously (202).
 		r.Get("/config-groups", listConfigGroupsHandler(opts.ConfigGroups))

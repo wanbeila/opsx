@@ -57,6 +57,9 @@ const openAPISpec = `{
     { "name": "baseline", "description": "服务器基线应用" },
     { "name": "packages", "description": "安装包导入与查询" },
     { "name": "deployments", "description": "部署实例管理（创建/部署/升级/回滚/预览）" },
+    { "name": "bundles", "description": "产品版本（Bundle）登记列表" },
+    { "name": "products", "description": "已安装产品（安装/升级/恢复/计划/备份确认/组件回滚/删除）" },
+    { "name": "gateway-routes", "description": "自定义网关路由（登记/列表/删除/冲突检查）" },
     { "name": "config-groups", "description": "共享配置组（CRUD + 应用重部署）" },
     { "name": "external-services", "description": "外部服务（登记校验/健康复查/建库脚本）" },
     { "name": "site-secrets", "description": "站点密钥元数据与轮换（永不返回值）" },
@@ -1220,6 +1223,644 @@ const openAPISpec = `{
           "500": { "$ref": "#/components/responses/InternalError" },
           "501": {
             "description": "未配置部署服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/bundles": {
+      "get": {
+        "tags": ["bundles"],
+        "summary": "产品版本列表",
+        "description": "返回全部已登记的产品版本（Bundle），每条携带 bundle.yaml 原文（manifest），安装向导从中解析 components/topologies/stages。基于存储直接读取，无需产品服务。",
+        "operationId": "listBundles",
+        "responses": {
+          "200": {
+            "description": "产品版本列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BundleList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/products": {
+      "get": {
+        "tags": ["products"],
+        "summary": "已安装产品列表",
+        "description": "返回全部已安装产品（最新优先），每个产品携带组件滚动状态（components）。未配置产品服务时返回 501。",
+        "operationId": "listProducts",
+        "responses": {
+          "200": {
+            "description": "已安装产品列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ProductList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置产品服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/install": {
+      "post": {
+        "tags": ["products"],
+        "summary": "安装产品",
+        "description": "把已登记 Bundle 展开为组件部署并按阶段顺序同步执行（小包秒级；大安装异步化留 P6）。安装前完成全部校验：组件包在库、independent_rollback⇒switch、外部替代有效、拓扑/节点分配、必填参数、网关路由冲突（相同路径阻止，前缀嵌套仅警告）。成功返回 201 裸产品对象；产品名重复 409，Bundle 未登记 404，路由冲突 409，校验或阶段失败 400（阶段失败会保留 failed 产品供诊断）。未配置产品服务时返回 501。",
+        "operationId": "installProduct",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/InstallProductRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "安装完成，产品 running",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Product" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "产品名重复或网关路由冲突",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置产品服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{name}": {
+      "get": {
+        "tags": ["products"],
+        "summary": "产品详情",
+        "description": "返回裸产品对象（含 components 组件滚动状态），与安装响应同形。未知名称返回 404。未配置产品服务时返回 501。",
+        "operationId": "getProduct",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "产品名（Bundle metadata.name）",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "产品对象",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Product" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置产品服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": ["products"],
+        "summary": "删除产品",
+        "description": "删除 failed 或 installing 状态的产品，级联删除其组件部署与组件状态。running/upgrading/awaiting_backup 产品须先卸载（卸载留 P6），返回 409；未知名称 404。未配置产品服务时返回 501。",
+        "operationId": "deleteProduct",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "产品名",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": { "description": "删除成功" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "产品状态不允许删除（仅 failed/installing 可删）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置产品服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{name}/upgrade": {
+      "post": {
+        "tags": ["products"],
+        "summary": "升级产品",
+        "description": "异步把产品升级到已登记的目标 Bundle 版本：按阶段顺序逐组件升级，失败时按回滚边界（D-31）处理。可选 values 先合并进对应组件部署的存储值，使计划中的新必填参数生效。立即返回 202 {\"status\":\"upgrading\"}，客户端轮询产品状态直至终态（running/failed/awaiting_backup）。缺少 version 返回 400，产品或目标版本未登记 404，非 running/failed 状态 409，values 引用未知或外部替代组件 400。未配置产品服务时返回 501。",
+        "operationId": "upgradeProduct",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "产品名",
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpgradeProductRequest" }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "升级已开始（异步）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ProductAccepted" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "产品状态不允许升级",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置产品服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{name}/resume": {
+      "post": {
+        "tags": ["products"],
+        "summary": "从失败阶段继续升级",
+        "description": "异步从 failed 产品的失败阶段（current_stage）继续升级，已成功阶段不重放；目标版本从组件状态恢复。立即返回 202 {\"status\":\"upgrading\"}。仅 failed 产品可继续（409）；awaiting_backup 须先确认备份（D-35，409）；未知名称 404。未配置产品服务时返回 501。",
+        "operationId": "resumeProduct",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "产品名",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "继续升级已开始（异步）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ProductAccepted" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "产品状态不允许继续（非 failed，或等待备份确认）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置产品服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{name}/plan": {
+      "get": {
+        "tags": ["products"],
+        "summary": "升级计划预览",
+        "description": "零副作用预览升级到目标版本：阶段时间线（回滚边界标记 boundary_after）、组件版本变化、新必填参数、将暂停等待的外部备份与网关路由冲突（冲突在计划中展示而非阻止）。缺少 version 返回 400，产品或版本未登记 404，预检失败 400。未配置产品服务时返回 501。",
+        "operationId": "productPlan",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "产品名",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "description": "目标 Bundle 版本",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "升级计划",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UpgradePlan" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置产品服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{name}/pending-backups": {
+      "get": {
+        "tags": ["products"],
+        "summary": "待确认备份列表",
+        "description": "列出 awaiting_backup 产品仍待确认的外部服务备份（组件/外部服务/库名）。仅 awaiting_backup 产品有待确认备份（其他状态 409）；未知名称 404。未配置产品服务时返回 501。",
+        "operationId": "pendingBackups",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "产品名",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "待确认备份列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PendingBackupsResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "产品不处于 awaiting_backup 状态",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置产品服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{name}/confirm-backup": {
+      "post": {
+        "tags": ["products"],
+        "summary": "确认外部备份",
+        "description": "记录一个组件的外部备份确认（操作人为会话用户名），全部待确认组件确认后同步继续升级。成功返回 204；缺少 component/backup_id 返回 400，产品或组件不存在 404，状态冲突 409。审计 product.confirm_backup 由本端点写入，params 含 operator/backup_id/component（D-35）。未配置产品服务时返回 501。",
+        "operationId": "confirmBackup",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "产品名",
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ConfirmBackupRequest" }
+            }
+          }
+        },
+        "responses": {
+          "204": { "description": "确认成功（全部确认后升级已继续）" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "产品或组件不处于 awaiting_backup 状态",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置产品服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/products/{name}/components/{component}/rollback": {
+      "post": {
+        "tags": ["products"],
+        "summary": "单独回滚组件",
+        "description": "异步把组件的部署切回其 previous 版本，立即返回 202 {\"status\":\"rolling_back\"}。门控同步预检（D-31）：越过回滚边界后仅 independent_rollback 组件可回滚（409）；外部替代组件、无 previous 版本、非 running/failed 产品同样 409；产品或组件不存在 404。未配置产品服务时返回 501。",
+        "operationId": "rollbackProductComponent",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "产品名",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "component",
+            "in": "path",
+            "required": true,
+            "description": "组件名",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "回滚已开始（异步）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ProductAccepted" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "回滚门控拒绝（越过边界/无 previous/外部替代/状态不允许）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置产品服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/gateway-routes": {
+      "get": {
+        "tags": ["gateway-routes"],
+        "summary": "自定义网关路由列表",
+        "description": "返回全部已登记自定义路由（按名称排序）。空 host 表示默认（同机）网关。未配置网关路由服务时返回 501。",
+        "operationId": "listGatewayRoutes",
+        "responses": {
+          "200": {
+            "description": "路由列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/GatewayRouteList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置网关路由服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": ["gateway-routes"],
+        "summary": "登记自定义网关路由",
+        "description": "解析 GatewayRoute YAML 清单并登记。与已登记路由 host+path 相同（尾斜杠归一化后）阻止登记（409）；前缀嵌套允许，仅警告并在 201 响应的 warnings 字段返回（需操作人确认，D-32）。名称重复 409，清单无效 400。未配置网关路由服务时返回 501。",
+        "operationId": "registerGatewayRoute",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RegisterGatewayRouteRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "登记成功（嵌套警告随 warnings 返回）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RegisterGatewayRouteResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": {
+            "description": "名称重复或相同路径冲突",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置网关路由服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/gateway-routes/{name}": {
+      "delete": {
+        "tags": ["gateway-routes"],
+        "summary": "删除自定义网关路由",
+        "description": "删除已登记路由。成功返回 204，未知名称 404。未配置网关路由服务时返回 501。",
+        "operationId": "deleteGatewayRoute",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "路由名",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": { "description": "删除成功" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置网关路由服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/gateway-routes/check-conflicts": {
+      "post": {
+        "tags": ["gateway-routes"],
+        "summary": "路由冲突检查",
+        "description": "把已登记自定义路由与调用方提供的 entries（如部署渲染出的包路由）按 host 两两检查：相同路径（尾斜杠归一化后）为阻止性冲突（nested=false），前缀嵌套仅警告（nested=true）。entries 缺省或为空时只检查已登记路由。未配置网关路由服务时返回 501。",
+        "operationId": "checkGatewayRouteConflicts",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CheckRouteConflictsRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "冲突列表（按来源对排序）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CheckRouteConflictsResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置网关路由服务",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/Error" }
@@ -2910,6 +3551,287 @@ const openAPISpec = `{
             "type": "array",
             "items": { "$ref": "#/components/schemas/DeployPreflightItem" },
             "description": "包声明的预检项（规范化参数，模板字符串保留原样）"
+          }
+        }
+      },
+      "Bundle": {
+        "type": "object",
+        "description": "一个已登记产品版本；manifest 为 bundle.yaml 原文，安装向导从中解析 components/topologies/stages",
+        "properties": {
+          "name": { "type": "string" },
+          "version": { "type": "string" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "manifest": { "type": "string", "description": "bundle.yaml 原文" }
+        }
+      },
+      "BundleList": {
+        "type": "object",
+        "required": ["bundles"],
+        "properties": {
+          "bundles": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Bundle" }
+          }
+        }
+      },
+      "ProductComponent": {
+        "type": "object",
+        "description": "产品内一个组件的滚动状态",
+        "properties": {
+          "component": { "type": "string" },
+          "deployment_id": { "type": "string", "description": "组件部署 ID；外部替代组件为空" },
+          "current_version": { "type": "string" },
+          "previous_version": { "type": "string", "description": "升级前的版本（回滚目标）；未升级或已回滚为空" },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "deploying", "running", "failed", "rolled_back", "awaiting_backup"]
+          }
+        }
+      },
+      "Product": {
+        "type": "object",
+        "description": "已安装产品（install/get 裸对象返回，list 包装在 products 数组内）",
+        "properties": {
+          "name": { "type": "string" },
+          "bundle_version": { "type": "string", "description": "当前 Bundle 版本；升级全成功才推进" },
+          "topology": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["installing", "running", "upgrading", "awaiting_backup", "failed"]
+          },
+          "current_stage": { "type": "string", "description": "执行中/失败的阶段名；健康时为空" },
+          "error": { "type": "string", "description": "失败原因；健康时为空" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" },
+          "components": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ProductComponent" }
+          },
+          "values": { "type": "object", "description": "安装时的组件参数值（解析后的 JSON 对象）" },
+          "bindings": { "type": "object", "description": "安装时的绑定覆盖（解析后的 JSON 对象）" },
+          "replacements": { "type": "object", "description": "组件 → 外部服务替代映射（解析后的 JSON 对象）" },
+          "placement": { "type": "object", "description": "组件 → 节点分配（解析后的 JSON 对象）" }
+        }
+      },
+      "ProductList": {
+        "type": "object",
+        "required": ["products"],
+        "properties": {
+          "products": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Product" }
+          }
+        }
+      },
+      "InstallProductRequest": {
+        "type": "object",
+        "required": ["bundle", "version", "topology"],
+        "properties": {
+          "bundle": { "type": "string", "description": "已登记 Bundle 名" },
+          "version": { "type": "string", "description": "Bundle 版本" },
+          "topology": { "type": "string", "description": "规模拓扑（single/small/medium，须为 Bundle 声明的拓扑）" },
+          "placement": {
+            "type": "object",
+            "additionalProperties": { "type": "array", "items": { "type": "string" } },
+            "description": "可选：组件 → 节点 ID 列表，覆盖拓扑自动分配（节点须已登记）"
+          },
+          "replacements": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "可选：replaceable_by_external 组件 → 已登记外部服务名"
+          },
+          "values": {
+            "type": "object",
+            "additionalProperties": { "type": "object" },
+            "description": "可选：组件 → 参数值（必填参数无默认/生成器时须提供）"
+          },
+          "bindings": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            },
+            "description": "可选：组件 → 绑定覆盖（依赖名 → 目标名）"
+          }
+        }
+      },
+      "UpgradeProductRequest": {
+        "type": "object",
+        "required": ["version"],
+        "properties": {
+          "version": { "type": "string", "description": "目标 Bundle 版本（须已登记）" },
+          "values": {
+            "type": "object",
+            "additionalProperties": { "type": "object" },
+            "description": "可选：组件 → 参数值，升级前合并进组件部署的存储值（计划的新必填参数由此填值生效）"
+          }
+        }
+      },
+      "ProductAccepted": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["upgrading", "rolling_back"],
+            "description": "异步操作已受理；客户端轮询产品/组件状态直至终态"
+          }
+        }
+      },
+      "ConfirmBackupRequest": {
+        "type": "object",
+        "required": ["component", "backup_id"],
+        "properties": {
+          "component": { "type": "string", "description": "待确认备份的组件名" },
+          "backup_id": { "type": "string", "description": "客户备份标识（记入审计）" }
+        }
+      },
+      "BackupRequest": {
+        "type": "object",
+        "description": "升级须暂停等待确认的一个外部数据库备份（D-35）",
+        "properties": {
+          "component": { "type": "string" },
+          "external_service": { "type": "string" },
+          "database": { "type": "string", "description": "外部服务 outputs.database，缺省回退组件名" }
+        }
+      },
+      "PendingBackupsResponse": {
+        "type": "object",
+        "required": ["backups"],
+        "properties": {
+          "backups": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/BackupRequest" }
+          }
+        }
+      },
+      "PlanComponent": {
+        "type": "object",
+        "description": "一个组件的升级预览",
+        "properties": {
+          "component": { "type": "string" },
+          "from_version": { "type": "string" },
+          "to_version": { "type": "string" },
+          "independent_rollback": { "type": "boolean" },
+          "rollback": { "type": "string", "description": "包升级回滚策略（缺省 switch）；外部替代组件为空" },
+          "new_required_params": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "新包必填且无默认/生成器、当前值也未提供的参数"
+          },
+          "backups": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/BackupRequest" },
+            "description": "升级将暂停等待的外部备份（无则空数组）"
+          }
+        }
+      },
+      "PlanStage": {
+        "type": "object",
+        "description": "升级时间线的一个阶段",
+        "properties": {
+          "name": { "type": "string" },
+          "components": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PlanComponent" }
+          },
+          "boundary_after": { "type": "boolean", "description": "回滚边界位于该阶段之后（D-31）" }
+        }
+      },
+      "RouteConflict": {
+        "type": "object",
+        "description": "同 host 上两条路由的重叠（D-32）：nested=false 相同路径（阻止），nested=true 前缀嵌套（警告）",
+        "properties": {
+          "a": { "type": "string", "description": "冲突来源（字典序在前）" },
+          "b": { "type": "string" },
+          "nested": { "type": "boolean" }
+        }
+      },
+      "UpgradePlan": {
+        "type": "object",
+        "description": "零副作用升级预览",
+        "properties": {
+          "product": { "type": "string" },
+          "from_version": { "type": "string" },
+          "to_version": { "type": "string" },
+          "stages": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PlanStage" }
+          },
+          "route_conflicts": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/RouteConflict" },
+            "description": "升级后路由集的冲突（仅展示，不阻止计划）"
+          }
+        }
+      },
+      "GatewayRoute": {
+        "type": "object",
+        "description": "已登记自定义网关路由；空 host 表示默认（同机）网关",
+        "properties": {
+          "name": { "type": "string" },
+          "host": { "type": "string" },
+          "path": { "type": "string" },
+          "port": { "type": "integer" },
+          "upstream": { "type": "string" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "GatewayRouteList": {
+        "type": "object",
+        "required": ["gateway_routes"],
+        "properties": {
+          "gateway_routes": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/GatewayRoute" }
+          }
+        }
+      },
+      "RegisterGatewayRouteRequest": {
+        "type": "object",
+        "required": ["manifest"],
+        "properties": {
+          "manifest": { "type": "string", "description": "GatewayRoute 清单 YAML 原文（kind: GatewayRoute）" }
+        }
+      },
+      "RegisterGatewayRouteResponse": {
+        "type": "object",
+        "required": ["warnings"],
+        "properties": {
+          "warnings": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "前缀嵌套警告（需操作人确认）；无重叠时为空数组"
+          }
+        }
+      },
+      "RouteEntry": {
+        "type": "object",
+        "description": "参与冲突检查的一条路由；空 host 表示默认网关，source 为组件名或自定义路由名",
+        "properties": {
+          "host": { "type": "string" },
+          "path": { "type": "string" },
+          "source": { "type": "string" }
+        }
+      },
+      "CheckRouteConflictsRequest": {
+        "type": "object",
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/RouteEntry" },
+            "description": "额外参与检查的路由（缺省/空则只检查已登记路由）"
+          }
+        }
+      },
+      "CheckRouteConflictsResponse": {
+        "type": "object",
+        "required": ["conflicts"],
+        "properties": {
+          "conflicts": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/RouteConflict" }
           }
         }
       },

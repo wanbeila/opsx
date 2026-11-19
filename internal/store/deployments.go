@@ -176,6 +176,17 @@ func (s *Store) UpdateDeploymentPackage(ctx context.Context, id, packageID strin
 	return checkUpdated(res, err, "update deployment package", id)
 }
 
+// UpdateDeploymentValues replaces the deployment's stored values section
+// (used to merge upgrade-time parameter overrides before an upgrade) and
+// refreshes updated_at. It returns ErrNotFound when no deployment has the
+// given id.
+func (s *Store) UpdateDeploymentValues(ctx context.Context, id, values string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE deployments SET "values" = ?, updated_at = ? WHERE id = ?`,
+		values, time.Now().UnixMilli(), id)
+	return checkUpdated(res, err, "update deployment values", id)
+}
+
 // UpsertDeploymentNode inserts or replaces the rollout state of one node
 // within a deployment, keyed by (deployment_id, node_id). An empty Status
 // defaults to pending.

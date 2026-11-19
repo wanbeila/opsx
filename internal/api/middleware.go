@@ -121,35 +121,63 @@ func CSRF(enabled bool) func(http.Handler) http.Handler {
 // auditActions maps mutating routes to their audit action names. Login,
 // logout and init are absent on purpose: their handlers write their own
 // audit entries with success/failure semantics, and the middleware skips
-// those routes to avoid double records. Handlers for the routes listed
-// here must NOT write audit entries themselves.
+// those routes to avoid double records. The same applies to the routes
+// in handlerOwnedAuditRoutes. Handlers for the routes listed here must
+// NOT write audit entries themselves.
 var auditActions = map[string]string{
-	"POST /api/v1/tokens":                            "token.create",
-	"DELETE /api/v1/tokens/{id}":                     "token.delete",
-	"DELETE /api/v1/nodes/{id}":                      "node.delete",
-	"POST /api/v1/tasks":                             "task.create",
-	"POST /api/v1/tasks/{id}/cancel":                 "task.cancel",
-	"POST /api/v1/baseline/apply":                    "baseline.apply",
-	"POST /api/v1/packages/import":                   "package.import",
-	"POST /api/v1/packages/deploy":                   "package.deploy",
-	"POST /api/v1/deployments":                       "deployment.create",
-	"DELETE /api/v1/deployments/{id}":                "deployment.delete",
-	"POST /api/v1/deployments/{id}/deploy":           "deployment.deploy",
-	"POST /api/v1/deployments/{id}/upgrade":          "deployment.upgrade",
-	"POST /api/v1/deployments/{id}/rollback":         "deployment.rollback",
-	"POST /api/v1/config-groups":                     "configgroup.create",
-	"PUT /api/v1/config-groups/{name}":               "configgroup.update",
-	"DELETE /api/v1/config-groups/{name}":            "configgroup.delete",
-	"POST /api/v1/config-groups/{name}/apply":        "configgroup.apply",
-	"POST /api/v1/external-services":                 "externalservice.register",
-	"DELETE /api/v1/external-services/{name}":        "externalservice.delete",
-	"POST /api/v1/site-secrets/{key}/rotate":         "sitesecret.rotate",
-	"POST /api/v1/site-secrets/{key}/clear-previous": "sitesecret.clear_previous",
-	"POST /api/v1/trusted-keys":                      "trustedkey.add",
-	"DELETE /api/v1/trusted-keys/{key_id}":           "trustedkey.remove",
-	"POST /api/v1/backup":                            "backup.create",
-	"PUT /api/v1/settings":                           "settings.update",
-	"POST /api/v1/audit/verify":                      "audit.verify",
+	"POST /api/v1/tokens":                                          "token.create",
+	"DELETE /api/v1/tokens/{id}":                                   "token.delete",
+	"DELETE /api/v1/nodes/{id}":                                    "node.delete",
+	"POST /api/v1/tasks":                                           "task.create",
+	"POST /api/v1/tasks/{id}/cancel":                               "task.cancel",
+	"POST /api/v1/baseline/apply":                                  "baseline.apply",
+	"POST /api/v1/packages/import":                                 "package.import",
+	"POST /api/v1/packages/deploy":                                 "package.deploy",
+	"POST /api/v1/deployments":                                     "deployment.create",
+	"DELETE /api/v1/deployments/{id}":                              "deployment.delete",
+	"POST /api/v1/deployments/{id}/deploy":                         "deployment.deploy",
+	"POST /api/v1/deployments/{id}/upgrade":                        "deployment.upgrade",
+	"POST /api/v1/deployments/{id}/rollback":                       "deployment.rollback",
+	"POST /api/v1/products/install":                                "product.install",
+	"DELETE /api/v1/products/{name}":                               "product.delete",
+	"POST /api/v1/products/{name}/upgrade":                         "product.upgrade",
+	"POST /api/v1/products/{name}/resume":                          "product.resume",
+	"POST /api/v1/products/{name}/components/{component}/rollback": "product.rollback",
+	"POST /api/v1/gateway-routes":                                  "gatewayroute.register",
+	"DELETE /api/v1/gateway-routes/{name}":                         "gatewayroute.delete",
+	"POST /api/v1/config-groups":                                   "configgroup.create",
+	"PUT /api/v1/config-groups/{name}":                             "configgroup.update",
+	"DELETE /api/v1/config-groups/{name}":                          "configgroup.delete",
+	"POST /api/v1/config-groups/{name}/apply":                      "configgroup.apply",
+	"POST /api/v1/external-services":                               "externalservice.register",
+	"DELETE /api/v1/external-services/{name}":                      "externalservice.delete",
+	"POST /api/v1/site-secrets/{key}/rotate":                       "sitesecret.rotate",
+	"POST /api/v1/site-secrets/{key}/clear-previous":               "sitesecret.clear_previous",
+	"POST /api/v1/trusted-keys":                                    "trustedkey.add",
+	"DELETE /api/v1/trusted-keys/{key_id}":                         "trustedkey.remove",
+	"POST /api/v1/backup":                                          "backup.create",
+	"PUT /api/v1/settings":                                         "settings.update",
+	"POST /api/v1/audit/verify":                                    "audit.verify",
+}
+
+// handlerOwnedAuditRoutes lists mutating routes whose handlers write
+// their own audit entries with details richer than the captured request
+// body (product.confirm_backup records the operator explicitly alongside
+// backup_id/component, D-35). Like the login/logout/init exemptions, the
+// middleware skips them to avoid double records.
+var handlerOwnedAuditRoutes = map[string]bool{
+	"POST /api/v1/products/{name}/confirm-backup": true,
+}
+
+// handlerOwnsAudit reports whether the matched route's handler writes
+// the audit entry itself. Chi finalizes the route pattern during
+// routing, so the lookup must run after next.ServeHTTP (like auditAction).
+func handlerOwnsAudit(r *http.Request) bool {
+	rc := chi.RouteContext(r.Context())
+	if rc == nil {
+		return false
+	}
+	return handlerOwnedAuditRoutes[r.Method+" "+rc.RoutePattern()]
 }
 
 // AuditLog appends an audit record after each mutating request completes
@@ -184,6 +212,13 @@ func AuditLog(st *store.Store) func(http.Handler) http.Handler {
 
 			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 			next.ServeHTTP(rec, r)
+
+			// Handler-owned routes already wrote their own audit entry
+			// (with richer details than the request body); skip them to
+			// avoid double records.
+			if handlerOwnsAudit(r) {
+				return
+			}
 
 			actor := "anonymous"
 			if sess := SessionFromContext(r.Context()); sess != nil {

@@ -304,3 +304,33 @@ func TestUpdateDeploymentPackage(t *testing.T) {
 
 	require.ErrorIs(t, s.UpdateDeploymentPackage(ctx, "missing", "nginx-1.5.0-1"), ErrNotFound)
 }
+
+func TestUpdateDeploymentValues(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	now := time.UnixMilli(1_700_000_000_000)
+
+	require.NoError(t, s.CreateDeployment(ctx, DeploymentRecord{
+		ID:        "dep-1",
+		Name:      "web",
+		PackageID: "nginx-1.4.0-1",
+		Runtime:   "systemd",
+		Targets:   `{}`,
+		Values:    `{"greeting":"hello"}`,
+		Bind:      `{}`,
+		Rollout:   `{}`,
+		Replicas:  1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}))
+
+	require.NoError(t, s.UpdateDeploymentValues(ctx, "dep-1", `{"greeting":"hi","admin_password":"s3cret"}`))
+	got, err := s.GetDeployment(ctx, "dep-1")
+	require.NoError(t, err)
+	require.Equal(t, `{"greeting":"hi","admin_password":"s3cret"}`, got.Values)
+	require.Equal(t, "nginx-1.4.0-1", got.PackageID, "other fields must be untouched")
+	require.Equal(t, "web", got.Name)
+	require.True(t, got.UpdatedAt.After(now), "updated_at must be refreshed")
+
+	require.ErrorIs(t, s.UpdateDeploymentValues(ctx, "missing", `{}`), ErrNotFound)
+}

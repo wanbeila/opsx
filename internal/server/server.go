@@ -43,7 +43,9 @@ import (
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/external"
+	"github.com/suaniao-tech/opsx/internal/gateway"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
+	"github.com/suaniao-tech/opsx/internal/product"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
 	"github.com/suaniao-tech/opsx/internal/sitesecret"
 	"github.com/suaniao-tech/opsx/internal/store"
@@ -246,6 +248,12 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	cfgSvc := config.NewService(st)
 	extSvc := external.NewService(st, secrets)
 	s.deployments = deployment.NewService(st, s.tasks, taskSessionLookup{srv: s}, secrets, cfgSvc, extSvc, o.Logger)
+	// The gateway route registry backs the deployment route-conflict
+	// precheck (D-32) and the custom-route API; the product service
+	// orchestrates installed bundles over the deployment service.
+	gw := gateway.NewService(st)
+	s.deployments.SetGateway(gw)
+	products := product.NewService(st, s.deployments, o.Logger)
 
 	ca, err := loadOrCreateCA(ctx, st, key)
 	if err != nil {
@@ -311,6 +319,8 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		TSDB:             db,
 		Tasks:            s.tasks,
 		Deployments:      s.deployments,
+		Products:         products,
+		GatewayRoutes:    gw,
 		ConfigGroups:     cfgSvc,
 		ExternalServices: extSvc,
 		SiteSecrets:      secrets,
