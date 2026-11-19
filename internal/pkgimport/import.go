@@ -111,68 +111,87 @@ func (im *Importer) ImportPackage(ctx context.Context, archive, sigFile []byte) 
 	return p, nil
 }
 
-// ImportBundle imports an offline bundle tar at bundleTar. The bundle must
-// contain bundle.yaml, packages/*.opsx each with a matching .opsx.sig,
-// artifacts/<sha256> files, SHA256SUMS and SHA256SUMS.sig. Verification order
-// is: SHA256SUMS.sig against the trusted keys table, then every SHA256SUMS
-// line against the extracted files (and no unlisted file may be present).
-// Only then are artifacts stored and packages imported; every package in a
-// bundle must be signed. All packages are fully validated before any is
-// registered, so a failure leaves no partial package records. Artifacts
-// stored before a later failure stay in the store: they are content-addressed
-// and deduplicated, which is harmless.
+// ImportBundle imports an offline bundle tar at bundleTar, discarding the
+// product bundle registration (if any). It is a compatibility wrapper
+// around ImportBundleProduct; see there for the verification order.
 func (im *Importer) ImportBundle(ctx context.Context, bundleTar string) ([]pkgformat.Package, error) {
+	_, pkgs, err := im.ImportBundleProduct(ctx, bundleTar)
+	return pkgs, err
+}
+
+// ImportBundleProduct imports an offline bundle tar at bundleTar. The
+// bundle must contain bundle.yaml, packages/*.opsx each with a matching
+// .opsx.sig, artifacts/<sha256> files, SHA256SUMS and SHA256SUMS.sig.
+// Verification order is: SHA256SUMS.sig against the trusted keys table,
+// then every SHA256SUMS line against the extracted files (and no unlisted
+// file may be present). Only then are artifacts stored and packages
+// imported; every package in a bundle must be signed. All packages are
+// fully validated before any is registered, so a failure leaves no partial
+// package records. Artifacts stored before a later failure stay in the
+// store: they are content-addressed and deduplicated, which is harmless.
+//
+// A bundle.yaml declaring kind: Bundle is a product version manifest
+// (spec 03 section 18): it is fully validated with pkgformat.ParseBundle,
+// every component package must exist at the declared version (in this
+// bundle or already in the package store), and the manifest is registered
+// verbatim via store.PutProductBundle. A legacy metadata-only bundle.yaml
+// yields a nil bundle and no registration.
+func (im *Importer) ImportBundleProduct(ctx context.Context, bundleTar string) (*pkgformat.Bundle, []pkgformat.Package, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	f, err := os.Open(bundleTar)
 	if err != nil {
-		return nil, fmt.Errorf("pkgimport: open bundle: %w", err)
+		return nil, nil, fmt.Errorf("pkgimport: open bundle: %w", err)
 	}
 	defer f.Close()
 
 	stageDir, err := os.MkdirTemp("", "opsx-bundle-")
 	if err != nil {
-		return nil, fmt.Errorf("pkgimport: create staging dir: %w", err)
+		return nil, nil, fmt.Errorf("pkgimport: create staging dir: %w", err)
 	}
 	defer os.RemoveAll(stageDir)
 
 	if err := extractBundleToDir(ctx, f, stageDir); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	sums, err := os.ReadFile(filepath.Join(stageDir, "SHA256SUMS"))
 	if err != nil {
-		return nil, fmt.Errorf("pkgimport: read SHA256SUMS: %w", err)
+		return nil, nil, fmt.Errorf("pkgimport: read SHA256SUMS: %w", err)
 	}
 	sumsSig, err := os.ReadFile(filepath.Join(stageDir, "SHA256SUMS.sig"))
 	if err != nil {
-		return nil, fmt.Errorf("pkgimport: read SHA256SUMS.sig: %w", err)
+		return nil, nil, fmt.Errorf("pkgimport: read SHA256SUMS.sig: %w", err)
 	}
 	if err := im.verifySumsSignature(ctx, sums, sumsSig); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	entries, err := parseSums(sums)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := verifyBundleFiles(stageDir, entries); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	bundleName, bundleVersion, err := readBundleMeta(filepath.Join(stageDir, "bundle.yaml"))
+	manifest, err := os.ReadFile(filepath.Join(stageDir, "bundle.yaml"))
 	if err != nil {
-		return nil, err
+		return nil, nil, fmt.Errorf("pkgimport: read bundle.yaml: %w", err)
+	}
+	bundle, bundleName, bundleVersion, err := parseBundleManifest(manifest)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// Store artifacts first so the packages' lock checks find them.
 	if err := im.putBundleArtifacts(ctx, stageDir, entries); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	names, err := bundlePackageNames(stageDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	type prepared struct {
 		pkg pkgformat.Package
@@ -182,21 +201,21 @@ func (im *Importer) ImportBundle(ctx context.Context, bundleTar string) ([]pkgfo
 	for _, base := range names {
 		archive, err := os.ReadFile(filepath.Join(stageDir, "packages", base))
 		if err != nil {
-			return nil, fmt.Errorf("pkgimport: read package %s: %w", base, err)
+			return nil, nil, fmt.Errorf("pkgimport: read package %s: %w", base, err)
 		}
 		sig, err := os.ReadFile(filepath.Join(stageDir, "packages", base+".sig"))
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
-				return nil, fmt.Errorf("pkgimport: package %s has no .sig: bundle packages must be signed", base)
+				return nil, nil, fmt.Errorf("pkgimport: package %s has no .sig: bundle packages must be signed", base)
 			}
-			return nil, fmt.Errorf("pkgimport: read signature for %s: %w", base, err)
+			return nil, nil, fmt.Errorf("pkgimport: read signature for %s: %w", base, err)
 		}
 		if len(sig) == 0 {
-			return nil, fmt.Errorf("pkgimport: package %s has an empty .sig: bundle packages must be signed", base)
+			return nil, nil, fmt.Errorf("pkgimport: package %s has an empty .sig: bundle packages must be signed", base)
 		}
 		p, rec, err := im.preparePackage(ctx, archive, sig)
 		if err != nil {
-			return nil, fmt.Errorf("pkgimport: package %s: %w", base, err)
+			return nil, nil, fmt.Errorf("pkgimport: package %s: %w", base, err)
 		}
 		ready = append(ready, prepared{pkg: p, rec: rec})
 	}
@@ -204,12 +223,73 @@ func (im *Importer) ImportBundle(ctx context.Context, bundleTar string) ([]pkgfo
 	pkgs := make([]pkgformat.Package, 0, len(ready))
 	for _, r := range ready {
 		if err := im.st.PutPackage(ctx, r.rec); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		pkgs = append(pkgs, r.pkg)
 	}
+	// Register the product version after its component packages so the
+	// component check can resolve batch packages from the store too.
+	if bundle != nil {
+		if err := im.registerProductBundle(ctx, bundle, manifest, pkgs); err != nil {
+			return nil, nil, err
+		}
+	}
 	slog.Info("pkgimport: bundle imported", "bundle", bundleName, "version", bundleVersion, "packages", len(pkgs))
-	return pkgs, nil
+	return bundle, pkgs, nil
+}
+
+// registerProductBundle records a parsed product bundle version after its
+// component packages have been imported. Every component's package must
+// exist at the declared version, either among the packages imported from
+// this bundle or already in the package store; otherwise the bundle is
+// rejected without registration. The bundle.yaml bytes are stored
+// verbatim. Re-importing the same (name, version) upserts the manifest.
+func (im *Importer) registerProductBundle(ctx context.Context, b *pkgformat.Bundle, manifest []byte, imported []pkgformat.Package) error {
+	// Package ids embed the revision, which is unknown for packages
+	// imported earlier, so resolve components by name+version over the
+	// package list instead of GetPackage(id).
+	have := make(map[string]bool, len(imported))
+	for _, p := range imported {
+		have[p.Metadata.Name+"@"+p.Metadata.Version] = true
+	}
+	var unresolved []string
+	for _, name := range sortedKeys(b.Components) {
+		comp := b.Components[name]
+		if !have[comp.Package+"@"+comp.Version] {
+			unresolved = append(unresolved, name)
+		}
+	}
+	if len(unresolved) > 0 {
+		recs, err := im.st.ListPackages(ctx)
+		if err != nil {
+			return err
+		}
+		stored := make(map[string]bool, len(recs))
+		for _, rec := range recs {
+			stored[rec.Name+"@"+rec.Version] = true
+		}
+		var missing []string
+		for _, name := range unresolved {
+			comp := b.Components[name]
+			if !stored[comp.Package+"@"+comp.Version] {
+				missing = append(missing, fmt.Sprintf("%s (package %s version %s)", name, comp.Package, comp.Version))
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("pkgimport: bundle %s: components missing from the bundle and package store: %s",
+				b.Metadata.Name, strings.Join(missing, ", "))
+		}
+	}
+	if err := im.st.PutProductBundle(ctx, store.ProductBundleRecord{
+		Name:      b.Metadata.Name,
+		Version:   b.Metadata.Version,
+		Manifest:  string(manifest),
+		CreatedAt: time.Now(),
+	}); err != nil {
+		return err
+	}
+	slog.Info("pkgimport: product bundle registered", "bundle", b.Metadata.Name, "version", b.Metadata.Version, "components", len(b.Components))
+	return nil
 }
 
 // preparePackage runs the full single-package validation pipeline (extract,
@@ -695,13 +775,32 @@ func bundlePackageNames(stageDir string) ([]string, error) {
 	return names, nil
 }
 
-// readBundleMeta parses metadata.name and metadata.version from bundle.yaml.
-// M2 only logs these; component deployment orchestration is left to M3.
-func readBundleMeta(p string) (name, version string, err error) {
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return "", "", fmt.Errorf("pkgimport: read bundle.yaml: %w", err)
+// parseBundleManifest interprets bundle.yaml bytes. A manifest declaring
+// a kind is a product version manifest and must be kind: Bundle, fully
+// validated by pkgformat.ParseBundle; a legacy metadata-only manifest
+// (no kind) yields a nil bundle with just its name and version for
+// logging, keeping M2-era bundles importable.
+func parseBundleManifest(b []byte) (*pkgformat.Bundle, string, string, error) {
+	var probe struct {
+		Kind string `yaml:"kind"`
 	}
+	if err := yaml.Unmarshal(b, &probe); err != nil {
+		return nil, "", "", fmt.Errorf("pkgimport: parse bundle.yaml: %w", err)
+	}
+	if probe.Kind == "" {
+		name, version, err := readBundleMeta(b)
+		return nil, name, version, err
+	}
+	bundle, err := pkgformat.ParseBundle(b)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return bundle, bundle.Metadata.Name, bundle.Metadata.Version, nil
+}
+
+// readBundleMeta parses metadata.name and metadata.version from a legacy
+// metadata-only bundle.yaml.
+func readBundleMeta(b []byte) (name, version string, err error) {
 	var meta struct {
 		Metadata struct {
 			Name    string `yaml:"name"`

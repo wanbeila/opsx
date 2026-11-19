@@ -404,3 +404,68 @@ func TestPkgCLIImportBundle(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(out), &pkgs))
 	require.Len(t, pkgs, 1, "tampered bundle must not add package records")
 }
+
+func TestPkgCLIImportBundleProduct(t *testing.T) {
+	dir := seedPkgDir(t)
+	work := t.TempDir()
+	ctx := context.Background()
+
+	// Trust a publisher key directly in the store.
+	st, err := store.Open(filepath.Join(dir, "opsx.db"))
+	require.NoError(t, err)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	require.NoError(t, st.AddTrustedKey(ctx, "publisher", pub))
+	require.NoError(t, st.Close())
+
+	// Assemble a kind: Bundle product bundle referencing the demo package.
+	content := []byte("product bundle artifact content")
+	sha := cliSumHex(content)
+	archive := cliTarGz(t, cliPkgFiles(t, "demo", "1.0.0", sha, int64(len(content))))
+	sig, err := pkgsign.Sign(archive, priv)
+	require.NoError(t, err)
+	manifest := []byte(`apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Bundle
+metadata:
+  name: test-product
+  version: "1.0.0"
+components:
+  demo: { package: demo, version: "1.0.0" }
+stages:
+  - name: all
+    components: [demo]
+topologies:
+  single:
+    nodes: 1
+    place:
+      demo: { count: 1 }
+`)
+	files := map[string][]byte{
+		"bundle.yaml":            manifest,
+		"packages/demo.opsx":     archive,
+		"packages/demo.opsx.sig": sig,
+		"artifacts/" + sha:       content,
+	}
+	var sums strings.Builder
+	for _, name := range cliSortedNames(files) {
+		fmt.Fprintf(&sums, "%s  %s\n", cliSumHex(files[name]), name)
+	}
+	sumsSig, err := pkgsign.Sign([]byte(sums.String()), priv)
+	require.NoError(t, err)
+	files["SHA256SUMS"] = []byte(sums.String())
+	files["SHA256SUMS.sig"] = sumsSig
+
+	bundlePath := cliWriteFile(t, work, "product.tar", cliTar(t, files))
+	out, err := runPkgCLI(t, dir, "pkg", "import-bundle", bundlePath)
+	require.NoError(t, err)
+	require.Contains(t, out, "demo-1.0.0-1")
+	require.Contains(t, out, "test-product", "output must announce the registered product version")
+	require.Contains(t, out, "1.0.0")
+
+	st, err = store.Open(filepath.Join(dir, "opsx.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	rec, err := st.GetProductBundle(ctx, "test-product", "1.0.0")
+	require.NoError(t, err)
+	require.Equal(t, string(manifest), rec.Manifest, "bundle.yaml must be stored verbatim")
+}

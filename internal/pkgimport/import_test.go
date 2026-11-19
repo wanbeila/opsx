@@ -250,19 +250,8 @@ func writeBundleFile(t *testing.T, data []byte) string {
 // sha256 file names to content; packages maps base names (without .opsx) to
 // archive bytes already signed into sigs.
 func bundleFiles(bundleName, bundleVersion string, archives, sigs map[string][]byte, artifacts map[string][]byte) map[string][]byte {
-	files := map[string][]byte{
-		"bundle.yaml": []byte(fmt.Sprintf("metadata:\n  name: %s\n  version: %q\n", bundleName, bundleVersion)),
-	}
-	for base, archive := range archives {
-		files["packages/"+base+".opsx"] = archive
-		if sig := sigs[base]; len(sig) > 0 {
-			files["packages/"+base+".opsx.sig"] = sig
-		}
-	}
-	for sha, content := range artifacts {
-		files["artifacts/"+sha] = content
-	}
-	return files
+	manifest := []byte(fmt.Sprintf("metadata:\n  name: %s\n  version: %q\n", bundleName, bundleVersion))
+	return bundleFilesWithManifest(manifest, archives, sigs, artifacts)
 }
 
 // lockFor builds a single-entry lock map for content.
@@ -720,4 +709,254 @@ func TestImportRejectsTooManyEntries(t *testing.T) {
 	_, err := env.im.ImportPackage(context.Background(), archive, nil)
 	require.ErrorIs(t, err, ErrUnsafeArchive)
 	require.ErrorContains(t, err, "10000")
+}
+
+// signArchives signs every archive with priv, keyed by the same base
+// names, for bundle assembly.
+func signArchives(t *testing.T, archives map[string][]byte, priv ed25519.PrivateKey) map[string][]byte {
+	t.Helper()
+	sigs := make(map[string][]byte, len(archives))
+	for base, archive := range archives {
+		sig, err := pkgsign.Sign(archive, priv)
+		require.NoError(t, err)
+		sigs[base] = sig
+	}
+	return sigs
+}
+
+// bundleFilesWithManifest is bundleFiles with an explicit bundle.yaml
+// (e.g. a kind: Bundle product manifest instead of the legacy metadata).
+func bundleFilesWithManifest(manifest []byte, archives, sigs map[string][]byte, artifacts map[string][]byte) map[string][]byte {
+	files := map[string][]byte{"bundle.yaml": manifest}
+	for base, archive := range archives {
+		files["packages/"+base+".opsx"] = archive
+		if sig := sigs[base]; len(sig) > 0 {
+			files["packages/"+base+".opsx.sig"] = sig
+		}
+	}
+	for sha, content := range artifacts {
+		files["artifacts/"+sha] = content
+	}
+	return files
+}
+
+// productBundleManifest renders a kind: Bundle bundle.yaml (spec 03
+// section 18 shape) covering every component in one stage with a
+// single-node topology. components maps component name to its package
+// name and version.
+func productBundleManifest(t *testing.T, name, version string, components map[string]pkgformat.BundleComponent) []byte {
+	t.Helper()
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "apiVersion: opsx.suaniao.tech/v1alpha1\nkind: Bundle\nmetadata:\n  name: %s\n  version: %q\ncomponents:\n", name, version)
+	names := sortedKeys(components)
+	for _, compName := range names {
+		c := components[compName]
+		fmt.Fprintf(&sb, "  %s: { package: %s, version: %q }\n", compName, c.Package, c.Version)
+	}
+	sb.WriteString("stages:\n  - name: all\n    components: [")
+	for i, compName := range names {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(compName)
+	}
+	sb.WriteString("]\ntopologies:\n  single:\n    nodes: 1\n    place:\n")
+	for _, compName := range names {
+		fmt.Fprintf(&sb, "      %s: { count: 1 }\n", compName)
+	}
+	return []byte(sb.String())
+}
+
+func TestImportBundleProductRegisters(t *testing.T) {
+	env := newTestEnv(t, false)
+	ctx := context.Background()
+	_, priv := newTrustedKey(t, env.st, "publisher")
+
+	content := []byte("product-bundle-artifact")
+	sha := sumHex(content)
+	entries := lockFor("app.bin", content)
+	archives := map[string][]byte{
+		"alpha": buildTestPackage(t, "alpha", "1.0.0", entries, nil),
+		"beta":  buildTestPackage(t, "beta", "2.0.0", entries, nil),
+	}
+	sigs := signArchives(t, archives, priv)
+	manifest := productBundleManifest(t, "demo-product", "2026.11", map[string]pkgformat.BundleComponent{
+		"alpha": {Package: "alpha", Version: "1.0.0"},
+		"beta":  {Package: "beta", Version: "2.0.0"},
+	})
+	files := bundleFilesWithManifest(manifest, archives, sigs, map[string][]byte{sha: content})
+	path := writeBundleFile(t, makeBundleTar(t, files, priv))
+
+	bundle, pkgs, err := env.im.ImportBundleProduct(ctx, path)
+	require.NoError(t, err)
+	require.NotNil(t, bundle)
+	require.Equal(t, "demo-product", bundle.Metadata.Name)
+	require.Equal(t, "2026.11", bundle.Metadata.Version)
+	require.Len(t, bundle.Components, 2)
+	require.Len(t, pkgs, 2)
+
+	rec, err := env.st.GetProductBundle(ctx, "demo-product", "2026.11")
+	require.NoError(t, err)
+	require.Equal(t, string(manifest), rec.Manifest, "bundle.yaml must be stored verbatim")
+
+	// Re-importing the same bundle upserts the registration.
+	_, _, err = env.im.ImportBundleProduct(ctx, path)
+	require.NoError(t, err)
+	list, err := env.st.ListProductBundles(ctx)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+}
+
+func TestImportBundleProductRejectsMissingComponent(t *testing.T) {
+	env := newTestEnv(t, false)
+	ctx := context.Background()
+	_, priv := newTrustedKey(t, env.st, "publisher")
+
+	content := []byte("missing-component-artifact")
+	sha := sumHex(content)
+	entries := lockFor("app.bin", content)
+	archives := map[string][]byte{
+		"alpha": buildTestPackage(t, "alpha", "1.0.0", entries, nil),
+	}
+	sigs := signArchives(t, archives, priv)
+	manifest := productBundleManifest(t, "demo-product", "1.0.0", map[string]pkgformat.BundleComponent{
+		"alpha": {Package: "alpha", Version: "1.0.0"},
+		"ghost": {Package: "ghost", Version: "9.9.9"}, // neither in the bundle nor the store
+	})
+	files := bundleFilesWithManifest(manifest, archives, sigs, map[string][]byte{sha: content})
+	path := writeBundleFile(t, makeBundleTar(t, files, priv))
+
+	bundle, _, err := env.im.ImportBundleProduct(ctx, path)
+	require.Error(t, err)
+	require.Nil(t, bundle)
+	require.ErrorContains(t, err, "ghost")
+	_, err = env.st.GetProductBundle(ctx, "demo-product", "1.0.0")
+	require.ErrorIs(t, err, store.ErrNotFound, "rejected bundle must not be registered")
+}
+
+func TestImportBundleProductRejectsVersionMismatch(t *testing.T) {
+	env := newTestEnv(t, false)
+	ctx := context.Background()
+	_, priv := newTrustedKey(t, env.st, "publisher")
+
+	content := []byte("version-mismatch-artifact")
+	sha := sumHex(content)
+	entries := lockFor("app.bin", content)
+	archives := map[string][]byte{
+		"alpha": buildTestPackage(t, "alpha", "1.0.0", entries, nil),
+	}
+	sigs := signArchives(t, archives, priv)
+	// The bundle declares alpha 2.0.0, but only 1.0.0 is imported (and
+	// thus the only version in the store): name match is not enough.
+	manifest := productBundleManifest(t, "demo-product", "1.0.0", map[string]pkgformat.BundleComponent{
+		"alpha": {Package: "alpha", Version: "2.0.0"},
+	})
+	files := bundleFilesWithManifest(manifest, archives, sigs, map[string][]byte{sha: content})
+	path := writeBundleFile(t, makeBundleTar(t, files, priv))
+
+	bundle, _, err := env.im.ImportBundleProduct(ctx, path)
+	require.Error(t, err)
+	require.Nil(t, bundle)
+	require.ErrorContains(t, err, "alpha")
+	require.ErrorContains(t, err, "2.0.0")
+	_, err = env.st.GetProductBundle(ctx, "demo-product", "1.0.0")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+func TestImportBundleProductUsesStoredPackages(t *testing.T) {
+	env := newTestEnv(t, false)
+	ctx := context.Background()
+	_, priv := newTrustedKey(t, env.st, "publisher")
+
+	content := []byte("stored-component-artifact")
+	sha := sumHex(content)
+	entries := lockFor("app.bin", content)
+
+	// beta is imported ahead of the bundle as a single package.
+	putTestArtifact(t, env.arts, "app.bin", content)
+	betaArchive := buildTestPackage(t, "beta", "2.0.0", entries, nil)
+	betaSig, err := pkgsign.Sign(betaArchive, priv)
+	require.NoError(t, err)
+	_, err = env.im.ImportPackage(ctx, betaArchive, betaSig)
+	require.NoError(t, err)
+
+	// The bundle carries only alpha but references both components.
+	archives := map[string][]byte{
+		"alpha": buildTestPackage(t, "alpha", "1.0.0", entries, nil),
+	}
+	sigs := signArchives(t, archives, priv)
+	manifest := productBundleManifest(t, "demo-product", "1.0.0", map[string]pkgformat.BundleComponent{
+		"alpha": {Package: "alpha", Version: "1.0.0"},
+		"beta":  {Package: "beta", Version: "2.0.0"},
+	})
+	files := bundleFilesWithManifest(manifest, archives, sigs, map[string][]byte{sha: content})
+	path := writeBundleFile(t, makeBundleTar(t, files, priv))
+
+	bundle, pkgs, err := env.im.ImportBundleProduct(ctx, path)
+	require.NoError(t, err)
+	require.NotNil(t, bundle)
+	require.Len(t, pkgs, 1, "only the bundle's own packages are returned")
+	_, err = env.st.GetProductBundle(ctx, "demo-product", "1.0.0")
+	require.NoError(t, err)
+}
+
+func TestImportBundleProductRejectsInvalidManifest(t *testing.T) {
+	env := newTestEnv(t, false)
+	ctx := context.Background()
+	_, priv := newTrustedKey(t, env.st, "publisher")
+
+	content := []byte("invalid-manifest-artifact")
+	sha := sumHex(content)
+	entries := lockFor("app.bin", content)
+	archives := map[string][]byte{
+		"alpha": buildTestPackage(t, "alpha", "1.0.0", entries, nil),
+	}
+	sigs := signArchives(t, archives, priv)
+	// kind: Bundle but stages do not cover the component: ParseBundle
+	// must reject before anything is stored.
+	manifest := []byte("apiVersion: opsx.suaniao.tech/v1alpha1\nkind: Bundle\nmetadata:\n  name: bad-product\n  version: \"1.0.0\"\ncomponents:\n  alpha: { package: alpha, version: \"1.0.0\" }\nstages: []\n")
+	files := bundleFilesWithManifest(manifest, archives, sigs, map[string][]byte{sha: content})
+	path := writeBundleFile(t, makeBundleTar(t, files, priv))
+
+	bundle, _, err := env.im.ImportBundleProduct(ctx, path)
+	require.Error(t, err)
+	require.Nil(t, bundle)
+	require.ErrorContains(t, err, "stages")
+	_, err = env.st.GetProductBundle(ctx, "bad-product", "1.0.0")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = env.st.GetPackage(ctx, "alpha-1.0.0-1")
+	require.ErrorIs(t, err, store.ErrNotFound, "manifest validation precedes package registration")
+	list, err := env.arts.List(ctx)
+	require.NoError(t, err)
+	require.Empty(t, list, "manifest validation precedes artifact storage")
+}
+
+func TestImportBundleLegacyMetaCompat(t *testing.T) {
+	env := newTestEnv(t, false)
+	ctx := context.Background()
+	_, priv := newTrustedKey(t, env.st, "publisher")
+
+	content := []byte("legacy-meta-artifact")
+	sha := sumHex(content)
+	entries := lockFor("app.bin", content)
+	archives := map[string][]byte{
+		"demo": buildTestPackage(t, "demo", "1.0.0", entries, nil),
+	}
+	sigs := signArchives(t, archives, priv)
+	// Legacy metadata-only bundle.yaml (no kind): no product registration.
+	files := bundleFiles("legacy-bundle", "1.0.0", archives, sigs, map[string][]byte{sha: content})
+	path := writeBundleFile(t, makeBundleTar(t, files, priv))
+
+	bundle, pkgs, err := env.im.ImportBundleProduct(ctx, path)
+	require.NoError(t, err)
+	require.Nil(t, bundle, "legacy metadata-only manifests yield no Bundle")
+	require.Len(t, pkgs, 1)
+	require.Equal(t, "demo-1.0.0-1", pkgs[0].ID())
+	_, err = env.st.GetProductBundle(ctx, "legacy-bundle", "1.0.0")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	// ImportBundle keeps its old signature and behavior.
+	pkgs, err = env.im.ImportBundle(ctx, path)
+	require.NoError(t, err)
+	require.Len(t, pkgs, 1)
 }

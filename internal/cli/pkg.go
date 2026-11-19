@@ -174,7 +174,8 @@ func newPkgImportCommand() *cobra.Command {
 
 // newPkgImportBundleCommand builds "opsx pkg import-bundle <file.tar>":
 // it imports an offline bundle (signed SHA256SUMS, artifacts and signed
-// packages). Every package in a bundle must be signed.
+// packages). Every package in a bundle must be signed. A kind: Bundle
+// manifest additionally registers the product version.
 func newPkgImportBundleCommand() *cobra.Command {
 	var dataDir string
 	cmd := &cobra.Command{
@@ -188,11 +189,14 @@ func newPkgImportBundleCommand() *cobra.Command {
 			}
 			defer st.Close()
 
-			pkgs, err := im.ImportBundle(cmd.Context(), args[0])
+			bundle, pkgs, err := im.ImportBundleProduct(cmd.Context(), args[0])
 			if err != nil {
 				return err
 			}
 			out := cmd.OutOrStdout()
+			if bundle != nil {
+				fmt.Fprintf(out, "已登记产品版本 %s %s\n", bundle.Metadata.Name, bundle.Metadata.Version)
+			}
 			fmt.Fprintf(out, "已导入 bundle，共 %d 个包:\n", len(pkgs))
 			for _, p := range pkgs {
 				fmt.Fprintf(out, "  %s\n", p.ID())
