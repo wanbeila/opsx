@@ -118,22 +118,31 @@ func acceptDriftHandler(svc *drift.Service) http.HandlerFunc {
 	}
 }
 
-func overwriteDriftHandler(svc *drift.Service) http.HandlerFunc {
+func overwriteDriftHandler(svc *drift.Service, deps *deployment.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "drift service not configured")
 			return
 		}
 		id := chi.URLParam(r, "id")
-		if _, err := svc.Get(r.Context(), id); err != nil {
+		rec, err := svc.Get(r.Context(), id)
+		if err != nil {
 			writeDriftErr(w, err)
+			return
+		}
+		var gate func(context.Context) error
+		if deps != nil {
+			gate = deps.CheckChange
+		}
+		ctx, ok := authorizeChange(w, r, st, gate, "deployment", rec.DeploymentID)
+		if !ok {
 			return
 		}
 		actor := "anonymous"
 		if sess := SessionFromContext(r.Context()); sess != nil {
 			actor = sess.Username
 		}
-		ctx := context.WithoutCancel(r.Context())
+		ctx = context.WithoutCancel(ctx)
 		go func() {
 			if err := svc.Overwrite(ctx, id, actor); err != nil {
 				slog.Error("api: overwrite drift", "id", id, "error", err)
@@ -184,7 +193,13 @@ func listPatchesHandler(svc *drift.Service, deps *deployment.Service) http.Handl
 		for _, p := range patches {
 			content := p.Content
 			if deps != nil {
-				content = deps.MaskKnownSecrets(r.Context(), p.DeploymentID, content)
+				masked, err := deps.MaskKnownSecrets(r.Context(), p.DeploymentID, content)
+				if err != nil {
+					slog.Error("api: mask patch", "deployment_id", p.DeploymentID, "error", err)
+					content = ""
+				} else {
+					content = masked
+				}
 			}
 			views = append(views, patchView{
 				DeploymentID: p.DeploymentID,
@@ -221,8 +236,14 @@ func deletePatchHandler(svc *drift.Service) http.HandlerFunc {
 
 func newDriftView(ctx context.Context, deps *deployment.Service, rec store.DriftRecord, withExpected bool) driftView {
 	content := rec.ActualContent
-	if deps != nil {
-		content = deps.MaskKnownSecrets(ctx, rec.DeploymentID, content)
+	if deps != nil && content != "" {
+		masked, err := deps.MaskKnownSecrets(ctx, rec.DeploymentID, content)
+		if err != nil {
+			slog.Error("api: mask drift", "id", rec.ID, "error", err)
+			content = ""
+		} else {
+			content = masked
+		}
 	}
 	view := driftView{
 		ID:            rec.ID,
@@ -249,7 +270,13 @@ func newDriftView(ctx context.Context, deps *deployment.Service, rec store.Drift
 		view.ExpectedHint = "期望内容暂时无法重渲染"
 		return view
 	}
-	view.ExpectedContent = deps.MaskKnownSecrets(ctx, rec.DeploymentID, expected)
+	masked, err := deps.MaskKnownSecrets(ctx, rec.DeploymentID, expected)
+	if err != nil {
+		slog.Error("api: mask expected drift", "id", rec.ID, "error", err)
+		view.ExpectedHint = "期望内容暂时无法重渲染"
+		return view
+	}
+	view.ExpectedContent = masked
 	return view
 }
 
@@ -257,7 +284,7 @@ func writeDriftErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrDriftNotFound):
 		writeError(w, http.StatusNotFound, "drift record not found")
-	case errors.Is(err, drift.ErrDriftNotOpen):
+	case errors.Is(err, drift.ErrDriftNotOpen), errors.Is(err, drift.ErrDriftNotAcceptable):
 		writeError(w, http.StatusConflict, err.Error())
 	default:
 		slog.Error("api: drift", "error", err)

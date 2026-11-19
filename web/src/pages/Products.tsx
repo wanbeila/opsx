@@ -1157,7 +1157,7 @@ export default function Products() {
   const doRollbackComponent = async (p: ProductView, component: string) => {
     setBusy(true)
     try {
-      await rollbackProductComponent(p.name, component)
+      await rollbackProductComponent(p.name, component, changeOverride)
       message.success(`已提交 ${component} 单独回滚，状态将自动刷新`)
       trackAsyncAction()
     } catch (err) {

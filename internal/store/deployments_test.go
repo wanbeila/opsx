@@ -124,12 +124,33 @@ func TestDeploymentCRUD(t *testing.T) {
 		Status:       DeploymentNodeStatusPending,
 		UpdatedAt:    now,
 	}))
+	require.NoError(t, s.UpsertExpectedFile(ctx, ExpectedFile{
+		DeploymentID: d.ID, NodeID: "n1", Path: "/opt/opsx/apps/web/shared/app.conf",
+		SHA256: "abc", UpdatedAt: now,
+	}))
+	require.NoError(t, s.CreateDriftRecord(ctx, DriftRecord{
+		ID: "drift-1", DeploymentID: d.ID, NodeID: "n1", Path: "/opt/opsx/apps/web/shared/app.conf",
+		ExpectedSHA: "abc", ActualSHA: "def", ActualContent: "edited",
+		Status: DriftStatusOpen, DetectedAt: now,
+	}))
+	require.NoError(t, s.UpsertFilePatch(ctx, FilePatch{
+		DeploymentID: d.ID, Path: "/opt/opsx/apps/web/shared/app.conf",
+		Content: "edited", AcceptedBy: "op", CreatedAt: now,
+	}))
 	require.NoError(t, s.DeleteDeployment(ctx, d.ID))
 	_, err = s.GetDeployment(ctx, d.ID)
 	require.ErrorIs(t, err, ErrNotFound)
 	nodes, err := s.ListDeploymentNodes(ctx, d.ID)
 	require.NoError(t, err)
 	require.Empty(t, nodes, "node state must be deleted with the deployment")
+	files, err := s.ListExpectedFiles(ctx, d.ID, "")
+	require.NoError(t, err)
+	require.Empty(t, files, "expected files must be deleted with the deployment")
+	drifts, err := s.ListDriftRecords(ctx, DriftFilter{DeploymentID: d.ID})
+	require.NoError(t, err)
+	require.Empty(t, drifts, "drift records must be deleted with the deployment")
+	_, err = s.GetFilePatch(ctx, d.ID, "/opt/opsx/apps/web/shared/app.conf")
+	require.ErrorIs(t, err, ErrNotFound)
 	require.ErrorIs(t, s.DeleteDeployment(ctx, d.ID), ErrNotFound)
 
 	list, err = s.ListDeployments(ctx)

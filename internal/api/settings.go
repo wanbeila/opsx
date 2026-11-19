@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/suaniao-tech/opsx/internal/change"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -115,9 +116,8 @@ func validateSetting(key, val string) error {
 			return fmt.Errorf("drift_interval must be an integer number of seconds >= 30")
 		}
 	case "change_window", "change_freeze":
-		var raw map[string]any
-		if err := json.Unmarshal([]byte(val), &raw); err != nil {
-			return fmt.Errorf("%s must be a JSON object", key)
+		if err := change.ValidateStored(key, val); err != nil {
+			return err
 		}
 	}
 	return nil

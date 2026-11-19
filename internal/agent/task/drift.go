@@ -26,8 +26,12 @@ import (
 
 // defaultDriftMaxBytes is the default and upper bound for the per-file
 // content returned with a mismatch (256KB); larger content is truncated
-// and flagged.
-const defaultDriftMaxBytes = 262144
+// and flagged. defaultDriftMaxTotal caps the sum of those bodies so a
+// node's step result stays under the 4 MiB wire limit.
+const (
+	defaultDriftMaxBytes = 262144
+	defaultDriftMaxTotal = 2 << 20
+)
 
 type driftCheck struct{}
 
@@ -56,6 +60,7 @@ func (driftCheck) Execute(ctx context.Context, args json.RawMessage, emit func(l
 			SHA256 string `json:"sha256"`
 		} `json:"files"`
 		MaxBytes int `json:"max_bytes"`
+		MaxTotal int `json:"max_total"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("drift.check: parse args: %w", err)
@@ -66,7 +71,11 @@ func (driftCheck) Execute(ctx context.Context, args json.RawMessage, emit func(l
 	if a.MaxBytes <= 0 || a.MaxBytes > defaultDriftMaxBytes {
 		a.MaxBytes = defaultDriftMaxBytes
 	}
+	if a.MaxTotal <= 0 || a.MaxTotal > defaultDriftMaxTotal {
+		a.MaxTotal = defaultDriftMaxTotal
+	}
 	mismatches := make([]driftMismatch, 0)
+	used := 0
 	for _, f := range a.Files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -98,6 +107,12 @@ func (driftCheck) Execute(ctx context.Context, args json.RawMessage, emit func(l
 		if len(content) > a.MaxBytes {
 			content = content[:a.MaxBytes]
 			truncated = true
+		}
+		if used+len(content) > a.MaxTotal {
+			content = ""
+			truncated = true
+		} else {
+			used += len(content)
 		}
 		mismatches = append(mismatches, driftMismatch{
 			Path:      f.Path,

@@ -117,6 +117,44 @@ func CheckOverride(ctx context.Context, st *store.Store, now time.Time) error {
 	return errors.New(d.Reason)
 }
 
+// ValidateStored checks a change_window or change_freeze value with the
+// same types Check uses, and rejects clocks or weekdays that would make
+// an enabled window fail closed. Other keys are ignored.
+func ValidateStored(key, raw string) error {
+	switch key {
+	case settingWindow:
+		var w windowSetting
+		if err := json.Unmarshal([]byte(raw), &w); err != nil {
+			return fmt.Errorf("change_window: %w", err)
+		}
+		for _, d := range w.Days {
+			if d < 0 || d > 6 {
+				return fmt.Errorf("change_window: day %d is outside 0..6", d)
+			}
+		}
+		if w.Start != "" {
+			if _, ok := clockMinutes(w.Start); !ok {
+				return fmt.Errorf("change_window: start %q is not HH:MM", w.Start)
+			}
+		} else if w.Enabled {
+			return fmt.Errorf("change_window: start is required when the window is enabled")
+		}
+		if w.End != "" {
+			if _, ok := clockMinutes(w.End); !ok {
+				return fmt.Errorf("change_window: end %q is not HH:MM", w.End)
+			}
+		} else if w.Enabled {
+			return fmt.Errorf("change_window: end is required when the window is enabled")
+		}
+	case settingFreeze:
+		var f freezeSetting
+		if err := json.Unmarshal([]byte(raw), &f); err != nil {
+			return fmt.Errorf("change_freeze: %w", err)
+		}
+	}
+	return nil
+}
+
 func loadFreeze(ctx context.Context, st *store.Store) (freezeSetting, error) {
 	raw, err := st.GetSetting(ctx, settingFreeze)
 	if errors.Is(err, store.ErrNotFound) {

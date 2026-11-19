@@ -223,7 +223,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/drift/check-now", checkDriftHandler(opts.Drift))
 		r.Get("/drift/{id}", getDriftHandler(opts.Drift, opts.Deployments))
 		r.Post("/drift/{id}/accept", acceptDriftHandler(opts.Drift))
-		r.Post("/drift/{id}/overwrite", overwriteDriftHandler(opts.Drift))
+		r.Post("/drift/{id}/overwrite", overwriteDriftHandler(opts.Drift, opts.Deployments, st))
 		// Product versions (Bundles): the bundle list is store-backed;
 		// install expands a bundle synchronously (201), upgrade/resume/
 		// component rollback run asynchronously (202) and the UI polls

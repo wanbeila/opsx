@@ -17,10 +17,13 @@ package deployment
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/suaniao-tech/opsx/internal/pkgformat"
+	"github.com/suaniao-tech/opsx/internal/sitesecret"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -128,6 +131,65 @@ func TestSecretNeverInAPI(t *testing.T) {
 	raw, err := svc.store.GetDeployment(ctx, depID)
 	require.NoError(t, err)
 	require.Contains(t, raw.Values, "super-secret-token")
+}
+
+func TestMaskKnownSecretsCoversNestedValues(t *testing.T) {
+	svc, st, _, _, _ := newResolveFixture(t)
+	ctx := context.Background()
+	createNode(t, st, "n1", "g1")
+	manifest := strings.Replace(maskConsumerManifest, `api_token:
+      type: string
+      secret: true`, `api_token:
+      type: object
+      secret: true`, 1)
+	pkgID := putManifestPackage(t, st, manifest, maskConsumerTemplates)
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-web", Name: "web", PackageID: pkgID, Runtime: "systemd",
+		Targets: `{"nodes":["n1"]}`,
+		Values:  `{"api_token":{"pem":"nested-secret-pem","key":"nested-secret-key"}}`,
+	}))
+
+	got, err := svc.MaskKnownSecrets(ctx, "dep-web", "pem=nested-secret-pem\nkey=nested-secret-key\n")
+	require.NoError(t, err)
+	require.NotContains(t, got, "nested-secret-pem")
+	require.NotContains(t, got, "nested-secret-key")
+	require.Contains(t, got, "******")
+}
+
+func TestMaskKnownSecretsIncludesGenerated(t *testing.T) {
+	svc, st, secrets, _, _ := newResolveFixture(t)
+	ctx := context.Background()
+	createNode(t, st, "n1", "g1")
+	manifest := strings.Replace(maskConsumerManifest, `api_token:
+      type: string
+      secret: true`, `api_token:
+      type: string
+      secret: true
+      generate: random32`, 1)
+	pkgID := putManifestPackage(t, svc.store, manifest, maskConsumerTemplates)
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-gen", Name: "web", PackageID: pkgID, Runtime: "systemd",
+		Targets: `{"nodes":["n1"]}`,
+		Values:  `{}`,
+	}))
+	spec := pkgformat.ParamSpec{Name: "api_token", Secret: true, Generate: "random32"}
+	value, err := secrets.Ensure(ctx, sitesecret.Scope{DeploymentID: "dep-gen", Param: "api_token"}, spec)
+	require.NoError(t, err)
+	plain, ok := value.(string)
+	require.True(t, ok)
+	require.NotEmpty(t, plain)
+
+	got, err := svc.MaskKnownSecrets(ctx, "dep-gen", "password="+plain)
+	require.NoError(t, err)
+	require.NotContains(t, got, plain)
+	require.Contains(t, got, "******")
+}
+
+func TestMaskKnownSecretsFailClosed(t *testing.T) {
+	svc, _, _, _ := newMaskFixture(t)
+	got, err := svc.MaskKnownSecrets(context.Background(), "missing-dep", "super-secret-token")
+	require.Error(t, err)
+	require.NotContains(t, got, "super-secret-token")
 }
 
 func TestMaskStepArgs(t *testing.T) {

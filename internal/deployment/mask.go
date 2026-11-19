@@ -17,9 +17,12 @@ package deployment
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
+	"github.com/suaniao-tech/opsx/internal/sitesecret"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -79,33 +82,117 @@ func maskStepArgs(args json.RawMessage, secrets []string) json.RawMessage {
 }
 
 // MaskKnownSecrets replaces known secret plaintexts inside content with
-// secretMask. The plaintexts are the deployment's secret parameter
-// values (spec 03 section 5). Content is returned unchanged when the
-// deployment or its package cannot be loaded — there is then no known
-// secret to mask. An empty content is returned as-is.
-func (s *Service) MaskKnownSecrets(ctx context.Context, depID, content string) string {
+// secretMask. The plaintexts are user values, generated and site secrets,
+// and external secretRef outputs (spec 03 section 5). An empty content is
+// returned as-is. When the secret list cannot be built the content is
+// withheld: the returned string is empty and err is non-nil.
+func (s *Service) MaskKnownSecrets(ctx context.Context, depID, content string) (string, error) {
 	if content == "" {
-		return content
+		return content, nil
 	}
+	secrets, err := s.knownSecretPlaintexts(ctx, depID)
+	if err != nil {
+		return "", err
+	}
+	return maskSecretStrings(content, secrets), nil
+}
+
+// knownSecretPlaintexts collects every secret plaintext this deployment
+// can put into a rendered file, without creating or rotating secrets.
+func (s *Service) knownSecretPlaintexts(ctx context.Context, depID string) ([]string, error) {
 	rec, err := s.store.GetDeployment(ctx, depID)
 	if err != nil {
-		return content
+		return nil, err
 	}
-	names, err := s.secretParamNames(ctx, rec.PackageID)
-	if err != nil || len(names) == 0 {
-		return content
+	prec, err := s.store.GetPackage(ctx, rec.PackageID)
+	if err != nil {
+		return nil, err
+	}
+	pkg, err := pkgformat.ParsePackage(prec.Manifest)
+	if err != nil {
+		return nil, err
+	}
+	specs, err := pkgformat.ParseParamSpecs(pkg.Params)
+	if err != nil {
+		return nil, err
 	}
 	var values map[string]any
-	if err := json.Unmarshal([]byte(rec.Values), &values); err != nil {
-		return content
-	}
-	secrets := make([]string, 0, len(names))
-	for name := range names {
-		if v, ok := values[name].(string); ok && v != "" {
-			secrets = append(secrets, v)
+	if strings.TrimSpace(rec.Values) != "" {
+		if err := json.Unmarshal([]byte(rec.Values), &values); err != nil {
+			return nil, fmt.Errorf("deployment %s: decode values: %w", rec.Name, err)
 		}
 	}
-	return maskSecretStrings(content, secrets)
+	var secrets []string
+	for _, name := range sortedMapKeys(specs) {
+		spec := specs[name]
+		if !spec.Secret {
+			continue
+		}
+		if raw, ok := values[name]; ok {
+			collectSecretStrings(raw, &secrets)
+		}
+		if spec.Generate == "" && spec.Scope != "site" {
+			continue
+		}
+		if s.secrets == nil {
+			return nil, fmt.Errorf("deployment %s: secret param %q is generated or site-scoped but the sitesecret service is not configured", rec.Name, name)
+		}
+		scope := sitesecret.Scope{DeploymentID: rec.ID, Param: name}
+		if spec.Scope == "site" {
+			scope = sitesecret.Scope{SiteKey: spec.SiteKey}
+		}
+		value, err := s.secrets.Get(ctx, scope)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		collectSecretStrings(value, &secrets)
+	}
+	extSecrets, err := s.externalSecretPlaintexts(ctx, rec, pkg)
+	if err != nil {
+		return nil, err
+	}
+	return dedupStrings(append(secrets, extSecrets...)), nil
+}
+
+// externalSecretPlaintexts returns decrypted secretRef outputs of external
+// services this deployment binds. A binding that is not an external service
+// is skipped: resolving a deployment dependency renders through
+// providerContext, which can create secrets, and a read of a drift diff
+// must not do that.
+func (s *Service) externalSecretPlaintexts(ctx context.Context, rec store.DeploymentRecord, pkg *pkgformat.Package) ([]string, error) {
+	if len(pkg.Requires) == 0 {
+		return nil, nil
+	}
+	if s.ext == nil {
+		return nil, fmt.Errorf("deployment %s: requires are set but the external service is not configured", rec.Name)
+	}
+	bind, err := parseBind(rec.Bind)
+	if err != nil {
+		return nil, fmt.Errorf("deployment %s: %w", rec.Name, err)
+	}
+	var secrets []string
+	for _, name := range sortedMapKeys(pkg.Requires) {
+		target := strings.TrimSpace(bind[name])
+		if target == "" {
+			continue
+		}
+		es, err := s.ext.Get(ctx, target)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		outputs, err := s.ext.Outputs(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		secrets = append(secrets, externalSecretStrings(es.Outputs, outputs)...)
+	}
+	return secrets, nil
 }
 
 // MaskSecrets returns a copy of rec with every secret parameter value in

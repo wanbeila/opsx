@@ -821,9 +821,11 @@ export function confirmBackup(name: string, component: string, backupID: string,
 }
 
 // rollbackProductComponent answers 202; the boundary gate answers 409.
-export function rollbackProductComponent(name: string, component: string) {
+export function rollbackProductComponent(name: string, component: string, override?: boolean) {
   return client.post(
     `/products/${encodeURIComponent(name)}/components/${encodeURIComponent(component)}/rollback`,
+    null,
+    withOverride(override),
   )
 }
 
@@ -937,8 +939,8 @@ export function acceptDrift(id: string) {
   return client.post(`/drift/${encodeURIComponent(id)}/accept`)
 }
 
-export function overwriteDrift(id: string) {
-  return client.post(`/drift/${encodeURIComponent(id)}/overwrite`)
+export function overwriteDrift(id: string, override?: boolean) {
+  return client.post(`/drift/${encodeURIComponent(id)}/overwrite`, null, withOverride(override))
 }
 
 export function checkDriftNow(nodeID?: string) {

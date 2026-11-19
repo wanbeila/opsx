@@ -3,6 +3,7 @@ import {
   Alert,
   Button,
   Card,
+  Checkbox,
   Col,
   Drawer,
   Input,
@@ -177,6 +178,7 @@ export function InstanceDriftPanel({ deploymentId }: { deploymentId: string }) {
   const [loading, setLoading] = useState(false)
   const [current, setCurrent] = useState<DriftRecord | null>(null)
   const [busy, setBusy] = useState(false)
+  const [changeOverride, setChangeOverride] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -222,7 +224,7 @@ export function InstanceDriftPanel({ deploymentId }: { deploymentId: string }) {
     if (!current) return
     setBusy(true)
     try {
-      await overwriteDrift(current.id)
+      await overwriteDrift(current.id, changeOverride)
       messageApi.info('已提交覆盖，配置-only 重部署中')
       const settled = await waitDriftSettled(current.id)
       if (!settled) messageApi.warning('覆盖仍在进行，可稍后刷新')
@@ -278,6 +280,9 @@ export function InstanceDriftPanel({ deploymentId }: { deploymentId: string }) {
         extra={
           current && current.status === 'open' ? (
             <Space>
+              <Checkbox checked={changeOverride} onChange={(e) => setChangeOverride(e.target.checked)}>
+                窗口外仍要变更
+              </Checkbox>
               <Popconfirm
                 title="覆盖回去？"
                 description="将触发配置-only 重部署，用平台渲染内容覆盖节点文件，手工改动将丢失。"
@@ -295,7 +300,7 @@ export function InstanceDriftPanel({ deploymentId }: { deploymentId: string }) {
                 okText="接受为补丁"
                 onConfirm={() => void onAccept()}
               >
-                <Button type="primary" size="small" loading={busy}>
+                <Button type="primary" size="small" loading={busy} disabled={current.truncated || !current.actual_sha}>
                   接受为补丁
                 </Button>
               </Popconfirm>
@@ -307,7 +312,7 @@ export function InstanceDriftPanel({ deploymentId }: { deploymentId: string }) {
           <Space direction="vertical" style={{ width: '100%' }} size={12}>
             <Typography.Text code>{current.path}</Typography.Text>
             {current.truncated && (
-              <Alert type="warning" showIcon message="实际内容超过 256 KiB，已截断展示。覆盖回去不受截断影响。" />
+              <Alert type="warning" showIcon message="实际内容超过 256 KiB，已截断，不能接受为补丁。覆盖回去不受截断影响。" />
             )}
             {current.expected_hint && <Alert type="info" showIcon message={current.expected_hint} />}
             <FileDiff expected={current.expected_content ?? ''} actual={current.actual_content ?? ''} />
@@ -328,6 +333,7 @@ export default function Drift() {
   const [status, setStatus] = useState<string>('')
   const [current, setCurrent] = useState<DriftRecord | null>(null)
   const [busy, setBusy] = useState(false)
+  const [changeOverride, setChangeOverride] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -399,7 +405,7 @@ export default function Drift() {
     if (!current) return
     setBusy(true)
     try {
-      await overwriteDrift(current.id)
+      await overwriteDrift(current.id, changeOverride)
       messageApi.info('已提交覆盖，配置-only 重部署中')
       const settled = await waitDriftSettled(current.id)
       setCurrent(settled)
@@ -647,6 +653,9 @@ export default function Drift() {
         extra={
           current && current.status === 'open' ? (
             <Space>
+              <Checkbox checked={changeOverride} onChange={(e) => setChangeOverride(e.target.checked)}>
+                窗口外仍要变更
+              </Checkbox>
               <Popconfirm
                 title="覆盖回去？"
                 description="将触发配置-only 重部署，用平台渲染内容覆盖节点文件并恢复期望，手工改动将丢失。"
@@ -662,7 +671,7 @@ export default function Drift() {
                 okText="接受为补丁"
                 onConfirm={() => void onAccept()}
               >
-                <Button type="primary" loading={busy}>
+                <Button type="primary" loading={busy} disabled={current.truncated || !current.actual_sha}>
                   接受为补丁
                 </Button>
               </Popconfirm>
@@ -678,7 +687,7 @@ export default function Drift() {
               <Typography.Text type="secondary">期望 {shortSHA(current.expected_sha)} · 实际 {shortSHA(current.actual_sha)}</Typography.Text>
             </Space>
             {current.truncated && (
-              <Alert type="warning" showIcon message="实际内容超过单文件上限 256 KiB，已截断展示。完整内容以节点为准，覆盖回去不受截断影响。" />
+              <Alert type="warning" showIcon message="实际内容超过单文件上限 256 KiB，已截断，不能接受为补丁。覆盖回去不受截断影响。" />
             )}
             {current.expected_hint && <Alert type="info" showIcon message={current.expected_hint} />}
             {current.status !== 'open' && (

@@ -1017,11 +1017,7 @@ func (s *Service) Preview(ctx context.Context, depID, packageID string) (*Deploy
 		return nil, err
 	}
 	syncRenderedFiles(files, steps)
-	previewNode := ""
-	if len(targets) > 0 {
-		previewNode = targets[0]
-	}
-	overwritten, err := listOverwrittenDrift(ctx, s.store, rec.ID, previewNode, steps, layout, applied)
+	overwritten, err := overwrittenDriftForTargets(ctx, s.store, rec.ID, targets, steps, layout, applied)
 	if err != nil {
 		return nil, err
 	}

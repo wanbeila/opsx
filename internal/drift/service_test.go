@@ -66,6 +66,11 @@ func TestRunOnceDetectsDrift(t *testing.T) {
 	require.Len(t, list, 1)
 	require.Equal(t, "drift-node-1", list[0].Instance)
 	require.Equal(t, store.TaskStatusSucceeded, list[0].Status)
+	events, err := st.TaskEvents(ctx, list[0].ID)
+	require.NoError(t, err)
+	for _, ev := range events {
+		require.NotContains(t, string(ev.Result), "hacked", "drift.check results must not keep file content")
+	}
 }
 
 func TestDriftSkipsBusyNodes(t *testing.T) {
@@ -141,6 +146,34 @@ func TestAcceptCreatesPatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "kept-by-hand\n", patch.Content)
 	require.Equal(t, "op", patch.AcceptedBy)
+
+	files, err := st.ListExpectedFiles(ctx, "dep-1", "node-1")
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.Equal(t, "bb", files[0].SHA256, "accept must retarget the expected hash so the next scan does not re-alert")
+}
+
+func TestAcceptRejectsTruncatedOrMissing(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	svc, _ := newDriftService(t, st, fakeSessions{})
+	require.NoError(t, st.CreateDriftRecord(ctx, store.DriftRecord{
+		ID: "d-cut", DeploymentID: "dep-1", NodeID: "node-1",
+		Path:        "/opt/opsx/apps/myapp/shared/app.conf",
+		ExpectedSHA: "aa", ActualSHA: "bb", ActualContent: "prefix-only",
+		Truncated: true, Status: store.DriftStatusOpen, DetectedAt: time.Now(),
+	}))
+	require.ErrorIs(t, svc.Accept(ctx, "d-cut", "op"), ErrDriftNotAcceptable)
+	_, err := st.GetFilePatch(ctx, "dep-1", "/opt/opsx/apps/myapp/shared/app.conf")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	require.NoError(t, st.CreateDriftRecord(ctx, store.DriftRecord{
+		ID: "d-gone", DeploymentID: "dep-1", NodeID: "node-1",
+		Path:        "/opt/opsx/apps/myapp/shared/missing.conf",
+		ExpectedSHA: "aa", ActualContent: "",
+		Status: store.DriftStatusOpen, DetectedAt: time.Now(),
+	}))
+	require.ErrorIs(t, svc.Accept(ctx, "d-gone", "op"), ErrDriftNotAcceptable)
 }
 
 func TestOverwriteRedeploys(t *testing.T) {

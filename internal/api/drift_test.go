@@ -348,6 +348,33 @@ func TestSettingsChangeKeys(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 	w = postSettings(t, h, sess, map[string]string{"change_window": "not-json"})
 	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	w = postSettings(t, h, sess, map[string]string{
+		"change_window": `{"enabled":true,"days":[1],"start":"25:00","end":"06:00"}`,
+	})
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	w = postSettings(t, h, sess, map[string]string{"change_freeze": `{"frozen":"yes"}`})
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+}
+
+func TestOverwriteRespectsFreeze(t *testing.T) {
+	st := openTestStore(t)
+	h, deps, _ := newDriftAPI(t, st, offlineSessions{})
+	sess := newSession(t, st)
+	depID := seedDriftDeployment(t, st, h, sess, nil)
+	insertDrift(t, st, "drift-freeze", depID, "/opt/opsx/apps/myapp/shared/app.conf", "manual\n", store.DriftStatusOpen)
+	require.NoError(t, st.PutSetting(context.Background(), "change_freeze", `{"frozen":true,"reason":"维护冻结"}`))
+	deps.SetChangeGate(func(ctx context.Context) error {
+		return change.CheckOverride(ctx, st, time.Now())
+	})
+
+	w := postTask(t, h, sess, "/api/v1/drift/drift-freeze/overwrite", nil)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "维护冻结")
+	w = postTask(t, h, sess, "/api/v1/drift/drift-freeze/overwrite?override=true", nil)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	rec, err := st.GetDriftRecord(context.Background(), "drift-freeze")
+	require.NoError(t, err)
+	require.Equal(t, store.DriftStatusOpen, rec.Status)
 }
 
 func postSettings(t *testing.T, h http.Handler, sess *auth.Session, settings map[string]string) *httptest.ResponseRecorder {

@@ -849,8 +849,12 @@ func rollbackProductComponentHandler(svc *product.Service, st *store.Store) http
 			writeError(w, http.StatusConflict, fmt.Sprintf("product: component %q of %q 越过回滚边界，只能修复后继续或恢复备份", component, name))
 			return
 		}
+		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
+		if !ok {
+			return
+		}
 		go func() {
-			if err := svc.RollbackComponent(context.WithoutCancel(r.Context()), name, component); err != nil {
+			if err := svc.RollbackComponent(context.WithoutCancel(ctx), name, component); err != nil {
 				slog.Error("api: product component rollback failed", "product", name, "component", component, "error", err)
 			}
 		}()

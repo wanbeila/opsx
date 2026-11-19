@@ -277,6 +277,10 @@ func getTaskHandler(svc *task.Service) http.HandlerFunc {
 		}
 		eventViews := make([]taskEventView, 0, len(evs))
 		for _, ev := range evs {
+			result := ev.Result
+			if strings.HasPrefix(t.Instance, "drift-") {
+				result = redactDriftResult(result)
+			}
 			eventViews = append(eventViews, taskEventView{
 				TaskID:    ev.TaskID,
 				StepID:    ev.StepID,
@@ -285,11 +289,44 @@ func getTaskHandler(svc *task.Service) http.HandlerFunc {
 				Timestamp: ev.Timestamp,
 				Message:   ev.Message,
 				ExitCode:  ev.ExitCode,
-				Result:    json.RawMessage(ev.Result),
+				Result:    json.RawMessage(result),
 			})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"task": view, "events": eventViews})
 	}
+}
+
+// redactDriftResult drops file bodies from a drift.check step result so
+// the task API cannot bypass drift-record masking. Unparseable results
+// are replaced rather than returned.
+func redactDriftResult(raw []byte) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	var parsed struct {
+		Mismatches []struct {
+			Path      string `json:"path"`
+			Expected  string `json:"expected"`
+			Actual    string `json:"actual"`
+			Content   string `json:"content"`
+			Truncated bool   `json:"truncated"`
+		} `json:"mismatches"`
+		Checked int `json:"checked"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return []byte(`{"redacted":true}`)
+	}
+	for i := range parsed.Mismatches {
+		if parsed.Mismatches[i].Content != "" {
+			parsed.Mismatches[i].Content = ""
+			parsed.Mismatches[i].Truncated = true
+		}
+	}
+	blob, err := json.Marshal(parsed)
+	if err != nil {
+		return []byte(`{"redacted":true}`)
+	}
+	return blob
 }
 
 // cancelTaskHandler serves POST /api/v1/tasks/{id}/cancel: it asks the

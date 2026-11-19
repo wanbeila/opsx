@@ -48,6 +48,10 @@ const (
 // is no longer open.
 var ErrDriftNotOpen = errors.New("drift is not open")
 
+// ErrDriftNotAcceptable is returned by Accept when the stored content
+// is not a whole file: a truncated read or a missing file.
+var ErrDriftNotAcceptable = errors.New("drift cannot be accepted")
+
 // Service detects configuration drift and applies an operator's choice
 // to accept it as a patch or overwrite it with a redeploy.
 type Service struct {
@@ -186,12 +190,24 @@ func (s *Service) Accept(ctx context.Context, driftID, operator string) error {
 	if rec.Status != store.DriftStatusOpen {
 		return fmt.Errorf("%w: %s is %s", ErrDriftNotOpen, driftID, rec.Status)
 	}
+	if rec.Truncated || rec.ActualSHA == "" {
+		return fmt.Errorf("%w: %s content is truncated or the file is missing", ErrDriftNotAcceptable, driftID)
+	}
 	if err := s.store.UpsertFilePatch(ctx, store.FilePatch{
 		DeploymentID: rec.DeploymentID,
 		Path:         rec.Path,
 		Content:      rec.ActualContent,
 		AcceptedBy:   operator,
 		CreatedAt:    time.Now(),
+	}); err != nil {
+		return err
+	}
+	if err := s.store.UpsertExpectedFile(ctx, store.ExpectedFile{
+		DeploymentID: rec.DeploymentID,
+		NodeID:       rec.NodeID,
+		Path:         rec.Path,
+		SHA256:       rec.ActualSHA,
+		UpdatedAt:    time.Now(),
 	}); err != nil {
 		return err
 	}
@@ -392,7 +408,17 @@ func (s *Service) ingest(ctx context.Context, nodeID string, files []store.Expec
 			return err
 		}
 	}
-	return nil
+	if len(raw) == 0 {
+		return nil
+	}
+	for i := range parsed.Mismatches {
+		parsed.Mismatches[i].Content = ""
+	}
+	cleared, err := json.Marshal(parsed)
+	if err != nil {
+		return err
+	}
+	return s.store.RedactTaskEventResults(ctx, taskID, cleared)
 }
 
 func driftInstance(nodeID string) string {

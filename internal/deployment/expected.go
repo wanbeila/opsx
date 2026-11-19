@@ -102,6 +102,32 @@ func applyPatches(ctx context.Context, st *store.Store, depID string, steps []*a
 	return applied, nil
 }
 
+// overwrittenDriftForTargets unions the open drift paths this plan writes
+// on every target node. An empty target list lists every node.
+func overwrittenDriftForTargets(ctx context.Context, st *store.Store, depID string, targets []string, steps []*agentv1.Step, layout deploy.Layout, applied []string) ([]string, error) {
+	nodes := targets
+	if len(nodes) == 0 {
+		nodes = []string{""}
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for _, nodeID := range nodes {
+		part, err := listOverwrittenDrift(ctx, st, depID, nodeID, steps, layout, applied)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range part {
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // listOverwrittenDrift returns the open drift paths of nodeID (every node
 // of the deployment when nodeID is empty) that this step list writes and
 // that are not covered by an applied patch. Those are the manual edits the

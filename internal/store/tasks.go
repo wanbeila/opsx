@@ -197,6 +197,18 @@ func (s *Store) AppendTaskEvents(ctx context.Context, evs []TaskEventRecord) (in
 }
 
 // TaskEvents returns the events of a task in ascending seq order.
+// RedactTaskEventResults replaces the JSON result of every step_succeeded
+// event for a task. Drift checks use it to drop file bodies after the
+// control plane has copied them into drift records.
+func (s *Store) RedactTaskEventResults(ctx context.Context, taskID string, result []byte) error {
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE task_events SET result = ? WHERE task_id = ? AND type = 'step_succeeded'`,
+		result, taskID); err != nil {
+		return fmt.Errorf("store: redact task %q results: %w", taskID, err)
+	}
+	return nil
+}
+
 func (s *Store) TaskEvents(ctx context.Context, taskID string) ([]TaskEventRecord, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+taskEventColumns+` FROM task_events WHERE task_id = ? ORDER BY seq`, taskID)

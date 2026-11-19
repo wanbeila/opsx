@@ -65,6 +65,35 @@ func runDriftCheck(t *testing.T, args json.RawMessage, emit func(string)) driftT
 	return res
 }
 
+func TestDriftCheckTotalBudget(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.env")
+	b := filepath.Join(dir, "b.env")
+	writeDriftFile(t, a, "AAAAAAAAAA")
+	writeDriftFile(t, b, "BBBBBBBBBB")
+	args := mustArgs(t, map[string]any{
+		"max_total": 8,
+		"files": []map[string]string{
+			{"path": a, "sha256": driftSHA("nope-a")},
+			{"path": b, "sha256": driftSHA("nope-b")},
+		},
+	})
+	res := runDriftCheck(t, args, nil)
+	if len(res.Mismatches) != 2 {
+		t.Fatalf("mismatches = %d, want 2", len(res.Mismatches))
+	}
+	bodies := 0
+	for _, m := range res.Mismatches {
+		bodies += len(m.Content)
+		if m.Content == "" && !m.Truncated {
+			t.Errorf("path %s dropped content without truncated", m.Path)
+		}
+	}
+	if bodies > 8 {
+		t.Errorf("returned content %d bytes, budget 8", bodies)
+	}
+}
+
 func TestDriftCheckModuleMetadata(t *testing.T) {
 	m := NewDriftCheck()
 	if m.Name() != "drift.check" {

@@ -179,6 +179,31 @@ func TestPreviewListsOverwrittenDrift(t *testing.T) {
 	require.Equal(t, []string{expectedUnitStable}, plan.OverwrittenDrift)
 }
 
+func TestPreviewListsDriftOnEveryTarget(t *testing.T) {
+	st := openStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	pkgID := putSystemdPackage(t, st, arts, "testapp")
+	svc, _ := newTestService(t, st, fakeSessions{"node-1": &fakeAgent{}, "node-2": &fakeAgent{}})
+	ctx := context.Background()
+	createNode(t, st, "node-1", "prod")
+	createNode(t, st, "node-2", "prod")
+	saveFacts(t, st, "node-1", "linux", "amd64")
+	saveFacts(t, st, "node-2", "linux", "amd64")
+	require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+		ID: "dep-1", Name: "myapp", PackageID: pkgID, Runtime: "systemd",
+		Targets: `{"nodes":["node-1","node-2"]}`,
+	}))
+	require.NoError(t, st.CreateDriftRecord(ctx, store.DriftRecord{
+		ID: "d-node-2", DeploymentID: "dep-1", NodeID: "node-2", Path: expectedUnitStable,
+		ExpectedSHA: "aa", ActualSHA: "dd", ActualContent: "other",
+		Status: store.DriftStatusOpen, DetectedAt: time.Now(),
+	}))
+
+	plan, err := svc.Preview(ctx, "dep-1", pkgID)
+	require.NoError(t, err)
+	require.Equal(t, []string{expectedUnitStable}, plan.OverwrittenDrift)
+}
+
 func TestPreviewListsAppliedPatches(t *testing.T) {
 	st := openStore(t)
 	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
