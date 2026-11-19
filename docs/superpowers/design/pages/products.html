@@ -1,0 +1,891 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>产品版本 · opsx</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#f7f8fa; --surface:#ffffff; --surface-2:#f3f4f6;
+  --border:#e5e7eb; --border-soft:#eef0f3;
+  --text-1:#18181b; --text-2:#6b7280; --text-3:#9ca3af;
+  --accent:#5e6ad2; --accent-soft:#eef0fb; --accent-hover:#4f5ac0;
+  --success:#16a34a; --success-soft:#ecfdf3;
+  --warning:#d97706; --warning-soft:#fffbeb;
+  --error:#dc2626; --error-soft:#fef2f2;
+  --mono:'JetBrains Mono','JetBrains Mono Variable',ui-monospace,SFMono-Regular,Menlo,monospace;
+  --shadow-card:0 1px 2px rgba(16,24,40,.04);
+  --shadow-float:0 12px 40px rgba(16,24,40,.12);
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0;background:var(--bg);color:var(--text-1);
+  font-family:'Inter','Inter Variable',-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;font-size:14px;
+}
+h1,h2,h3{letter-spacing:-.02em;margin:0}
+.mono{font-family:var(--mono)}
+.dim{color:var(--text-2)} .dim3{color:var(--text-3)}
+.small{font-size:12px} .strong{font-weight:600}
+a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+*{scrollbar-width:thin;scrollbar-color:#d1d5db transparent}
+*::-webkit-scrollbar{width:8px;height:8px}
+*::-webkit-scrollbar-thumb{background:#d1d5db;border-radius:8px}
+*::-webkit-scrollbar-track{background:transparent}
+
+/* ---- layout ---- */
+.app{display:flex;height:100vh;overflow:hidden}
+.sidebar{width:220px;flex-shrink:0;background:var(--surface);border-right:1px solid var(--border-soft);overflow-y:auto;display:flex;flex-direction:column}
+.brand{padding:20px 20px 16px;display:flex;align-items:center;gap:10px}
+.brand-logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#5e6ad2,#8b5cf6);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:15px;box-shadow:0 2px 6px rgba(94,106,210,.35)}
+.brand-name{font-size:17px;font-weight:650;letter-spacing:-.02em}
+.brand-ver{margin-left:auto;font-size:11px;color:var(--text-3)}
+.nav{padding:4px 12px 16px;display:flex;flex-direction:column;gap:2px}
+.nav-item{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;color:var(--text-2);font-size:13px;font-weight:500;cursor:pointer;transition:background .12s,color .12s}
+.nav-item svg{flex-shrink:0}
+.nav-item:hover{background:var(--surface-2);color:var(--text-1)}
+.nav-item.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.nav-group{font-size:11px;color:var(--text-3);font-weight:600;padding:14px 10px 6px;letter-spacing:.02em}
+.main{flex:1;display:flex;flex-direction:column;min-width:0;height:100vh}
+.header{height:60px;flex-shrink:0;background:var(--surface);border-bottom:1px solid var(--border-soft);padding:0 24px;display:flex;align-items:center;justify-content:space-between}
+.header-title{font-size:16px;font-weight:600;letter-spacing:-.01em}
+.header-actions{display:flex;align-items:center;gap:8px}
+.icon-btn{width:36px;height:36px;border-radius:8px;border:1px solid var(--border-soft);background:#fff;color:var(--text-2);cursor:pointer;display:flex;align-items:center;justify-content:center;position:relative}
+.icon-btn:hover{background:var(--surface-2)}
+.icon-btn .badge-dot{position:absolute;top:8px;right:9px;width:6px;height:6px;border-radius:50%;background:var(--error)}
+.avatar{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,#5e6ad2,#8b5cf6);display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:600;color:#fff;cursor:pointer}
+.content{padding:24px;flex:1;min-height:0;overflow-y:auto}
+
+/* ---- page head ---- */
+.page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:18px}
+.page-head h1{font-size:20px;font-weight:650}
+.page-head .sub{font-size:13px;color:var(--text-2);margin-top:5px}
+.row{display:flex;align-items:center;gap:8px}
+.row-between{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.wrap{flex-wrap:wrap} .spacer{flex:1}
+.mb-16{margin-bottom:16px} .mt-16{margin-top:16px} .mt-8{margin-top:8px} .mb-8{margin-bottom:8px}
+
+/* ---- card ---- */
+.card{background:var(--surface);border:1px solid var(--border-soft);border-radius:10px;box-shadow:var(--shadow-card)}
+.card-pad{padding:16px}
+.card-title{font-size:13px;font-weight:600;color:var(--text-1);margin-bottom:12px;display:flex;align-items:center;gap:7px}
+
+/* ---- buttons ---- */
+.btn{height:34px;padding:0 14px;border-radius:8px;border:1px solid var(--border);background:#fff;color:var(--text-1);font-size:13px;font-weight:500;font-family:inherit;cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:background .12s,border-color .12s;white-space:nowrap}
+.btn:hover{background:var(--surface-2)}
+.btn-primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn-primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
+.btn-danger{background:var(--error);border-color:var(--error);color:#fff}
+.btn-danger:hover{background:#b91c1c}
+.btn-ghost{border-color:transparent;background:transparent;color:var(--text-2)}
+.btn-ghost:hover{background:var(--surface-2);color:var(--text-1)}
+.btn-sm{height:28px;padding:0 10px;font-size:12px;border-radius:7px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn:disabled:hover{background:#fff}
+.btn-primary:disabled:hover{background:var(--accent)}
+
+/* ---- tags ---- */
+.tag{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:500;padding:2px 8px;border-radius:6px;line-height:1.6;white-space:nowrap}
+.tag .dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.tag-green{background:var(--success-soft);color:var(--success)}
+.tag-blue{background:var(--accent-soft);color:var(--accent)}
+.tag-yellow{background:var(--warning-soft);color:var(--warning)}
+.tag-red{background:var(--error-soft);color:var(--error)}
+.tag-gray{background:var(--surface-2);color:var(--text-2)}
+.tag-purple{background:#f3f0ff;color:#7c3aed}
+
+/* ---- inputs ---- */
+.input,select.input,textarea.input{height:34px;border:1px solid var(--border);border-radius:8px;padding:0 10px;font-size:13px;font-family:inherit;color:var(--text-1);background:#fff;width:100%;transition:border-color .12s,box-shadow .12s}
+textarea.input{height:auto;padding:8px 10px;resize:vertical}
+.input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(94,106,210,.12)}
+.input::placeholder{color:var(--text-3)}
+.field{margin-bottom:14px}
+.field label{display:block;font-size:12px;font-weight:500;color:var(--text-2);margin-bottom:6px}
+.field .req{color:var(--error);margin-left:2px}
+.field .hint{font-size:12px;color:var(--text-3);margin-top:5px}
+.grid{display:grid;gap:14px}
+.grid-2{grid-template-columns:1fr 1fr}
+.grid-3{grid-template-columns:repeat(3,1fr)}
+
+/* ---- table ---- */
+.table-wrap{overflow:auto}
+.tbl{width:100%;border-collapse:collapse;font-size:13px}
+.tbl th{text-align:left;font-size:12px;font-weight:500;color:var(--text-2);padding:10px 14px;border-bottom:1px solid var(--border-soft);white-space:nowrap;background:#fcfcfd}
+.tbl td{padding:12px 14px;border-bottom:1px solid var(--surface-2);vertical-align:middle}
+.tbl tbody tr:last-child td{border-bottom:none}
+.tbl tbody tr.clickable{cursor:pointer}
+.tbl tbody tr.clickable:hover{background:#fafbfc}
+.tbl .num{font-family:var(--mono);font-size:12px}
+
+/* ---- stage progress ---- */
+.stagebar{display:flex;gap:3px;align-items:center}
+.stagebar .seg{width:26px;height:6px;border-radius:3px;background:var(--surface-2)}
+.stagebar .seg.done{background:var(--success)}
+.stagebar .seg.active{background:var(--accent)}
+.stagebar .seg.fail{background:var(--error)}
+.stagebar .seg.wait{background:var(--warning)}
+.stagebar .lbl{font-size:11px;color:var(--text-3);margin-left:6px;font-family:var(--mono)}
+
+/* ---- alerts ---- */
+.alert{display:flex;gap:10px;padding:12px 14px;border-radius:9px;font-size:13px;line-height:1.6;border:1px solid transparent}
+.alert svg{flex-shrink:0;margin-top:1px}
+.alert-info{background:var(--accent-soft);border-color:#dfe3f8;color:#3730a3}
+.alert-success{background:var(--success-soft);border-color:#bbf7d0;color:#166534}
+.alert-warn{background:var(--warning-soft);border-color:#fde68a;color:#92400e}
+.alert-error{background:var(--error-soft);border-color:#fecaca;color:#991b1b}
+.alert .a-title{font-weight:600;margin-bottom:2px}
+
+/* ---- modal ---- */
+.modal-mask{position:fixed;inset:0;background:rgba(16,24,40,.42);backdrop-filter:blur(2px);display:flex;align-items:center;justify-content:center;z-index:100;padding:24px}
+.modal{background:#fff;border-radius:12px;width:760px;max-width:100%;max-height:88vh;display:flex;flex-direction:column;box-shadow:var(--shadow-float)}
+.modal-head{padding:18px 22px;border-bottom:1px solid var(--border-soft);display:flex;align-items:center;justify-content:space-between}
+.modal-head h3{font-size:16px;font-weight:600}
+.modal-close{width:30px;height:30px;border-radius:7px;border:none;background:transparent;color:var(--text-3);cursor:pointer;display:flex;align-items:center;justify-content:center}
+.modal-close:hover{background:var(--surface-2);color:var(--text-1)}
+.modal-body{padding:22px;overflow-y:auto}
+.modal-foot{padding:14px 22px;border-top:1px solid var(--border-soft);display:flex;align-items:center;justify-content:flex-end;gap:8px}
+
+/* ---- drawer ---- */
+.drawer-mask{position:fixed;inset:0;background:rgba(16,24,40,.32);z-index:90}
+.drawer{position:fixed;top:0;right:0;height:100%;width:600px;max-width:94vw;background:#fff;z-index:95;box-shadow:var(--shadow-float);display:flex;flex-direction:column}
+.drawer-head{padding:18px 22px;border-bottom:1px solid var(--border-soft);display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.drawer-body{padding:22px;overflow-y:auto;flex:1}
+
+/* ---- steps indicator ---- */
+.steps{display:flex;align-items:center;margin-bottom:22px}
+.step{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.step .num{width:26px;height:26px;border-radius:50%;border:1.5px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600;color:var(--text-3);background:#fff}
+.step .txt{font-size:12px;color:var(--text-3);font-weight:500;white-space:nowrap}
+.step.active .num{border-color:var(--accent);background:var(--accent);color:#fff}
+.step.active .txt{color:var(--text-1);font-weight:600}
+.step.done .num{border-color:var(--success);background:var(--success-soft);color:var(--success)}
+.step.done .txt{color:var(--text-2)}
+.step-line{flex:1;height:1.5px;background:var(--border);margin:0 10px;min-width:14px}
+.step-line.done{background:var(--success)}
+
+/* ---- selectable cards ---- */
+.pick-card{border:1.5px solid var(--border);border-radius:10px;padding:14px;cursor:pointer;position:relative;transition:border-color .12s,background .12s;background:#fff}
+.pick-card:hover{border-color:#c7cbd1}
+.pick-card.selected{border-color:var(--accent);background:var(--accent-soft)}
+.pick-card .check{position:absolute;top:12px;right:12px;width:20px;height:20px;border-radius:50%;background:var(--accent);color:#fff;display:none;align-items:center;justify-content:center}
+.pick-card.selected .check{display:flex}
+.pick-card .pc-title{font-size:14px;font-weight:600;display:flex;align-items:center;gap:8px}
+.pick-card .pc-sub{font-size:12px;color:var(--text-2);margin-top:6px;line-height:1.6}
+
+/* ---- switch ---- */
+.switch{width:38px;height:22px;border-radius:11px;background:#d1d5db;position:relative;cursor:pointer;transition:background .15s;flex-shrink:0}
+.switch::after{content:'';position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;transition:left .15s;box-shadow:0 1px 2px rgba(0,0,0,.2)}
+.switch.on{background:var(--accent)}
+.switch.on::after{left:18px}
+.switch.disabled{opacity:.4;cursor:not-allowed}
+
+/* ---- timeline ---- */
+.tl{position:relative;padding-left:8px}
+.tl-stage{position:relative;padding:0 0 8px 30px}
+.tl-stage::before{content:'';position:absolute;left:8px;top:24px;bottom:-4px;width:2px;background:var(--border-soft)}
+.tl-stage:last-child::before{display:none}
+.tl-node{position:absolute;left:0;top:2px;width:18px;height:18px;border-radius:50%;border:2px solid var(--border);background:#fff;display:flex;align-items:center;justify-content:center;z-index:1}
+.tl-node.done{border-color:var(--success);background:var(--success);color:#fff}
+.tl-node.active{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+.tl-node.fail{border-color:var(--error);background:var(--error);color:#fff}
+.tl-node.wait{border-color:var(--warning);background:var(--warning-soft);color:var(--warning)}
+.tl-stage-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.tl-stage-name{font-size:13px;font-weight:600}
+.tl-comp{border:1px solid var(--border-soft);border-radius:9px;padding:10px 12px;margin-bottom:8px;background:#fff}
+.tl-comp-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tl-comp-name{font-family:var(--mono);font-size:12px;font-weight:600}
+.tl-ver{font-family:var(--mono);font-size:12px;color:var(--text-2);display:inline-flex;align-items:center;gap:5px}
+.tl-ver .to{color:var(--text-1);font-weight:600}
+.tl-comp-actions{margin-left:auto;display:flex;align-items:center;gap:8px}
+.tl-hint{font-size:11px;color:var(--text-3);margin-top:6px;display:flex;align-items:center;gap:5px}
+.boundary{position:relative;margin:6px 0 14px;padding-left:30px}
+.boundary-line{display:flex;align-items:center;gap:8px}
+.boundary-line .rule{flex:1;height:0;border-top:2px dashed var(--error)}
+.boundary-label{font-size:11px;font-weight:600;color:var(--error);background:var(--error-soft);border:1px solid #fecaca;padding:2px 8px;border-radius:6px;white-space:nowrap;display:inline-flex;align-items:center;gap:5px}
+
+/* ---- segmented ---- */
+.segmented{display:inline-flex;background:var(--surface-2);border-radius:8px;padding:3px;gap:2px}
+.segmented button{border:none;background:transparent;padding:5px 12px;border-radius:6px;font-size:12px;font-weight:500;color:var(--text-2);cursor:pointer;font-family:inherit}
+.segmented button.active{background:#fff;color:var(--text-1);box-shadow:0 1px 2px rgba(16,24,40,.08);font-weight:600}
+
+/* ---- preflight ---- */
+.pf-item{display:flex;align-items:flex-start;gap:10px;padding:9px 0;border-bottom:1px solid var(--surface-2);font-size:13px}
+.pf-item:last-child{border-bottom:none}
+.pf-ico{width:18px;height:18px;border-radius:50%;display:flex;align-items:center;justify-content:center;flex-shrink:0;margin-top:1px}
+.pf-ok{background:var(--success-soft);color:var(--success)}
+.pf-warn{background:var(--warning-soft);color:var(--warning)}
+.pf-fail{background:var(--error-soft);color:var(--error)}
+.pf-item .pf-name{font-weight:500}
+.pf-item .pf-desc{font-size:12px;color:var(--text-2);margin-top:2px}
+
+/* ---- allocation table ---- */
+.alloc-tbl{width:100%;border-collapse:collapse;font-size:12px}
+.alloc-tbl th,.alloc-tbl td{border:1px solid var(--border-soft);padding:8px 10px;text-align:center}
+.alloc-tbl th{background:#fcfcfd;font-weight:500;color:var(--text-2)}
+.alloc-tbl td.comp{text-align:left;font-family:var(--mono);font-weight:600;white-space:nowrap}
+.alloc-tbl input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent);cursor:pointer}
+.spread-badge{font-size:10px;color:var(--accent);background:var(--accent-soft);padding:1px 5px;border-radius:4px;margin-left:6px;font-family:inherit}
+
+.kv{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px solid var(--surface-2);font-size:13px}
+.kv:last-child{border-bottom:none}
+.kv .k{color:var(--text-2)} .kv .v{font-weight:500;text-align:right}
+.empty{padding:40px;text-align:center;color:var(--text-3);font-size:13px}
+.progress-track{height:8px;border-radius:4px;background:var(--surface-2);overflow:hidden}
+.progress-fill{height:100%;background:var(--accent);border-radius:4px;transition:width .3s}
+</style>
+</head>
+<body data-page="products" data-title="产品版本">
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">o</div>
+      <span class="brand-name">opsx</span>
+      <span class="brand-ver">v0.3</span>
+    </div>
+    <nav class="nav" id="nav"></nav>
+  </aside>
+  <div class="main">
+    <header class="header">
+      <span class="header-title" id="headerTitle">产品版本</span>
+      <div class="header-actions">
+        <button class="icon-btn" title="告警" id="btnBell"></button>
+        <button class="icon-btn" title="文档" id="btnBook"></button>
+        <div class="avatar" title="admin">A</div>
+      </div>
+    </header>
+    <main class="content">
+      <div class="page-head">
+        <div>
+          <h1>产品版本</h1>
+          <div class="sub" id="listSub">已安装产品</div>
+        </div>
+        <div class="row">
+          <a class="btn" href="packages.html" id="btnImport"></a>
+          <button class="btn btn-primary" onclick="openWizard()" id="btnInstall"></button>
+        </div>
+      </div>
+
+      <div class="card card-pad mb-16">
+        <div class="row wrap">
+          <input class="input" style="max-width:260px" placeholder="搜索产品名 / 版本" id="fSearch" oninput="renderList()">
+          <select class="input" style="max-width:150px" id="fTopo" onchange="renderList()">
+            <option value="">全部拓扑</option><option value="single">single</option><option value="small">small</option><option value="medium">medium</option>
+          </select>
+          <select class="input" style="max-width:150px" id="fStatus" onchange="renderList()">
+            <option value="">全部状态</option><option value="running">运行中</option><option value="upgrading">升级中</option><option value="failed">升级失败</option>
+          </select>
+          <div class="spacer"></div>
+          <span class="dim small">阶段进度按 middleware → backend → frontend 展示</span>
+        </div>
+      </div>
+
+      <div class="card table-wrap">
+        <table class="tbl">
+          <thead><tr>
+            <th>产品</th><th>版本</th><th>拓扑</th><th>状态</th><th>阶段进度</th><th>节点</th><th>最近升级</th><th style="text-align:right">操作</th>
+          </tr></thead>
+          <tbody id="listBody"></tbody>
+        </table>
+      </div>
+      <div class="row-between mt-16">
+        <span class="dim small" id="listCount"></span>
+        <a href="gateway-routes.html">查看网关路由 →</a>
+      </div>
+    </main>
+  </div>
+</div>
+
+<!-- 安装向导 -->
+<div id="wizMask" class="modal-mask" style="display:none">
+  <div class="modal">
+    <div class="modal-head">
+      <h3>安装产品 · agora</h3>
+      <button class="modal-close" onclick="closeWizard()" id="wizClose"></button>
+    </div>
+    <div class="modal-body">
+      <div class="steps" id="wizSteps"></div>
+      <div id="wizBody"></div>
+    </div>
+    <div class="modal-foot">
+      <span class="dim small" id="wizFootHint" style="margin-right:auto"></span>
+      <button class="btn" onclick="closeWizard()">取消</button>
+      <button class="btn" id="wizPrev" onclick="wizPrev()">上一步</button>
+      <button class="btn btn-primary" id="wizNext" onclick="wizNext()">下一步</button>
+    </div>
+  </div>
+</div>
+
+<!-- 升级 Modal -->
+<div id="upMask" class="modal-mask" style="display:none">
+  <div class="modal" style="width:600px">
+    <div class="modal-head">
+      <h3 id="upTitle">升级产品</h3>
+      <button class="modal-close" onclick="closeUpgrade()" id="upClose"></button>
+    </div>
+    <div class="modal-body" id="upBody"></div>
+    <div class="modal-foot">
+      <button class="btn" onclick="closeUpgrade()">取消</button>
+      <button class="btn" onclick="toast('已生成升级计划预览（原型示意）')">计划预览</button>
+      <button class="btn btn-primary" onclick="confirmUpgrade()">确认升级</button>
+    </div>
+  </div>
+</div>
+
+<!-- 详情 Drawer -->
+<div id="drawerMask" class="drawer-mask" style="display:none" onclick="closeDrawer()"></div>
+<div id="drawer" class="drawer" style="display:none">
+  <div class="drawer-head">
+    <div>
+      <div class="row"><strong id="dName" style="font-size:16px">agora-prod</strong><span id="dStatus"></span></div>
+      <div class="dim small mono mt-8" id="dSub"></div>
+    </div>
+    <button class="modal-close" onclick="closeDrawer()" id="dClose"></button>
+  </div>
+  <div class="drawer-body" id="drawerBody"></div>
+</div>
+
+<div id="toast" style="position:fixed;bottom:28px;left:50%;transform:translateX(-50%);background:#18181b;color:#fff;padding:10px 18px;border-radius:9px;font-size:13px;z-index:200;display:none;box-shadow:var(--shadow-float)"></div>
+
+<script>
+/* ================= lucide inline icons ================= */
+var ICONS={
+server:'<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>',
+key:'<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>',
+layers:'<path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>',
+dashboard:'<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>',
+tasks:'<path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>',
+logs:'<path d="M15 12h-5"/><path d="M15 8h-5"/><path d="M19 17V5a2 2 0 0 0-2-2H4"/><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"/>',
+package:'<path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><polyline points="3.29 7 12 12 20.71 7"/><path d="m7.5 4.27 9 5.15"/>',
+boxes:'<path d="M2.97 12.92A2 2 0 0 0 2 14.63v3.24a2 2 0 0 0 .97 1.71l3 1.8a2 2 0 0 0 2.06 0L12 19v-5.5l-5-3-4.03 2.42Z"/><path d="m7 16.5-4.74-2.85"/><path d="m7 16.5 5-3"/><path d="M7 16.5v5.17"/><path d="M12 13.5V19l3.97 2.38a2 2 0 0 0 2.06 0l3-1.8a2 2 0 0 0 .97-1.71v-3.24a2 2 0 0 0-.97-1.71L17 10.5l-5 3Z"/><path d="m17 16.5-5-3"/><path d="m17 16.5 4.74-2.85"/><path d="M17 16.5v5.17"/><path d="M7.97 4.42A2 2 0 0 0 7 6.13v4.37l5 3 5-3V6.13a2 2 0 0 0-.97-1.71l-3-1.8a2 2 0 0 0-2.06 0l-3 1.8Z"/><path d="M12 8 7.26 5.15"/><path d="m12 8 4.74-2.85"/><path d="M12 13.5V8"/>',
+sliders:'<line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/>',
+plug:'<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>',
+lock:'<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+shield:'<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>',
+backup:'<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 12a9 3 0 0 0 5 2.69"/><path d="M21 9.3V5"/><path d="M3 5v14a9 3 0 0 0 6.47 2.88"/><path d="M12 12v4h4"/><path d="M13 20a5 5 0 0 0 9-3 4.5 4.5 0 0 0-4.5-4.5c-1.33 0-2.54.54-3.41 1.41L12 16"/>',
+settings:'<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+bell:'<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+book:'<path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/>',
+route:'<circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/>',
+plus:'<path d="M5 12h14"/><path d="M12 5v14"/>',
+x:'<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+check:'<path d="M20 6 9 17l-5-5"/>',
+chevR:'<path d="m9 18 6-6-6-6"/>',
+chevL:'<path d="m15 18-6-6 6-6"/>',
+arrowR:'<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
+checkCircle:'<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
+alertCircle:'<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>',
+alertTri:'<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+info:'<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+rotate:'<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+play:'<polygon points="6 3 20 12 6 21 6 3"/>',
+clock:'<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+database:'<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/>',
+upload:'<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/>',
+arrowUp:'<circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4"/><path d="M12 16V8"/>',
+file:'<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>',
+refresh:'<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
+shieldPlain:'<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>'
+};
+function icon(n,s){s=s||16;return '<svg width="'+s+'" height="'+s+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(ICONS[n]||'')+'</svg>';}
+
+/* ================= sidebar ================= */
+var MENU=[
+{g:'资源'},
+{k:'nodes',label:'服务器',icon:'server',href:'nodes.html'},
+{k:'tokens',label:'令牌',icon:'key',href:'tokens.html'},
+{k:'baseline',label:'基线',icon:'layers',href:'baseline.html'},
+{g:'运维'},
+{k:'dashboard',label:'看板',icon:'dashboard',href:'dashboard.html'},
+{k:'tasks',label:'任务',icon:'tasks',href:'tasks.html'},
+{k:'logs',label:'日志',icon:'logs',href:'logs.html'},
+{g:'交付'},
+{k:'packages',label:'安装包',icon:'package',href:'packages.html'},
+{k:'instances',label:'实例',icon:'boxes',href:'instances.html'},
+{k:'products',label:'产品版本',icon:'package',href:'products.html'},
+{k:'gateway-routes',label:'网关路由',icon:'route',href:'gateway-routes.html'},
+{k:'config-groups',label:'配置组',icon:'sliders',href:'config-groups.html'},
+{k:'external-services',label:'外部服务',icon:'plug',href:'external-services.html'},
+{k:'site-secrets',label:'站点密钥',icon:'lock',href:'site-secrets.html'},
+{g:'系统'},
+{k:'audit',label:'审计',icon:'shield',href:'audit.html'},
+{k:'backup',label:'备份',icon:'backup',href:'backup.html'},
+{k:'settings',label:'设置',icon:'settings',href:'settings.html'}
+];
+function renderNav(){
+  var page=document.body.getAttribute('data-page');
+  var h='';
+  for(var i=0;i<MENU.length;i++){var m=MENU[i];
+    if(m.g){h+='<div class="nav-group">'+m.g+'</div>';continue;}
+    h+='<a class="nav-item'+(m.k===page?' active':'')+'" href="'+m.href+'">'+icon(m.icon,16)+'<span>'+m.label+'</span></a>';
+  }
+  document.getElementById('nav').innerHTML=h;
+}
+
+/* ================= mock data ================= */
+var PRODUCTS=[
+{id:'prod-9f3a',name:'agora-prod',site:'生产环境',version:'2.2.0',topology:'small',status:'running',upgradeTo:'2.3.0',nodes:3,stages:['done','done','done'],last:'2026-11-12 09:41',lastNote:'dep-0148 · 成功'},
+{id:'prod-2b71',name:'agora-staging',site:'预发环境',version:'2.3.0',topology:'single',status:'running',upgradeTo:'',nodes:1,stages:['done','done','done'],last:'2026-11-18 16:20',lastNote:'dep-0156 · 成功'},
+{id:'prod-5c08',name:'agora-demo',site:'演示环境',version:'2.1.0',topology:'single',status:'failed',upgradeTo:'2.3.0',nodes:1,stages:['done','done','fail'],last:'2026-11-19 10:05',lastNote:'dep-0161 · frontend 失败'}
+];
+var STATUS_META={
+running:{label:'运行中',cls:'tag-green'},
+upgrading:{label:'升级中',cls:'tag-blue'},
+failed:{label:'升级失败',cls:'tag-red'},
+awaiting_backup:{label:'等待备份确认',cls:'tag-yellow'}
+};
+var STAGE_NAMES=['middleware','backend','frontend'];
+
+/* component definitions of bundle agora 2.3.0 */
+var COMPONENTS=[
+{name:'postgres',package:'postgres',from:'17.4.0',to:'17.5.0',stage:'middleware',external:true,independent:false},
+{name:'redis',package:'redis',from:'6.2.13',to:'6.2.14',stage:'middleware',external:true,independent:false},
+{name:'system-server',package:'system-server',from:'1.3.0',to:'1.4.0',stage:'backend',external:false,independent:false},
+{name:'system-web',package:'system-web',from:'2.2.0',to:'2.3.0',stage:'frontend',external:false,independent:true},
+{name:'edge',package:'agora-edge',from:'2.2.0',to:'2.3.0',stage:'frontend',external:false,independent:true}
+];
+var BUNDLES=[
+{version:'2.3.0',date:'2026-11-15',latest:true,from:'>=2.1.0 <2.3.0',note:'新增工作流引擎；system-server 1.4.0；前端 2.3.0'},
+{version:'2.2.0',date:'2026-10-28',latest:false,from:'>=2.0.0 <2.2.0',note:'稳定版本，当前生产环境运行中'},
+{version:'2.1.0',date:'2026-09-30',latest:false,from:'>=2.0.0 <2.1.0',note:'历史版本'}
+];
+var TOPOLOGIES={
+single:{nodes:1,title:'single',desc:'1 台服务器 · 演示与测试 · 无高可用',place:{postgres:1,redis:1,'system-server':1,'system-web':1,edge:1}},
+small:{nodes:3,title:'small',desc:'3 台服务器 · 小型生产 · 入口单网关',place:{postgres:1,redis:1,'system-server':2,'system-web':1,edge:1},spread:['system-server']},
+medium:{nodes:6,title:'medium',desc:'6 台服务器 · 中型生产 · 中间件主从 + 哨兵',place:{postgres:2,redis:5,'system-server':3,'system-web':1,edge:2},spread:['postgres','redis','system-server','edge']}
+};
+var NODE_POOLS={
+single:['agora-01'],
+small:['agora-01','agora-02','agora-03'],
+medium:['agora-01','agora-02','agora-03','agora-04','agora-05','agora-06']
+};
+var EXT_SERVICES=[
+{name:'customer-pg',provides:'postgres',version:'16.4',addr:'10.20.0.15:5432',db:'agora'},
+{name:'customer-redis',provides:'redis',version:'7.2',addr:'10.20.0.16:6379',db:'—'}
+];
+
+/* ================= list ================= */
+function stageBar(stages){
+  var h='<div class="stagebar">';
+  for(var i=0;i<3;i++){h+='<div class="seg '+stages[i]+'" title="'+STAGE_NAMES[i]+'"></div>';}
+  var done=stages.filter(function(s){return s==='done';}).length;
+  h+='<span class="lbl">'+done+'/3</span></div>';
+  return h;
+}
+function renderList(){
+  var q=(document.getElementById('fSearch').value||'').toLowerCase();
+  var ft=document.getElementById('fTopo').value;
+  var fs=document.getElementById('fStatus').value;
+  var rows=PRODUCTS.filter(function(p){
+    if(ft&&p.topology!==ft)return false;
+    if(fs&&p.status!==fs)return false;
+    if(q&&(p.name+' '+p.version).toLowerCase().indexOf(q)<0)return false;
+    return true;
+  });
+  var h='';
+  for(var i=0;i<rows.length;i++){var p=rows[i];var sm=STATUS_META[p.status];
+    var verCell='<span class="mono strong">'+p.version+'</span>';
+    if(p.upgradeTo)verCell+='<div class="mt-8"><span class="tag tag-purple">'+icon('arrowUp',12)+' 可升级 → '+p.upgradeTo+'</span></div>';
+    else verCell+='<div class="mt-8"><span class="tag tag-green">最新</span></div>';
+    var ops='';
+    if(p.status==='failed')ops+='<button class="btn btn-sm btn-primary" onclick="event.stopPropagation();openDrawer(\''+p.id+'\')">'+icon('play',13)+' 继续升级</button>';
+    else if(p.upgradeTo)ops+='<button class="btn btn-sm btn-primary" onclick="event.stopPropagation();openUpgrade(\''+p.id+'\')">'+icon('arrowUp',13)+' 升级</button>';
+    else ops+='<button class="btn btn-sm" disabled>升级</button>';
+    ops+='<button class="btn btn-sm btn-ghost" onclick="event.stopPropagation();openDrawer(\''+p.id+'\')">详情</button>';
+    h+='<tr class="clickable" onclick="openDrawer(\''+p.id+'\')">'
+      +'<td><strong>'+p.name+'</strong><div class="dim small">'+p.site+'</div><div class="dim3 small mono">'+p.id+'</div></td>'
+      +'<td>'+verCell+'</td>'
+      +'<td><span class="tag tag-gray mono">'+p.topology+'</span></td>'
+      +'<td><span class="tag '+sm.cls+'"><span class="dot"></span>'+sm.label+'</span></td>'
+      +'<td>'+stageBar(p.stages)+'</td>'
+      +'<td class="num">'+p.nodes+'</td>'
+      +'<td class="dim small">'+p.last+'<div class="dim3 small">'+p.lastNote+'</div></td>'
+      +'<td style="text-align:right"><div class="row" style="justify-content:flex-end">'+ops+'</div></td>'
+      +'</tr>';
+  }
+  document.getElementById('listBody').innerHTML=h||'<tr><td colspan="8"><div class="empty">没有匹配的产品</div></td></tr>';
+  var run=PRODUCTS.filter(function(p){return p.status==='running';}).length;
+  var fail=PRODUCTS.filter(function(p){return p.status==='failed';}).length;
+  document.getElementById('listSub').textContent='共 '+PRODUCTS.length+' 个已安装产品 · 运行中 '+run+' · 升级失败 '+fail+' · 可升级 '+PRODUCTS.filter(function(p){return p.upgradeTo;}).length;
+  document.getElementById('listCount').textContent='显示 1–'+rows.length+' 条，共 '+rows.length+' 条 · 版本以 Bundle 仓库为基准';
+}
+
+/* ================= install wizard ================= */
+var WIZ_STEPS=['Bundle 版本','部署拓扑','节点分配','外部替代','必填参数','预检结果','执行安装'];
+var wiz={step:0,version:'2.3.0',topology:'small',alloc:{},external:{postgres:false,redis:false},extTarget:{postgres:'customer-pg',redis:'customer-redis'},installing:false,installDone:false};
+function defaultAlloc(topo){
+  var pool=NODE_POOLS[topo];var place=TOPOLOGIES[topo].place;var a={};
+  COMPONENTS.forEach(function(c){
+    var n=place[c.name]||1;var arr=[];
+    for(var i=0;i<n&&i<pool.length;i++)arr.push(pool[i]);
+    a[c.name]=arr;
+  });
+  return a;
+}
+function openWizard(){
+  wiz={step:0,version:'2.3.0',topology:'small',alloc:defaultAlloc('small'),external:{postgres:false,redis:false},extTarget:{postgres:'customer-pg',redis:'customer-redis'},installing:false,installDone:false};
+  document.getElementById('wizMask').style.display='flex';
+  renderWizard();
+}
+function closeWizard(){document.getElementById('wizMask').style.display='none';}
+function wizPrev(){if(wiz.step>0){wiz.step--;renderWizard();}}
+function wizNext(){
+  if(wiz.step<WIZ_STEPS.length-1){wiz.step++;renderWizard();}
+  else startInstall();
+}
+function wizGo(n){wiz.step=n;renderWizard();}
+function selectVersion(v){wiz.version=v;renderWizard();}
+function selectTopology(t){wiz.topology=t;wiz.alloc=defaultAlloc(t);renderWizard();}
+function toggleAlloc(comp,node){
+  var arr=wiz.alloc[comp]||[];var i=arr.indexOf(node);
+  if(i>=0)arr.splice(i,1);else arr.push(node);
+  wiz.alloc[comp]=arr;renderWizard();
+}
+function toggleExternal(comp){wiz.external[comp]=!wiz.external[comp];renderWizard();}
+function setExtTarget(comp,val){wiz.extTarget[comp]=val;}
+function renderWizard(){
+  /* steps indicator */
+  var sh='';
+  for(var i=0;i<WIZ_STEPS.length;i++){
+    var cls=i<wiz.step?'done':(i===wiz.step?'active':'');
+    sh+='<div class="step '+cls+'"><div class="num">'+(i<wiz.step?icon('check',13):(i+1))+'</div><div class="txt">'+WIZ_STEPS[i]+'</div></div>';
+    if(i<WIZ_STEPS.length-1)sh+='<div class="step-line'+(i<wiz.step?' done':'')+'"></div>';
+  }
+  document.getElementById('wizSteps').innerHTML=sh;
+  document.getElementById('wizBody').innerHTML=renderWizStep();
+  document.getElementById('wizPrev').style.display=wiz.step===0?'none':'inline-flex';
+  var next=document.getElementById('wizNext');
+  if(wiz.step===WIZ_STEPS.length-1){next.innerHTML=icon('play',14)+' 开始安装';next.disabled=wiz.installing||wiz.installDone;}
+  else{next.innerHTML='下一步 '+icon('chevR',14);next.disabled=false;}
+  document.getElementById('wizFootHint').textContent='第 '+(wiz.step+1)+' / '+WIZ_STEPS.length+' 步';
+}
+function renderWizStep(){
+  var s=wiz.step;
+  if(s===0)return wizVersions();
+  if(s===1)return wizTopology();
+  if(s===2)return wizAlloc();
+  if(s===3)return wizExternal();
+  if(s===4)return wizParams();
+  if(s===5)return wizPreflight();
+  return wizExecute();
+}
+function wizVersions(){
+  var h='<div class="dim small mb-16">选择要安装的 Bundle 版本。Bundle 定义了一组组件版本、部署阶段与拓扑模板。</div><div class="grid" style="gap:10px">';
+  BUNDLES.forEach(function(b){
+    h+='<div class="pick-card'+(wiz.version===b.version?' selected':'')+'" onclick="selectVersion(\''+b.version+'\')">'
+      +'<div class="check">'+icon('check',12)+'</div>'
+      +'<div class="pc-title"><span class="mono">agora '+b.version+'</span>'+(b.latest?'<span class="tag tag-blue">最新</span>':'')+'</div>'
+      +'<div class="pc-sub">'+b.note+'<br>发布于 '+b.date+' · 5 个组件 · 3 个阶段 · 允许升级来源 <span class="mono">'+b.from+'</span></div></div>';
+  });
+  return h+'</div>';
+}
+function wizTopology(){
+  var h='<div class="dim small mb-16">部署规模模板只是起点，下一步可调整每个组件的数量与位置。</div><div class="grid grid-3">';
+  ['single','small','medium'].forEach(function(t){
+    var tp=TOPOLOGIES[t];
+    h+='<div class="pick-card'+(wiz.topology===t?' selected':'')+'" onclick="selectTopology(\''+t+'\')">'
+      +'<div class="check">'+icon('check',12)+'</div>'
+      +'<div class="pc-title"><span class="mono">'+tp.title+'</span><span class="tag tag-gray">'+tp.nodes+' 台</span></div>'
+      +'<div class="pc-sub">'+tp.desc+'</div></div>';
+  });
+  h+='</div>';
+  var place=TOPOLOGIES[wiz.topology].place;
+  h+='<div class="card card-pad mt-16"><div class="card-title">'+icon('layers',14)+' 模板放置（'+wiz.topology+'）</div><div class="row wrap" style="gap:8px">';
+  COMPONENTS.forEach(function(c){h+='<span class="tag tag-gray mono">'+c.name+' × '+(place[c.name]||1)+'</span>';});
+  return h+'</div></div>';
+}
+function wizAlloc(){
+  var pool=NODE_POOLS[wiz.topology];
+  var spread=TOPOLOGIES[wiz.topology].spread||[];
+  var h='<div class="alert alert-info mb-16">'+icon('info',16)+'<div>勾选组件要部署到的节点。标记 <span class="mono">spread</span> 的组件会尽量分散到不同机器；被外部服务替代的组件无需分配节点。</div></div>';
+  h+='<div class="table-wrap"><table class="alloc-tbl"><thead><tr><th style="text-align:left">组件</th>';
+  pool.forEach(function(n){h+='<th class="mono">'+n+'</th>';});
+  h+='<th>数量</th></tr></thead><tbody>';
+  COMPONENTS.forEach(function(c){
+    var ext=wiz.external[c.name];
+    h+='<tr><td class="comp">'+c.name+(spread.indexOf(c.name)>=0?'<span class="spread-badge">spread</span>':'')+(ext?' <span class="tag tag-purple" style="font-size:10px">外部</span>':'')+'</td>';
+    pool.forEach(function(n){
+      var checked=(wiz.alloc[c.name]||[]).indexOf(n)>=0;
+      h+='<td><input type="checkbox" '+(checked?'checked':'')+(ext?' disabled':'')+' onclick="toggleAlloc(\''+c.name+'\',\''+n+'\')"></td>';
+    });
+    h+='<td class="mono">'+(ext?'—':(wiz.alloc[c.name]||[]).length)+'</td></tr>';
+  });
+  h+='</tbody></table></div>';
+  return h;
+}
+function wizExternal(){
+  var h='<div class="dim small mb-16">仅 <span class="mono">replaceable_by_external: true</span> 的组件可用外部服务替代（如客户自有 Postgres 集群）。平台不安装 / 不升级 / 不备份外部服务。</div>';
+  COMPONENTS.forEach(function(c){
+    var canExt=c.external;var on=wiz.external[c.name];
+    h+='<div class="card card-pad mb-8"><div class="row-between">'
+      +'<div><div class="row"><span class="mono strong">'+c.name+'</span>'
+      +(canExt?'<span class="tag tag-blue">可外部替代</span>':'<span class="tag tag-gray">不可外部替代</span>')+'</div>'
+      +'<div class="dim small mt-8">包 '+c.package+' · 版本 '+c.to+'</div></div>'
+      +'<div class="switch'+(on?' on':'')+(canExt?'':' disabled')+'" '+(canExt?'onclick="toggleExternal(\''+c.name+'\')"':'')+'></div></div>';
+    if(canExt&&on){
+      var opts=EXT_SERVICES.filter(function(e){return e.provides===c.name;});
+      h+='<div class="field mt-16" style="margin-bottom:0"><label>选择外部服务（provides: '+c.name+'）</label><select class="input" onchange="setExtTarget(\''+c.name+'\',this.value)">';
+      opts.forEach(function(e){h+='<option value="'+e.name+'"'+(wiz.extTarget[c.name]===e.name?' selected':'')+'>'+e.name+' · '+e.provides+' '+e.version+' · '+e.addr+'</option>';});
+      h+='</select><div class="hint">库与账号需客户 DBA 提前建好；登记时平台已校验连通性与权限。</div></div>';
+    }
+    h+='</div>';
+  });
+  return h;
+}
+function wizParams(){
+  var h='<div class="dim small mb-16">实例参数（已合并默认值与站点级密钥）。带 <span class="req">*</span> 为必填；密钥参数只写，平台自动生成。</div>';
+  h+='<div class="grid grid-2">'
+    +'<div class="field"><label>http_port<span class="req">*</span></label><input class="input mono" id="p_http" value="48085"><div class="hint">系统服务 HTTP 端口</div></div>'
+    +'<div class="field"><label>mgmt_port<span class="req">*</span></label><input class="input mono" id="p_mgmt" value="48086"><div class="hint">管理端口</div></div>'
+    +'<div class="field"><label>jvm_heap<span class="req">*</span></label><input class="input mono" id="p_heap" value="768m"><div class="hint">格式 ^[0-9]+[mg]$</div></div>'
+    +'<div class="field"><label>workflow_enable</label><div class="row" style="height:34px"><div class="switch on" onclick="this.classList.toggle(\'on\')"></div><span class="dim small">启用工作流引擎（2.3.0 新增）</span></div></div>'
+    +'</div>';
+  h+='<div class="card-title mt-16">'+icon('lock',14)+' 密钥参数（secret · 只写 · 站点级）</div>';
+  var secrets=[
+    {n:'jwt_keystore',gen:'pkcs12',key:'agora-jwt-keystore'},
+    {n:'jwt_keystore_password',gen:'random32',key:'agora-jwt-keystore-password'},
+    {n:'manifest_hmac',gen:'hex64',key:'agora-meta-manifest-hmac'},
+    {n:'mybatis_encryptor_pwd',gen:'random32',key:'agora-mybatis-encryptor'}
+  ];
+  secrets.forEach(function(s){
+    h+='<div class="kv"><span class="k mono">'+s.n+'<div class="dim3 small">site: '+s.key+'</div></span><span class="v"><span class="tag tag-blue">自动生成 '+s.gen+'</span></span></div>';
+  });
+  return h;
+}
+var PREFLIGHT=[
+{ok:'ok',name:'端口冲突',desc:'48085 / 48086 在目标节点均未占用'},
+{ok:'ok',name:'磁盘空间',desc:'各节点可用空间 ≥ 制品体积 2 倍'},
+{ok:'ok',name:'架构匹配',desc:'linux/amd64 与全部目标节点一致'},
+{ok:'ok',name:'依赖健康',desc:'customer-pg TCP 可达，库 agora 存在，权限满足'},
+{ok:'warn',name:'路由冲突',desc:'/system-api/v2/ 与既有 /system-api/ 前缀嵌套，需操作人确认（见网关路由）'},
+{ok:'ok',name:'时钟偏差',desc:'节点间偏差 < 200ms'}
+];
+function wizPreflight(){
+  var h='<div class="row-between mb-16"><div class="dim small">预检在部署前执行：端口 / 磁盘 / 架构 / 容量 / 依赖健康 / 时钟偏差 / 路由冲突。</div><button class="btn btn-sm" onclick="toast(\'已重新执行预检（原型示意）\')">'+icon('refresh',13)+' 重新预检</button></div>';
+  h+='<div class="card card-pad">';
+  PREFLIGHT.forEach(function(p){
+    var ic=p.ok==='ok'?'checkCircle':(p.ok==='warn'?'alertTri':'alertCircle');
+    h+='<div class="pf-item"><div class="pf-ico pf-'+p.ok+'">'+icon(ic,12)+'</div><div><div class="pf-name">'+p.name+'</div><div class="pf-desc">'+p.desc+'</div></div></div>';
+  });
+  h+='</div>';
+  h+='<div class="alert alert-warn mt-16">'+icon('alertTri',16)+'<div><div class="a-title">1 项需确认</div>路由前缀嵌套允许部署，但需要在网关路由页由操作人确认后方可继续。</div></div>';
+  return h;
+}
+function wizExecute(){
+  var h='<div class="card card-pad mb-16"><div class="card-title">'+icon('file',14)+' 安装摘要</div>'
+    +'<div class="kv"><span class="k">产品 / 版本</span><span class="v mono">agora '+wiz.version+'</span></div>'
+    +'<div class="kv"><span class="k">拓扑</span><span class="v mono">'+wiz.topology+' · '+TOPOLOGIES[wiz.topology].nodes+' 台</span></div>'
+    +'<div class="kv"><span class="k">外部替代</span><span class="v">'+(wiz.external.postgres?'postgres → '+wiz.extTarget.postgres:'postgres 自管')+' · '+(wiz.external.redis?'redis → '+wiz.extTarget.redis:'redis 自管')+'</span></div>'
+    +'<div class="kv"><span class="k">部署阶段</span><span class="v mono">middleware → backend → frontend</span></div>'
+    +'<div class="kv"><span class="k">回滚边界</span><span class="v" style="color:var(--error)">after_stage backend</span></div>'
+    +'</div>';
+  if(wiz.installDone){
+    h+='<div class="alert alert-success">'+icon('checkCircle',16)+'<div><div class="a-title">安装任务已提交</div>已生成站点级「已安装产品」记录与一组 Deployment，节点状态将自动刷新（202 · 3s 轮询）。</div></div>';
+  }else if(wiz.installing){
+    h+='<div class="card card-pad"><div class="row-between mb-8"><span class="small strong">正在生成计划并下发…</span><span class="dim small mono" id="instPct">62%</span></div><div class="progress-track"><div class="progress-fill" id="instFill" style="width:62%"></div></div><div class="dim small mt-8">渲染模板 → 预检 → 前置动作 → 分批执行</div></div>';
+  }else{
+    h+='<div class="alert alert-info">'+icon('info',16)+'<div>点击「开始安装」后，平台按阶段顺序部署：每个阶段内部执行生成计划 → 预检 → 前置动作 → 分批执行。越过回滚边界后仅 independent_rollback 组件可单独回滚。</div></div>';
+  }
+  return h;
+}
+function startInstall(){
+  if(wiz.installing||wiz.installDone)return;
+  wiz.installing=true;renderWizard();
+  setTimeout(function(){wiz.installing=false;wiz.installDone=true;renderWizard();toast('产品 agora '+wiz.version+' 安装任务已提交');},900);
+}
+
+/* ================= upgrade modal ================= */
+var upTarget=null;
+function openUpgrade(id){
+  upTarget=PRODUCTS.filter(function(p){return p.id===id;})[0];
+  document.getElementById('upTitle').textContent='升级产品 · '+upTarget.name;
+  var b=BUNDLES[0];
+  var h='<div class="row mb-16" style="justify-content:center;gap:18px">'
+    +'<div style="text-align:center"><div class="dim small mb-8">当前版本</div><span class="tag tag-gray mono" style="font-size:14px;padding:6px 14px">'+upTarget.version+'</span></div>'
+    +'<div style="color:var(--text-3)">'+icon('arrowR',20)+'</div>'
+    +'<div style="text-align:center"><div class="dim small mb-8">目标版本</div><span class="tag tag-blue mono" style="font-size:14px;padding:6px 14px">'+b.version+'</span></div></div>';
+  h+='<div class="field"><label>目标 Bundle 版本</label><select class="input" id="upVer"><option value="2.3.0">agora 2.3.0（最新）</option></select><div class="hint">允许升级来源 <span class="mono">'+b.from+'</span>，当前 '+upTarget.version+' 满足约束。</div></div>';
+  h+='<div class="field"><label>变更摘要（agora 2.3.0）</label><div class="card card-pad small" style="line-height:1.9">'
+    +'· postgres 17.4.0 → 17.5.0 · redis 6.2.13 → 6.2.14<br>'
+    +'· system-server 1.3.0 → 1.4.0：新增工作流引擎接口<br>'
+    +'· system-web / edge 2.2.0 → 2.3.0：前端改版，声明 independent_rollback<br>'
+    +'· 回滚边界 <span class="mono" style="color:var(--error)">after_stage backend</span></div></div>';
+  h+='<div class="alert alert-warn">'+icon('alertTri',16)+'<div>依赖外部服务 customer-pg 时，backend 阶段将暂停在「等待备份确认」，需客户 DBA 确认备份后继续。</div></div>';
+  document.getElementById('upBody').innerHTML=h;
+  document.getElementById('upMask').style.display='flex';
+}
+function closeUpgrade(){document.getElementById('upMask').style.display='none';}
+function confirmUpgrade(){closeUpgrade();toast('升级任务已提交，按阶段执行（原型示意）');if(upTarget)openDrawer(upTarget.id);}
+
+/* ================= detail drawer + upgrade timeline ================= */
+var drawerProduct=null;
+var scenario='failed_after_boundary';
+function openDrawer(id){
+  drawerProduct=PRODUCTS.filter(function(p){return p.id===id;})[0];
+  scenario=drawerProduct.status==='failed'?'failed_after_boundary':'failed_after_boundary';
+  document.getElementById('dName').textContent=drawerProduct.name;
+  var sm=STATUS_META[drawerProduct.status];
+  document.getElementById('dStatus').innerHTML='<span class="tag '+sm.cls+'"><span class="dot"></span>'+sm.label+'</span>';
+  document.getElementById('dSub').textContent=drawerProduct.site+' · '+drawerProduct.topology+' · '+drawerProduct.id;
+  document.getElementById('drawerMask').style.display='block';
+  document.getElementById('drawer').style.display='flex';
+  renderDrawer();
+}
+function closeDrawer(){document.getElementById('drawerMask').style.display='none';document.getElementById('drawer').style.display='none';}
+function setScenario(s){scenario=s;renderDrawer();}
+/* per-scenario component state */
+function compState(name){
+  var c=COMPONENTS.filter(function(x){return x.name===name;})[0];
+  if(scenario==='success')return{st:'done',crossed:true};
+  if(scenario==='awaiting_backup'){
+    if(c.stage==='middleware')return{st:'done',crossed:false};
+    if(c.stage==='backend')return{st:'wait',crossed:false};
+    return{st:'pending',crossed:false};
+  }
+  /* failed_after_boundary */
+  if(c.stage==='middleware'||c.stage==='backend')return{st:'done',crossed:true};
+  if(name==='system-web')return{st:'fail',crossed:true};
+  return{st:'pending',crossed:true};
+}
+var ST_TAG={done:['tag-green','成功'],fail:['tag-red','失败'],wait:['tag-yellow','等待备份'],pending:['tag-gray','等待中'],active:['tag-blue','进行中']};
+function renderDrawer(){
+  var p=drawerProduct;
+  var h='<div class="row mb-16">'
+    +'<button class="btn btn-sm btn-primary" onclick="openUpgrade(\''+p.id+'\')">'+icon('arrowUp',13)+' 升级</button>'
+    +'<button class="btn btn-sm" onclick="toast(\'已打开升级计划预览（原型示意）\')">'+icon('file',13)+' 升级计划</button>'
+    +'<button class="btn btn-sm btn-ghost" onclick="toast(\'跳转到实例列表（原型示意）\')">'+icon('boxes',13)+' 关联实例</button>'
+    +'</div>';
+  h+='<div class="grid grid-2 mb-16">'
+    +'<div class="card card-pad"><div class="card-title">'+icon('package',14)+' 产品信息</div>'
+    +'<div class="kv"><span class="k">当前版本</span><span class="v mono">'+p.version+'</span></div>'
+    +'<div class="kv"><span class="k">拓扑</span><span class="v mono">'+p.topology+'</span></div>'
+    +'<div class="kv"><span class="k">节点数</span><span class="v mono">'+p.nodes+'</span></div>'
+    +'<div class="kv"><span class="k">配置组</span><span class="v mono">agora_web</span></div></div>'
+    +'<div class="card card-pad"><div class="card-title">'+icon('shieldPlain',14)+' 回滚策略</div>'
+    +'<div class="kv"><span class="k">回滚边界</span><span class="v mono" style="color:var(--error)">after backend</span></div>'
+    +'<div class="kv"><span class="k">可独立回滚</span><span class="v mono">system-web · edge</span></div>'
+    +'<div class="kv"><span class="k">外部依赖</span><span class="v mono">customer-pg</span></div>'
+    +'<div class="kv"><span class="k">升级前备份</span><span class="v">必需（外部库）</span></div></div>'
+    +'</div>';
+  /* scenario switcher */
+  h+='<div class="row-between mb-16"><div class="card-title" style="margin:0">'+icon('clock',14)+' 升级时间线 · 2.2.0 → 2.3.0</div>'
+    +'<div class="segmented" id="scenSeg">'
+    +'<button class="'+(scenario==='awaiting_backup'?'active':'')+'" onclick="setScenario(\'awaiting_backup\')">等待备份</button>'
+    +'<button class="'+(scenario==='failed_after_boundary'?'active':'')+'" onclick="setScenario(\'failed_after_boundary\')">越界失败</button>'
+    +'<button class="'+(scenario==='success'?'active':'')+'" onclick="setScenario(\'success\')">已完成</button>'
+    +'</div></div>';
+  h+=renderTimeline();
+  document.getElementById('drawerBody').innerHTML=h;
+}
+function renderTimeline(){
+  var crossed=scenario!=='awaiting_backup';
+  var h='<div class="tl">';
+  STAGE_NAMES.forEach(function(stage,si){
+    var comps=COMPONENTS.filter(function(c){return c.stage===stage;});
+    /* stage aggregate node state */
+    var states=comps.map(function(c){return compState(c.name).st;});
+    var nodeCls='pending';
+    if(states.every(function(s){return s==='done';}))nodeCls='done';
+    else if(states.indexOf('fail')>=0)nodeCls='fail';
+    else if(states.indexOf('wait')>=0)nodeCls='wait';
+    else if(states.indexOf('done')>=0)nodeCls='active';
+    var nodeIco=nodeCls==='done'?icon('check',11):(nodeCls==='fail'?icon('x',11):(nodeCls==='wait'?icon('clock',11):'<span style="width:6px;height:6px;border-radius:50%;background:currentColor"></span>'));
+    h+='<div class="tl-stage"><div class="tl-node '+nodeCls+'">'+nodeIco+'</div>';
+    h+='<div class="tl-stage-head"><span class="tl-stage-name mono">'+stage+'</span><span class="dim3 small">阶段 '+(si+1)+'/3</span>';
+    if(stage==='frontend'&&scenario==='failed_after_boundary')h+='<span class="tag tag-red" style="margin-left:auto">失败阶段</span>';
+    h+='</div>';
+    /* awaiting_backup yellow panel inside backend */
+    if(stage==='backend'&&scenario==='awaiting_backup'){
+      h+='<div class="alert alert-warn mb-8" id="backupPanel">'+icon('backup',16)+'<div style="flex:1">'
+        +'<div class="a-title">等待备份确认（D-35）</div>'
+        +'<div class="small">组件 system-server 声明 upgrade.before: backup，且绑定外部服务，平台无法代为备份。请客户方人员确认已完成备份并填写备份标识。</div>'
+        +'<div class="card card-pad mt-8" style="background:#fff">'
+        +'<div class="kv"><span class="k">外部服务</span><span class="v mono">customer-pg · postgres 16.4</span></div>'
+        +'<div class="kv"><span class="k">地址</span><span class="v mono">10.20.0.15:5432</span></div>'
+        +'<div class="kv"><span class="k">需备份库名</span><span class="v mono">system_server</span></div>'
+        +'<div class="field mt-8" style="margin-bottom:8px"><label>备份标识（文件名或备份系统编号）<span class="req">*</span></label><input class="input mono" id="backupId" placeholder="如 pg_backup_20261119_system_server.dump"></div>'
+        +'<div class="row-between"><span class="dim3 small">确认人需具备 deployment.confirm_backup 权限 · 记入审计</span><button class="btn btn-sm btn-primary" onclick="confirmBackup()">'+icon('check',13)+' 确认已备份</button></div>'
+        +'</div></div></div>';
+    }
+    comps.forEach(function(c){
+      var cs=compState(c.name);var tg=ST_TAG[cs.st]||ST_TAG.pending;
+      h+='<div class="tl-comp"><div class="tl-comp-top">'
+        +'<span class="tl-comp-name">'+c.name+'</span>'
+        +'<span class="tl-ver">'+c.from+' '+icon('arrowR',12)+' <span class="to">'+c.to+'</span></span>'
+        +'<span class="tag '+tg[0]+'">'+tg[1]+'</span>'
+        +'<span class="tl-comp-actions">';
+      if(cs.crossed){
+        if(c.independent){
+          h+='<button class="btn btn-sm" onclick="toast(\'已提交 '+c.name+' 单独回滚（原型示意）\')">'+icon('rotate',13)+' 回滚</button>';
+        }else{
+          h+='<button class="btn btn-sm" disabled title="越过回滚边界，非 independent_rollback 组件不可单独回滚">'+icon('rotate',13)+' 回滚</button>';
+        }
+      }else{
+        h+='<span class="dim3 small">边界前 · 失败自动回滚</span>';
+      }
+      h+='</span></div>';
+      if(cs.crossed&&!c.independent){
+        h+='<div class="tl-hint">'+icon('info',12)+' 越过回滚边界：修复后继续或恢复备份</div>';
+      }
+      if(c.independent){
+        h+='<div class="tl-hint">'+icon('shieldPlain',12)+' independent_rollback · 旧版本兼容新后端，可单独回滚</div>';
+      }
+      h+='</div>';
+    });
+    /* failed stage continue button */
+    if(stage==='frontend'&&scenario==='failed_after_boundary'){
+      h+='<div class="alert alert-error mb-8">'+icon('alertCircle',16)+'<div><div class="a-title">system-web 就绪检查超时</div>readiness 连续 20 次失败（3s 间隔）。已越过回滚边界， postgres / redis / system-server 不可单独回滚。</div></div>';
+      h+='<button class="btn btn-primary btn-sm mb-8" id="continueBtn" onclick="toast(\'已从 frontend 阶段重新执行，已成功阶段不重复（原型示意）\')">'+icon('play',13)+' 从失败阶段继续</button>';
+    }
+    h+='</div>';
+    /* rollback boundary marker AFTER backend stage */
+    if(stage==='backend'){
+      h+='<div class="boundary" id="boundaryMarker"><div class="boundary-line">'
+        +'<span class="boundary-label">'+icon('alertTri',12)+' 回滚边界 · after_stage backend</span>'
+        +'<span class="rule"></span></div>'
+        +'<div class="dim3 small mt-8" style="padding-left:0">越过此线后，仅 independent_rollback 组件（system-web / edge）可单独回滚'+(crossed?' · 本次已越过':'')+'</div></div>';
+    }
+  });
+  if(scenario==='success'){
+    h+='<div class="alert alert-success mt-16">'+icon('checkCircle',16)+'<div><div class="a-title">升级完成</div>全部 3 个阶段成功，5 个组件已切换至 2.3.0。已越过回滚边界，记录归档。</div></div>';
+  }
+  return h+'</div>';
+}
+function confirmBackup(){
+  var el=document.getElementById('backupId');
+  var v=el?(el.value||'').trim():'';
+  if(!v){toast('请填写备份标识');return;}
+  scenario='failed_after_boundary';
+  renderDrawer();
+  toast('备份确认已记入审计，流程继续（原型示意）');
+}
+
+/* ================= toast ================= */
+var toastTimer=null;
+function toast(msg){
+  var t=document.getElementById('toast');
+  t.textContent=msg;t.style.display='block';
+  if(toastTimer)clearTimeout(toastTimer);
+  toastTimer=setTimeout(function(){t.style.display='none';},2600);
+}
+
+/* ================= init ================= */
+function init(){
+  renderNav();
+  document.getElementById('headerTitle').textContent=document.body.getAttribute('data-title');
+  document.getElementById('btnBell').innerHTML=icon('bell',16)+'<span class="badge-dot"></span>';
+  document.getElementById('btnBook').innerHTML=icon('book',16);
+  document.getElementById('btnImport').innerHTML=icon('upload',14)+' 导入 Bundle';
+  document.getElementById('btnInstall').innerHTML=icon('plus',14)+' 安装产品';
+  document.getElementById('wizClose').innerHTML=icon('x',16);
+  document.getElementById('upClose').innerHTML=icon('x',16);
+  document.getElementById('dClose').innerHTML=icon('x',16);
+  renderList();
+}
+init();
+</script>
+</body>
+</html>
