@@ -315,8 +315,8 @@ export function deleteDeployment(id: string) {
 
 // deploy/upgrade/rollback are asynchronous: the backend answers 202 and
 // the UI polls deployment node state until the rollout settles.
-export function deployDeployment(id: string) {
-  return client.post(`/deployments/${encodeURIComponent(id)}/deploy`)
+export function deployDeployment(id: string, override?: boolean) {
+  return client.post(`/deployments/${encodeURIComponent(id)}/deploy`, null, withOverride(override))
 }
 
 // extra carries optional bind/values updates alongside the target package
@@ -325,17 +325,21 @@ export function deployDeployment(id: string) {
 export function upgradeDeployment(
   id: string,
   packageID: string,
-  extra?: { bind?: Record<string, string>; values?: Record<string, unknown> },
+  extra?: { bind?: Record<string, string>; values?: Record<string, unknown>; override?: boolean },
 ) {
-  return client.post(`/deployments/${encodeURIComponent(id)}/upgrade`, {
-    package_id: packageID,
-    ...(extra?.bind && Object.keys(extra.bind).length > 0 ? { bind: extra.bind } : {}),
-    ...(extra?.values && Object.keys(extra.values).length > 0 ? { values: extra.values } : {}),
-  })
+  return client.post(
+    `/deployments/${encodeURIComponent(id)}/upgrade`,
+    {
+      package_id: packageID,
+      ...(extra?.bind && Object.keys(extra.bind).length > 0 ? { bind: extra.bind } : {}),
+      ...(extra?.values && Object.keys(extra.values).length > 0 ? { values: extra.values } : {}),
+    },
+    withOverride(extra?.override),
+  )
 }
 
-export function rollbackDeployment(id: string) {
-  return client.post(`/deployments/${encodeURIComponent(id)}/rollback`)
+export function rollbackDeployment(id: string, override?: boolean) {
+  return client.post(`/deployments/${encodeURIComponent(id)}/rollback`, null, withOverride(override))
 }
 
 export interface DeploymentPreview {
@@ -343,6 +347,13 @@ export interface DeploymentPreview {
   files: PreviewFile[]
   changes: string[]
   preflight: { type: string; args: Record<string, unknown> }[]
+  // Open drift paths this plan will replace, and accepted patches it keeps.
+  overwritten_drift?: string[]
+  applied_patches?: string[]
+}
+
+function withOverride(override?: boolean) {
+  return override ? { params: { override: 'true' } } : {}
 }
 
 export function deploymentPreview(id: string, packageID: string) {
@@ -719,8 +730,8 @@ export interface InstallProductRequest {
 
 // installProduct is synchronous: the backend answers 201 with the stored
 // product once every stage settled (small bundles install in seconds).
-export function installProduct(req: InstallProductRequest) {
-  return client.post<ProductView>('/products/install', req)
+export function installProduct(req: InstallProductRequest, override?: boolean) {
+  return client.post<ProductView>('/products/install', req, withOverride(override))
 }
 
 // upgrade/resume/rollback answer 202; the UI polls product state every 3s.
@@ -730,15 +741,20 @@ export function upgradeProduct(
   name: string,
   version: string,
   values?: Record<string, Record<string, unknown>>,
+  override?: boolean,
 ) {
-  return client.post(`/products/${encodeURIComponent(name)}/upgrade`, {
-    version,
-    ...(values && Object.keys(values).length > 0 ? { values } : {}),
-  })
+  return client.post(
+    `/products/${encodeURIComponent(name)}/upgrade`,
+    {
+      version,
+      ...(values && Object.keys(values).length > 0 ? { values } : {}),
+    },
+    withOverride(override),
+  )
 }
 
-export function resumeProduct(name: string) {
-  return client.post(`/products/${encodeURIComponent(name)}/resume`)
+export function resumeProduct(name: string, override?: boolean) {
+  return client.post(`/products/${encodeURIComponent(name)}/resume`, null, withOverride(override))
 }
 
 // BackupRequest is one external-service backup the operator must confirm
@@ -793,11 +809,15 @@ export function pendingBackups(name: string) {
 
 // confirmBackup answers 204; the operator is the session user and the
 // confirmation (with backup_id) is written to the audit chain.
-export function confirmBackup(name: string, component: string, backupID: string) {
-  return client.post(`/products/${encodeURIComponent(name)}/confirm-backup`, {
-    component,
-    backup_id: backupID,
-  })
+export function confirmBackup(name: string, component: string, backupID: string, override?: boolean) {
+  return client.post(
+    `/products/${encodeURIComponent(name)}/confirm-backup`,
+    {
+      component,
+      backup_id: backupID,
+    },
+    withOverride(override),
+  )
 }
 
 // rollbackProductComponent answers 202; the boundary gate answers 409.
@@ -876,6 +896,66 @@ export function rotateSiteSecret(key: string) {
 
 export function clearSiteSecretPrevious(key: string) {
   return client.post(`/site-secrets/${encodeURIComponent(key)}/clear-previous`)
+}
+
+// ---- Drift and accepted patches (internal/api/drift.go) ----
+
+export interface DriftRecord {
+  id: string
+  deployment_id: string
+  node_id: string
+  path: string
+  expected_sha: string
+  actual_sha: string
+  actual_content: string
+  truncated: boolean
+  status: string // open|accepted|overwritten
+  detected_at: string
+  resolved_at?: string
+  resolved_by?: string
+  expected_content?: string
+  expected_hint?: string
+}
+
+export interface FilePatchView {
+  deployment_id: string
+  path: string
+  content: string
+  accepted_by: string
+  created_at: string
+}
+
+export function listDrift(params?: { deployment_id?: string; node_id?: string; status?: string }) {
+  return client.get<{ drift: DriftRecord[] }>('/drift', { params })
+}
+
+export function getDrift(id: string) {
+  return client.get<DriftRecord>(`/drift/${encodeURIComponent(id)}`)
+}
+
+export function acceptDrift(id: string) {
+  return client.post(`/drift/${encodeURIComponent(id)}/accept`)
+}
+
+export function overwriteDrift(id: string) {
+  return client.post(`/drift/${encodeURIComponent(id)}/overwrite`)
+}
+
+export function checkDriftNow(nodeID?: string) {
+  return client.post('/drift/check-now', nodeID ? { node_id: nodeID } : {})
+}
+
+export function listPatches(deploymentID: string) {
+  return client.get<{ patches: FilePatchView[] }>(
+    `/deployments/${encodeURIComponent(deploymentID)}/patches`,
+  )
+}
+
+// deletePatch uses the raw path segments. Axios keeps "/" in the URL, which
+// the wildcard route needs in order to see the file path.
+export function deletePatch(deploymentID: string, path: string) {
+  const rel = path.startsWith('/') ? path : `/${path}`
+  return client.delete(`/deployments/${encodeURIComponent(deploymentID)}/patches${rel}`)
 }
 
 export default client

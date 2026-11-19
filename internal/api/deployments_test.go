@@ -428,8 +428,10 @@ func TestDeploymentAPIPreview(t *testing.T) {
 			Content string `json:"content"`
 			Mode    string `json:"mode"`
 		} `json:"files"`
-		Changes   []string `json:"changes"`
-		Preflight []struct {
+		Changes          []string `json:"changes"`
+		OverwrittenDrift []string `json:"overwritten_drift"`
+		AppliedPatches   []string `json:"applied_patches"`
+		Preflight        []struct {
 			Type string         `json:"type"`
 			Args map[string]any `json:"args"`
 		} `json:"preflight"`
@@ -449,6 +451,8 @@ func TestDeploymentAPIPreview(t *testing.T) {
 	require.Contains(t, plan.Changes, "新文件/变更文件: /opt/opsx/apps/myapp/shared/app.conf")
 	require.Len(t, plan.Preflight, 1)
 	require.Equal(t, "clock", plan.Preflight[0].Type)
+	require.NotNil(t, plan.OverwrittenDrift)
+	require.NotNil(t, plan.AppliedPatches)
 
 	// Preview has no side effects: no task, no probe, no dispatch.
 	list, err := tasks.List(ctx, "", "")

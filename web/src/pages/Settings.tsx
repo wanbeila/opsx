@@ -3,6 +3,7 @@ import {
   Alert,
   Button,
   Card,
+  Checkbox,
   Col,
   Divider,
   Form,
@@ -11,6 +12,7 @@ import {
   Row,
   Space,
   Spin,
+  Switch,
   message,
 } from 'antd'
 import { apiErrorMessage, getSettings, putSettings, type SettingsMap } from '../api/client'
@@ -29,6 +31,46 @@ interface SettingsForm {
   cert_ttl: string
   audit_retention: string
   session_idle_timeout: string
+  change_window_enabled: boolean
+  change_window_days: number[]
+  change_window_start: string
+  change_window_end: string
+  change_freeze: boolean
+  change_freeze_reason: string
+  drift_interval: number
+}
+
+const WEEKDAYS = [
+  { label: '日', value: 0 },
+  { label: '一', value: 1 },
+  { label: '二', value: 2 },
+  { label: '三', value: 3 },
+  { label: '四', value: 4 },
+  { label: '五', value: 5 },
+  { label: '六', value: 6 },
+]
+
+const CLOCK_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/
+
+interface WindowJSON {
+  enabled?: boolean
+  days?: number[]
+  start?: string
+  end?: string
+}
+
+interface FreezeJSON {
+  frozen?: boolean
+  reason?: string
+}
+
+function parseJSON<T>(raw: string | undefined, fallback: T): T {
+  if (!raw) return fallback
+  try {
+    return JSON.parse(raw) as T
+  } catch {
+    return fallback
+  }
 }
 
 // Accepts whole-unit durations ("15d", "24h", "30m", "15s") and compound
@@ -58,6 +100,27 @@ function toFormValues(settings: SettingsMap, defaults: SettingsMap): SettingsFor
     cert_ttl: pick('cert_ttl'),
     audit_retention: pick('audit_retention'),
     session_idle_timeout: pick('session_idle_timeout'),
+    ...changeFields(pick('change_window'), pick('change_freeze'), pick('drift_interval')),
+  }
+}
+
+function changeFields(windowRaw: string, freezeRaw: string, intervalRaw: string) {
+  const window = parseJSON<WindowJSON>(windowRaw, {
+    enabled: false,
+    days: [0, 1, 2, 3, 4, 5, 6],
+    start: '22:00',
+    end: '06:00',
+  })
+  const freeze = parseJSON<FreezeJSON>(freezeRaw, { frozen: false, reason: '' })
+  const interval = toNumber(intervalRaw, 300)
+  return {
+    change_window_enabled: Boolean(window.enabled),
+    change_window_days: Array.isArray(window.days) ? window.days : [0, 1, 2, 3, 4, 5, 6],
+    change_window_start: window.start || '22:00',
+    change_window_end: window.end || '06:00',
+    change_freeze: Boolean(freeze.frozen),
+    change_freeze_reason: freeze.reason ?? '',
+    drift_interval: interval >= 30 ? interval : 300,
   }
 }
 
@@ -123,6 +186,17 @@ export default function Settings() {
         cert_ttl: values.cert_ttl.trim(),
         audit_retention: values.audit_retention.trim(),
         session_idle_timeout: values.session_idle_timeout.trim(),
+        change_window: JSON.stringify({
+          enabled: values.change_window_enabled,
+          days: values.change_window_days ?? [],
+          start: values.change_window_start.trim(),
+          end: values.change_window_end.trim(),
+        }),
+        change_freeze: JSON.stringify({
+          frozen: values.change_freeze,
+          reason: values.change_freeze_reason.trim(),
+        }),
+        drift_interval: String(values.drift_interval),
       })
       const nextDefaults = res.data.defaults ?? {}
       setDefaults(nextDefaults)
@@ -258,6 +332,57 @@ export default function Settings() {
                   style={{ marginBottom: 0 }}
                 >
                   <Input placeholder="30d" />
+                </Form.Item>
+              </Card>
+            </Col>
+
+            <Col xs={24} lg={12}>
+              <Card title="变更窗口与冻结">
+                <Form.Item
+                  label="启用变更窗口"
+                  name="change_window_enabled"
+                  valuePropName="checked"
+                  extra="关闭时全天允许变更。开启后，窗口外的部署、升级和产品变更会被拒绝，除非操作时勾选 override。"
+                >
+                  <Switch />
+                </Form.Item>
+                <Form.Item label="允许变更的星期" name="change_window_days" extra="不选表示每一天">
+                  <Checkbox.Group options={WEEKDAYS} />
+                </Form.Item>
+                <Form.Item
+                  label="窗口开始"
+                  name="change_window_start"
+                  rules={[{ required: true, pattern: CLOCK_PATTERN, message: '请输入 HH:MM，如 22:00' }]}
+                >
+                  <Input placeholder="22:00" />
+                </Form.Item>
+                <Form.Item
+                  label="窗口结束（不含该分钟）"
+                  name="change_window_end"
+                  rules={[{ required: true, pattern: CLOCK_PATTERN, message: '请输入 HH:MM，如 06:00' }]}
+                  extra="可跨午夜，例如 22:00–06:00。结束时刻本身不在窗口内。"
+                >
+                  <Input placeholder="06:00" />
+                </Form.Item>
+                <Form.Item
+                  label="手动冻结"
+                  name="change_freeze"
+                  valuePropName="checked"
+                  extra="冻结后一切变更被拒绝，override 也不能放行。"
+                >
+                  <Switch />
+                </Form.Item>
+                <Form.Item label="冻结原因" name="change_freeze_reason">
+                  <Input placeholder="例如：版本发布冻结" />
+                </Form.Item>
+                <Form.Item
+                  label="漂移检测周期（秒）"
+                  name="drift_interval"
+                  rules={[{ required: true, type: 'number', min: 30, message: '不少于 30 秒' }]}
+                  extra="控制面重启后生效。检测只告警，不自动覆盖（D-29）。"
+                  style={{ marginBottom: 0 }}
+                >
+                  <InputNumber min={30} step={30} precision={0} style={{ width: '100%' }} />
                 </Form.Item>
               </Card>
             </Col>

@@ -911,6 +911,7 @@ export default function Products() {
   const [lastRefresh, setLastRefresh] = useState<Date | null>(null)
   const [pollUntil, setPollUntil] = useState(0)
   const [busy, setBusy] = useState(false)
+  const [changeOverride, setChangeOverride] = useState(false)
 
   // Filters (design: products.html filter bar).
   const [search, setSearch] = useState('')
@@ -1139,7 +1140,7 @@ export default function Products() {
   const doResume = async (p: ProductView) => {
     setBusy(true)
     try {
-      await resumeProduct(p.name)
+      await resumeProduct(p.name, changeOverride)
       message.success('已从失败阶段继续，已成功的阶段不重复执行')
       trackAsyncAction()
       if (detailOpen && detail?.name === p.name) {
@@ -1174,7 +1175,7 @@ export default function Products() {
     }
     setBusy(true)
     try {
-      await confirmBackup(p.name, component, id)
+      await confirmBackup(p.name, component, id, changeOverride)
       message.success('备份确认已记入审计，流程继续')
       setBackupIds((prev) => ({ ...prev, [component]: '' }))
       trackAsyncAction()
@@ -1278,7 +1279,7 @@ export default function Products() {
     }
     setBusy(true)
     try {
-      await upgradeProduct(upProduct.name, uVersion, values)
+      await upgradeProduct(upProduct.name, uVersion, values, changeOverride)
       message.success('升级任务已提交，按阶段执行')
       const name = upProduct.name
       setUpProduct(null)
@@ -1550,14 +1551,17 @@ export default function Products() {
     setWInstalling(true)
     setWInstallError('')
     try {
-      await installProduct({
-        bundle: wBundle.name,
-        version: wBundle.version,
-        topology: wTopo,
-        placement,
-        replacements,
-        values,
-      })
+      await installProduct(
+        {
+          bundle: wBundle.name,
+          version: wBundle.version,
+          topology: wTopo,
+          placement,
+          replacements,
+          values,
+        },
+        changeOverride,
+      )
       setWInstallDone(true)
       message.success(`产品 ${wBundle.name} ${wBundle.version} 安装完成`)
       trackAsyncAction()
@@ -2522,10 +2526,15 @@ export default function Products() {
           marginBottom: 16,
         }}
       >
-        <Typography.Text type="secondary" style={{ fontSize: 13 }}>
-          共 {products.length} 个已安装产品 · 运行中 {stats.running} · 升级失败 {stats.failed} · 可升级{' '}
-          {stats.upgradable}
-        </Typography.Text>
+        <Space direction="vertical" size={2}>
+          <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+            共 {products.length} 个已安装产品 · 运行中 {stats.running} · 升级失败 {stats.failed} · 可升级{' '}
+            {stats.upgradable}
+          </Typography.Text>
+          <Checkbox checked={changeOverride} onChange={(e) => setChangeOverride(e.target.checked)}>
+            窗口外仍要变更（记入审计；手动冻结时仍然拒绝）
+          </Checkbox>
+        </Space>
         <Space>
           <Button icon={<Upload size={14} />} onClick={() => navigate('/packages')}>
             导入 Bundle

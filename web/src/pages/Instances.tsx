@@ -3,6 +3,7 @@ import {
   Alert,
   Button,
   Card,
+  Checkbox,
   Collapse,
   Descriptions,
   Drawer,
@@ -44,6 +45,7 @@ import {
 } from '../api/client'
 import { asRecord, asStringList, yamlField } from '../lib/yamlmini'
 import { TABLE_SCROLL_Y } from '../layout'
+import { InstanceDriftPanel } from './Drift'
 
 // Per-node rollout state (store.DeploymentNode.Status).
 const nodeStatusMeta: Record<string, { label: string; color: string }> = {
@@ -361,6 +363,38 @@ function PreviewView({ preview }: { preview: DeploymentPreview }) {
       ) : (
         <Alert type="success" message="与当前版本一致，无文件变更" />
       )}
+      {(preview.overwritten_drift ?? []).length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          message="将被覆盖的手工改动"
+          description={
+            <ul style={{ margin: 0, paddingLeft: 20 }}>
+              {(preview.overwritten_drift ?? []).map((p) => (
+                <li key={p}>
+                  <Typography.Text code>{p}</Typography.Text>
+                </li>
+              ))}
+            </ul>
+          }
+        />
+      )}
+      {(preview.applied_patches ?? []).length > 0 && (
+        <Alert
+          type="success"
+          showIcon
+          message="保留的补丁"
+          description={
+            <ul style={{ margin: 0, paddingLeft: 20 }}>
+              {(preview.applied_patches ?? []).map((p) => (
+                <li key={p}>
+                  <Typography.Text code>{p}</Typography.Text>
+                </li>
+              ))}
+            </ul>
+          }
+        />
+      )}
       <Collapse
         size="small"
         items={[
@@ -452,6 +486,7 @@ export default function Instances() {
 
   // Detail drawer.
   const [detail, setDetail] = useState<DeploymentView | null>(null)
+  const [changeOverride, setChangeOverride] = useState(false)
   const [detailOpen, setDetailOpen] = useState(false)
 
   // Upgrade modal.
@@ -613,7 +648,7 @@ export default function Instances() {
 
   const doDeploy = async (dep: DeploymentView) => {
     try {
-      await deployDeployment(dep.id)
+      await deployDeployment(dep.id, changeOverride)
       message.success('部署任务已提交，节点状态将自动刷新')
       trackAsyncAction()
     } catch (err) {
@@ -623,7 +658,7 @@ export default function Instances() {
 
   const doRollback = async (dep: DeploymentView) => {
     try {
-      await rollbackDeployment(dep.id)
+      await rollbackDeployment(dep.id, changeOverride)
       message.success('回滚任务已提交，节点状态将自动刷新')
       trackAsyncAction()
     } catch (err) {
@@ -852,7 +887,7 @@ export default function Instances() {
     }
     setBusy(true)
     try {
-      await upgradeDeployment(upgradeDep.id, uPkgId, { bind, values: secretValues })
+      await upgradeDeployment(upgradeDep.id, uPkgId, { bind, values: secretValues, override: changeOverride })
       message.success('升级任务已提交，节点状态将自动刷新')
       setUpgradeDep(null)
       trackAsyncAction()
@@ -1085,9 +1120,14 @@ export default function Instances() {
           共 {deployments.length} 个实例 · 运行中 {stats.running} · 部署中 {stats.deploying} · 失败{' '}
           {stats.failed}
         </Typography.Text>
-        <Button type="primary" onClick={openCreate}>
-          新建实例
-        </Button>
+        <Space>
+          <Checkbox checked={changeOverride} onChange={(e) => setChangeOverride(e.target.checked)}>
+            窗口外仍要变更
+          </Checkbox>
+          <Button type="primary" onClick={openCreate}>
+            新建实例
+          </Button>
+        </Space>
       </div>
 
       {/* Filter bar. */}
@@ -1504,6 +1544,7 @@ export default function Instances() {
                 scroll={{ y: 320 }}
               />
             </Card>
+            <InstanceDriftPanel deploymentId={detail.id} />
             <Card size="small" title="参数（values）">
               <pre style={{ margin: 0, fontSize: 12, whiteSpace: 'pre-wrap' }}>
                 {JSON.stringify(detail.values ?? {}, null, 2)}

@@ -629,11 +629,21 @@ func deploymentPreviewHandler(svc *deployment.Service) http.HandlerFunc {
 		for _, item := range plan.Preflight {
 			preflight = append(preflight, deployPreflightView{Type: item.Type, Args: item.Args})
 		}
+		overwritten := plan.OverwrittenDrift
+		if overwritten == nil {
+			overwritten = []string{}
+		}
+		applied := plan.AppliedPatches
+		if applied == nil {
+			applied = []string{}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"steps":     steps,
-			"files":     files,
-			"changes":   plan.Changes,
-			"preflight": preflight,
+			"steps":             steps,
+			"files":             files,
+			"changes":           plan.Changes,
+			"preflight":         preflight,
+			"overwritten_drift": overwritten,
+			"applied_patches":   applied,
 		})
 	}
 }

@@ -5,6 +5,7 @@ import Backup from './pages/Backup'
 import Baseline from './pages/Baseline'
 import ConfigGroups from './pages/ConfigGroups'
 import Dashboard from './pages/Dashboard'
+import Drift from './pages/Drift'
 import ExternalServices from './pages/ExternalServices'
 import GatewayRoutes from './pages/GatewayRoutes'
 import Init from './pages/Init'
@@ -36,6 +37,7 @@ export default function App() {
         <Route path="/logs" element={<Logs />} />
         <Route path="/packages" element={<Packages />} />
         <Route path="/instances" element={<Instances />} />
+        <Route path="/drift" element={<Drift />} />
         <Route path="/products" element={<Products />} />
         <Route path="/gateway-routes" element={<GatewayRoutes />} />
         <Route path="/config-groups" element={<ConfigGroups />} />
