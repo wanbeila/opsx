@@ -17,9 +17,14 @@ package api
 import (
 	"io"
 	"net/http"
+	"strconv"
 
 	"github.com/golang/snappy"
 	"github.com/prometheus/prometheus/prompb"
+	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
@@ -92,6 +97,139 @@ func (a *ingestAPI) remoteWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *ingestAPI) otlpMetrics(w http.ResponseWriter, r *http.Request) {
+	scope, status := bearerScope(r, a.st)
+	if status != 0 {
+		writeError(w, status, "unauthorized")
+		return
+	}
+	if scope != store.APITokenScopeWrite {
+		writeError(w, http.StatusForbidden, "metrics.write scope required")
+		return
+	}
+	if a.db == nil {
+		writeError(w, http.StatusNotImplemented, "metrics storage not configured")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "read body")
+		return
+	}
+	var req colmetricspb.ExportMetricsServiceRequest
+	if err := proto.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "decode otlp metrics")
+		return
+	}
+	series, target := otlpSeries(&req)
+	dropped := 0
+	if a.limiter != nil {
+		series, dropped = a.limiter.Check(remoteNodeKey, target, series)
+	}
+	if dropped > 0 && a.onDrop != nil {
+		a.onDrop(remoteNodeKey, target, dropped)
+	}
+	if err := a.db.Write(series); err != nil {
+		writeError(w, http.StatusInternalServerError, "write metrics")
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func otlpSeries(req *colmetricspb.ExportMetricsServiceRequest) ([]*prompb.TimeSeries, string) {
+	target := "otlp"
+	var series []*prompb.TimeSeries
+	for _, rm := range req.GetResourceMetrics() {
+		job := attrString(rm.GetResource().GetAttributes(), "service.name")
+		if job == "" {
+			job = "otlp"
+		}
+		if target == "otlp" && job != "otlp" {
+			target = job
+		}
+		for _, sm := range rm.GetScopeMetrics() {
+			for _, metric := range sm.GetMetrics() {
+				for _, point := range otlpNumberPoints(metric) {
+					value, ok := otlpNumber(point)
+					if !ok || metric.GetName() == "" {
+						continue
+					}
+					labels := []prompb.Label{
+						{Name: "__name__", Value: metric.GetName()},
+						{Name: "job", Value: job},
+					}
+					for _, kv := range point.GetAttributes() {
+						if kv.GetKey() == "" || kv.GetKey() == "__name__" || kv.GetKey() == "job" {
+							continue
+						}
+						labels = append(labels, prompb.Label{Name: kv.GetKey(), Value: anyString(kv.GetValue())})
+					}
+					series = append(series, &prompb.TimeSeries{
+						Labels:  labels,
+						Samples: []prompb.Sample{{Value: value, Timestamp: int64(point.GetTimeUnixNano() / 1e6)}},
+					})
+				}
+			}
+		}
+	}
+	return series, target
+}
+
+func otlpNumberPoints(metric *metricspb.Metric) []*metricspb.NumberDataPoint {
+	switch data := metric.GetData().(type) {
+	case *metricspb.Metric_Gauge:
+		if data.Gauge == nil {
+			return nil
+		}
+		return data.Gauge.GetDataPoints()
+	case *metricspb.Metric_Sum:
+		if data.Sum == nil {
+			return nil
+		}
+		return data.Sum.GetDataPoints()
+	default:
+		return nil
+	}
+}
+
+func otlpNumber(point *metricspb.NumberDataPoint) (float64, bool) {
+	switch value := point.GetValue().(type) {
+	case *metricspb.NumberDataPoint_AsDouble:
+		return value.AsDouble, true
+	case *metricspb.NumberDataPoint_AsInt:
+		return float64(value.AsInt), true
+	default:
+		return 0, false
+	}
+}
+
+func attrString(attrs []*commonpb.KeyValue, key string) string {
+	for _, kv := range attrs {
+		if kv.GetKey() == key {
+			return anyString(kv.GetValue())
+		}
+	}
+	return ""
+}
+
+func anyString(v *commonpb.AnyValue) string {
+	switch value := v.GetValue().(type) {
+	case *commonpb.AnyValue_StringValue:
+		return value.StringValue
+	case *commonpb.AnyValue_IntValue:
+		return strconv.FormatInt(value.IntValue, 10)
+	case *commonpb.AnyValue_DoubleValue:
+		return strconv.FormatFloat(value.DoubleValue, 'f', -1, 64)
+	case *commonpb.AnyValue_BoolValue:
+		if value.BoolValue {
+			return "true"
+		}
+		return "false"
+	default:
+		return ""
+	}
 }
 
 func (a *ingestAPI) promQuery(w http.ResponseWriter, r *http.Request) {

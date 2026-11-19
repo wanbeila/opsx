@@ -167,6 +167,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 
 	ingest := &ingestAPI{st: st, db: opts.TSDB, limiter: opts.Limiter, onDrop: opts.OnSeriesDrop}
 	r.Post("/api/v1/remote_write", ingest.remoteWrite)
+	r.Post("/api/v1/otlp/v1/metrics", ingest.otlpMetrics)
 	r.Get("/api/v1/prom/api/v1/query", ingest.promQuery)
 	r.Post("/api/v1/prom/api/v1/query", ingest.promQuery)
 	r.Get("/api/v1/prom/api/v1/query_range", ingest.promQueryRange)

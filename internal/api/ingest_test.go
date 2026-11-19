@@ -29,6 +29,11 @@ import (
 	"github.com/golang/snappy"
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/require"
+	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
+	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
@@ -127,6 +132,86 @@ func TestRemoteWriteSeriesLimit(t *testing.T) {
 		found++
 	}
 	require.Equal(t, 1, found)
+}
+
+func TestOTLPGaugeIngest(t *testing.T) {
+	st := openTestStore(t)
+	db := openTestTSDB(t)
+	h := NewRouter(st, RouterOptions{TSDB: db, Limiter: tsdb.NewSeriesLimiter(0, 0)})
+	token := createAPIToken(t, h, st, "metrics.write", time.Now().Add(time.Hour))
+	ts := time.Now().Truncate(time.Second)
+	body := otlpGauge(t, "orders", "checkout", ts, 3)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/otlp/v1/metrics", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NotEmpty(t, queryMetric(t, h, st, "orders", ts))
+}
+
+func TestOTLPRequiresToken(t *testing.T) {
+	st := openTestStore(t)
+	db := openTestTSDB(t)
+	h := NewRouter(st, RouterOptions{TSDB: db})
+	ts := time.Now().Truncate(time.Second)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/otlp/v1/metrics", bytes.NewReader(otlpGauge(t, "orders", "checkout", ts, 3)))
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusUnauthorized, w.Code)
+	require.Empty(t, queryMetric(t, h, st, "orders", ts))
+}
+
+func TestOTLPSkipsHistogram(t *testing.T) {
+	st := openTestStore(t)
+	db := openTestTSDB(t)
+	h := NewRouter(st, RouterOptions{TSDB: db, Limiter: tsdb.NewSeriesLimiter(0, 0)})
+	token := createAPIToken(t, h, st, "metrics.write", time.Now().Add(time.Hour))
+	reqMsg := &colmetricspb.ExportMetricsServiceRequest{
+		ResourceMetrics: []*metricspb.ResourceMetrics{{
+			ScopeMetrics: []*metricspb.ScopeMetrics{{
+				Metrics: []*metricspb.Metric{{
+					Name: "latency",
+					Data: &metricspb.Metric_Histogram{Histogram: &metricspb.Histogram{}},
+				}},
+			}},
+		}},
+	}
+	raw, err := proto.Marshal(reqMsg)
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/otlp/v1/metrics", bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Empty(t, queryMetric(t, h, st, "latency", time.Now()))
+}
+
+func otlpGauge(t *testing.T, name, service string, ts time.Time, value float64) []byte {
+	t.Helper()
+	msg := &colmetricspb.ExportMetricsServiceRequest{
+		ResourceMetrics: []*metricspb.ResourceMetrics{{
+			Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{{
+				Key: "service.name", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: service}},
+			}}},
+			ScopeMetrics: []*metricspb.ScopeMetrics{{
+				Metrics: []*metricspb.Metric{{
+					Name: name,
+					Data: &metricspb.Metric_Gauge{Gauge: &metricspb.Gauge{
+						DataPoints: []*metricspb.NumberDataPoint{{
+							TimeUnixNano: uint64(ts.UnixNano()),
+							Value:        &metricspb.NumberDataPoint_AsDouble{AsDouble: value},
+						}},
+					}},
+				}},
+			}},
+		}},
+	}
+	raw, err := proto.Marshal(msg)
+	require.NoError(t, err)
+	return raw
 }
 
 func createAPIToken(t *testing.T, h http.Handler, st *store.Store, scope string, exp time.Time) string {
