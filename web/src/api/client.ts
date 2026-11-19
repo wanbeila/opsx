@@ -651,6 +651,208 @@ export function externalServiceSQLScript(name: string, consumers: string[]) {
   )
 }
 
+// ---- Product bundles & installed products (internal/api/products.go,
+// M3-P3 Task 9 contract) ----
+
+// BundleView is one registered product version. manifest carries the
+// original bundle.yaml when the API exposes it; the install wizard parses
+// components/topologies/stages out of it (best-effort, yamlmini subset).
+export interface BundleView {
+  name: string
+  version: string
+  created_at?: string
+  manifest?: string
+}
+
+export function listBundles() {
+  return client.get<{ bundles: BundleView[] }>('/bundles')
+}
+
+// ProductComponentView mirrors store.ProductComponent (per-component
+// rollout state of an installed product).
+export interface ProductComponentView {
+  component: string
+  deployment_id: string
+  current_version: string
+  previous_version: string
+  status: string // pending|deploying|running|failed|rolled_back|awaiting_backup
+}
+
+// ProductView is the bare installed-product object (GET /products/{name}
+// and the items of GET /products). values/bindings/replacements/placement
+// are JSON sections the store keeps as text; the API may hand them back as
+// objects or as the stored JSON string, so both spellings are accepted.
+export interface ProductView {
+  name: string
+  bundle_version: string
+  topology: string
+  status: string // installing|running|upgrading|awaiting_backup|failed
+  current_stage: string
+  error: string
+  created_at: string
+  updated_at: string
+  components: ProductComponentView[]
+  values?: Record<string, Record<string, unknown>> | string
+  bindings?: Record<string, Record<string, string>> | string
+  replacements?: Record<string, string> | string
+  placement?: Record<string, string[]> | string
+}
+
+export function listProducts() {
+  return client.get<{ products: ProductView[] }>('/products')
+}
+
+// getProduct returns the product object directly (no wrapper).
+export function getProduct(name: string) {
+  return client.get<ProductView>(`/products/${encodeURIComponent(name)}`)
+}
+
+export interface InstallProductRequest {
+  bundle: string
+  version: string
+  topology: string
+  placement?: Record<string, string[]>
+  replacements?: Record<string, string>
+  values?: Record<string, Record<string, unknown>>
+  bindings?: Record<string, Record<string, string>>
+}
+
+// installProduct is synchronous: the backend answers 201 with the stored
+// product once every stage settled (small bundles install in seconds).
+export function installProduct(req: InstallProductRequest) {
+  return client.post<ProductView>('/products/install', req)
+}
+
+// upgrade/resume/rollback answer 202; the UI polls product state every 3s.
+// values optionally carries the plan's new required parameters (the Task 9
+// contract only mandates version; extra fields are ignored by the backend).
+export function upgradeProduct(
+  name: string,
+  version: string,
+  values?: Record<string, Record<string, unknown>>,
+) {
+  return client.post(`/products/${encodeURIComponent(name)}/upgrade`, {
+    version,
+    ...(values && Object.keys(values).length > 0 ? { values } : {}),
+  })
+}
+
+export function resumeProduct(name: string) {
+  return client.post(`/products/${encodeURIComponent(name)}/resume`)
+}
+
+// BackupRequest is one external-service backup the operator must confirm
+// before the upgrade continues (D-35).
+export interface BackupRequest {
+  component: string
+  external_service: string
+  database: string
+}
+
+export interface PlanComponent {
+  component: string
+  from_version: string
+  to_version: string
+  independent_rollback: boolean
+  rollback: string
+  new_required_params: string[]
+  backups: BackupRequest[]
+}
+
+export interface PlanStage {
+  name: string
+  components: PlanComponent[]
+  boundary_after: boolean
+}
+
+export interface RouteConflict {
+  a: string
+  b: string
+  nested: boolean
+}
+
+export interface UpgradePlan {
+  product: string
+  from_version: string
+  to_version: string
+  stages: PlanStage[]
+  route_conflicts: RouteConflict[]
+}
+
+export function productPlan(name: string, version: string) {
+  return client.get<UpgradePlan>(`/products/${encodeURIComponent(name)}/plan`, {
+    params: { version },
+  })
+}
+
+export function pendingBackups(name: string) {
+  return client.get<{ backups: BackupRequest[] }>(
+    `/products/${encodeURIComponent(name)}/pending-backups`,
+  )
+}
+
+// confirmBackup answers 204; the operator is the session user and the
+// confirmation (with backup_id) is written to the audit chain.
+export function confirmBackup(name: string, component: string, backupID: string) {
+  return client.post(`/products/${encodeURIComponent(name)}/confirm-backup`, {
+    component,
+    backup_id: backupID,
+  })
+}
+
+// rollbackProductComponent answers 202; the boundary gate answers 409.
+export function rollbackProductComponent(name: string, component: string) {
+  return client.post(
+    `/products/${encodeURIComponent(name)}/components/${encodeURIComponent(component)}/rollback`,
+  )
+}
+
+// deleteProduct answers 204; a running product is rejected with 409.
+export function deleteProduct(name: string) {
+  return client.delete(`/products/${encodeURIComponent(name)}`)
+}
+
+// ---- Gateway routes (internal/api/gatewayroutes.go, M3-P3 Task 9) ----
+
+export interface GatewayRouteView {
+  name: string
+  host: string
+  path: string
+  port: number
+  upstream: string
+  created_at: string
+  updated_at: string
+}
+
+// listGatewayRoutes accepts either wrapper spelling the API may use.
+export function listGatewayRoutes() {
+  return client.get<{ gateway_routes?: GatewayRouteView[]; routes?: GatewayRouteView[] }>(
+    '/gateway-routes',
+  )
+}
+
+// registerGatewayRoute posts the GatewayRoute YAML manifest; success
+// answers 201, nested-prefix warnings ride along in the warnings field.
+export function registerGatewayRoute(manifest: string) {
+  return client.post<{ warnings?: string[] }>('/gateway-routes', { manifest })
+}
+
+export function deleteGatewayRoute(name: string) {
+  return client.delete(`/gateway-routes/${encodeURIComponent(name)}`)
+}
+
+export interface RouteEntry {
+  host: string
+  path: string
+  source: string
+}
+
+export function checkRouteConflicts(entries: RouteEntry[]) {
+  return client.post<{ conflicts: RouteConflict[] }>('/gateway-routes/check-conflicts', {
+    entries,
+  })
+}
+
 // ---- Site secrets (internal/api/sitesecrets.go, M3-P2) ----
 
 // SiteSecretMeta is metadata only: secret values are never returned.

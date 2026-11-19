@@ -6,6 +6,7 @@ import Baseline from './pages/Baseline'
 import ConfigGroups from './pages/ConfigGroups'
 import Dashboard from './pages/Dashboard'
 import ExternalServices from './pages/ExternalServices'
+import GatewayRoutes from './pages/GatewayRoutes'
 import Init from './pages/Init'
 import Instances from './pages/Instances'
 import Login from './pages/Login'
@@ -13,6 +14,7 @@ import Logs from './pages/Logs'
 import NodeDetail from './pages/NodeDetail'
 import Nodes from './pages/Nodes'
 import Packages from './pages/Packages'
+import Products from './pages/Products'
 import Settings from './pages/Settings'
 import SiteSecrets from './pages/SiteSecrets'
 import Tasks from './pages/Tasks'
@@ -34,6 +36,8 @@ export default function App() {
         <Route path="/logs" element={<Logs />} />
         <Route path="/packages" element={<Packages />} />
         <Route path="/instances" element={<Instances />} />
+        <Route path="/products" element={<Products />} />
+        <Route path="/gateway-routes" element={<GatewayRoutes />} />
         <Route path="/config-groups" element={<ConfigGroups />} />
         <Route path="/external-services" element={<ExternalServices />} />
         <Route path="/site-secrets" element={<SiteSecrets />} />
