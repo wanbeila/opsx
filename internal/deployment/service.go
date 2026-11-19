@@ -328,6 +328,12 @@ func (s *Service) buildNode(ctx context.Context, rec store.DeploymentRecord, dp 
 	if err != nil {
 		return nil, err
 	}
+	if _, err := applyPatches(ctx, s.store, rec.ID, steps, layout); err != nil {
+		return nil, err
+	}
+	if err := recordExpectedFiles(ctx, s.store, rec.ID, nodeID, steps, layout); err != nil {
+		return nil, err
+	}
 	return &nodeBuild{layout: layout, steps: steps, ctxData: rctx, secrets: secrets, routeWarnings: routeWarnings}, nil
 }
 
@@ -892,13 +898,16 @@ type StepSummary struct {
 // DeployPlan is the dry-run projection of deploying a package to a
 // deployment's targets: the step sequence, every rendered file, the
 // changes relative to the nodes' current version and the package
-// preflight. P1 keeps no per-file hashes, so changes are described at
-// version/file granularity (see Preview).
+// preflight. Changes are described at version/file granularity (see
+// Preview). OverwrittenDrift lists open drift paths this plan will
+// replace; AppliedPatches lists accepted patches this plan keeps.
 type DeployPlan struct {
-	Steps     []StepSummary
-	Files     []deploy.RenderedFile
-	Changes   []string
-	Preflight []pkgformat.PreflightItem
+	Steps            []StepSummary
+	Files            []deploy.RenderedFile
+	Changes          []string
+	Preflight        []pkgformat.PreflightItem
+	OverwrittenDrift []string
+	AppliedPatches   []string
 }
 
 // Preview builds the deployment plan of packageID without dispatching
@@ -969,6 +978,21 @@ func (s *Service) Preview(ctx context.Context, depID, packageID string) (*Deploy
 		return nil, err
 	}
 
+	layout := deploy.NewLayout(dp.pkg, rec.Name)
+	applied, err := applyPatches(ctx, s.store, rec.ID, steps, layout)
+	if err != nil {
+		return nil, err
+	}
+	syncRenderedFiles(files, steps)
+	previewNode := ""
+	if len(targets) > 0 {
+		previewNode = targets[0]
+	}
+	overwritten, err := listOverwrittenDrift(ctx, s.store, rec.ID, previewNode, steps, layout, applied)
+	if err != nil {
+		return nil, err
+	}
+
 	// Secret plaintexts never surface in a preview: mask every rendered
 	// file's content (spec 03 section 5, spec 04 section 8).
 	for i := range files {
@@ -1034,7 +1058,10 @@ func (s *Service) Preview(ctx context.Context, depID, packageID string) (*Deploy
 			Args:   maskStepArgs(st.GetArgs(), secrets),
 		})
 	}
-	return &DeployPlan{Steps: summaries, Files: files, Changes: changes, Preflight: dp.preflight}, nil
+	return &DeployPlan{
+		Steps: summaries, Files: files, Changes: changes, Preflight: dp.preflight,
+		OverwrittenDrift: overwritten, AppliedPatches: applied,
+	}, nil
 }
 
 // waitForTask polls the task until it reaches a terminal status, returning
