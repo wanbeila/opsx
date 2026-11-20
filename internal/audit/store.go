@@ -71,6 +71,16 @@ func allEntries(ctx context.Context, q querier) ([]StoredEntry, error) {
 	return scanEntries(rows)
 }
 
+// entriesAfter loads records newer than afterID, oldest first.
+func entriesAfter(ctx context.Context, q querier, afterID int64) ([]StoredEntry, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+auditColumns+` FROM audit_logs WHERE id > ? ORDER BY id ASC`, afterID)
+	if err != nil {
+		return nil, fmt.Errorf("audit: query after: %w", err)
+	}
+	defer rows.Close()
+	return scanEntries(rows)
+}
+
 // listEntries loads records with startMS <= timestamp <= endMS, newest
 // first. A limit <= 0 means no limit.
 func listEntries(ctx context.Context, q querier, startMS, endMS int64, limit int) ([]StoredEntry, error) {

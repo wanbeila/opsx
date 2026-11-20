@@ -18,6 +18,10 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -116,4 +120,57 @@ func replaceFile(tmp, path string) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// FormatSyslog renders one audit record as a single syslog line.
+func FormatSyslog(e StoredEntry) string {
+	params := strings.ReplaceAll(e.Params, "\n", " ")
+	return fmt.Sprintf("%d %s %s %s %s %s %s sha256:%s %s\n",
+		e.ID,
+		e.Timestamp.UTC().Format(time.RFC3339),
+		e.Actor,
+		e.Action,
+		e.TargetType,
+		e.TargetID,
+		e.Result,
+		hex.EncodeToString(e.Hash),
+		params,
+	)
+}
+
+// DialForwarder opens a UDP or TCP syslog connection. An empty address
+// means forwarding is off and returns a nil writer.
+func DialForwarder(addr string) (io.WriteCloser, error) {
+	if addr == "" {
+		return nil, nil
+	}
+	u, err := url.Parse(addr)
+	if err != nil || (u.Scheme != "udp" && u.Scheme != "tcp") || u.Host == "" {
+		return nil, errors.New("audit syslog address")
+	}
+	conn, err := net.Dial(u.Scheme, u.Host)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+// ForwardNew writes records with id greater than afterID. The returned id
+// is the last record whose write succeeded. A nil writer forwards nothing.
+func ForwardNew(ctx context.Context, st *store.Store, w io.Writer, afterID int64) (int64, error) {
+	if w == nil {
+		return afterID, nil
+	}
+	entries, err := entriesAfter(ctx, st.DB(), afterID)
+	if err != nil {
+		return afterID, err
+	}
+	last := afterID
+	for _, e := range entries {
+		if _, err := io.WriteString(w, FormatSyslog(e)); err != nil {
+			return last, err
+		}
+		last = e.ID
+	}
+	return last, nil
 }

@@ -18,8 +18,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,4 +80,58 @@ func TestWriteAnchorReplacesHead(t *testing.T) {
 	require.Error(t, err)
 	_, statErr = os.Stat(bad)
 	require.ErrorIs(t, statErr, os.ErrNotExist)
+}
+
+func TestDialForwarderOff(t *testing.T) {
+	w, err := DialForwarder("")
+	require.NoError(t, err)
+	require.Nil(t, w)
+
+	_, err = DialForwarder("file:///tmp/x")
+	require.ErrorContains(t, err, "audit syslog address")
+}
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) {
+	return 0, errors.New("write failed")
+}
+
+func TestForwardRetriesAfterDialError(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := time.UnixMilli(1_700_000_000_000)
+	require.NoError(t, Log(ctx, st, testEntry(base, "node.adopt")))
+	require.NoError(t, Log(ctx, st, testEntry(base.Add(time.Second), "node.revoke")))
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	_, err = DialForwarder("tcp://" + addr)
+	require.Error(t, err)
+
+	got, err := ForwardNew(ctx, st, failWriter{}, 0)
+	require.Error(t, err)
+	require.Equal(t, int64(0), got)
+
+	var buf bytes.Buffer
+	got, err = ForwardNew(ctx, st, &buf, 0)
+	require.NoError(t, err)
+	rows, err := List(ctx, st, base.Add(-time.Hour), base.Add(time.Hour), 0)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	var secondID int64
+	for _, row := range rows {
+		if row.ID > secondID {
+			secondID = row.ID
+		}
+	}
+	require.Equal(t, secondID, got)
+	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+	require.Len(t, lines, 2)
+	for _, row := range rows {
+		require.Contains(t, buf.String(), "sha256:"+hex.EncodeToString(row.Hash))
+	}
+	require.True(t, strings.HasSuffix(buf.String(), "\n"))
 }
