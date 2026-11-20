@@ -4,6 +4,7 @@ import Alerts from './pages/Alerts'
 import Adoption from './pages/Adoption'
 import Audit from './pages/Audit'
 import Backup from './pages/Backup'
+import InstanceBackups from './pages/InstanceBackups'
 import Baseline from './pages/Baseline'
 import ConfigGroups from './pages/ConfigGroups'
 import Dashboard from './pages/Dashboard'
@@ -57,6 +58,7 @@ export default function App() {
         <Route path="/security" element={<Security />} />
         <Route path="/approvals" element={<Approvals />} />
         <Route path="/backup" element={<Backup />} />
+        <Route path="/instance-backups" element={<InstanceBackups />} />
         <Route path="/settings" element={<Settings />} />
       </Route>
       <Route path="*" element={<Navigate to="/nodes" replace />} />

@@ -1,0 +1,65 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package instancebackup
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// Restore takes a fresh backup of the same schedule, then replaces the
+// instance marker with the chosen archive. An empty approval id does not
+// touch the instance. A failed fresh backup leaves the instance as it was.
+func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor string) error {
+	if approvalID == "" {
+		return fmt.Errorf("恢复需要批准")
+	}
+	var scheduleID, path, sum string
+	err := s.db.QueryRowContext(ctx, `SELECT schedule_id, path, sha256 FROM instance_backups WHERE id=?`, backupID).Scan(&scheduleID, &path, &sum)
+	if err != nil {
+		return err
+	}
+	if _, err := s.Run(ctx, scheduleID, time.Now()); err != nil {
+		return fmt.Errorf("恢复前备份失败")
+	}
+	if err := s.st.ConsumeApproval(ctx, approvalID, actor, "instance.restore", backupID, time.Now()); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	got := sha256.Sum256(data)
+	if hex.EncodeToString(got[:]) != sum {
+		return fmt.Errorf("备份校验失败")
+	}
+	if s.instanceDir == nil {
+		return fmt.Errorf("实例目录未知")
+	}
+	sch, err := s.load(ctx, scheduleID)
+	if err != nil {
+		return err
+	}
+	marker := filepath.Join(s.instanceDir(sch.Deployment), "marker")
+	if err := os.WriteFile(marker, data, 0o644); err != nil {
+		return err
+	}
+	return nil
+}

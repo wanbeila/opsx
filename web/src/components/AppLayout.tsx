@@ -54,6 +54,7 @@ const menuItems = [
   { key: '/security', label: '个人安全', icon: <Shield size={16} /> },
   { key: '/approvals', label: '审批', icon: <ClipboardCheck size={16} /> },
   { key: '/backup', label: '备份', icon: <DatabaseBackup size={16} /> },
+  { key: '/instance-backups', label: '实例备份', icon: <DatabaseBackup size={16} /> },
   { key: '/settings', label: '设置', icon: <Settings size={16} /> },
 ]
 
@@ -80,6 +81,7 @@ const pageTitles: Record<string, string> = {
   '/security': '个人安全',
   '/approvals': '审批',
   '/backup': '备份恢复',
+  '/instance-backups': '实例备份',
   '/settings': '系统设置',
 }
 

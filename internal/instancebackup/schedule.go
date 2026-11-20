@@ -66,15 +66,17 @@ type Options struct {
 
 // Service stores schedules and runs them.
 type Service struct {
-	db       *sql.DB
-	pkg      func(string) (*pkgformat.Package, error)
-	write    func(string) (string, error)
-	sameDisk func(dest string) bool
+	st          *store.Store
+	db          *sql.DB
+	pkg         func(string) (*pkgformat.Package, error)
+	write       func(string) (string, error)
+	sameDisk    func(dest string) bool
+	instanceDir func(deployment string) string
 }
 
 // New binds the service to the control-plane store.
 func New(st *store.Store, opts Options) *Service {
-	return &Service{db: st.DB(), pkg: opts.Package, write: opts.Write, sameDisk: opts.SameDisk}
+	return &Service{st: st, db: st.DB(), pkg: opts.Package, write: opts.Write, sameDisk: opts.SameDisk}
 }
 
 // SaveSchedule inserts or replaces a schedule. The interval cannot be
