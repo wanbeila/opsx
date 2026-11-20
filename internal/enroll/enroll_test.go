@@ -377,3 +377,44 @@ func TestJoinAcceptsBodyAtLimit(t *testing.T) {
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 }
+
+func TestJoinReturnsRelayAddresses(t *testing.T) {
+	svc, st, _ := newTestService(t)
+	ctx := context.Background()
+	require.NoError(t, st.UpsertRelayGroup(ctx, store.RelayGroup{Name: "edge", Addresses: []string{"10.0.0.5:7443"}}))
+	token, err := svc.IssueToken(ctx, TokenSpec{Group: "default", Role: "agent", RelayGroup: "edge"})
+	require.NoError(t, err)
+	jr, err := svc.Join(ctx, JoinRequest{Token: token, CSR: newTestCSR(t), Identity: testIdentity("n1"), AgentVersion: "0.1.0"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"10.0.0.5:7443"}, jr.Relays)
+	node, err := st.GetNode(ctx, jr.NodeID)
+	require.NoError(t, err)
+	require.Equal(t, "edge", node.RelayGroup)
+}
+
+func TestJoinRelayRole(t *testing.T) {
+	svc, _, _ := newTestService(t)
+	ctx := context.Background()
+	token, err := svc.IssueToken(ctx, TokenSpec{Group: "default", Role: "relay"})
+	require.NoError(t, err)
+	jr, err := svc.Join(ctx, JoinRequest{Token: token, CSR: newTestCSR(t), Identity: testIdentity("relay-1"), AgentVersion: "0.1.0"})
+	require.NoError(t, err)
+	cert, err := pki.ParseCertPEM(jr.Cert)
+	require.NoError(t, err)
+	require.Equal(t, []string{"relay"}, cert.Subject.OrganizationalUnit)
+}
+
+func TestJoinKeepsTokenWhenRelayGroupMissing(t *testing.T) {
+	svc, st, _ := newTestService(t)
+	ctx := context.Background()
+	require.NoError(t, st.UpsertRelayGroup(ctx, store.RelayGroup{Name: "edge", Addresses: []string{"10.0.0.5:7443"}}))
+	token, err := svc.IssueToken(ctx, TokenSpec{Group: "default", Role: "agent", RelayGroup: "edge"})
+	require.NoError(t, err)
+	require.NoError(t, st.DeleteRelayGroup(ctx, "edge"))
+	_, err = svc.Join(ctx, JoinRequest{Token: token, CSR: newTestCSR(t), Identity: testIdentity("n2"), AgentVersion: "0.1.0"})
+	require.Error(t, err)
+	id, _, _ := strings.Cut(token, ".")
+	got, err := st.GetJoinToken(ctx, id)
+	require.NoError(t, err)
+	require.Nil(t, got.UsedAt)
+}

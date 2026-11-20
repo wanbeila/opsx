@@ -76,6 +76,7 @@ type JoinResponse struct {
 	NodeID   string   `json:"node_id"`
 	Cert     []byte   `json:"cert"`
 	Warnings []string `json:"warnings"`
+	Relays   []string `json:"relays"`
 }
 
 // Join enrolls an agent: it validates the token format and the CSR, consumes
@@ -95,7 +96,32 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		return JoinResponse{}, err
 	}
 
-	// 3. Generate the node ID.
+	// 3. Read the token before consuming it. A relay group that no longer
+	// exists must not burn the one-time token.
+	tok, err := s.Store.GetJoinToken(ctx, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return JoinResponse{}, ErrInvalidToken
+		}
+		return JoinResponse{}, err
+	}
+	var relays []string
+	if tok.RelayGroup != "" {
+		g, err := s.Store.GetRelayGroup(ctx, tok.RelayGroup)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return JoinResponse{}, fmt.Errorf("enroll: relay group %q not found", tok.RelayGroup)
+			}
+			return JoinResponse{}, err
+		}
+		relays = g.Addresses
+	}
+	role := pki.Role(tok.Role)
+	if role == "" {
+		role = pki.RoleAgent
+	}
+
+	// 4. Generate the node ID.
 	u, err := uuid.NewV7()
 	if err != nil {
 		return JoinResponse{}, fmt.Errorf("enroll: generate node id: %w", err)
@@ -103,8 +129,8 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 	nodeID := u.String()
 	now := s.now()
 
-	// 4. Consume the token atomically.
-	tok, err := s.Store.ConsumeJoinToken(ctx, id, secretHash, now, nodeID)
+	// 5. Consume the token atomically.
+	tok, err = s.Store.ConsumeJoinToken(ctx, id, secretHash, now, nodeID)
 	if err != nil {
 		if errors.Is(err, store.ErrTokenInvalid) {
 			return JoinResponse{}, ErrInvalidToken
@@ -116,7 +142,7 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 	if s.CA == nil {
 		return JoinResponse{}, errors.New("enroll: CA is not configured")
 	}
-	cert, err := s.CA.SignNode(req.CSR, nodeID, pki.RoleAgent, s.certTTL(), now)
+	cert, err := s.CA.SignNode(req.CSR, nodeID, role, s.certTTL(), now)
 	if err != nil {
 		return JoinResponse{}, fmt.Errorf("enroll: sign node certificate: %w", err)
 	}
@@ -125,8 +151,9 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 	if err := s.Store.CreateNode(ctx, store.Node{
 		ID:           nodeID,
 		Hostname:     req.Identity.Hostname,
-		Role:         pki.RoleAgent,
+		Role:         role,
 		Group:        tok.Group,
+		RelayGroup:   tok.RelayGroup,
 		Identity:     req.Identity,
 		CertSerial:   cert.SerialNumber.String(),
 		CertNotAfter: cert.NotAfter,
@@ -147,6 +174,7 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		NodeID:   nodeID,
 		Cert:     pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}),
 		Warnings: warnings,
+		Relays:   relays,
 	}, nil
 }
 

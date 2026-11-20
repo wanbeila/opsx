@@ -90,6 +90,24 @@ func requireNoFiles(t *testing.T, dir string) {
 	require.Empty(t, entries, "expected no files in %s", dir)
 }
 
+func TestJoinWritesRelays(t *testing.T) {
+	srv, svc, st, ca := newEnrollServer(t)
+	ctx := context.Background()
+	require.NoError(t, st.UpsertRelayGroup(ctx, store.RelayGroup{Name: "edge", Addresses: []string{"10.0.0.8:7443"}}))
+	token, err := svc.IssueToken(ctx, enroll.TokenSpec{Group: "default", Role: "agent", RelayGroup: "edge"})
+	require.NoError(t, err)
+	configPath := filepath.Join(t.TempDir(), "agent.yaml")
+	_, err = Join(ctx, JoinOptions{
+		Server: srv.URL, Token: token, CAPin: pki.Fingerprint(ca.Cert),
+		ConfigPath: configPath, PKIDir: filepath.Join(t.TempDir(), "pki"),
+		Identity: testFeatures("agent-relay"), AgentVersion: "0.1.0",
+	})
+	require.NoError(t, err)
+	cfg, err := LoadConfig(configPath)
+	require.NoError(t, err)
+	require.Equal(t, []string{"10.0.0.8:7443"}, cfg.Relays)
+}
+
 func TestJoinWritesPKIAndConfig(t *testing.T) {
 	srv, svc, st, ca := newEnrollServer(t)
 	ctx := context.Background()

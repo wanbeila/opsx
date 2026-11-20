@@ -196,9 +196,14 @@ func Join(ctx context.Context, o JoinOptions) (JoinResult, error) {
 	if err := os.MkdirAll(filepath.Dir(o.ConfigPath), 0o755); err != nil {
 		return JoinResult{}, fmt.Errorf("agent: create config dir: %w", err)
 	}
+	relays := jr.Relays
+	if relays == nil {
+		relays = []string{}
+	}
 	if err := SaveConfig(o.ConfigPath, Config{
 		Servers: []string{o.Server},
 		PKIDir:  o.PKIDir,
+		Relays:  relays,
 	}); err != nil {
 		return JoinResult{}, err
 	}
