@@ -700,12 +700,15 @@ export default function ExternalServices() {
     {
       title: '操作',
       key: 'actions',
-      width: 230,
+      width: 280,
       render: (_: unknown, s) => {
         const sqlable = s.provides === 'postgres' || s.provides === 'mysql'
         return (
           <span onClick={(e) => e.stopPropagation()}>
             <Space size={0}>
+              <Button type="link" size="small" onClick={() => navigate(`/adoptions?external=${encodeURIComponent(s.name)}`)}>
+                迁移
+              </Button>
               <Button type="link" size="small" onClick={() => openCheck(s)}>
                 校验
               </Button>

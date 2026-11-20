@@ -1,6 +1,7 @@
 import { Navigate, Route, Routes } from 'react-router-dom'
 import AppLayout from './components/AppLayout'
 import Alerts from './pages/Alerts'
+import Adoption from './pages/Adoption'
 import Audit from './pages/Audit'
 import Backup from './pages/Backup'
 import Baseline from './pages/Baseline'
@@ -47,6 +48,7 @@ export default function App() {
         <Route path="/gateway-routes" element={<GatewayRoutes />} />
         <Route path="/config-groups" element={<ConfigGroups />} />
         <Route path="/external-services" element={<ExternalServices />} />
+        <Route path="/adoptions" element={<Adoption />} />
         <Route path="/site-secrets" element={<SiteSecrets />} />
         <Route path="/audit" element={<Audit />} />
         <Route path="/users" element={<Users />} />

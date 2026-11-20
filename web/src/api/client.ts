@@ -1095,4 +1095,43 @@ export function updateUser(username: string, body: { role: string; scope: UserSc
   return client.patch<AccountUser>(`/users/${encodeURIComponent(username)}`, body)
 }
 
+export interface AdoptionPlan {
+  external_name: string
+  package_id: string
+  runtime: string
+  node_ids: string[]
+  deployment_id: string
+  state: string
+}
+
+export interface AdoptionStep {
+  name: string
+  status: string
+}
+
+export function listAdoptions() {
+  return client.get<{ adoptions: AdoptionPlan[] }>('/adoptions')
+}
+
+export function createAdoption(body: {
+  external_name: string
+  package_id: string
+  runtime: string
+  node_ids: string[]
+}) {
+  return client.post<AdoptionPlan>('/adoptions', body)
+}
+
+export function advanceAdoption(name: string) {
+  return client.post<AdoptionPlan>(`/adoptions/${encodeURIComponent(name)}/advance`)
+}
+
+export function abortAdoption(name: string) {
+  return client.post<AdoptionPlan>(`/adoptions/${encodeURIComponent(name)}/abort`)
+}
+
+export function previewAdoption(name: string) {
+  return client.get<{ steps: AdoptionStep[] }>(`/adoptions/${encodeURIComponent(name)}/preview`)
+}
+
 export default client
