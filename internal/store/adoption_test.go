@@ -55,6 +55,43 @@ func TestAdoptionRoundTrip(t *testing.T) {
 	require.Equal(t, "adopt-customer-pg", got.DeploymentID)
 }
 
+func TestUpdateAdoptionFromRejectsStaleState(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	now := time.UnixMilli(1_700_000_000_000)
+	require.NoError(t, s.CreateExternalService(ctx, ExternalServiceRecord{
+		Name: "customer-pg", Provides: "postgres", Version: "16.4",
+		Outputs: "{}", Health: "{}", CreatedAt: now, UpdatedAt: now,
+	}))
+	plan := AdoptionPlan{
+		ExternalName: "customer-pg",
+		PackageID:    "pkg-pg",
+		Runtime:      "systemd",
+		NodeIDs:      []string{"n1"},
+		State:        "draft",
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	require.NoError(t, s.CreateAdoption(ctx, plan))
+
+	aborted := plan
+	aborted.State = "aborted"
+	aborted.UpdatedAt = now.Add(time.Second)
+	require.NoError(t, s.UpdateAdoptionFrom(ctx, aborted, "draft"))
+
+	late := plan
+	late.State = "awaiting_data"
+	late.DeploymentID = "adopt-customer-pg"
+	late.UpdatedAt = now.Add(2 * time.Second)
+	err := s.UpdateAdoptionFrom(ctx, late, "draft")
+	require.ErrorIs(t, err, ErrAdoptionConflict)
+
+	got, err := s.GetAdoption(ctx, "customer-pg")
+	require.NoError(t, err)
+	require.Equal(t, "aborted", got.State)
+	require.Empty(t, got.DeploymentID)
+}
+
 func TestExternalServiceRetiredDefaultsFalse(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()

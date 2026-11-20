@@ -104,9 +104,10 @@ func (s *Service) Advance(ctx context.Context, externalName string) (store.Adopt
 	if plan.State == StateDraft {
 		return s.advanceDeploy(ctx, plan)
 	}
-	next, ok := Advance(plan.State)
+	from := plan.State
+	next, ok := Advance(from)
 	if !ok {
-		return store.AdoptionPlan{}, fmt.Errorf("adoption: %q cannot advance from %s", externalName, plan.State)
+		return store.AdoptionPlan{}, fmt.Errorf("adoption: %q cannot advance from %s", externalName, from)
 	}
 	if next == StateDone {
 		if err := s.store.SetExternalServiceRetired(ctx, externalName, true); err != nil {
@@ -115,7 +116,7 @@ func (s *Service) Advance(ctx context.Context, externalName string) (store.Adopt
 	}
 	plan.State = next
 	plan.UpdatedAt = time.Now()
-	if err := s.store.UpdateAdoption(ctx, plan); err != nil {
+	if err := s.store.UpdateAdoptionFrom(ctx, plan, from); err != nil {
 		return store.AdoptionPlan{}, err
 	}
 	return plan, nil
@@ -128,20 +129,35 @@ func (s *Service) Abort(ctx context.Context, externalName string) (store.Adoptio
 	if err != nil {
 		return store.AdoptionPlan{}, err
 	}
-	if !CanAbort(plan.State) {
+	from := plan.State
+	if !CanAbort(from) {
 		return store.AdoptionPlan{}, ErrAbortClosed
-	}
-	if plan.DeploymentID != "" {
-		if err := s.dep.Delete(ctx, plan.DeploymentID); err != nil && !errors.Is(err, store.ErrNotFound) {
-			return store.AdoptionPlan{}, err
-		}
 	}
 	plan.State = StateAborted
 	plan.UpdatedAt = time.Now()
-	if err := s.store.UpdateAdoption(ctx, plan); err != nil {
+	if err := s.store.UpdateAdoptionFrom(ctx, plan, from); err != nil {
 		return store.AdoptionPlan{}, err
 	}
+	if plan.DeploymentID != "" {
+		if err := s.dep.Delete(ctx, plan.DeploymentID); err != nil && !errors.Is(err, store.ErrNotFound) {
+			restore := plan
+			restore.State = from
+			restore.UpdatedAt = time.Now()
+			if undoErr := s.store.UpdateAdoptionFrom(ctx, restore, StateAborted); undoErr != nil {
+				return store.AdoptionPlan{}, errors.Join(err, undoErr)
+			}
+			return store.AdoptionPlan{}, err
+		}
+	}
 	return plan, nil
+}
+
+// CheckChange reports whether a step is allowed by the change window.
+func (s *Service) CheckChange(ctx context.Context) error {
+	if s == nil || s.dep == nil {
+		return nil
+	}
+	return s.dep.CheckChange(ctx)
 }
 
 // Preview returns the four steps without writing.
@@ -178,16 +194,19 @@ func (s *Service) advanceDeploy(ctx context.Context, plan store.AdoptionPlan) (s
 		}
 		plan.DeploymentID = id
 		plan.UpdatedAt = now
-		if err := s.store.UpdateAdoption(ctx, plan); err != nil {
+		if err := s.store.UpdateAdoptionFrom(ctx, plan, StateDraft); err != nil {
+			if delErr := s.dep.Delete(ctx, id); delErr != nil && !errors.Is(delErr, store.ErrNotFound) {
+				return store.AdoptionPlan{}, errors.Join(err, delErr)
+			}
 			return store.AdoptionPlan{}, err
 		}
 	}
-	if err := s.dep.Deploy(ctx, plan.DeploymentID); err != nil {
+	if err := s.dep.Deploy(context.WithoutCancel(ctx), plan.DeploymentID); err != nil {
 		return plan, err
 	}
 	plan.State = StateAwaitingData
 	plan.UpdatedAt = time.Now()
-	if err := s.store.UpdateAdoption(ctx, plan); err != nil {
+	if err := s.store.UpdateAdoptionFrom(ctx, plan, StateDraft); err != nil {
 		return store.AdoptionPlan{}, err
 	}
 	return plan, nil

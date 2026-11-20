@@ -36,6 +36,7 @@ import (
 	"time"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/adoption"
 	"github.com/suaniao-tech/opsx/internal/alert"
 	"github.com/suaniao-tech/opsx/internal/api"
 	"github.com/suaniao-tech/opsx/internal/artifact"
@@ -337,6 +338,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		TSDB:             db,
 		Tasks:            s.tasks,
 		Deployments:      s.deployments,
+		Adoptions:        adoption.NewService(st, s.deployments),
 		Products:         products,
 		Drift:            driftSvc,
 		GatewayRoutes:    gw,

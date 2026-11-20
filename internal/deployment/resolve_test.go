@@ -509,3 +509,24 @@ func TestResolveSecretMissingValue(t *testing.T) {
 	_, _, err := svc.resolveContext(ctx, dep, store.Node{ID: "n1"}, pkg)
 	require.Error(t, err, "a secret with no generator and no user value must be rejected")
 }
+
+func TestRetiredExternalYieldsToDeploymentName(t *testing.T) {
+	svc, st, _, _, _ := newResolveFixture(t)
+	ctx := context.Background()
+	now := time.Now()
+	require.NoError(t, st.CreateExternalService(ctx, store.ExternalServiceRecord{
+		Name: "customer-pg", Provides: "postgres", Version: "16.4",
+		Outputs: `{"host":"10.0.0.8"}`, Health: "{}", CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, st.SetExternalServiceRetired(ctx, "customer-pg", true))
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{
+		ID: "adopt-customer-pg", Name: "customer-pg", PackageID: "pkg-pg", Runtime: "systemd",
+		Targets: `{"nodes":["n1"]}`, Values: "{}", Bind: "{}", Rollout: `{"batch":1,"max_failures":0}`,
+		Replicas: 1, CreatedAt: now, UpdatedAt: now,
+	}))
+
+	_, _, err := svc.resolveDepTarget(ctx, pkgformat.RequireSpec{Provides: "postgres", Version: ">=16"}, "customer-pg")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "10.0.0.8")
+	require.Contains(t, err.Error(), "no running node")
+}

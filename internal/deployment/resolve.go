@@ -206,15 +206,16 @@ func (s *Service) resolveDeps(ctx context.Context, dep store.DeploymentRecord, p
 	return secrets, nil
 }
 
-// resolveDepTarget resolves one binding target: an external service takes
-// precedence (ext.Get), otherwise a deployment looked up by name. It returns
+// resolveDepTarget resolves one binding target: a live external service takes
+// precedence (ext.Get), otherwise a deployment looked up by name. A retired
+// external service yields to the deployment of the same name. It returns
 // the target's output map and any secret plaintexts (external secretRef
 // outputs). A deployment target must have exactly one running node; multiple
 // running nodes are rejected (multi-instance addressing is deferred to P3).
 func (s *Service) resolveDepTarget(ctx context.Context, req pkgformat.RequireSpec, target string) (map[string]any, []string, error) {
 	if s.ext != nil {
 		es, err := s.ext.Get(ctx, target)
-		if err == nil {
+		if err == nil && !es.Retired {
 			if es.Provides != req.Provides {
 				return nil, nil, fmt.Errorf("provides mismatch: target provides %q, require %q", es.Provides, req.Provides)
 			}
@@ -227,7 +228,7 @@ func (s *Service) resolveDepTarget(ctx context.Context, req pkgformat.RequireSpe
 			}
 			return outputs, externalSecretStrings(es.Outputs, outputs), nil
 		}
-		if !errors.Is(err, store.ErrNotFound) {
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return nil, nil, err
 		}
 	}

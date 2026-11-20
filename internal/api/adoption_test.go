@@ -16,6 +16,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/deployment"
+	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -124,6 +126,66 @@ func seedAdoption(t *testing.T, st *store.Store, state string, withDeployment bo
 		plan.DeploymentID = "adopt-customer-pg"
 	}
 	require.NoError(t, st.CreateAdoption(ctx, plan))
+}
+
+func TestAdvanceClosedWindowIsForbidden(t *testing.T) {
+	st := openTestStore(t)
+	dep := deployment.NewService(st, nil, nil, nil, nil, nil, slog.Default())
+	dep.SetChangeGate(func(context.Context) error {
+		return errors.New("变更窗口外，需 override")
+	})
+	h := NewRouter(st, RouterOptions{Adoptions: adoption.NewService(st, dep)})
+	seedAdoption(t, st, adoption.StateDraft, true)
+	sess := sessionFor(t, st, "admin", "admin", authz.Scope{})
+
+	w := postAdoption(t, h, sess, "/api/v1/adoptions/customer-pg/advance")
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "变更窗口外")
+	got, err := st.GetAdoption(context.Background(), "customer-pg")
+	require.NoError(t, err)
+	require.Equal(t, adoption.StateDraft, got.State)
+}
+
+func TestAdoptionConflictAndDeployFailureStatuses(t *testing.T) {
+	w := httptest.NewRecorder()
+	writeAdoptionError(w, store.ErrAdoptionConflict)
+	require.Equal(t, http.StatusConflict, w.Code)
+
+	w = httptest.NewRecorder()
+	writeAdoptionError(w, errors.New("deployment customer-pg: 1 node(s) failed"))
+	require.Equal(t, http.StatusConflict, w.Code)
+	require.Contains(t, w.Body.String(), "node(s) failed")
+
+	w = httptest.NewRecorder()
+	writeAdoptionError(w, errors.New("变更窗口外，需 override"))
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Contains(t, w.Body.String(), "变更窗口外")
+}
+
+func TestRetiredExternalDoesNotSatisfyBind(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := time.UnixMilli(1_700_000_000_000)
+	require.NoError(t, st.CreateExternalService(ctx, store.ExternalServiceRecord{
+		Name: "customer-pg", Provides: "postgres", Version: "16.4",
+		Outputs: `{"host":"10.0.0.8"}`, Health: "{}", CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, st.SetExternalServiceRetired(ctx, "customer-pg", true))
+	ext := external.NewService(st, nil)
+	dep := deployment.NewService(st, nil, nil, nil, nil, ext, slog.Default())
+
+	found, err := bindTargetExists(ctx, dep, ext, "customer-pg")
+	require.NoError(t, err)
+	require.False(t, found, "a retired external service is not a bind target")
+
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{
+		ID: "adopt-customer-pg", Name: "customer-pg", PackageID: "pkg-pg", Runtime: "systemd",
+		Targets: `{"nodes":["n1"]}`, Values: "{}", Bind: "{}", Rollout: `{"batch":1,"max_failures":0}`,
+		Replicas: 1, CreatedAt: now, UpdatedAt: now,
+	}))
+	found, err = bindTargetExists(ctx, dep, ext, "customer-pg")
+	require.NoError(t, err)
+	require.True(t, found, "the deployment of the same name is the bind target")
 }
 
 func postAdoption(t *testing.T, h http.Handler, sess *auth.Session, path string) *httptest.ResponseRecorder {

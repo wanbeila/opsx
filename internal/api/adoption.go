@@ -151,7 +151,11 @@ func advanceAdoptionHandler(svc *adoption.Service, st *store.Store) http.Handler
 		if !adoptionInScope(w, r, st, name) {
 			return
 		}
-		plan, err := svc.Advance(r.Context(), name)
+		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "adoption", name)
+		if !ok {
+			return
+		}
+		plan, err := svc.Advance(ctx, name)
 		if err != nil {
 			writeAdoptionError(w, err)
 			return
@@ -170,7 +174,11 @@ func abortAdoptionHandler(svc *adoption.Service, st *store.Store) http.HandlerFu
 		if !adoptionInScope(w, r, st, name) {
 			return
 		}
-		plan, err := svc.Abort(r.Context(), name)
+		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "adoption", name)
+		if !ok {
+			return
+		}
+		plan, err := svc.Abort(ctx, name)
 		if err != nil {
 			writeAdoptionError(w, err)
 			return
@@ -210,10 +218,14 @@ func writeAdoptionError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "adoption not found")
-	case errors.Is(err, adoption.ErrAbortClosed), errors.Is(err, store.ErrAdoptionExists):
+	case errors.Is(err, adoption.ErrAbortClosed), errors.Is(err, store.ErrAdoptionExists), errors.Is(err, store.ErrAdoptionConflict):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, store.ErrExternalRetired), strings.HasPrefix(err.Error(), "adoption:"):
 		writeError(w, http.StatusBadRequest, err.Error())
+	case strings.Contains(err.Error(), "node(s) failed"):
+		writeError(w, http.StatusConflict, err.Error())
+	case strings.Contains(err.Error(), "变更") || strings.Contains(err.Error(), "冻结"):
+		writeError(w, http.StatusForbidden, err.Error())
 	default:
 		slog.Error("api: adoption", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal error")

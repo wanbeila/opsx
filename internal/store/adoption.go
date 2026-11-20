@@ -31,6 +31,10 @@ var ErrAdoptionExists = errors.New("adoption already exists")
 // and cannot start another adoption.
 var ErrExternalRetired = errors.New("external service is retired")
 
+// ErrAdoptionConflict means the plan changed after it was read, so the
+// write was not applied.
+var ErrAdoptionConflict = errors.New("adoption state changed")
+
 // AdoptionPlan is one migration of a registered external service.
 // NodeIDs is stored as a JSON array; an empty list is [].
 type AdoptionPlan struct {
@@ -141,6 +145,35 @@ func (s *Store) UpdateAdoption(ctx context.Context, plan AdoptionPlan) error {
 		plan.PackageID, plan.Runtime, nodeIDs, plan.DeploymentID, plan.State,
 		plan.UpdatedAt.UnixMilli(), plan.ExternalName)
 	return checkUpdated(res, err, "update adoption", plan.ExternalName)
+}
+
+// UpdateAdoptionFrom writes plan only when its current state is fromState.
+// Zero rows means the plan is missing or another step already moved it.
+func (s *Store) UpdateAdoptionFrom(ctx context.Context, plan AdoptionPlan, fromState string) error {
+	nodeIDs, err := encodeNodeIDs(plan.NodeIDs)
+	if err != nil {
+		return fmt.Errorf("store: update adoption %q: %w", plan.ExternalName, err)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE adoption_plans
+		 SET package_id = ?, runtime = ?, node_ids = ?, deployment_id = ?, state = ?, updated_at = ?
+		 WHERE external_name = ? AND state = ?`,
+		plan.PackageID, plan.Runtime, nodeIDs, plan.DeploymentID, plan.State,
+		plan.UpdatedAt.UnixMilli(), plan.ExternalName, fromState)
+	if err != nil {
+		return fmt.Errorf("store: update adoption %q: %w", plan.ExternalName, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: update adoption %q: %w", plan.ExternalName, err)
+	}
+	if n == 1 {
+		return nil
+	}
+	if _, err := s.GetAdoption(ctx, plan.ExternalName); err != nil {
+		return err
+	}
+	return ErrAdoptionConflict
 }
 
 func encodeNodeIDs(ids []string) (string, error) {

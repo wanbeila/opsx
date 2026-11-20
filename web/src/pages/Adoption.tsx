@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Button, Form, Input, Result, Space, Table, Tag, message } from 'antd'
+import { Button, Form, Input, Popconfirm, Result, Space, Table, Tag, message } from 'antd'
 import { useSearchParams } from 'react-router-dom'
 import {
   abortAdoption,
@@ -26,6 +26,7 @@ export default function Adoption() {
   const [plans, setPlans] = useState<AdoptionPlan[]>([])
   const [steps, setSteps] = useState<Record<string, AdoptionStep[]>>({})
   const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState('')
   const [form] = Form.useForm()
 
   const refresh = async () => {
@@ -46,6 +47,18 @@ export default function Adoption() {
       message.error(apiErrorMessage(err, '加载迁移计划失败'))
     } finally {
       setLoading(false)
+    }
+  }
+
+  const runStep = async (name: string, action: () => Promise<unknown>, fail: string) => {
+    setBusy(name)
+    try {
+      await action()
+      await refresh()
+    } catch (err) {
+      message.error(apiErrorMessage(err, fail))
+    } finally {
+      setBusy('')
     }
   }
 
@@ -152,33 +165,28 @@ export default function Adoption() {
                 {canConfirm(plan.state) && (
                   <Button
                     type="link"
-                    onClick={async () => {
-                      try {
-                        await advanceAdoption(plan.external_name)
-                        await refresh()
-                      } catch (err) {
-                        message.error(apiErrorMessage(err, '确认失败'))
-                      }
-                    }}
+                    disabled={busy === plan.external_name}
+                    onClick={() =>
+                      runStep(plan.external_name, () => advanceAdoption(plan.external_name), '确认失败')
+                    }
                   >
                     确认这一步
                   </Button>
                 )}
                 {CAN_ABORT.has(plan.state) && (
-                  <Button
-                    type="link"
-                    danger
-                    onClick={async () => {
-                      try {
-                        await abortAdoption(plan.external_name)
-                        await refresh()
-                      } catch (err) {
-                        message.error(apiErrorMessage(err, '放弃失败'))
-                      }
-                    }}
+                  <Popconfirm
+                    title="放弃这次迁移？"
+                    description="平台只删除迁移记录和新部署的登记。节点上已经启动的进程需要你自己停掉。"
+                    okText="放弃"
+                    cancelText="取消"
+                    onConfirm={() =>
+                      runStep(plan.external_name, () => abortAdoption(plan.external_name), '放弃失败')
+                    }
                   >
-                    放弃
-                  </Button>
+                    <Button type="link" danger disabled={busy === plan.external_name}>
+                      放弃
+                    </Button>
+                  </Popconfirm>
                 )}
               </Space>
             ),

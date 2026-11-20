@@ -193,15 +193,17 @@ func validateBindTargets(ctx context.Context, svc *deployment.Service, ext *exte
 	return nil
 }
 
-// bindTargetExists reports whether target names a registered external
-// service (checked first, matching resolveDepTarget's precedence) or an
-// existing deployment instance.
+// bindTargetExists reports whether target names a live external service
+// (checked first, matching resolveDepTarget's precedence) or an existing
+// deployment instance. A retired external service yields to a deployment
+// of the same name.
 func bindTargetExists(ctx context.Context, svc *deployment.Service, ext *external.Service, target string) (bool, error) {
 	if ext != nil {
-		switch _, err := ext.Get(ctx, target); {
-		case err == nil:
+		es, err := ext.Get(ctx, target)
+		switch {
+		case err == nil && !es.Retired:
 			return true, nil
-		case !errors.Is(err, store.ErrNotFound):
+		case err != nil && !errors.Is(err, store.ErrNotFound):
 			return false, err
 		}
 	}
