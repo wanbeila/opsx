@@ -119,6 +119,14 @@ func TestDialViaUsesCustomDial(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go (&relay.Server{}).Serve(ctx, spliceAddr, srv.Listener.Addr().String())
+	require.Eventually(t, func() bool {
+		c, err := net.DialTimeout("tcp", spliceAddr, 50*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		c.Close()
+		return true
+	}, 2*time.Second, 10*time.Millisecond)
 
 	sess, err := DialVia(ctx, srv.URL, &tls.Config{InsecureSkipVerify: true}, "test", func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer

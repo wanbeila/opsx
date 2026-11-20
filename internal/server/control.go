@@ -88,15 +88,14 @@ func (c *controlService) pushRelays(ctx context.Context, nodeID string) error {
 	if err != nil {
 		return err
 	}
-	var addrs []string
-	if node.RelayGroup != "" {
-		g, err := c.srv.store.GetRelayGroup(ctx, node.RelayGroup)
-		if err != nil {
-			return err
-		}
-		addrs = g.Addresses
+	if node.RelayGroup == "" {
+		return nil
 	}
-	_, err = c.sess.AgentClient().SetRelays(ctx, &agentv1.RelayList{Addresses: addrs})
+	g, err := c.srv.store.GetRelayGroup(ctx, node.RelayGroup)
+	if err != nil {
+		return err
+	}
+	_, err = c.sess.AgentClient().SetRelays(ctx, &agentv1.RelayList{Addresses: g.Addresses})
 	return err
 }
 
