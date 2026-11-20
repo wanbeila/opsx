@@ -350,3 +350,145 @@ func TestShortCodeDoesNotBurnChallenge(t *testing.T) {
 	require.Equal(t, http.StatusOK, okResp.Code)
 	require.NotNil(t, cookieNamed(okResp, auth.SessionCookieName))
 }
+
+func settingEmpty(t *testing.T, st *store.Store) {
+	t.Helper()
+	val, err := st.GetSetting(context.Background(), store.TotpRequiredSetting)
+	if err != nil {
+		require.ErrorIs(t, err, store.ErrNotFound)
+	}
+	require.Empty(t, val)
+}
+
+func userSession(t *testing.T, st *store.Store, username string) *auth.Session {
+	t.Helper()
+	sess, err := auth.CreateSession(context.Background(), st, username)
+	require.NoError(t, err)
+	return sess
+}
+
+func TestPolicyBlockedUntilEnrolled(t *testing.T) {
+	st := openTestStore(t)
+	key := testMasterKey(t)
+	seedPasswordUser(t, st, "admin", "admin", "correct-password")
+	h := NewRouter(st, RouterOptions{MasterKey: key})
+
+	w := postJSON(t, h, "/api/v1/totp/policy", map[string]bool{"required": true}, userSession(t, st, "admin"))
+	require.Equal(t, http.StatusConflict, w.Code)
+	require.JSONEq(t, `{"error":"management users must enroll first"}`, w.Body.String())
+	settingEmpty(t, st)
+
+	login := doLogin(t, h, "admin", "correct-password")
+	require.Equal(t, http.StatusOK, login.Code)
+	require.Contains(t, login.Body.String(), "csrf_token")
+	require.NotNil(t, cookieNamed(login, auth.SessionCookieName))
+}
+
+func TestRequiredRoleCannotDisable(t *testing.T) {
+	st := openTestStore(t)
+	key := testMasterKey(t)
+	seedPasswordUser(t, st, "admin", "admin", "correct-password")
+	raw := confirmUserTotp(t, st, key, "admin")
+	require.NoError(t, st.PutSetting(context.Background(), store.TotpRequiredSetting, "on"))
+	h := NewRouter(st, RouterOptions{MasterKey: key})
+
+	w := postJSON(t, h, "/api/v1/auth/totp/disable", map[string]string{
+		"code": currentCode(t, raw),
+	}, userSession(t, st, "admin"))
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.JSONEq(t, `{"error":"totp required for this role"}`, w.Body.String())
+	rec, err := st.GetTotp(context.Background(), "admin")
+	require.NoError(t, err)
+	require.True(t, rec.Enabled)
+}
+
+func TestReadonlyKeepsOptionalTotp(t *testing.T) {
+	st := openTestStore(t)
+	key := testMasterKey(t)
+	seedPasswordUser(t, st, "admin", "admin", "correct-password")
+	confirmUserTotp(t, st, key, "admin")
+	require.NoError(t, st.PutSetting(context.Background(), store.TotpRequiredSetting, "on"))
+	seedPasswordUser(t, st, "reader", "readonly", "correct-password")
+	h := NewRouter(st, RouterOptions{MasterKey: key})
+
+	w := doLogin(t, h, "reader", "correct-password")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NotContains(t, w.Body.String(), "enrollment_required")
+	require.NotNil(t, cookieNamed(w, auth.SessionCookieName))
+	require.Contains(t, w.Body.String(), "csrf_token")
+}
+
+func TestReadonlyCannotSetTotpPolicy(t *testing.T) {
+	st := openTestStore(t)
+	seedPasswordUser(t, st, "reader", "readonly", "correct-password")
+	h := NewRouter(st, RouterOptions{MasterKey: testMasterKey(t)})
+
+	w := postJSON(t, h, "/api/v1/totp/policy", map[string]bool{"required": true}, userSession(t, st, "reader"))
+	require.Equal(t, http.StatusForbidden, w.Code)
+	settingEmpty(t, st)
+}
+
+func TestResetSelfRejected(t *testing.T) {
+	st := openTestStore(t)
+	key := testMasterKey(t)
+	seedPasswordUser(t, st, "admin", "admin", "correct-password")
+	confirmUserTotp(t, st, key, "admin")
+	seedPasswordUser(t, st, "ops", "ops", "correct-password")
+	confirmUserTotp(t, st, key, "ops")
+	h := NewRouter(st, RouterOptions{MasterKey: key})
+	admin := userSession(t, st, "admin")
+
+	self := postJSON(t, h, "/api/v1/users/admin/totp/reset", map[string]string{}, admin)
+	require.Equal(t, http.StatusBadRequest, self.Code)
+	require.JSONEq(t, `{"error":"reset your own totp with a code"}`, self.Body.String())
+	rec, err := st.GetTotp(context.Background(), "admin")
+	require.NoError(t, err)
+	require.True(t, rec.Enabled)
+
+	other := postJSON(t, h, "/api/v1/users/ops/totp/reset", map[string]string{}, admin)
+	require.Equal(t, http.StatusOK, other.Code)
+	rec, err = st.GetTotp(context.Background(), "ops")
+	require.NoError(t, err)
+	require.False(t, rec.Enabled)
+}
+
+func TestDisableConsumesCode(t *testing.T) {
+	st := openTestStore(t)
+	key := testMasterKey(t)
+	seedPasswordUser(t, st, "ops", "ops", "correct-password")
+	raw := confirmUserTotp(t, st, key, "ops")
+	h := NewRouter(st, RouterOptions{MasterKey: key})
+	code := currentCode(t, raw)
+
+	w := postJSON(t, h, "/api/v1/auth/totp/disable", map[string]string{"code": code}, userSession(t, st, "ops"))
+	require.Equal(t, http.StatusOK, w.Code)
+	rec, err := st.GetTotp(context.Background(), "ops")
+	require.NoError(t, err)
+	require.False(t, rec.Enabled)
+	for _, entry := range auditEntries(t, st) {
+		require.NotContains(t, entry.Params, code)
+	}
+}
+
+func TestPolicyTurnsOff(t *testing.T) {
+	st := openTestStore(t)
+	key := testMasterKey(t)
+	seedPasswordUser(t, st, "admin", "admin", "correct-password")
+	confirmUserTotp(t, st, key, "admin")
+	require.NoError(t, st.PutSetting(context.Background(), store.TotpRequiredSetting, "on"))
+	seedPasswordUser(t, st, "ops", "ops", "correct-password")
+	h := NewRouter(st, RouterOptions{MasterKey: key})
+
+	w := postJSON(t, h, "/api/v1/totp/policy", map[string]bool{"required": false}, userSession(t, st, "admin"))
+	require.Equal(t, http.StatusOK, w.Code)
+	settingEmpty(t, st)
+
+	login := doLogin(t, h, "ops", "correct-password")
+	require.Equal(t, http.StatusOK, login.Code)
+	require.NotContains(t, login.Body.String(), "enrollment_required")
+	cookie := cookieNamed(login, auth.SessionCookieName)
+	require.NotNil(t, cookie)
+	nw := httptest.NewRecorder()
+	h.ServeHTTP(nw, withSession(httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil), &auth.Session{ID: cookie.Value}))
+	require.Equal(t, http.StatusOK, nw.Code)
+}

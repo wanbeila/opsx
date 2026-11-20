@@ -167,6 +167,11 @@ var auditActions = map[string]string{
 	"POST /api/v1/adoptions/{name}/abort":                          "adoption.abort",
 	"POST /api/v1/users":                                           "user.create",
 	"PATCH /api/v1/users/{username}":                               "user.update",
+	"POST /api/v1/auth/totp/begin":                                 "user.totp_begin",
+	"POST /api/v1/auth/totp/confirm":                               "user.totp_confirm",
+	"POST /api/v1/auth/totp/disable":                               "user.totp_disable",
+	"POST /api/v1/users/{username}/totp/reset":                     "user.totp_reset",
+	"POST /api/v1/totp/policy":                                     "totp.policy",
 	"POST /api/v1/audit/verify":                                    "audit.verify",
 }
 

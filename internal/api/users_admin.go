@@ -30,9 +30,10 @@ import (
 )
 
 type userAccountView struct {
-	Username string      `json:"username"`
-	Role     string      `json:"role"`
-	Scope    authz.Scope `json:"scope"`
+	Username    string      `json:"username"`
+	Role        string      `json:"role"`
+	Scope       authz.Scope `json:"scope"`
+	TotpEnabled bool        `json:"totp_enabled"`
 }
 
 func listUsersHandler(st *store.Store) http.HandlerFunc {
@@ -45,7 +46,18 @@ func listUsersHandler(st *store.Store) http.HandlerFunc {
 		}
 		views := make([]userAccountView, 0, len(users))
 		for _, u := range users {
-			views = append(views, userAccountView{Username: u.Username, Role: u.Role, Scope: u.Scope})
+			rec, err := st.GetTotp(r.Context(), u.Username)
+			if err != nil {
+				slog.Error("api: list users totp", "username", u.Username, "error", err)
+				writeError(w, http.StatusInternalServerError, "internal error")
+				return
+			}
+			views = append(views, userAccountView{
+				Username:    u.Username,
+				Role:        u.Role,
+				Scope:       u.Scope,
+				TotpEnabled: rec.Enabled,
+			})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"users": views})
 	}

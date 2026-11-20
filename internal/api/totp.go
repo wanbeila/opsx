@@ -22,7 +22,10 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/suaniao-tech/opsx/internal/auth"
+	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -229,4 +232,148 @@ func (a *authAPI) totpConfirm(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"enabled": true})
+}
+
+func (a *authAPI) totpPolicy(w http.ResponseWriter, r *http.Request) {
+	required, err := a.totpRequired(r)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"required": required})
+}
+
+func (a *authAPI) setTotpPolicy(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Required bool `json:"required"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	ctx := r.Context()
+	if !req.Required {
+		if err := a.st.DeleteSetting(ctx, store.TotpRequiredSetting); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"required": false})
+		return
+	}
+	users, err := a.st.ListUsers(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	for _, user := range users {
+		if !authz.ManagementRole(user.Role) {
+			continue
+		}
+		rec, err := a.st.GetTotp(ctx, user.Username)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if !rec.Enabled {
+			writeError(w, http.StatusConflict, "management users must enroll first")
+			return
+		}
+	}
+	if err := a.st.PutSetting(ctx, store.TotpRequiredSetting, "on"); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"required": true})
+}
+
+func (a *authAPI) totpDisable(w http.ResponseWriter, r *http.Request) {
+	user, err := sessionUser(r, a.st)
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, auth.ErrSessionInvalid) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	required, err := a.totpRequired(r)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if required && authz.ManagementRole(user.Role) {
+		writeError(w, http.StatusForbidden, "totp required for this role")
+		return
+	}
+	if !a.hasMasterKey() {
+		writeError(w, http.StatusInternalServerError, "master key unavailable")
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if !sixDigitCode(req.Code) {
+		writeError(w, http.StatusBadRequest, "code must be 6 digits")
+		return
+	}
+	rec, err := a.st.GetTotp(r.Context(), user.Username)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	raw, err := auth.OpenSecret(a.key, user.Username, rec.Secret, false)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "invalid code")
+		return
+	}
+	if _, ok := auth.Verify(raw, req.Code, time.Now(), rec.LastStep); !ok {
+		writeError(w, http.StatusUnauthorized, "invalid code")
+		return
+	}
+	if err := a.st.ClearTotp(r.Context(), user.Username); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"enabled": false})
+}
+
+func (a *authAPI) totpReset(w http.ResponseWriter, r *http.Request) {
+	caller, err := sessionUser(r, a.st)
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, auth.ErrSessionInvalid) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	username := chi.URLParam(r, "username")
+	if username == caller.Username {
+		writeError(w, http.StatusBadRequest, "reset your own totp with a code")
+		return
+	}
+	if err := a.st.ClearTotp(r.Context(), username); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"enabled": false})
+}
+
+func (a *authAPI) totpRequired(r *http.Request) (bool, error) {
+	val, err := a.st.GetSetting(r.Context(), store.TotpRequiredSetting)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return val == "on", nil
 }
