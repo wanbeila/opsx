@@ -1,5 +1,7 @@
+import { useEffect, useState } from 'react'
 import { Layout, Menu } from 'antd'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { currentUser } from '../api/client'
 import {
   Server,
   KeyRound,
@@ -16,6 +18,7 @@ import {
   ArrowRightLeft,
   Lock,
   ShieldCheck,
+  Shield,
   Users,
   DatabaseBackup,
   Settings,
@@ -47,6 +50,7 @@ const menuItems = [
   { key: '/site-secrets', label: '站点密钥', icon: <Lock size={16} /> },
   { key: '/audit', label: '审计', icon: <ShieldCheck size={16} /> },
   { key: '/users', label: '用户', icon: <Users size={16} /> },
+  { key: '/security', label: '个人安全', icon: <Shield size={16} /> },
   { key: '/backup', label: '备份', icon: <DatabaseBackup size={16} /> },
   { key: '/settings', label: '设置', icon: <Settings size={16} /> },
 ]
@@ -71,6 +75,7 @@ const pageTitles: Record<string, string> = {
   '/site-secrets': '站点密钥',
   '/audit': '审计日志',
   '/users': '用户与角色',
+  '/security': '个人安全',
   '/backup': '备份恢复',
   '/settings': '系统设置',
 }
@@ -78,6 +83,20 @@ const pageTitles: Record<string, string> = {
 export default function AppLayout() {
   const navigate = useNavigate()
   const { pathname } = useLocation()
+  const [session, setSession] = useState('')
+
+  useEffect(() => {
+    currentUser()
+      .then((res) => setSession(res.data.session ?? 'full'))
+      .catch(() => setSession(''))
+  }, [pathname])
+
+  useEffect(() => {
+    if (session === 'enroll' && pathname !== '/security') {
+      navigate('/security', { replace: true })
+    }
+  }, [session, pathname, navigate])
+
   const selectedKey =
     menuItems.find((item) => pathname === item.key || pathname.startsWith(`${item.key}/`))?.key ??
     '/nodes'
@@ -126,7 +145,7 @@ export default function AppLayout() {
         <Menu
           mode="inline"
           selectedKeys={[selectedKey]}
-          items={menuItems}
+          items={session === 'enroll' ? menuItems.filter((item) => item.key === '/security') : menuItems}
           onClick={({ key }) => navigate(key)}
           style={{ background: 'transparent', borderInlineEnd: 'none', padding: '0 12px' }}
         />

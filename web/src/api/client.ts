@@ -26,12 +26,19 @@ client.interceptors.request.use((config) => {
 })
 
 export interface LoginResponse {
-  username: string
-  csrf_token: string
+  username?: string
+  csrf_token?: string
+  totp_required?: boolean
+  challenge?: string
+  enrollment_required?: boolean
 }
 
 export function login(username: string, password: string) {
   return client.post<LoginResponse>('/auth/login', { username, password })
+}
+
+export function loginTotp(challenge: string, code: string) {
+  return client.post<LoginResponse>('/auth/login/totp', { challenge, code })
 }
 
 // ---- First-run initialization (internal/api/init.go) ----
@@ -1077,10 +1084,46 @@ export interface AccountUser {
   username: string
   role: string
   scope: UserScope
+  totp_enabled?: boolean
+}
+
+export interface CurrentUser {
+  username: string
+  role: string
+  totp_enabled?: boolean
+  session?: string
 }
 
 export function currentUser() {
-  return client.get<{ username: string; role: string }>('/auth/me')
+  return client.get<CurrentUser>('/auth/me')
+}
+
+export function totpStatus() {
+  return client.get<{ enabled: boolean }>('/auth/totp')
+}
+
+export function totpBegin() {
+  return client.post<{ secret: string; otpauth_uri: string }>('/auth/totp/begin')
+}
+
+export function totpConfirm(code: string) {
+  return client.post<{ enabled: boolean }>('/auth/totp/confirm', { code })
+}
+
+export function totpDisable(code: string) {
+  return client.post<{ enabled: boolean }>('/auth/totp/disable', { code })
+}
+
+export function totpPolicy() {
+  return client.get<{ required: boolean }>('/totp/policy')
+}
+
+export function setTotpPolicy(required: boolean) {
+  return client.post<{ required: boolean }>('/totp/policy', { required })
+}
+
+export function resetUserTotp(username: string) {
+  return client.post<{ enabled: boolean }>(`/users/${encodeURIComponent(username)}/totp/reset`)
 }
 
 export function listUsers() {

@@ -5,6 +5,7 @@ import {
   createUser,
   currentUser,
   listUsers,
+  resetUserTotp,
   updateUser,
   type AccountUser,
   type UserScope,
@@ -40,6 +41,7 @@ function emptyScope(): UserScope {
 
 export default function Users() {
   const [role, setRole] = useState<string | null>(null)
+  const [meName, setMeName] = useState('')
   const [ready, setReady] = useState(false)
   const [meFailed, setMeFailed] = useState(false)
   const [users, setUsers] = useState<AccountUser[]>([])
@@ -62,7 +64,10 @@ export default function Users() {
 
   useEffect(() => {
     currentUser()
-      .then((res) => setRole(res.data.role))
+      .then((res) => {
+        setRole(res.data.role)
+        setMeName(res.data.username)
+      })
       .catch(() => setMeFailed(true))
       .finally(() => setReady(true))
   }, [])
@@ -144,20 +149,48 @@ export default function Users() {
             render: (scope: UserScope) => scopeText(scope ?? emptyScope()),
           },
           {
+            title: '两步验证',
+            dataIndex: 'totp_enabled',
+            render: (value: boolean) => (value ? '已绑定' : '未绑定'),
+          },
+          {
             title: '',
             render: (_: unknown, row: AccountUser) => (
-              <Button
-                size="small"
-                onClick={() => {
-                  setEditing(row)
-                  editForm.setFieldsValue({
-                    role: row.role,
-                    groups: (row.scope?.groups ?? []).join(', '),
-                  })
-                }}
-              >
-                修改
-              </Button>
+              <Space>
+                <Button
+                  size="small"
+                  onClick={() => {
+                    setEditing(row)
+                    editForm.setFieldsValue({
+                      role: row.role,
+                      groups: (row.scope?.groups ?? []).join(', '),
+                    })
+                  }}
+                >
+                  修改
+                </Button>
+                {row.username !== meName ? (
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      Modal.confirm({
+                        title: `重置 ${row.username} 的两步验证`,
+                        onOk: async () => {
+                          try {
+                            await resetUserTotp(row.username)
+                            message.success('已重置两步验证')
+                            refresh()
+                          } catch (err) {
+                            message.error(apiErrorMessage(err, '重置失败'))
+                          }
+                        },
+                      })
+                    }}
+                  >
+                    重置
+                  </Button>
+                ) : null}
+              </Space>
             ),
           },
         ]}
