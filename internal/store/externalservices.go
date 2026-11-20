@@ -40,11 +40,12 @@ type ExternalServiceRecord struct {
 	Health    string
 	CreatedAt time.Time
 	UpdatedAt time.Time
+	Retired   bool
 }
 
 // externalServiceColumns is the canonical column list used by external
 // service queries; it must stay in sync with scanExternalService.
-const externalServiceColumns = `name, provides, version, outputs, health, created_at, updated_at`
+const externalServiceColumns = `name, provides, version, outputs, health, created_at, updated_at, retired`
 
 // CreateExternalService inserts a new external service after checking name
 // uniqueness inside the same transaction: if another service already uses
@@ -65,10 +66,14 @@ func (s *Store) CreateExternalService(ctx context.Context, rec ExternalServiceRe
 		return ErrExternalServiceExists
 	}
 
+	retired := 0
+	if rec.Retired {
+		retired = 1
+	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO external_services (`+externalServiceColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO external_services (`+externalServiceColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.Name, rec.Provides, rec.Version, rec.Outputs, rec.Health,
-		rec.CreatedAt.UnixMilli(), rec.UpdatedAt.UnixMilli()); err != nil {
+		rec.CreatedAt.UnixMilli(), rec.UpdatedAt.UnixMilli(), retired); err != nil {
 		return fmt.Errorf("store: create external service %q: %w", rec.Name, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -121,16 +126,30 @@ func (s *Store) DeleteExternalService(ctx context.Context, name string) error {
 	return checkUpdated(res, err, "delete external service", name)
 }
 
+// SetExternalServiceRetired updates only the retired flag and updated_at.
+func (s *Store) SetExternalServiceRetired(ctx context.Context, name string, retired bool) error {
+	flag := 0
+	if retired {
+		flag = 1
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE external_services SET retired = ?, updated_at = ? WHERE name = ?`,
+		flag, time.Now().UnixMilli(), name)
+	return checkUpdated(res, err, "retire external service", name)
+}
+
 // scanExternalService decodes one external_services row. It accepts both
 // *sql.Row and *sql.Rows.
 func scanExternalService(row interface{ Scan(dest ...any) error }) (ExternalServiceRecord, error) {
 	var rec ExternalServiceRecord
 	var createdAt, updatedAt int64
-	err := row.Scan(&rec.Name, &rec.Provides, &rec.Version, &rec.Outputs, &rec.Health, &createdAt, &updatedAt)
+	var retired int
+	err := row.Scan(&rec.Name, &rec.Provides, &rec.Version, &rec.Outputs, &rec.Health, &createdAt, &updatedAt, &retired)
 	if err != nil {
 		return ExternalServiceRecord{}, err
 	}
 	rec.CreatedAt = time.UnixMilli(createdAt)
 	rec.UpdatedAt = time.UnixMilli(updatedAt)
+	rec.Retired = retired != 0
 	return rec, nil
 }
