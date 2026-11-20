@@ -29,7 +29,6 @@ export default function DeployPackageModal({
   const [group, setGroup] = useState('')
   const [paramsText, setParamsText] = useState('{}')
   const [instance, setInstance] = useState('')
-  const [runtime, setRuntime] = useState(initialRuntime ?? '')
   const [preview, setPreview] = useState<DeployPreview | null>(null)
   const [results, setResults] = useState<DeployTargetResult[] | null>(null)
   const [busy, setBusy] = useState(false)
@@ -41,7 +40,6 @@ export default function DeployPackageModal({
     setGroup('')
     setParamsText('{}')
     setInstance('')
-    setRuntime(initialRuntime ?? '')
     setPreview(null)
     setResults(null)
     listNodes()
@@ -131,15 +129,11 @@ export default function DeployPackageModal({
       ]}
     >
       <Space direction="vertical" style={{ width: '100%' }} size={12}>
-        <Radio.Group
-          value={runtime}
-          onChange={(e) => setRuntime(e.target.value)}
-          options={[
-            { value: 'systemd', label: '原生 systemd' },
-            { value: 'compose', label: 'compose' },
-          ]}
-          optionType="button"
-        />
+        {initialRuntime ? (
+          <Typography.Text>
+            建议运行方式：{initialRuntime === 'systemd' ? '原生 systemd' : initialRuntime}
+          </Typography.Text>
+        ) : null}
         <Radio.Group
           value={targetMode}
           onChange={(e) => setTargetMode(e.target.value)}
