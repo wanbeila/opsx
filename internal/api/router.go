@@ -201,6 +201,10 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/relay-groups", requireAction(st, "user.manage", listRelayGroupsHandler(st)).ServeHTTP)
 		r.Delete("/relay-groups/{name}", requireAction(st, "user.manage", deleteRelayGroupHandler(st)).ServeHTTP)
 
+		r.Get("/users", requireAction(st, "user.manage", listUsersHandler(st)).ServeHTTP)
+		r.Post("/users", requireAction(st, "user.manage", createUserHandler(st)).ServeHTTP)
+		r.Patch("/users/{username}", requireAction(st, "user.manage", patchUserHandler(st)).ServeHTTP)
+
 		r.Post("/tokens", requireAction(st, "user.manage", createTokenHandler(opts.Enroll)).ServeHTTP)
 		r.Get("/tokens", requireAction(st, "user.manage", listTokensHandler(st)).ServeHTTP)
 		r.Delete("/tokens/{id}", requireAction(st, "user.manage", deleteTokenHandler(st)).ServeHTTP)

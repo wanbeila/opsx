@@ -54,6 +54,45 @@ func (s *Store) CreateUser(ctx context.Context, u User) error {
 	return nil
 }
 
+// ListUsers returns every management account ordered by username.
+// Scope slices are empty, not nil.
+func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT username, password_hash, role, created_at, last_login_at, scope
+		 FROM users ORDER BY username`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list users: %w", err)
+	}
+	defer rows.Close()
+	var users []User
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		users = append(users, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list users: %w", err)
+	}
+	if users == nil {
+		users = []User{}
+	}
+	return users, nil
+}
+
+// UpdateUserRole sets role and scope for username. It returns ErrNotFound
+// when the account does not exist.
+func (s *Store) UpdateUserRole(ctx context.Context, username, role string, scope authz.Scope) error {
+	raw, err := encodeScope(scope)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE users SET role = ?, scope = ? WHERE username = ?`, role, raw, username)
+	return checkUpdated(res, err, "update user role", username)
+}
+
 // CountUsers returns the number of management-UI accounts. A count of
 // zero means the control plane has not been initialized yet.
 func (s *Store) CountUsers(ctx context.Context) (int, error) {
@@ -67,25 +106,40 @@ func (s *Store) CountUsers(ctx context.Context) (int, error) {
 // GetUser loads a user by username. It returns ErrNotFound when the user
 // does not exist.
 func (s *Store) GetUser(ctx context.Context, username string) (User, error) {
-	var u User
-	var createdAt int64
-	var lastLoginAt sql.NullInt64
-	var scope string
-	err := s.db.QueryRowContext(ctx,
+	row := s.db.QueryRowContext(ctx,
 		`SELECT username, password_hash, role, created_at, last_login_at, scope
-		 FROM users WHERE username = ?`, username).
-		Scan(&u.Username, &u.PasswordHash, &u.Role, &createdAt, &lastLoginAt, &scope)
-	if errors.Is(err, sql.ErrNoRows) {
+		 FROM users WHERE username = ?`, username)
+	u, err := scanUser(row)
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrNotFound) {
 		return User{}, ErrNotFound
 	}
 	if err != nil {
 		return User{}, fmt.Errorf("store: get user %q: %w", username, err)
 	}
+	return u, nil
+}
+
+type userScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanUser(row userScanner) (User, error) {
+	var u User
+	var createdAt int64
+	var lastLoginAt sql.NullInt64
+	var scope string
+	err := row.Scan(&u.Username, &u.PasswordHash, &u.Role, &createdAt, &lastLoginAt, &scope)
+	if errors.Is(err, sql.ErrNoRows) {
+		return User{}, ErrNotFound
+	}
+	if err != nil {
+		return User{}, fmt.Errorf("store: scan user: %w", err)
+	}
 	u.CreatedAt = time.UnixMilli(createdAt)
 	u.LastLoginAt = timeFromNull(lastLoginAt)
 	u.Scope, err = decodeScope(scope)
 	if err != nil {
-		return User{}, fmt.Errorf("store: get user %q: %w", username, err)
+		return User{}, fmt.Errorf("store: scan user: %w", err)
 	}
 	return u, nil
 }

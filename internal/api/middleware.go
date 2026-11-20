@@ -161,6 +161,8 @@ var auditActions = map[string]string{
 	"DELETE /api/v1/trusted-keys/{key_id}":                         "trustedkey.remove",
 	"POST /api/v1/backup":                                          "backup.create",
 	"PUT /api/v1/settings":                                         "settings.update",
+	"POST /api/v1/users":                                           "user.create",
+	"PATCH /api/v1/users/{username}":                               "user.update",
 	"POST /api/v1/audit/verify":                                    "audit.verify",
 }
 
@@ -305,7 +307,7 @@ func auditAction(r *http.Request) string {
 // and site secrets use {key}. Routes without any of them (e.g. collection
 // creates) record an empty target.
 func auditTargetID(r *http.Request) string {
-	for _, param := range []string{"id", "name", "key"} {
+	for _, param := range []string{"id", "name", "key", "username"} {
 		if v := chi.URLParam(r, param); v != "" {
 			return v
 		}

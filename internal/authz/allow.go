@@ -69,6 +69,12 @@ var roleActions = map[string]map[string]struct{}{
 	},
 }
 
+// KnownRole reports whether role is one of the built-in roles.
+func KnownRole(role string) bool {
+	_, ok := roleActions[role]
+	return ok
+}
+
 // Allows reports whether role may perform action.
 func Allows(role, action string) bool {
 	actions, ok := roleActions[role]

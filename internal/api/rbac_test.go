@@ -15,10 +15,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -169,6 +171,78 @@ func TestReleaseCanImportPackage(t *testing.T) {
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	require.Equal(t, http.StatusForbidden, w.Code)
+}
+
+func TestCreateReadonlyUser(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	admin := sessionFor(t, st, "admin", "admin", authz.Scope{})
+	body := []byte(`{"username":"reader","password":"Reader-pass-1!","role":"readonly","scope":{"groups":["edge"]}}`)
+
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/users", bytes.NewReader(body)), admin)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusCreated, w.Code)
+	require.NotContains(t, w.Body.String(), "password_hash")
+
+	req = withSession(httptest.NewRequest(http.MethodGet, "/api/v1/users", nil), admin)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NotContains(t, w.Body.String(), "password_hash")
+	var listed struct {
+		Users []struct {
+			Username string `json:"username"`
+			Role     string `json:"role"`
+			Scope    struct {
+				Groups      []string `json:"groups"`
+				Deployments []string `json:"deployments"`
+				Envs        []string `json:"envs"`
+			} `json:"scope"`
+		} `json:"users"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &listed))
+	var found bool
+	for _, u := range listed.Users {
+		if u.Username != "reader" {
+			continue
+		}
+		found = true
+		require.Equal(t, "readonly", u.Role)
+		require.Equal(t, []string{"edge"}, u.Scope.Groups)
+		require.NotNil(t, u.Scope.Deployments)
+		require.NotNil(t, u.Scope.Envs)
+	}
+	require.True(t, found)
+}
+
+func TestLastManagerStays(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	admin := sessionFor(t, st, "admin", "admin", authz.Scope{})
+	body := []byte(`{"role":"readonly"}`)
+
+	req := withSession(httptest.NewRequest(http.MethodPatch, "/api/v1/users/admin", bytes.NewReader(body)), admin)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+
+	got, err := st.GetUser(context.Background(), "admin")
+	require.NoError(t, err)
+	require.Equal(t, "admin", got.Role)
+}
+
+func TestUnknownRoleRejected(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	admin := sessionFor(t, st, "admin", "admin", authz.Scope{})
+	body := []byte(`{"username":"guest","password":"Reader-pass-1!","role":"guest"}`)
+
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/users", bytes.NewReader(body)), admin)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.False(t, strings.Contains(w.Body.String(), "password_hash"))
 }
 
 func TestOpsCannotManageUsers(t *testing.T) {
