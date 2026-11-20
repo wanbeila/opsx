@@ -122,38 +122,59 @@ func replaceFile(tmp, path string) error {
 	return os.Rename(tmp, path)
 }
 
-// ParseSyslogAddr accepts an empty address or udp/tcp with a host.
-// It does not open a connection.
+// ParseSyslogAddr accepts an empty address or udp/tcp with a host and
+// port. It does not open a connection. Anything other than
+// scheme://host:port is rejected.
 func ParseSyslogAddr(addr string) error {
 	if addr == "" {
 		return nil
 	}
 	u, err := url.Parse(addr)
-	if err != nil || (u.Scheme != "udp" && u.Scheme != "tcp") || u.Host == "" {
+	if err != nil || (u.Scheme != "udp" && u.Scheme != "tcp") {
+		return errors.New("audit syslog address")
+	}
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+		return errors.New("audit syslog address")
+	}
+	host, port, err := net.SplitHostPort(u.Host)
+	if err != nil || host == "" {
+		return errors.New("audit syslog address")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
 		return errors.New("audit syslog address")
 	}
 	return nil
 }
 
 // FormatSyslog renders one audit record as a single syslog line.
+// Every text field is escaped so a value cannot break the line or shift
+// the following fields.
 func FormatSyslog(e StoredEntry) string {
-	params := strings.ReplaceAll(e.Params, "\n", " ")
 	return fmt.Sprintf("%d %s %s %s %s %s %s sha256:%s %s\n",
 		e.ID,
 		e.Timestamp.UTC().Format(time.RFC3339),
-		e.Actor,
-		e.Action,
-		e.TargetType,
-		e.TargetID,
-		e.Result,
+		syslogField(e.Actor),
+		syslogField(e.Action),
+		syslogField(e.TargetType),
+		syslogField(e.TargetID),
+		syslogField(e.Result),
 		hex.EncodeToString(e.Hash),
-		params,
+		syslogField(e.Params),
 	)
+}
+
+func syslogField(s string) string {
+	return url.PathEscape(s)
 }
 
 // DialForwarder opens a UDP or TCP syslog connection. An empty address
 // means forwarding is off and returns a nil writer.
 func DialForwarder(addr string) (io.WriteCloser, error) {
+	return dialForwarder(context.Background(), addr)
+}
+
+func dialForwarder(ctx context.Context, addr string) (io.WriteCloser, error) {
 	if err := ParseSyslogAddr(addr); err != nil {
 		return nil, err
 	}
@@ -164,11 +185,8 @@ func DialForwarder(addr string) (io.WriteCloser, error) {
 	if err != nil {
 		return nil, errors.New("audit syslog address")
 	}
-	conn, err := net.Dial(u.Scheme, u.Host)
-	if err != nil {
-		return nil, err
-	}
-	return conn, nil
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	return dialer.DialContext(ctx, u.Scheme, u.Host)
 }
 
 // ForwardNew writes records with id greater than afterID. The returned id
@@ -248,7 +266,7 @@ func forwardSinceCursor(ctx context.Context, st *store.Store, addr string) error
 			after = 0
 		}
 	}
-	w, err := DialForwarder(addr)
+	w, err := dialForwarder(ctx, addr)
 	if err != nil {
 		return err
 	}
@@ -256,6 +274,11 @@ func forwardSinceCursor(ctx context.Context, st *store.Store, addr string) error
 		return nil
 	}
 	defer w.Close()
+	if conn, ok := w.(net.Conn); ok {
+		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		defer stop()
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	}
 	last, err := ForwardNew(ctx, st, w, after)
 	if last > after {
 		if putErr := st.PutSetting(ctx, syslogCursorSetting, strconv.FormatInt(last, 10)); putErr != nil && err == nil {

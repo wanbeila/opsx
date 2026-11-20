@@ -197,3 +197,92 @@ func TestMaintainWritesHeadAndForwards(t *testing.T) {
 	require.Equal(t, strconv.FormatInt(firstID, 10), cursor)
 	require.NotEqual(t, strconv.FormatInt(secondID, 10), cursor)
 }
+
+func TestFormatSyslogStaysOneLine(t *testing.T) {
+	e := StoredEntry{
+		Entry: Entry{
+			Timestamp:  time.Unix(1_700_000_000, 0).UTC(),
+			Actor:      "x\n999 2026-01-01T00:00:00Z admin user.delete user bob success sha256:00",
+			Action:     "login.fail\r",
+			TargetType: "user",
+			TargetID:   "bob y",
+			Params:     "a\nb",
+			Result:     "failure",
+		},
+		ID:   7,
+		Hash: bytes.Repeat([]byte{1}, 32),
+	}
+	line := FormatSyslog(e)
+	require.Equal(t, 1, strings.Count(line, "\n"))
+	require.True(t, strings.HasSuffix(line, "\n"))
+	require.NotContains(t, strings.TrimRight(line, "\n"), "\n")
+	require.NotContains(t, line, "\r")
+	require.NotContains(t, line, " bob ")
+	require.Contains(t, line, "sha256:"+hex.EncodeToString(e.Hash))
+}
+
+func TestParseSyslogAddrShape(t *testing.T) {
+	require.NoError(t, ParseSyslogAddr(""))
+	require.NoError(t, ParseSyslogAddr("udp://127.0.0.1:514"))
+	require.NoError(t, ParseSyslogAddr("tcp://[::1]:514"))
+	for _, addr := range []string{
+		"udp://host",
+		"udp://host:99999",
+		"udp://host:0",
+		"udp://host:514/path",
+		"udp://u:p@host:514",
+		"udp://host:514?x=1",
+		"udp://host:514#frag",
+		"udp://:514",
+		"file:///tmp/x",
+	} {
+		require.ErrorContains(t, ParseSyslogAddr(addr), "audit syslog address", addr)
+	}
+}
+
+func TestMaintainReturnsWhenForwardStalls(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	st := openTestStore(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	t.Cleanup(func() {
+		select {
+		case c := <-accepted:
+			_ = c.Close()
+		default:
+		}
+	})
+
+	require.NoError(t, st.PutSetting(ctx, "audit_syslog", "tcp://"+ln.Addr().String()))
+	payload := strings.Repeat("x", 64*1024)
+	base := time.Now().UTC().Truncate(time.Millisecond)
+	for i := 0; i < 64; i++ {
+		entry := testEntry(base.Add(time.Duration(i)*time.Millisecond), "node.adopt")
+		entry.Params = payload
+		require.NoError(t, Log(ctx, st, entry))
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- Maintain(ctx, st) }()
+	select {
+	case err := <-done:
+		t.Fatalf("Maintain returned before cancel: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Maintain ignored cancel")
+	}
+}
