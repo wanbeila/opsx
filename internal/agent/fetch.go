@@ -30,6 +30,7 @@ import (
 
 	"github.com/suaniao-tech/opsx/internal/agent/artifact"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
+	"github.com/suaniao-tech/opsx/internal/relay"
 )
 
 // DefaultArtifactCacheDir is the default root of the agent-side
@@ -50,6 +51,20 @@ type Fetcher struct {
 	mu     sync.Mutex
 	client *http.Client
 	locks  map[string]*sync.Mutex
+	relay  string
+}
+
+// UseRelay sends later fetches to the artifact port of addr (the relay's
+// control listen address) over plain HTTP. The sha256 check is unchanged.
+func (f *Fetcher) UseRelay(addr string) error {
+	art, err := relay.ArtifactAddr(addr)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.relay = "http://" + art
+	f.mu.Unlock()
+	return nil
 }
 
 // NewFetcher returns a fetcher that tries servers in order, loading the
@@ -106,6 +121,42 @@ func (f *Fetcher) Fetch(ctx context.Context, sha string, size int64, dest string
 	return copyArtifact(path, dest)
 }
 
+// FillCache downloads sha from the control plane into the cache. The
+// relay's artifact listener uses it on a cache miss.
+func (f *Fetcher) FillCache(ctx context.Context, sha string) error {
+	if _, ok := f.cache.Get(sha); ok {
+		return nil
+	}
+	client, err := f.httpClient()
+	if err != nil {
+		return err
+	}
+	var lastErr error
+	for _, server := range f.servers {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(server, "/")+"/api/v1/artifacts/"+sha, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("agent: fill cache: status %s", resp.Status)
+			continue
+		}
+		_, err = f.cache.Put(sha, resp.Body)
+		resp.Body.Close()
+		return err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no servers configured")
+	}
+	return lastErr
+}
+
 // download retrieves the full artifact into a partial temp file next to
 // the cache entries, then verifies and commits it. Interrupted downloads
 // leave the partial file behind so the next attempt can resume it.
@@ -114,9 +165,20 @@ func (f *Fetcher) download(ctx context.Context, sha string, size int64) error {
 	if err := os.MkdirAll(filepath.Dir(partial), 0o755); err != nil {
 		return fmt.Errorf("agent: fetch: mkdir cache: %w", err)
 	}
-	client, err := f.httpClient()
-	if err != nil {
-		return err
+	f.mu.Lock()
+	relayBase := f.relay
+	f.mu.Unlock()
+	var client *http.Client
+	servers := f.servers
+	if relayBase != "" {
+		client = &http.Client{}
+		servers = []string{relayBase}
+	} else {
+		var err error
+		client, err = f.httpClient()
+		if err != nil {
+			return err
+		}
 	}
 
 	offset := partialSize(partial)
@@ -130,7 +192,7 @@ func (f *Fetcher) download(ctx context.Context, sha string, size int64) error {
 	}
 
 	var lastErr error
-	for _, server := range f.servers {
+	for _, server := range servers {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

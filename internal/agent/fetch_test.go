@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -327,4 +328,72 @@ func TestFetchRejectsInvalidSHA(t *testing.T) {
 	require.EqualValues(t, 0, requests.Load())
 	require.NoFileExists(t, dest)
 	requireNoFiles(t, fx.cacheDir)
+}
+
+func TestFetcherUsesRelayWhenSet(t *testing.T) {
+	content := []byte("relay-body")
+	sum := sha256.Sum256(content)
+	sha := hex.EncodeToString(sum[:])
+	control, artifactAddr := adjacentPorts(t)
+	var sawTLS bool
+	var path string
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawTLS = r.TLS != nil
+		path = r.URL.Path
+		w.Write(content)
+	})}
+	ln, err := net.Listen("tcp", artifactAddr)
+	require.NoError(t, err)
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+
+	f := NewFetcher([]string{"https://control.example:8443"}, t.TempDir(), artifact.NewCache(t.TempDir(), 0))
+	require.NoError(t, f.UseRelay(control))
+	dest := filepath.Join(t.TempDir(), "out")
+	require.NoError(t, f.Fetch(context.Background(), sha, int64(len(content)), dest))
+	require.False(t, sawTLS)
+	require.Equal(t, "/api/v1/artifacts/"+sha, path)
+}
+
+func TestRelayArtifactRejectsBadHash(t *testing.T) {
+	content := []byte("good-bytes")
+	sum := sha256.Sum256(content)
+	sha := hex.EncodeToString(sum[:])
+	control, artifactAddr := adjacentPorts(t)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("bad-bytes!"))
+	})}
+	ln, err := net.Listen("tcp", artifactAddr)
+	require.NoError(t, err)
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+
+	f := NewFetcher([]string{"https://control.example:8443"}, t.TempDir(), artifact.NewCache(t.TempDir(), 0))
+	require.NoError(t, f.UseRelay(control))
+	dest := filepath.Join(t.TempDir(), "out")
+	err = f.Fetch(context.Background(), sha, int64(len(content)), dest)
+	require.Error(t, err)
+	require.NoFileExists(t, dest)
+}
+
+func adjacentPorts(t *testing.T) (control, artifact string) {
+	t.Helper()
+	for i := 0; i < 20; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		port := ln.Addr().(*net.TCPAddr).Port
+		ln.Close()
+		if port >= 65535 {
+			continue
+		}
+		next := fmt.Sprintf("127.0.0.1:%d", port+1)
+		probe, err := net.Listen("tcp", next)
+		if err != nil {
+			continue
+		}
+		probe.Close()
+		return fmt.Sprintf("127.0.0.1:%d", port), next
+	}
+	t.Fatal("no adjacent ports")
+	return "", ""
 }

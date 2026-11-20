@@ -206,7 +206,29 @@ func Run(ctx context.Context, o Options) error {
 	reg.Register(task.NewSystemdInstall())
 	reg.Register(task.NewHealthWait())
 	artifactCache := artifact.NewCache(o.ArtifactCacheDir, o.ArtifactCacheMaxBytes)
-	reg.Register(task.NewArtifactFetch(NewFetcher(o.Config.Servers, o.Config.PKIDir, artifactCache)))
+	fetcher := NewFetcher(o.Config.Servers, o.Config.PKIDir, artifactCache)
+	if len(o.Config.Relays) > 0 {
+		if err := fetcher.UseRelay(o.Config.Relays[0]); err != nil {
+			return err
+		}
+	}
+	r.fetcher = fetcher
+	if r.role == pki.RoleRelay {
+		listen := o.Config.RelayListen
+		if listen == "" {
+			listen = ":7443"
+		}
+		art, err := relay.ArtifactAddr(listen)
+		if err != nil {
+			return err
+		}
+		go func() {
+			if err := relay.ServeArtifacts(ctx, art, artifactCache, fetcher.FillCache); err != nil && ctx.Err() == nil {
+				r.log.Error("agent: relay artifacts", "err", err)
+			}
+		}()
+	}
+	reg.Register(task.NewArtifactFetch(fetcher))
 	// Baseline modules (M2-P3): the node-level system baseline steps
 	// used by the built-in server-baseline package. Like the other
 	// modules they are gated by mode=manage and Modules.Allow.
@@ -298,6 +320,7 @@ type runner struct {
 	lastPreferred time.Time
 	role          pki.Role
 	fwd           *relay.Server
+	fetcher       *Fetcher
 	cert          *tls.Certificate // Leaf is always set
 
 	lastFacts []byte // deterministic serialization of the last reported facts
@@ -389,6 +412,9 @@ func (r *runner) dialAny(ctx context.Context) (*yamux.Session, bool) {
 				return nil, false
 			}
 			r.activeRelay = i
+			if r.fetcher != nil {
+				_ = r.fetcher.UseRelay(r.opts.Config.Relays[i])
+			}
 			r.log.Info("agent: connected", "relay", r.opts.Config.Relays[i])
 			return sess, true
 		}
