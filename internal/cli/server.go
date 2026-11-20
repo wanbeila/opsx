@@ -20,6 +20,7 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -39,6 +40,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/suaniao-tech/opsx/internal/approval"
 	"github.com/suaniao-tech/opsx/internal/backup"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
@@ -242,6 +244,7 @@ func newRestoreCommand() *cobra.Command {
 	var (
 		backupFile string
 		dataDir    string
+		approvalID string
 	)
 	cmd := &cobra.Command{
 		Use:   "restore",
@@ -249,6 +252,9 @@ func newRestoreCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			fmt.Fprintln(cmd.ErrOrStderr(),
 				"警告: 恢复将覆盖现有数据，请先停止运行中的 opsx 服务（systemctl stop opsx），恢复完成后再启动")
+			if err := consumeRestoreApproval(dataDir, approvalID, backupFile); err != nil {
+				return err
+			}
 			if err := backup.Restore(backup.RestoreOptions{
 				BackupFile: backupFile,
 				DataDir:    dataDir,
@@ -261,8 +267,68 @@ func newRestoreCommand() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&backupFile, "backup-file", "", "备份文件路径（opsx-backup-*.tar.gz）")
 	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	cmd.Flags().StringVar(&approvalID, "approval", "", "已批准的 backup.restore 申请")
 	_ = cmd.MarkFlagRequired("backup-file")
 	return cmd
+}
+
+// consumeRestoreApproval spends a backup.restore approval when the data
+// directory's policy requires one. The store is closed before return so
+// backup.Restore can replace opsx.db. An empty policy skips the check.
+func consumeRestoreApproval(dataDir, approvalID, backupFile string) error {
+	st, err := store.Open(filepath.Join(dataDir, "opsx.db"))
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	ctx := context.Background()
+	required, err := restoreNeedsApproval(ctx, st)
+	if err != nil {
+		return err
+	}
+	if !required {
+		return nil
+	}
+	if strings.TrimSpace(approvalID) == "" {
+		return errors.New("恢复需要批准，请传入 --approval")
+	}
+	rec, err := st.GetApproval(ctx, approvalID)
+	if err != nil {
+		return errors.New("批准不可用")
+	}
+	base := filepath.Base(backupFile)
+	if rec.Operation != "backup.restore" || rec.Payload != base || !rec.ExpiresAt.After(time.Now()) {
+		return errors.New("批准不可用")
+	}
+	if err := st.ConsumeApproval(ctx, approvalID, rec.Requester, "backup.restore", base, time.Now()); err != nil {
+		return errors.New("批准不可用")
+	}
+	return nil
+}
+
+func restoreNeedsApproval(ctx context.Context, st *store.Store) (bool, error) {
+	val, err := st.GetSetting(ctx, store.ApprovalOperationsSetting)
+	if errors.Is(err, store.ErrNotFound) {
+		for _, name := range approval.DefaultOperations() {
+			if name == "backup.restore" {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	ops, err := approval.ParseOperations(val)
+	if err != nil {
+		return false, err
+	}
+	for _, name := range ops {
+		if name == "backup.restore" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // newKeyExportCommand builds "opsx key-export": it encrypts the master

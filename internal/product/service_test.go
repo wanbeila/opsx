@@ -817,3 +817,25 @@ func TestRetiredExternalRejectsReplacement(t *testing.T) {
 	_, err = st.GetInstalledProduct(ctx, "agora")
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
+
+func TestAnyHooks(t *testing.T) {
+	st := openStore(t)
+	arts := newArts(t, st)
+	putStubPackage(t, st, arts, "server", "1.4.0", stubOpts{})
+	putStubPackage(t, st, arts, "web", "2.3.0", stubOpts{})
+	putBundle(t, st, "agora", "2.3.0", singleBundleTwoComp)
+	svc := &Service{store: st}
+	ctx := context.Background()
+
+	got, err := svc.AnyHooks(ctx, "agora", "2.3.0")
+	require.NoError(t, err)
+	require.False(t, got)
+
+	rec, err := st.GetPackage(ctx, "server-1.4.0-1")
+	require.NoError(t, err)
+	rec.Manifest = append(rec.Manifest, []byte("\nhooks:\n  backup: { builtin: postgres.dump }\n")...)
+	require.NoError(t, st.PutPackage(ctx, rec))
+	got, err = svc.AnyHooks(ctx, "agora", "2.3.0")
+	require.NoError(t, err)
+	require.True(t, got)
+}

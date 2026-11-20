@@ -792,6 +792,47 @@ func TestDeployValidation(t *testing.T) {
 	require.Contains(t, results[0].Error, "missing from store")
 }
 
+func TestScriptedDeployNeedsApproval(t *testing.T) {
+	st := openTestStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	importTestapp(t, st, arts, "testapp", "node")
+	ctx := context.Background()
+	rec, err := st.GetPackage(ctx, "testapp-1.0.0-1")
+	require.NoError(t, err)
+	rec.Manifest = append(rec.Manifest, []byte("\nhooks:\n  backup: { builtin: postgres.dump }\n")...)
+	require.NoError(t, st.PutPackage(ctx, rec))
+
+	client := &baselineAgentClient{}
+	svc := task.NewService(st, baselineSessions{"node-1": {client: client}}, nil)
+	h := NewRouter(st, RouterOptions{Tasks: svc})
+	sess := newSession(t, st)
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "prod"))
+	saveNodeFacts(t, st, "node-1", "linux", "amd64")
+	body := map[string]any{
+		"package_id": "testapp-1.0.0-1",
+		"node_ids":   []string{"node-1"},
+		"params":     map[string]any{"greeting": "hi"},
+	}
+
+	w := postTask(t, h, sess, "/api/v1/packages/deploy", body)
+	require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), `"approval_required":true`)
+	tasks, err := st.ListTasks(ctx, "", "")
+	require.NoError(t, err)
+	require.Empty(t, tasks)
+
+	rec, err = st.GetPackage(ctx, "testapp-1.0.0-1")
+	require.NoError(t, err)
+	plain := bytes.ReplaceAll(rec.Manifest, []byte("\nhooks:\n  backup: { builtin: postgres.dump }\n"), nil)
+	rec.Manifest = plain
+	require.NoError(t, st.PutPackage(ctx, rec))
+	w = postTask(t, h, sess, "/api/v1/packages/deploy", body)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	tasks, err = st.ListTasks(ctx, "", "")
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+}
+
 // TestDeployOpenAPICoverage keeps the hand-maintained spec in sync with
 // the two deploy routes.
 func TestDeployOpenAPICoverage(t *testing.T) {

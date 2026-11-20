@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -459,7 +460,8 @@ func deployDeploymentHandler(svc *deployment.Service, st *store.Store) http.Hand
 			return
 		}
 		id := chi.URLParam(r, "id")
-		if _, err := svc.Get(r.Context(), id); err != nil {
+		rec, err := svc.Get(r.Context(), id)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "deployment not found")
 				return
@@ -470,6 +472,9 @@ func deployDeploymentHandler(svc *deployment.Service, st *store.Store) http.Hand
 		}
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "deployment", id)
 		if !ok {
+			return
+		}
+		if !gatePackageScript(w, r, st, rec.PackageID, "", "deployment:"+id, nil) {
 			return
 		}
 		go func() {
@@ -498,8 +503,13 @@ func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service, st
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
 			return
 		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
 		var req upgradeDeploymentRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.Unmarshal(raw, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
@@ -535,6 +545,9 @@ func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service, st
 		}
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "deployment", id)
 		if !ok {
+			return
+		}
+		if !gatePackageScript(w, r, st, req.PackageID, "upgrade", id+"|"+req.PackageID, raw) {
 			return
 		}
 		go func() {

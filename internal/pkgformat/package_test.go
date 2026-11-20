@@ -20,6 +20,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestParsePackageHooks(t *testing.T) {
+	raw := []byte(`
+apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata: { name: db, version: 1.0.0, revision: 1 }
+hooks:
+  backup: { builtin: postgres.dump }
+`)
+	p, err := ParsePackage(raw)
+	require.NoError(t, err)
+	require.Len(t, p.Hooks, 1)
+	_, ok := p.Hooks["backup"]
+	require.True(t, ok)
+
+	plain, err := ParsePackage([]byte("apiVersion: opsx.suaniao.tech/v1alpha1\nkind: Package\nmetadata: { name: db, version: 1.0.0, revision: 1 }\n"))
+	require.NoError(t, err)
+	require.Empty(t, plain.Hooks)
+}
+
 func TestParseMetrics(t *testing.T) {
 	raw := []byte(`
 apiVersion: opsx.suaniao.tech/v1alpha1

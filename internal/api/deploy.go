@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -27,6 +28,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/approval"
 	"github.com/suaniao-tech/opsx/internal/deploy"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
@@ -130,8 +132,13 @@ type deployPackage struct {
 // the handler must not write an audit entry itself.
 func deployHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
 		var req deployRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.Unmarshal(raw, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
@@ -161,6 +168,16 @@ func deployHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if len(dp.pkg.Hooks) > 0 {
+			payload, err := approval.BindPayload("package", req.PackageID, raw)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid request body")
+				return
+			}
+			if !requireReadyApproval(w, r, st, "package.script", payload) {
+				return
+			}
 		}
 		results := make([]deployNodeResult, 0, len(targets))
 		for _, tgt := range targets {
@@ -334,6 +351,43 @@ func deployTargetsInScope(w http.ResponseWriter, r *http.Request, st *store.Stor
 		}
 	}
 	return true
+}
+
+// gatePackageScript requires an approval when packageID declares hooks.
+// body nil means payload is the literal name. Otherwise the payload is
+// approval.BindPayload(kind, name, body). A package without hooks proceeds.
+func gatePackageScript(w http.ResponseWriter, r *http.Request, st *store.Store, packageID, kind, name string, body []byte) bool {
+	scripted, err := packageHasHooks(r.Context(), st, packageID)
+	if err != nil {
+		slog.Error("api: read package hooks", "package_id", packageID, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return false
+	}
+	if !scripted {
+		return true
+	}
+	payload := name
+	if body != nil {
+		payload, err = approval.BindPayload(kind, name, body)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return false
+		}
+	}
+	return requireReadyApproval(w, r, st, "package.script", payload)
+}
+
+// packageHasHooks reports whether the stored package declares hooks.
+func packageHasHooks(ctx context.Context, st *store.Store, id string) (bool, error) {
+	rec, err := st.GetPackage(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	p, err := pkgformat.ParsePackage(rec.Manifest)
+	if err != nil {
+		return false, err
+	}
+	return len(p.Hooks) > 0, nil
 }
 
 // loadDeployPackage reads and parses the package record for deployment.

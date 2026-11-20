@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/suaniao-tech/opsx/internal/approval"
 	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/product"
@@ -320,8 +322,13 @@ func installProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 		if !ok {
 			return
 		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
 		var req installProductRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.Unmarshal(raw, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
@@ -338,6 +345,9 @@ func installProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 		}
 		if req.Topology == "" {
 			writeError(w, http.StatusBadRequest, "topology is required")
+			return
+		}
+		if !gateProductScript(w, r, svc, st, req.Bundle, req.Version, raw) {
 			return
 		}
 		p, err := svc.Install(ctx, req.Bundle, req.Version, product.InstallOptions{
@@ -433,8 +443,13 @@ func upgradeProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 			writeError(w, http.StatusNotImplemented, "product service not configured")
 			return
 		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
 		var req upgradeProductRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.Unmarshal(raw, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
@@ -467,6 +482,13 @@ func upgradeProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		if !gateProductScript(w, r, svc, st, name, req.Version, raw) {
+			return
+		}
+		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
+		if !ok {
+			return
+		}
 		if len(req.Values) > 0 {
 			if err := mergeUpgradeValues(r.Context(), st, comps, req.Values); err != nil {
 				if errors.Is(err, errUpgradeValuesInvalid) {
@@ -478,10 +500,6 @@ func upgradeProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 				return
 			}
 		}
-		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
-		if !ok {
-			return
-		}
 		go func() {
 			if err := svc.Upgrade(context.WithoutCancel(ctx), name, req.Version); err != nil {
 				slog.Error("api: product upgrade failed", "product", name, "version", req.Version, "error", err)
@@ -489,6 +507,31 @@ func upgradeProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 		}()
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "upgrading"})
 	}
+}
+
+// gateProductScript requires an approval when any component package in
+// the bundle declares hooks. A bundle without hooks proceeds. Lookup
+// failures stop the handler before it installs or changes saved values.
+func gateProductScript(w http.ResponseWriter, r *http.Request, svc *product.Service, st *store.Store, bundleName, version string, body []byte) bool {
+	scripted, err := svc.AnyHooks(r.Context(), bundleName, version)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, err.Error())
+			return false
+		}
+		slog.Error("api: read product hooks", "bundle", bundleName, "version", version, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return false
+	}
+	if !scripted {
+		return true
+	}
+	payload, err := approval.BindPayload("product", bundleName+"@"+version, body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return false
+	}
+	return requireReadyApproval(w, r, st, "package.script", payload)
 }
 
 // errUpgradeValuesInvalid marks upgrade values that reference an unknown

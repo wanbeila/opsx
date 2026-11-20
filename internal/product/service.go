@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -556,6 +557,40 @@ func allocatePlacement(topo pkgformat.Topology, deployable []string, provided ma
 		placement[comp] = assigned
 	}
 	return placement, nil
+}
+
+// AnyHooks reports whether any component package in the named bundle
+// declares a non-empty hooks map. A missing bundle is store.ErrNotFound.
+// Hook scripts are not executed.
+func (s *Service) AnyHooks(ctx context.Context, bundleName, version string) (bool, error) {
+	rec, err := s.store.GetProductBundle(ctx, bundleName, version)
+	if err != nil {
+		return false, err
+	}
+	bundle, err := pkgformat.ParseBundle([]byte(rec.Manifest))
+	if err != nil {
+		return false, fmt.Errorf("product: parse bundle %s/%s: %w", bundleName, version, err)
+	}
+	all, err := s.store.ListPackages(ctx)
+	if err != nil {
+		return false, fmt.Errorf("product: list packages: %w", err)
+	}
+	for _, comp := range sortedKeys(bundle.Components) {
+		bc := bundle.Components[comp]
+		_, pkg, _, err := loadComponentPackage(all, bc.Package, bc.Version)
+		if err != nil {
+			// A component replaced by an external service has no library
+			// package. Install reports that case itself; it is not a hook.
+			if strings.Contains(err.Error(), "not found in library") {
+				continue
+			}
+			return false, fmt.Errorf("product: component %q: %w", comp, err)
+		}
+		if len(pkg.Hooks) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // loadComponentPackage finds the highest-revision library package matching
