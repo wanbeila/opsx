@@ -30,6 +30,8 @@ interface SettingsForm {
   heartbeat_misses: number
   cert_ttl: string
   audit_retention: string
+  audit_anchor_file: string
+  audit_syslog: string
   session_idle_timeout: string
   change_window_enabled: boolean
   change_window_days: number[]
@@ -99,6 +101,8 @@ function toFormValues(settings: SettingsMap, defaults: SettingsMap): SettingsFor
     heartbeat_misses: toNumber(pick('heartbeat_misses'), 3),
     cert_ttl: pick('cert_ttl'),
     audit_retention: pick('audit_retention'),
+    audit_anchor_file: pick('audit_anchor_file'),
+    audit_syslog: pick('audit_syslog'),
     session_idle_timeout: pick('session_idle_timeout'),
     ...changeFields(pick('change_window'), pick('change_freeze'), pick('drift_interval')),
   }
@@ -185,6 +189,8 @@ export default function Settings() {
         heartbeat_misses: String(values.heartbeat_misses),
         cert_ttl: values.cert_ttl.trim(),
         audit_retention: values.audit_retention.trim(),
+        audit_anchor_file: values.audit_anchor_file.trim(),
+        audit_syslog: values.audit_syslog.trim(),
         session_idle_timeout: values.session_idle_timeout.trim(),
         change_window: JSON.stringify({
           enabled: values.change_window_enabled,
@@ -396,6 +402,20 @@ export default function Settings() {
                   extra="审计记录到期后归档清理，哈希链保持连续；保留时长不低于 180 天"
                 >
                   <Input placeholder="180d" />
+                </Form.Item>
+                <Form.Item
+                  label="链头文件"
+                  name="audit_anchor_file"
+                  extra="留空表示不写外部链头。填写时父目录必须已经存在。"
+                >
+                  <Input placeholder="/var/lib/opsx/audit-head" />
+                </Form.Item>
+                <Form.Item
+                  label="syslog 地址"
+                  name="audit_syslog"
+                  extra="留空表示不转发。只接受 udp://主机:端口 或 tcp://主机:端口。"
+                >
+                  <Input placeholder="udp://127.0.0.1:514" />
                 </Form.Item>
                 <Form.Item
                   label="会话空闲超时"

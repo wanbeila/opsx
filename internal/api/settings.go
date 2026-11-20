@@ -40,6 +40,8 @@ var settingDefaults = map[string]string{
 	"heartbeat_misses":        "3",
 	"cert_ttl":                "30d",
 	"audit_retention":         "180d",
+	"audit_anchor_file":       "",
+	"audit_syslog":            "",
 	"session_idle_timeout":    "30m",
 	"change_window":           `{"enabled":false,"days":[0,1,2,3,4,5,6],"start":"22:00","end":"06:00"}`,
 	"change_freeze":           `{"frozen":false,"reason":""}`,
@@ -79,7 +81,7 @@ func putSettingsHandler(st *store.Store) http.HandlerFunc {
 				writeError(w, http.StatusBadRequest, "unknown setting: "+key)
 				return
 			}
-			if strings.TrimSpace(val) == "" {
+			if strings.TrimSpace(val) == "" && !allowsEmptySetting(key) {
 				writeError(w, http.StatusBadRequest, "setting value must not be empty: "+key)
 				return
 			}
@@ -115,6 +117,10 @@ func validateSetting(key, val string) error {
 		if _, err := audit.ParseRetention(val); err != nil {
 			return err
 		}
+	case "audit_syslog":
+		if err := audit.ParseSyslogAddr(val); err != nil {
+			return err
+		}
 	case "drift_interval":
 		n, err := strconv.Atoi(val)
 		if err != nil || n < 30 {
@@ -126,4 +132,8 @@ func validateSetting(key, val string) error {
 		}
 	}
 	return nil
+}
+
+func allowsEmptySetting(key string) bool {
+	return key == "audit_anchor_file" || key == "audit_syslog"
 }

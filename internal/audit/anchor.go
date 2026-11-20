@@ -122,6 +122,19 @@ func replaceFile(tmp, path string) error {
 	return os.Rename(tmp, path)
 }
 
+// ParseSyslogAddr accepts an empty address or udp/tcp with a host.
+// It does not open a connection.
+func ParseSyslogAddr(addr string) error {
+	if addr == "" {
+		return nil
+	}
+	u, err := url.Parse(addr)
+	if err != nil || (u.Scheme != "udp" && u.Scheme != "tcp") || u.Host == "" {
+		return errors.New("audit syslog address")
+	}
+	return nil
+}
+
 // FormatSyslog renders one audit record as a single syslog line.
 func FormatSyslog(e StoredEntry) string {
 	params := strings.ReplaceAll(e.Params, "\n", " ")
@@ -141,11 +154,14 @@ func FormatSyslog(e StoredEntry) string {
 // DialForwarder opens a UDP or TCP syslog connection. An empty address
 // means forwarding is off and returns a nil writer.
 func DialForwarder(addr string) (io.WriteCloser, error) {
+	if err := ParseSyslogAddr(addr); err != nil {
+		return nil, err
+	}
 	if addr == "" {
 		return nil, nil
 	}
 	u, err := url.Parse(addr)
-	if err != nil || (u.Scheme != "udp" && u.Scheme != "tcp") || u.Host == "" {
+	if err != nil {
 		return nil, errors.New("audit syslog address")
 	}
 	conn, err := net.Dial(u.Scheme, u.Host)
@@ -173,4 +189,93 @@ func ForwardNew(ctx context.Context, st *store.Store, w io.Writer, afterID int64
 		last = e.ID
 	}
 	return last, nil
+}
+
+const syslogCursorSetting = "audit_syslog_cursor"
+
+// Maintain writes the chain head, forwards new records, then purges
+// records older than the effective retention. A forward failure still
+// purges and is returned to the caller.
+func Maintain(ctx context.Context, st *store.Store) error {
+	anchorPath, err := optionalSetting(ctx, st, "audit_anchor_file")
+	if err != nil {
+		return err
+	}
+	syslogAddr, err := optionalSetting(ctx, st, "audit_syslog")
+	if err != nil {
+		return err
+	}
+	var anchorErr error
+	if anchorPath != "" {
+		head, err := ChainHead(ctx, st)
+		if err != nil {
+			anchorErr = err
+		} else {
+			anchorErr = WriteAnchor(anchorPath, head)
+		}
+	}
+	var forwardErr error
+	if syslogAddr != "" {
+		forwardErr = forwardSinceCursor(ctx, st, syslogAddr)
+	}
+	purgeErr := purgeExpired(ctx, st)
+	if forwardErr != nil {
+		return forwardErr
+	}
+	if anchorErr != nil {
+		return anchorErr
+	}
+	return purgeErr
+}
+
+func optionalSetting(ctx context.Context, st *store.Store, key string) (string, error) {
+	val, err := st.GetSetting(ctx, key)
+	if errors.Is(err, store.ErrNotFound) {
+		return "", nil
+	}
+	return val, err
+}
+
+func forwardSinceCursor(ctx context.Context, st *store.Store, addr string) error {
+	raw, err := optionalSetting(ctx, st, syslogCursorSetting)
+	if err != nil {
+		return err
+	}
+	var after int64
+	if raw != "" {
+		after, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			after = 0
+		}
+	}
+	w, err := DialForwarder(addr)
+	if err != nil {
+		return err
+	}
+	if w == nil {
+		return nil
+	}
+	defer w.Close()
+	last, err := ForwardNew(ctx, st, w, after)
+	if last > after {
+		if putErr := st.PutSetting(ctx, syslogCursorSetting, strconv.FormatInt(last, 10)); putErr != nil && err == nil {
+			return putErr
+		}
+	}
+	return err
+}
+
+func purgeExpired(ctx context.Context, st *store.Store) error {
+	raw, err := optionalSetting(ctx, st, "audit_retention")
+	if err != nil {
+		return err
+	}
+	retention := DefaultRetention
+	if raw != "" {
+		parsed, err := ParseRetention(raw)
+		if err == nil {
+			retention = parsed
+		}
+	}
+	return PurgeOlderThan(ctx, st, time.Now().Add(-retention))
 }

@@ -40,6 +40,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/alert"
 	"github.com/suaniao-tech/opsx/internal/api"
 	"github.com/suaniao-tech/opsx/internal/artifact"
+	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/change"
 	"github.com/suaniao-tech/opsx/internal/config"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
@@ -464,7 +465,7 @@ func (s *Server) Start() error {
 		ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelError),
 	}
 	tlsLn := tls.NewListener(ln, s.tlsCfg)
-	s.wg.Add(2)
+	s.wg.Add(3)
 	go func() {
 		defer s.wg.Done()
 		if err := s.httpSrv.Serve(tlsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -472,8 +473,27 @@ func (s *Server) Start() error {
 		}
 	}()
 	go s.denySweepLoop()
+	go s.auditMaintainLoop()
 	s.started = true
 	return nil
+}
+
+// auditMaintainLoop writes the audit chain head and forwards new records
+// once a minute. It exits when the server context is cancelled.
+func (s *Server) auditMaintainLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			if err := audit.Maintain(s.ctx, s.store); err != nil && s.ctx.Err() == nil {
+				s.logger.Error("server: audit maintain", "err", err)
+			}
+		}
+	}
 }
 
 // Addr returns the actual listen address (useful with port 0). It is empty

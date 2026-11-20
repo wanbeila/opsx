@@ -22,6 +22,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -134,4 +135,65 @@ func TestForwardRetriesAfterDialError(t *testing.T) {
 		require.Contains(t, buf.String(), "sha256:"+hex.EncodeToString(row.Hash))
 	}
 	require.True(t, strings.HasSuffix(buf.String(), "\n"))
+}
+
+func TestMaintainWritesHeadAndForwards(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "head.txt")
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pc.Close() })
+
+	require.NoError(t, st.PutSetting(ctx, "audit_anchor_file", path))
+	require.NoError(t, st.PutSetting(ctx, "audit_syslog", "udp://"+pc.LocalAddr().String()))
+	base := time.Now().UTC().Truncate(time.Millisecond)
+	require.NoError(t, Log(ctx, st, testEntry(base, "node.adopt")))
+	require.NoError(t, Maintain(ctx, st))
+
+	head, err := ChainHead(ctx, st)
+	require.NoError(t, err)
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "sha256:"+hex.EncodeToString(head)+"\n", string(body))
+
+	_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 4096)
+	n, _, err := pc.ReadFrom(buf)
+	require.NoError(t, err)
+	require.Contains(t, string(buf[:n]), "node.adopt")
+
+	cursor, err := st.GetSetting(ctx, "audit_syslog_cursor")
+	require.NoError(t, err)
+	require.NoError(t, pc.Close())
+
+	// A closed UDP port still accepts writes on Windows, so the retry uses a
+	// TCP port that has just been closed and therefore refuses the dial.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	tcpAddr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	require.NoError(t, st.PutSetting(ctx, "audit_syslog", "tcp://"+tcpAddr))
+
+	require.NoError(t, Log(ctx, st, testEntry(base.Add(time.Second), "node.revoke")))
+	require.Error(t, Maintain(ctx, st))
+	again, err := st.GetSetting(ctx, "audit_syslog_cursor")
+	require.NoError(t, err)
+	require.Equal(t, cursor, again)
+
+	rows, err := List(ctx, st, base.Add(-time.Hour), base.Add(time.Hour), 0)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	var firstID, secondID int64
+	for _, row := range rows {
+		if firstID == 0 || row.ID < firstID {
+			firstID = row.ID
+		}
+		if row.ID > secondID {
+			secondID = row.ID
+		}
+	}
+	require.Equal(t, strconv.FormatInt(firstID, 10), cursor)
+	require.NotEqual(t, strconv.FormatInt(secondID, 10), cursor)
 }
