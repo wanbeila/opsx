@@ -1,0 +1,144 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/suaniao-tech/opsx/internal/auth"
+	"github.com/suaniao-tech/opsx/internal/authz"
+	"github.com/suaniao-tech/opsx/internal/store"
+)
+
+func sessionFor(t *testing.T, st *store.Store, username, role string, scope authz.Scope) *auth.Session {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, st.CreateUser(ctx, store.User{
+		Username:     username,
+		PasswordHash: []byte("test-hash"),
+		Role:         role,
+		CreatedAt:    time.UnixMilli(1_700_000_000_000),
+		Scope:        scope,
+	}))
+	sess, err := auth.CreateSession(ctx, st, username)
+	require.NoError(t, err)
+	return sess
+}
+
+func TestReadonlyCannotDeleteNode(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "prod"))
+	sess := sessionFor(t, st, "reader", "readonly", authz.Scope{})
+
+	req := withSession(httptest.NewRequest(http.MethodDelete, "/api/v1/nodes/node-1", nil), sess)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.JSONEq(t, `{"error":"forbidden"}`, w.Body.String())
+
+	_, err := st.GetNode(context.Background(), "node-1")
+	require.NoError(t, err)
+}
+
+func TestAdminKeepsNodeDelete(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "prod"))
+	sess := sessionFor(t, st, "admin", "admin", authz.Scope{})
+
+	req := withSession(httptest.NewRequest(http.MethodDelete, "/api/v1/nodes/node-1", nil), sess)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusNoContent, w.Code)
+
+	_, err := st.GetNode(context.Background(), "node-1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+func TestScopeHidesOtherGroups(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	createTestNode(t, st, testAPINode("edge-1", store.StatusOnline, "edge"))
+	createTestNode(t, st, testAPINode("prod-1", store.StatusOnline, "prod"))
+	sess := sessionFor(t, st, "ops", "ops", authz.Scope{Groups: []string{"edge"}})
+
+	req := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil), sess)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	var body struct {
+		Nodes []struct {
+			ID string `json:"id"`
+		} `json:"nodes"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	require.Len(t, body.Nodes, 1)
+	require.Equal(t, "edge-1", body.Nodes[0].ID)
+
+	req = withSession(httptest.NewRequest(http.MethodGet, "/api/v1/nodes/prod-1", nil), sess)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusNotFound, w.Code)
+}
+
+func TestScopeEmptyMeansAllGroups(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	createTestNode(t, st, testAPINode("edge-1", store.StatusOnline, "edge"))
+	createTestNode(t, st, testAPINode("prod-1", store.StatusOnline, "prod"))
+	sess := sessionFor(t, st, "ops", "ops", authz.Scope{})
+
+	req := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil), sess)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	var body struct {
+		Nodes []struct {
+			ID string `json:"id"`
+		} `json:"nodes"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	ids := map[string]bool{}
+	for _, n := range body.Nodes {
+		ids[n.ID] = true
+	}
+	require.True(t, ids["edge-1"])
+	require.True(t, ids["prod-1"])
+}
+
+func TestAuditorReadsAudit(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	auditor := sessionFor(t, st, "auditor", "auditor", authz.Scope{})
+	reader := sessionFor(t, st, "reader", "readonly", authz.Scope{})
+
+	req := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/audit/logs", nil), auditor)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	req = withSession(httptest.NewRequest(http.MethodGet, "/api/v1/audit/logs", nil), reader)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusForbidden, w.Code)
+}

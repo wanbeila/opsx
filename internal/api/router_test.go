@@ -16,6 +16,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -51,7 +53,19 @@ func openTestStore(t *testing.T) *store.Store {
 // not depend on a seeded user row or password hashing.
 func newSession(t *testing.T, st *store.Store) *auth.Session {
 	t.Helper()
-	sess, err := auth.CreateSession(context.Background(), st, "admin")
+	ctx := context.Background()
+	_, err := st.GetUser(ctx, "admin")
+	if errors.Is(err, store.ErrNotFound) {
+		require.NoError(t, st.CreateUser(ctx, store.User{
+			Username:     "admin",
+			PasswordHash: []byte("test-hash"),
+			Role:         "admin",
+			CreatedAt:    time.Now(),
+		}))
+	} else {
+		require.NoError(t, err)
+	}
+	sess, err := auth.CreateSession(ctx, st, "admin")
 	require.NoError(t, err)
 	return sess
 }

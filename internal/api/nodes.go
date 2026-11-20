@@ -22,6 +22,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/identity"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
@@ -81,12 +82,19 @@ func listNodesHandler(st *store.Store) http.HandlerFunc {
 		}
 		status := r.URL.Query().Get("status")
 		group := r.URL.Query().Get("group")
+		user, ok := loadActionUser(w, r, st)
+		if !ok {
+			return
+		}
 		views := make([]nodeView, 0, len(nodes))
 		for _, n := range nodes {
 			if status != "" && n.Status != status {
 				continue
 			}
 			if group != "" && n.Group != group {
+				continue
+			}
+			if !authz.ScopeAllows(user.Role, user.Scope, authz.Resource{Group: n.Group}) {
 				continue
 			}
 			views = append(views, newNodeView(n))
@@ -110,6 +118,9 @@ func getNodeHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		if !hideOutOfScope(w, r, st, n.Group) {
+			return
+		}
 		writeJSON(w, http.StatusOK, newNodeView(n))
 	}
 }
@@ -128,7 +139,20 @@ func deleteNodeHandler(st *store.Store) http.HandlerFunc {
 		if reason == "" {
 			reason = "deleted via management API"
 		}
-		err := st.DeleteNode(r.Context(), id, reason)
+		n, err := st.GetNode(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		if err != nil {
+			slog.Error("api: delete node", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if !hideOutOfScope(w, r, st, n.Group) {
+			return
+		}
+		err = st.DeleteNode(r.Context(), id, reason)
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "node not found")
 			return
@@ -140,4 +164,18 @@ func deleteNodeHandler(st *store.Store) http.HandlerFunc {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// hideOutOfScope writes 404 when group is outside the session user's
+// scope. It returns false when the response is already written.
+func hideOutOfScope(w http.ResponseWriter, r *http.Request, st *store.Store, group string) bool {
+	allowed, ok := scopeAllows(w, r, st, authz.Resource{Group: group})
+	if !ok {
+		return false
+	}
+	if !allowed {
+		writeError(w, http.StatusNotFound, "node not found")
+		return false
+	}
+	return true
 }

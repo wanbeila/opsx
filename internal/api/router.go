@@ -188,14 +188,14 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/auth/logout", authHandlers.logout)
 		r.Get("/auth/me", authHandlers.me)
 
-		r.Get("/nodes", listNodesHandler(st))
-		r.Get("/nodes/{id}", getNodeHandler(st))
-		r.Delete("/nodes/{id}", deleteNodeHandler(st))
-		r.Get("/nodes/{id}/facts", nodeFactsHandler(st))
-		r.Get("/nodes/{id}/facts-history", nodeFactsHistoryHandler(st))
+		r.Get("/nodes", requireAction(st, "node.read", listNodesHandler(st)).ServeHTTP)
+		r.Get("/nodes/{id}", requireAction(st, "node.read", getNodeHandler(st)).ServeHTTP)
+		r.Delete("/nodes/{id}", requireAction(st, "node.write", deleteNodeHandler(st)).ServeHTTP)
+		r.Get("/nodes/{id}/facts", requireAction(st, "node.read", nodeFactsHandler(st)).ServeHTTP)
+		r.Get("/nodes/{id}/facts-history", requireAction(st, "node.read", nodeFactsHistoryHandler(st)).ServeHTTP)
 		// SSE log stream: GET is CSRF-exempt; the handler forwards the
 		// node's TailLogs stream and stores nothing.
-		r.Get("/nodes/{id}/logs", logsHandler(opts.Sessions))
+		r.Get("/nodes/{id}/logs", requireAction(st, "node.read", logsHandler(opts.Sessions)).ServeHTTP)
 
 		r.Post("/relay-groups", createRelayGroupHandler(st, opts.PushRelays))
 		r.Get("/relay-groups", listRelayGroupsHandler(st))
@@ -209,8 +209,8 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/api-tokens", listAPITokensHandler(st))
 		r.Delete("/api-tokens/{id}", deleteAPITokenHandler(st))
 
-		r.Get("/alerts", listAlertsHandler(st))
-		r.Get("/maintenance", listMaintenanceHandler(st))
+		r.Get("/alerts", requireAction(st, "node.read", listAlertsHandler(st)).ServeHTTP)
+		r.Get("/maintenance", requireAction(st, "node.read", listMaintenanceHandler(st)).ServeHTTP)
 		r.Post("/alert-channels", createAlertChannelHandler(st))
 		r.Get("/alert-channels", listAlertChannelsHandler(st))
 		r.Put("/alert-channels/{id}", updateAlertChannelHandler(st))
@@ -218,22 +218,22 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/alert-silences", createSilenceHandler(st))
 		r.Get("/alert-silences", listSilencesHandler(st))
 		r.Delete("/alert-silences/{id}", deleteSilenceHandler(st))
-		r.Post("/nodes/{id}/maintenance", setMaintenanceHandler(st, "node"))
-		r.Delete("/nodes/{id}/maintenance", clearMaintenanceHandler(st, "node"))
+		r.Post("/nodes/{id}/maintenance", requireAction(st, "node.write", setMaintenanceHandler(st, "node")).ServeHTTP)
+		r.Delete("/nodes/{id}/maintenance", requireAction(st, "node.write", clearMaintenanceHandler(st, "node")).ServeHTTP)
 		r.Post("/deployments/{id}/maintenance", setMaintenanceHandler(st, "deployment"))
 		r.Delete("/deployments/{id}/maintenance", clearMaintenanceHandler(st, "deployment"))
 
-		r.Get("/metrics/query", metricsQueryHandler(opts.TSDB))
-		r.Get("/metrics/query_range", metricsQueryRangeHandler(opts.TSDB))
-		r.Get("/audit/logs", listAuditLogsHandler(st))
-		r.Post("/audit/verify", verifyAuditChainHandler(st))
+		r.Get("/metrics/query", requireAction(st, "node.read", metricsQueryHandler(opts.TSDB)).ServeHTTP)
+		r.Get("/metrics/query_range", requireAction(st, "node.read", metricsQueryRangeHandler(opts.TSDB)).ServeHTTP)
+		r.Get("/audit/logs", requireAction(st, "audit.read", listAuditLogsHandler(st)).ServeHTTP)
+		r.Post("/audit/verify", requireAction(st, "audit.read", verifyAuditChainHandler(st)).ServeHTTP)
 
 		r.Post("/tasks", createTaskHandler(opts.Tasks, st))
 		r.Get("/tasks", listTasksHandler(opts.Tasks))
 		r.Get("/tasks/{id}", getTaskHandler(opts.Tasks))
 		r.Post("/tasks/{id}/cancel", cancelTaskHandler(opts.Tasks))
 
-		r.Post("/baseline/apply", baselineApplyHandler(opts.Tasks, st))
+		r.Post("/baseline/apply", requireAction(st, "node.write", baselineApplyHandler(opts.Tasks, st)).ServeHTTP)
 		r.Get("/baseline/params", baselineParamsHandler(opts.Tasks, st))
 
 		r.Get("/catalog", catalogHandler(st))
@@ -324,7 +324,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/backups/{name}/download", downloadBackupHandler(opts.DataDir))
 		r.Get("/key-escrow/status", keyEscrowStatusHandler(opts.MasterKeyFile))
 
-		r.Get("/settings", getSettingsHandler(st))
+		r.Get("/settings", requireAction(st, "node.read", getSettingsHandler(st)).ServeHTTP)
 		r.Put("/settings", putSettingsHandler(st))
 	})
 	return r
