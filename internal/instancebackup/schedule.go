@@ -56,22 +56,25 @@ type Backup struct {
 
 // Options supplies the package lookup and the writer that produces an
 // archive. Write returns the sha256 it claims to have written. The
-// service hashes the file again and rejects a mismatch.
+// service hashes the file again and rejects a mismatch. SameDisk reports
+// whether the destination sits on the data disk.
 type Options struct {
-	Package func(deployment string) (*pkgformat.Package, error)
-	Write   func(dest string) (declaredSHA string, err error)
+	Package  func(deployment string) (*pkgformat.Package, error)
+	Write    func(dest string) (declaredSHA string, err error)
+	SameDisk func(dest string) bool
 }
 
 // Service stores schedules and runs them.
 type Service struct {
-	db    *sql.DB
-	pkg   func(string) (*pkgformat.Package, error)
-	write func(string) (string, error)
+	db       *sql.DB
+	pkg      func(string) (*pkgformat.Package, error)
+	write    func(string) (string, error)
+	sameDisk func(dest string) bool
 }
 
 // New binds the service to the control-plane store.
 func New(st *store.Store, opts Options) *Service {
-	return &Service{db: st.DB(), pkg: opts.Package, write: opts.Write}
+	return &Service{db: st.DB(), pkg: opts.Package, write: opts.Write, sameDisk: opts.SameDisk}
 }
 
 // SaveSchedule inserts or replaces a schedule. The interval cannot be
@@ -82,6 +85,9 @@ func (s *Service) SaveSchedule(ctx context.Context, sch Schedule, sameDiskAck bo
 	}
 	if sch.Keep < 1 {
 		return fmt.Errorf("保留份数至少为 1")
+	}
+	if s.sameDisk != nil && s.sameDisk(sch.Dest.Path) && !sameDiskAck {
+		return fmt.Errorf("备份位置与业务数据同盘，需要确认")
 	}
 	ack := 0
 	if sameDiskAck {

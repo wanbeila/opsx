@@ -88,6 +88,25 @@ func TestFailedBackupKeepsPrevious(t *testing.T) {
 	require.Equal(t, first.ID, list[0].ID)
 }
 
+func TestSameDiskNeedsAck(t *testing.T) {
+	svc, dir := testService(t, pkgWithHook(), func(int, string) error { return nil })
+	svc.sameDisk = func(string) bool { return true }
+	err := svc.SaveSchedule(context.Background(), Schedule{
+		ID: "s1", Deployment: "dep", Every: time.Hour, Keep: 1,
+		Dest: Dest{Kind: "local", Path: dir},
+	}, false)
+	require.EqualError(t, err, "备份位置与业务数据同盘，需要确认")
+	_, err = svc.load(context.Background(), "s1")
+	require.Error(t, err)
+
+	require.NoError(t, svc.SaveSchedule(context.Background(), Schedule{
+		ID: "s1", Deployment: "dep", Every: time.Hour, Keep: 1,
+		Dest: Dest{Kind: "local", Path: dir},
+	}, true))
+	_, err = svc.load(context.Background(), "s1")
+	require.NoError(t, err)
+}
+
 func TestNothingToBackup(t *testing.T) {
 	pkg, err := pkgformat.ParsePackage([]byte("apiVersion: opsx.suaniao.tech/v1alpha1\nkind: Package\nmetadata: { name: app, version: 1.0.0, revision: 1 }\n"))
 	require.NoError(t, err)
