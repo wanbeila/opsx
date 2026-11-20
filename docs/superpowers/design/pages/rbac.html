@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>用户与角色 · opsx</title>
+<style>
+:root{
+  --bg:#f7f8fa; --surface:#ffffff; --surface-2:#f3f4f6;
+  --border:#e5e7eb; --border-soft:#eef0f3;
+  --text-1:#18181b; --text-2:#6b7280; --text-3:#9ca3af;
+  --accent:#5e6ad2; --accent-soft:#eef0fb;
+  --mono:'JetBrains Mono Variable',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text-1);
+  font-family:'Inter Variable',-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;
+  font-size:14px}
+h1{letter-spacing:-.02em;margin:0}
+.layout{display:flex;height:100vh;overflow:hidden}
+.sidebar{width:220px;flex:none;background:var(--surface);border-right:1px solid var(--border-soft);display:flex;flex-direction:column}
+.brand{padding:20px 20px 16px;display:flex;align-items:center;gap:10px}
+.brand .logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#5e6ad2,#8b5cf6);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700}
+.brand .name{font-size:17px;font-weight:650}
+.nav{padding:4px 12px}
+.nav-item{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;color:var(--text-2);font-size:13px;font-weight:500;margin-bottom:2px}
+.nav-item.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.main{flex:1;display:flex;flex-direction:column;min-width:0}
+.header{height:60px;flex:none;background:var(--surface);border-bottom:1px solid var(--border-soft);padding:0 24px;display:flex;align-items:center}
+.header .title{font-size:16px;font-weight:600}
+.content{padding:24px;overflow:auto}
+.page-head{margin-bottom:16px}
+.page-head h1{font-size:20px;font-weight:650}
+.page-head .sub{color:var(--text-2);font-size:13px;margin-top:5px}
+.card{background:var(--surface);border:1px solid var(--border-soft);border-radius:10px}
+.tbl{width:100%;border-collapse:collapse;font-size:13px}
+.tbl th{text-align:left;font-size:12px;font-weight:600;color:var(--text-2);background:#fafbfc;padding:10px 16px;border-bottom:1px solid var(--border-soft)}
+.tbl td{padding:12px 16px;border-bottom:1px solid var(--border-soft)}
+.tag{display:inline-flex;font-size:12px;font-weight:500;border-radius:6px;padding:2px 8px;background:var(--surface-2);color:var(--text-2)}
+.mono{font-family:var(--mono)}
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand"><div class="logo">o</div><div class="name">opsx</div></div>
+    <nav class="nav">
+      <a class="nav-item" href="audit.html">审计</a>
+      <a class="nav-item active" href="rbac.html">用户</a>
+    </nav>
+  </aside>
+  <div class="main">
+    <header class="header"><div class="title">用户与角色</div></header>
+    <div class="content">
+      <div class="page-head">
+        <h1>用户与角色</h1>
+        <div class="sub">角色决定能做的动作，范围决定能碰到哪些服务器分组。</div>
+      </div>
+      <div class="card">
+        <table class="tbl">
+          <thead>
+            <tr><th>用户名</th><th>角色</th><th>范围</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="mono">admin</td>
+              <td><span class="tag">管理员</span></td>
+              <td>全部</td>
+            </tr>
+            <tr>
+              <td class="mono">reader</td>
+              <td><span class="tag">只读</span></td>
+              <td>edge</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

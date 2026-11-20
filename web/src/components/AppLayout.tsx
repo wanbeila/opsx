@@ -15,6 +15,7 @@ import {
   Plug,
   Lock,
   ShieldCheck,
+  Users,
   DatabaseBackup,
   Settings,
   Bell,
@@ -43,6 +44,7 @@ const menuItems = [
   { key: '/external-services', label: '外部服务', icon: <Plug size={16} /> },
   { key: '/site-secrets', label: '站点密钥', icon: <Lock size={16} /> },
   { key: '/audit', label: '审计', icon: <ShieldCheck size={16} /> },
+  { key: '/users', label: '用户', icon: <Users size={16} /> },
   { key: '/backup', label: '备份', icon: <DatabaseBackup size={16} /> },
   { key: '/settings', label: '设置', icon: <Settings size={16} /> },
 ]
@@ -65,6 +67,7 @@ const pageTitles: Record<string, string> = {
   '/external-services': '外部服务',
   '/site-secrets': '站点密钥',
   '/audit': '审计日志',
+  '/users': '用户与角色',
   '/backup': '备份恢复',
   '/settings': '系统设置',
 }

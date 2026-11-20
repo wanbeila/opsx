@@ -22,6 +22,7 @@ import Settings from './pages/Settings'
 import SiteSecrets from './pages/SiteSecrets'
 import Tasks from './pages/Tasks'
 import Tokens from './pages/Tokens'
+import Users from './pages/Users'
 
 export default function App() {
   return (
@@ -48,6 +49,7 @@ export default function App() {
         <Route path="/external-services" element={<ExternalServices />} />
         <Route path="/site-secrets" element={<SiteSecrets />} />
         <Route path="/audit" element={<Audit />} />
+        <Route path="/users" element={<Users />} />
         <Route path="/backup" element={<Backup />} />
         <Route path="/settings" element={<Settings />} />
       </Route>

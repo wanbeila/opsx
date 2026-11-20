@@ -1067,4 +1067,32 @@ export function clearDeploymentMaintenance(id: string) {
   return client.delete(`/deployments/${encodeURIComponent(id)}/maintenance`)
 }
 
+export interface UserScope {
+  groups: string[]
+  deployments: string[]
+  envs: string[]
+}
+
+export interface AccountUser {
+  username: string
+  role: string
+  scope: UserScope
+}
+
+export function currentUser() {
+  return client.get<{ username: string; role: string }>('/auth/me')
+}
+
+export function listUsers() {
+  return client.get<{ users: AccountUser[] }>('/users')
+}
+
+export function createUser(body: { username: string; password: string; role: string; scope: UserScope }) {
+  return client.post<AccountUser>('/users', body)
+}
+
+export function updateUser(username: string, body: { role: string; scope: UserScope }) {
+  return client.patch<AccountUser>(`/users/${encodeURIComponent(username)}`, body)
+}
+
 export default client
