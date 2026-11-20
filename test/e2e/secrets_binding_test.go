@@ -703,6 +703,14 @@ func TestConfigGroupApply(t *testing.T) {
 // site secret rejects rotation and stays unchanged throughout.
 func TestSiteSecretRotateDual(t *testing.T) {
 	e, serverDir := startPackageEnv(t)
+	// This test proves dual rotation. An empty policy leaves that path
+	// on the status codes it already asserted.
+	{
+		resp, raw := adminCall(t, e.client, http.MethodPut, e.base+"/api/v1/approvals/policy", e.csrf, map[string]any{
+			"operations": []string{},
+		})
+		require.Equal(t, http.StatusOK, resp.StatusCode, "approval policy: %s", raw)
+	}
 	_, port := sbTCPStub(t)
 	pkgID := sbImport(t, serverDir, sbSecretsManifest("1.0.0", "true"), sbSecretsTemplate())
 	sbRegisterExt(t, e, sbExtManifest("customer-pg", port, "agora", ""), "s3cret-pw")

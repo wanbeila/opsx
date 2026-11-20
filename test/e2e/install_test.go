@@ -84,6 +84,15 @@ func TestBackupRestoreCLI(t *testing.T) {
 	require.NoError(t, os.RemoveAll(dataDir))
 	require.NoDirExists(t, dataDir)
 
+	// The wiped directory has no approval row. Turn the policy off in a
+	// fresh database so this round-trip still proves the archive, then
+	// let restore replace that database.
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+	st, err = store.Open(filepath.Join(dataDir, "opsx.db"))
+	require.NoError(t, err)
+	require.NoError(t, st.PutSetting(context.Background(), store.ApprovalOperationsSetting, ""))
+	require.NoError(t, st.Close())
+
 	// The restore CLI recreates it from the archive.
 	require.NoError(t, runServerCLI(t, io.Discard,
 		"restore", "--backup-file", backupFile, "--data-dir", dataDir))
