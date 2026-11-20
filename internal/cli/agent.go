@@ -133,6 +133,7 @@ func newAgentUninstallCommand() *cobra.Command {
 func newAgentJoinCommand() *cobra.Command {
 	var (
 		serverURL  string
+		via        string
 		token      string
 		caPin      string
 		configPath string
@@ -154,6 +155,7 @@ func newAgentJoinCommand() *cobra.Command {
 				PKIDir:       pkiDir,
 				Identity:     features,
 				AgentVersion: version.Version,
+				Via:          via,
 			})
 			if err != nil {
 				return err
@@ -167,6 +169,7 @@ func newAgentJoinCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&serverURL, "server", "", "控制面地址，如 https://opsx.example.com:443")
+	cmd.Flags().StringVar(&via, "via", "", "中继的控制端口 host:port；证书校验仍用 --server")
 	cmd.Flags().StringVar(&token, "token", "", "一次性加入令牌")
 	cmd.Flags().StringVar(&caPin, "ca-pin", "", "CA 证书指纹（sha256:...）")
 	cmd.Flags().StringVar(&configPath, "config", defaultAgentConfig, "配置文件写入路径")

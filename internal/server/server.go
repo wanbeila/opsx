@@ -346,6 +346,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		Packages:         s.importer,
 		Artifacts:        s.artifacts,
 		Sessions:         taskSessionLookup{srv: s},
+		PushRelays:       s.pushRelayAddresses,
 		DataDir:          o.DataDir,
 		MasterKeyFile:    o.MasterKeyFile,
 		Limiter:          s.limiter,
@@ -527,6 +528,31 @@ func (s *Server) alertInterval() time.Duration {
 }
 func (s *Server) Session(nodeID string) (*Session, bool) {
 	return s.sessions.get(nodeID)
+}
+
+// pushRelayAddresses tells every connected node in group about the
+// current relay addresses. Offline nodes learn them on the next Hello.
+func (s *Server) pushRelayAddresses(ctx context.Context, group string, addrs []string) {
+	nodes, err := s.store.ListNodes(ctx)
+	if err != nil {
+		s.logger.Warn("server: list nodes for relay push", "err", err)
+		return
+	}
+	for _, n := range nodes {
+		if n.RelayGroup != group {
+			continue
+		}
+		sess, ok := s.Session(n.ID)
+		if !ok {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_, err := sess.AgentClient().SetRelays(cctx, &agentv1.RelayList{Addresses: addrs})
+		cancel()
+		if err != nil {
+			s.logger.Warn("server: push relays", "node", n.ID, "err", err)
+		}
+	}
 }
 
 // AgentClient returns the session's agent gRPC client, adapting the

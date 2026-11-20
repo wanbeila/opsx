@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -60,6 +61,7 @@ type JoinOptions struct {
 	PKIDir       string            // where to write node.key/node.crt/ca.crt/identity.json
 	Identity     identity.Features // machine identity features to submit
 	AgentVersion string            // agent version reported to the control plane
+	Via          string            // optional relay host:port; TLS still uses Server
 }
 
 // JoinResult is returned after a successful join.
@@ -90,7 +92,7 @@ func Join(ctx context.Context, o JoinOptions) (JoinResult, error) {
 
 	// 1. Fetch the CA certificate. This is the only request that skips
 	// server verification; trust is established by the pin check below.
-	caPEM, err := fetchCA(ctx, server)
+	caPEM, err := fetchCA(ctx, server, o.Via)
 	if err != nil {
 		return JoinResult{}, err
 	}
@@ -109,12 +111,10 @@ func Join(ctx context.Context, o JoinOptions) (JoinResult, error) {
 	roots.AddCert(caCert)
 	client := &http.Client{
 		Timeout: joinHTTPTimeout,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				RootCAs:    roots,
-				MinVersion: tls.VersionTLS13,
-			},
-		},
+		Transport: joinTransport(&tls.Config{
+			RootCAs:    roots,
+			MinVersion: tls.VersionTLS13,
+		}, o.Via),
 	}
 
 	// 4. Generate the node key and CSR locally; the key never leaves this
@@ -215,15 +215,13 @@ func Join(ctx context.Context, o JoinOptions) (JoinResult, error) {
 // verification is intentionally skipped for this one request: the caller
 // immediately pins the certificate by fingerprint, which is what
 // establishes trust. TLS 1.3 is still required.
-func fetchCA(ctx context.Context, server string) ([]byte, error) {
+func fetchCA(ctx context.Context, server, via string) ([]byte, error) {
 	client := &http.Client{
 		Timeout: joinHTTPTimeout,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: true, // one-time CA fetch; pinned right after
-				MinVersion:         tls.VersionTLS13,
-			},
-		},
+		Transport: joinTransport(&tls.Config{
+			InsecureSkipVerify: true, // one-time CA fetch; pinned right after
+			MinVersion:         tls.VersionTLS13,
+		}, via),
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server+caPath, nil)
 	if err != nil {
@@ -242,4 +240,17 @@ func fetchCA(ctx context.Context, server string) ([]byte, error) {
 		return nil, fmt.Errorf("agent: fetch CA: server returned %s: %s", resp.Status, bytes.TrimSpace(body))
 	}
 	return body, nil
+}
+
+// joinTransport dials via when it is set and otherwise dials the URL host.
+// TLS server name stays the control-plane URL in either case.
+func joinTransport(tlsCfg *tls.Config, via string) *http.Transport {
+	tr := &http.Transport{TLSClientConfig: tlsCfg}
+	if via != "" {
+		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", via)
+		}
+	}
+	return tr
 }

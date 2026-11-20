@@ -45,3 +45,21 @@ func TestHelloPushesRelayAddresses(t *testing.T) {
 		t.Fatal("Hello did not push relay addresses")
 	}
 }
+
+func TestRelayGroupUpdatePushesConnectedAgent(t *testing.T) {
+	srv := startTestServer(t, testOptions(t))
+	ta := testNode(t, srv)
+	got := make(chan []string, 1)
+	ta.agent = &fakeAgentService{hostname: ta.hostname, relays: got}
+	ta.connect(t, srv)
+	_, err := srv.store.DB().ExecContext(t.Context(), `UPDATE nodes SET relay_group = ? WHERE id = ?`, "edge", ta.nodeID)
+	require.NoError(t, err)
+
+	srv.pushRelayAddresses(t.Context(), "edge", []string{"10.0.0.9:7443"})
+	select {
+	case addrs := <-got:
+		require.Equal(t, []string{"10.0.0.9:7443"}, addrs)
+	case <-time.After(2 * time.Second):
+		t.Fatal("connected agent did not receive the updated relay addresses")
+	}
+}

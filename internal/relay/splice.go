@@ -60,15 +60,34 @@ func (s *Server) splice(client net.Conn, upstream string) {
 		return
 	}
 	defer up.Close()
+	cc := &countConn{Conn: client, n: &s.n}
+	uc := &countConn{Conn: up, n: &s.n}
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go s.copy(&wg, up, client)
-	go s.copy(&wg, client, up)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(uc, cc)
+		_ = up.Close()
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(cc, uc)
+		_ = client.Close()
+	}()
 	wg.Wait()
 }
 
-func (s *Server) copy(wg *sync.WaitGroup, dst, src net.Conn) {
-	defer wg.Done()
-	n, _ := io.Copy(dst, src)
-	s.n.Add(n)
+// countConn adds every byte read to n, so a long-lived session reports
+// traffic before either side closes.
+type countConn struct {
+	net.Conn
+	n *atomic.Int64
+}
+
+func (c *countConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.n.Add(int64(n))
+	}
+	return n, err
 }

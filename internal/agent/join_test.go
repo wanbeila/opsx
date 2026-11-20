@@ -19,6 +19,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -33,6 +34,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/identity"
+	"github.com/suaniao-tech/opsx/internal/relay"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -106,6 +108,39 @@ func TestJoinWritesRelays(t *testing.T) {
 	cfg, err := LoadConfig(configPath)
 	require.NoError(t, err)
 	require.Equal(t, []string{"10.0.0.8:7443"}, cfg.Relays)
+}
+
+func TestJoinViaRelay(t *testing.T) {
+	srv, svc, _, ca := newEnrollServer(t)
+	ctx := context.Background()
+	token, err := svc.CreateToken(ctx, "default", 0)
+	require.NoError(t, err)
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	via := probe.Addr().String()
+	probe.Close()
+	rctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fwd := &relay.Server{}
+	go fwd.Serve(rctx, via, srv.Listener.Addr().String())
+	require.Eventually(t, func() bool {
+		c, err := net.DialTimeout("tcp", via, 50*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		c.Close()
+		return true
+	}, 2*time.Second, 10*time.Millisecond)
+
+	dir := t.TempDir()
+	res, err := Join(ctx, JoinOptions{
+		Server: srv.URL, Via: via, Token: token, CAPin: pki.Fingerprint(ca.Cert),
+		ConfigPath: filepath.Join(dir, "agent.yaml"), PKIDir: filepath.Join(dir, "pki"),
+		Identity: testFeatures("via-1"), AgentVersion: "0.1.0",
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, res.NodeID)
+	require.Greater(t, fwd.ForwardBytes(), int64(0))
 }
 
 func TestJoinWritesPKIAndConfig(t *testing.T) {

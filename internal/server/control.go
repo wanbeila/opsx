@@ -81,8 +81,8 @@ func (c *controlService) Hello(ctx context.Context, req *agentv1.HelloRequest) (
 	}, nil
 }
 
-// pushRelays sends the node's relay-group addresses. An empty group clears
-// the agent's list. A missing group is reported to the caller.
+// pushRelays sends the node's relay-group addresses. An empty group is
+// skipped. A missing group is reported to the caller.
 func (c *controlService) pushRelays(ctx context.Context, nodeID string) error {
 	node, err := c.srv.store.GetNode(ctx, nodeID)
 	if err != nil {

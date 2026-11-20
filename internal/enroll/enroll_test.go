@@ -412,9 +412,37 @@ func TestJoinKeepsTokenWhenRelayGroupMissing(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, st.DeleteRelayGroup(ctx, "edge"))
 	_, err = svc.Join(ctx, JoinRequest{Token: token, CSR: newTestCSR(t), Identity: testIdentity("n2"), AgentVersion: "0.1.0"})
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrRelayGroupMissing)
 	id, _, _ := strings.Cut(token, ".")
 	got, err := st.GetJoinToken(ctx, id)
 	require.NoError(t, err)
 	require.Nil(t, got.UsedAt)
+}
+
+func TestJoinRejectsUnknownRoleWithoutConsuming(t *testing.T) {
+	svc, st, _ := newTestService(t)
+	ctx := context.Background()
+	token, err := svc.IssueToken(ctx, TokenSpec{Group: "default", Role: "agent"})
+	require.NoError(t, err)
+	id, _, _ := strings.Cut(token, ".")
+	_, err = st.DB().ExecContext(ctx, `UPDATE join_tokens SET role = 'gateway' WHERE id = ?`, id)
+	require.NoError(t, err)
+	_, err = svc.Join(ctx, JoinRequest{Token: token, CSR: newTestCSR(t), Identity: testIdentity("bad-role"), AgentVersion: "0.1.0"})
+	require.ErrorIs(t, err, ErrBadRole)
+	got, err := st.GetJoinToken(ctx, id)
+	require.NoError(t, err)
+	require.Nil(t, got.UsedAt)
+}
+
+func TestJoinBadSecretHidesMissingRelayGroup(t *testing.T) {
+	svc, st, _ := newTestService(t)
+	ctx := context.Background()
+	require.NoError(t, st.UpsertRelayGroup(ctx, store.RelayGroup{Name: "edge", Addresses: []string{"10.0.0.5:7443"}}))
+	token, err := svc.IssueToken(ctx, TokenSpec{Group: "default", Role: "agent", RelayGroup: "edge"})
+	require.NoError(t, err)
+	require.NoError(t, st.DeleteRelayGroup(ctx, "edge"))
+	id, secret, _ := strings.Cut(token, ".")
+	bad := id + "." + strings.Repeat("A", len(secret))
+	_, err = svc.Join(ctx, JoinRequest{Token: bad, CSR: newTestCSR(t), Identity: testIdentity("bad-secret"), AgentVersion: "0.1.0"})
+	require.ErrorIs(t, err, ErrInvalidToken)
 }

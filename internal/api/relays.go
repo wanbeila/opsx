@@ -15,6 +15,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -25,7 +26,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
-func createRelayGroupHandler(st *store.Store) http.HandlerFunc {
+func createRelayGroupHandler(st *store.Store, push func(context.Context, string, []string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Name      string   `json:"name"`
@@ -41,6 +42,10 @@ func createRelayGroupHandler(st *store.Store) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{"name": g.Name, "addresses": g.Addresses})
+		if push != nil {
+			addrs := append([]string(nil), g.Addresses...)
+			go push(context.WithoutCancel(r.Context()), g.Name, addrs)
+		}
 	}
 }
 

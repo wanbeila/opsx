@@ -19,6 +19,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"time"
@@ -106,6 +107,9 @@ type RouterOptions struct {
 	// lookup for the TailLogs SSE stream). When nil, that endpoint
 	// returns 501 until the session registry is wired in.
 	Sessions task.SessionLookup
+	// PushRelays is called after a relay group is saved, with the group
+	// name and its addresses. Nil means nobody is connected to notify.
+	PushRelays func(ctx context.Context, group string, addresses []string)
 	// Drift backs the configuration-drift and file-patch endpoints.
 	// When nil, they return 501 until the drift service is wired in.
 	Drift *drift.Service
@@ -193,7 +197,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		// node's TailLogs stream and stores nothing.
 		r.Get("/nodes/{id}/logs", logsHandler(opts.Sessions))
 
-		r.Post("/relay-groups", createRelayGroupHandler(st))
+		r.Post("/relay-groups", createRelayGroupHandler(st, opts.PushRelays))
 		r.Get("/relay-groups", listRelayGroupsHandler(st))
 		r.Delete("/relay-groups/{name}", deleteRelayGroupHandler(st))
 

@@ -18,6 +18,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/suaniao-tech/opsx/internal/agent/artifact"
 )
@@ -26,6 +27,10 @@ import (
 // calls fetch, which must put the object in the cache, and then serves it.
 // sha256 values that are not 64 lowercase hex characters get 400.
 func ServeArtifacts(ctx context.Context, listen string, cache *artifact.Cache, fetch func(ctx context.Context, sha string) error) error {
+	var (
+		mu       sync.Mutex
+		inflight = map[string]*artifactFill{}
+	)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/artifacts/", func(w http.ResponseWriter, r *http.Request) {
 		sha := strings.TrimPrefix(r.URL.Path, "/api/v1/artifacts/")
@@ -34,7 +39,7 @@ func ServeArtifacts(ctx context.Context, listen string, cache *artifact.Cache, f
 			return
 		}
 		if _, ok := cache.Get(sha); !ok {
-			if fetch == nil || fetch(r.Context(), sha) != nil {
+			if err := fillOnce(r.Context(), sha, fetch, &mu, inflight); err != nil {
 				http.NotFound(w, r)
 				return
 			}
@@ -55,6 +60,38 @@ func ServeArtifacts(ctx context.Context, listen string, cache *artifact.Cache, f
 		return ctx.Err()
 	}
 	return err
+}
+
+type artifactFill struct {
+	done chan struct{}
+	err  error
+}
+
+// fillOnce runs fetch once per sha256 even when several clients miss
+// together. The fetch itself is not cancelled when the first client leaves.
+func fillOnce(ctx context.Context, sha string, fetch func(context.Context, string) error, mu *sync.Mutex, inflight map[string]*artifactFill) error {
+	if fetch == nil {
+		return http.ErrMissingFile
+	}
+	mu.Lock()
+	if f, ok := inflight[sha]; ok {
+		mu.Unlock()
+		select {
+		case <-f.done:
+			return f.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	f := &artifactFill{done: make(chan struct{})}
+	inflight[sha] = f
+	mu.Unlock()
+	f.err = fetch(context.WithoutCancel(ctx), sha)
+	close(f.done)
+	mu.Lock()
+	delete(inflight, sha)
+	mu.Unlock()
+	return f.err
 }
 
 func hexSHA(s string) bool {

@@ -21,6 +21,8 @@ import (
 	"encoding/hex"
 	"io"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,4 +63,48 @@ func TestRelayCacheHitDoesNotRefetch(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.Equal(t, body, got)
 	require.Zero(t, fetches)
+}
+
+func TestRelayCacheMissFetchesOnce(t *testing.T) {
+	cache := artifact.NewCache(t.TempDir(), 0)
+	body := []byte("shared-artifact")
+	sumBytes := sha256.Sum256(body)
+	sum := hex.EncodeToString(sumBytes[:])
+	var fetches atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := freeAddr(t)
+	go ServeArtifacts(ctx, addr, cache, func(context.Context, string) error {
+		fetches.Add(1)
+		time.Sleep(80 * time.Millisecond)
+		_, err := cache.Put(sum, bytes.NewReader(body))
+		return err
+	})
+	var ready *http.Response
+	var err error
+	for i := 0; i < 50; i++ {
+		ready, err = http.Get("http://" + addr + "/api/v1/artifacts/" + hex.EncodeToString(bytes.Repeat([]byte{0}, 32)))
+		if err == nil {
+			ready.Body.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := http.Get("http://" + addr + "/api/v1/artifacts/" + sum)
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+			_, _ = io.ReadAll(resp.Body)
+		}()
+	}
+	wg.Wait()
+	require.Equal(t, int32(1), fetches.Load())
 }

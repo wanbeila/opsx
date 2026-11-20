@@ -25,8 +25,9 @@ import (
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 )
 
-// PreferredRelayInterval is how often a connected agent retries the first
-// relay address.
+// PreferredRelayInterval is how often a new dial tries the first relay
+// before the one that is currently active. A live session is not torn
+// down to make that attempt.
 const PreferredRelayInterval = 30 * time.Second
 
 // DialOrder returns relay indexes to try. An empty list means dial the

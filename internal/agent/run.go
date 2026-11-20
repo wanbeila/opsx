@@ -317,6 +317,7 @@ type runner struct {
 
 	certMu sync.Mutex
 
+	relayMu       sync.Mutex
 	activeRelay   int
 	lastPreferred time.Time
 	role          pki.Role
@@ -395,17 +396,29 @@ func (r *runner) currentCert() *tls.Certificate {
 
 // dialAny tries every configured server in order, returning the first
 // successful session.
+func (r *runner) relays() []string {
+	r.relayMu.Lock()
+	defer r.relayMu.Unlock()
+	return append([]string(nil), r.opts.Config.Relays...)
+}
+
+func (r *runner) setRelays(addrs []string) {
+	r.relayMu.Lock()
+	r.opts.Config.Relays = append([]string(nil), addrs...)
+	r.relayMu.Unlock()
+}
+
 func (r *runner) dialAny(ctx context.Context) (*yamux.Session, bool) {
-	if len(r.opts.Config.Relays) > 0 {
-		order, next := relay.DialOrder(r.opts.Config.Relays, r.activeRelay, time.Now(), r.lastPreferred)
+	if relays := r.relays(); len(relays) > 0 {
+		order, next := relay.DialOrder(relays, r.activeRelay, time.Now(), r.lastPreferred)
 		r.lastPreferred = next
 		for _, i := range order {
-			sess, err := r.dialRelay(ctx, r.opts.Config.Relays[i])
+			sess, err := r.dialRelay(ctx, relays[i])
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, false
 				}
-				r.logDialError(r.opts.Config.Relays[i], err)
+				r.logDialError(relays[i], err)
 				continue
 			}
 			if ctx.Err() != nil {
@@ -414,9 +427,9 @@ func (r *runner) dialAny(ctx context.Context) (*yamux.Session, bool) {
 			}
 			r.activeRelay = i
 			if r.fetcher != nil {
-				_ = r.fetcher.UseRelay(r.opts.Config.Relays[i])
+				_ = r.fetcher.UseRelay(relays[i])
 			}
-			r.log.Info("agent: connected", "relay", r.opts.Config.Relays[i])
+			r.log.Info("agent: connected", "relay", relays[i])
 			return sess, true
 		}
 		return nil, false
@@ -440,16 +453,18 @@ func (r *runner) dialAny(ctx context.Context) (*yamux.Session, bool) {
 	return nil, false
 }
 
-// dialRelay reaches the control plane through one relay. Task 3 replaces
-// the body with DialVia; until then a configured relay does not fall
-// back to a direct server.
+// dialRelay reaches the control plane through one relay. The session is
+// dialled on a detached context, same as dialServer, so cancellation can
+// still send the shutting-down heartbeat.
 func (r *runner) dialRelay(ctx context.Context, relayAddr string) (*yamux.Session, error) {
 	if len(r.opts.Config.Servers) == 0 {
 		return nil, errors.New("agent: no servers configured")
 	}
-	return wire.DialVia(ctx, r.opts.Config.Servers[0], r.tlsCfg, r.opts.Version, func(ctx context.Context, _, _ string) (net.Conn, error) {
-		var d net.Dialer
-		return d.DialContext(ctx, "tcp", relayAddr)
+	return r.dialDetached(ctx, func(ctx context.Context) (*yamux.Session, error) {
+		return wire.DialVia(ctx, r.opts.Config.Servers[0], r.tlsCfg, r.opts.Version, func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", relayAddr)
+		})
 	})
 }
 
@@ -495,18 +510,27 @@ func controlTCP(serverURL string) (string, error) {
 // cancellation long enough to send the shutting-down heartbeat, and is
 // torn down explicitly instead. ctx still bounds the dial attempt itself.
 func (r *runner) dialServer(ctx context.Context, server string) (*yamux.Session, error) {
+	return r.dialDetached(ctx, func(ctx context.Context) (*yamux.Session, error) {
+		return wire.Dial(ctx, server, r.tlsCfg, r.opts.Version)
+	})
+}
+
+// dialDetached runs dial on a context that outlives ctx. wire.Dial ties
+// the websocket lifetime to the context it is given, and the connection
+// must stay usable after cancellation long enough to send the
+// shutting-down heartbeat. ctx still bounds the dial attempt itself.
+func (r *runner) dialDetached(ctx context.Context, dial func(context.Context) (*yamux.Session, error)) (*yamux.Session, error) {
 	type dialResult struct {
 		sess *yamux.Session
 		err  error
 	}
 	ch := make(chan dialResult, 1)
 	go func() {
-		sess, err := wire.Dial(context.WithoutCancel(ctx), server, r.tlsCfg, r.opts.Version)
+		sess, err := dial(context.WithoutCancel(ctx))
 		ch <- dialResult{sess: sess, err: err}
 	}()
 	select {
 	case <-ctx.Done():
-		// Close the session if the dial completes after cancellation.
 		go func() {
 			if res := <-ch; res.sess != nil {
 				res.sess.Close()
@@ -577,10 +601,8 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 	scraper := metrics.NewScraper(nodeID, pusher, r.log)
 	agentv1.RegisterAgentServiceServer(agentSrv, &agentService{
 		Service: taskSvc, collector: r.opts.Facts, scraper: scraper,
-		configPath: r.opts.ConfigPath,
-		applyRelays: func(addrs []string) {
-			r.opts.Config.Relays = append([]string(nil), addrs...)
-		},
+		configPath:  r.opts.ConfigPath,
+		applyRelays: r.setRelays,
 	})
 	go func() { _ = agentSrv.Serve(sess) }()
 	defer agentSrv.Stop()

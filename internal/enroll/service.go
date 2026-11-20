@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -37,6 +38,14 @@ import (
 // ErrBadCSR is returned when the submitted CSR cannot be parsed or fails
 // validation. It is reported before the join token is consumed.
 var ErrBadCSR = errors.New("bad CSR")
+
+// ErrRelayGroupMissing means the token names a relay group that is gone.
+// The token is not consumed.
+var ErrRelayGroupMissing = errors.New("relay group not found")
+
+// ErrBadRole means the token's role is neither agent nor relay. The token
+// is not consumed.
+var ErrBadRole = errors.New("invalid join role")
 
 // Service implements agent enrollment on the control plane.
 type Service struct {
@@ -105,12 +114,16 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		}
 		return JoinResponse{}, err
 	}
+	now := s.now()
+	if !secretMatches(tok.SecretHash, secretHash) || tok.UsedAt != nil || !tok.ExpiresAt.After(now) {
+		return JoinResponse{}, ErrInvalidToken
+	}
 	var relays []string
 	if tok.RelayGroup != "" {
 		g, err := s.Store.GetRelayGroup(ctx, tok.RelayGroup)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
-				return JoinResponse{}, fmt.Errorf("enroll: relay group %q not found", tok.RelayGroup)
+				return JoinResponse{}, ErrRelayGroupMissing
 			}
 			return JoinResponse{}, err
 		}
@@ -120,6 +133,9 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 	if role == "" {
 		role = pki.RoleAgent
 	}
+	if role != pki.RoleAgent && role != pki.RoleRelay {
+		return JoinResponse{}, ErrBadRole
+	}
 
 	// 4. Generate the node ID.
 	u, err := uuid.NewV7()
@@ -127,7 +143,6 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		return JoinResponse{}, fmt.Errorf("enroll: generate node id: %w", err)
 	}
 	nodeID := u.String()
-	now := s.now()
 
 	// 5. Consume the token atomically.
 	tok, err = s.Store.ConsumeJoinToken(ctx, id, secretHash, now, nodeID)
@@ -181,6 +196,10 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 // validateCSR parses and checks a DER-encoded CSR. It mirrors the checks
 // performed by pki.CA.SignNode so invalid CSRs are rejected before the join
 // token is consumed.
+func secretMatches(stored, got []byte) bool {
+	return len(stored) == len(got) && subtle.ConstantTimeCompare(stored, got) == 1
+}
+
 func validateCSR(csrDER []byte) error {
 	csr, err := x509.ParseCertificateRequest(csrDER)
 	if err != nil {

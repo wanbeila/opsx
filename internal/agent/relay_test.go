@@ -15,6 +15,11 @@
 package agent
 
 import (
+	"context"
+	"crypto/tls"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -22,6 +27,7 @@ import (
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/relay"
+	"github.com/suaniao-tech/opsx/internal/wire"
 )
 
 func TestEmptyRelaysDialsServers(t *testing.T) {
@@ -44,4 +50,45 @@ func TestSetRelaysPersistsConfig(t *testing.T) {
 	cfg, err := LoadConfig(path)
 	require.NoError(t, err)
 	require.Equal(t, []string{"10.0.0.5:7443"}, cfg.Relays)
+}
+
+func TestDialRelayOutlivesCancel(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sess, err := wire.Accept(w, r)
+		if err != nil {
+			return
+		}
+		time.Sleep(time.Second)
+		sess.Close()
+	}))
+	defer srv.Close()
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	via := probe.Addr().String()
+	probe.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go (&relay.Server{}).Serve(ctx, via, srv.Listener.Addr().String())
+	require.Eventually(t, func() bool {
+		c, err := net.DialTimeout("tcp", via, 50*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		c.Close()
+		return true
+	}, 2*time.Second, 10*time.Millisecond)
+
+	runner := &runner{
+		opts:   Options{Config: Config{Servers: []string{srv.URL}}, Version: "test"},
+		tlsCfg: &tls.Config{InsecureSkipVerify: true},
+	}
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	sess, err := runner.dialRelay(dialCtx, via)
+	require.NoError(t, err)
+	dialCancel()
+	time.Sleep(50 * time.Millisecond)
+	stream, err := sess.Open()
+	require.NoError(t, err)
+	stream.Close()
+	sess.Close()
 }

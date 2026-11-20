@@ -18,6 +18,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -100,8 +101,47 @@ func TestRelaySampleIncludesForwardBytes(t *testing.T) {
 	_, err = io.ReadFull(conn, buf)
 	require.NoError(t, err)
 	require.Equal(t, "hello", string(buf))
-	conn.Close()
 	require.Eventually(t, func() bool { return s.ForwardBytes() == 10 }, time.Second, 10*time.Millisecond)
+	conn.Close()
+}
+
+func TestSpliceClosesClientWhenUpstreamEnds(t *testing.T) {
+	up := listenLocal(t)
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := up.Accept()
+		if err != nil {
+			return
+		}
+		accepted <- c
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	addr := freeAddr(t)
+	go (&Server{}).Serve(ctx, addr, up.Addr().String())
+
+	var conn net.Conn
+	var err error
+	for i := 0; i < 50; i++ {
+		conn, err = net.Dial("tcp", addr)
+		if err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.NoError(t, err)
+	defer conn.Close()
+	var upstream net.Conn
+	select {
+	case upstream = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream did not accept")
+	}
+	require.NoError(t, upstream.Close())
+	_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	_, err = conn.Read(make([]byte, 1))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
 }
 
 func listenLocal(t *testing.T) net.Listener {

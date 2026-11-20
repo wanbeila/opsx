@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 )
 
@@ -74,7 +75,13 @@ func (s *Service) handleJoin(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid join token", http.StatusUnauthorized)
 		case errors.Is(err, ErrBadCSR):
 			http.Error(w, "bad CSR", http.StatusBadRequest)
+		case errors.Is(err, ErrBadRole):
+			http.Error(w, "invalid join role", http.StatusBadRequest)
+		case errors.Is(err, ErrRelayGroupMissing):
+			slog.Warn("enroll: join relay group missing", "err", err)
+			http.Error(w, "relay group not found", http.StatusConflict)
 		default:
+			slog.Error("enroll: join", "err", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 		}
 		return
