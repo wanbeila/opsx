@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/change"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
@@ -110,6 +111,10 @@ func putSettingsHandler(st *store.Store) http.HandlerFunc {
 // Other known keys keep the historical non-empty rule only.
 func validateSetting(key, val string) error {
 	switch key {
+	case "audit_retention":
+		if _, err := audit.ParseRetention(val); err != nil {
+			return err
+		}
 	case "drift_interval":
 		n, err := strconv.Atoi(val)
 		if err != nil || n < 30 {
