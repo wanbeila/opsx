@@ -1,0 +1,143 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package instancebackup
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/suaniao-tech/opsx/internal/pkgformat"
+	"github.com/suaniao-tech/opsx/internal/store"
+)
+
+func TestRunKeepsNamedCopies(t *testing.T) {
+	svc, dir := testService(t, pkgWithHook(), func(n int, dest string) error {
+		return os.WriteFile(dest, []byte("backup-body-"+string(rune('a'+n))), 0o644)
+	})
+	require.NoError(t, svc.SaveSchedule(context.Background(), Schedule{
+		ID: "s1", Deployment: "dep", Every: time.Hour, Keep: 2,
+		Dest: Dest{Kind: "local", Path: dir},
+	}, true))
+
+	var kept []Backup
+	for i := 0; i < 3; i++ {
+		b, err := svc.Run(context.Background(), "s1", time.Unix(int64(1_700_000_000+i), 0))
+		require.NoError(t, err)
+		data, err := os.ReadFile(b.Path)
+		require.NoError(t, err)
+		sum := sha256.Sum256(data)
+		require.Equal(t, hex.EncodeToString(sum[:]), b.SHA256)
+		kept = append(kept, b)
+	}
+	list, err := svc.List(context.Background(), "s1")
+	require.NoError(t, err)
+	require.Len(t, list, 2)
+	require.Equal(t, kept[1].ID, list[0].ID)
+	require.Equal(t, kept[2].ID, list[1].ID)
+	_, err = os.Stat(kept[0].Path)
+	require.True(t, os.IsNotExist(err))
+}
+
+func TestFailedBackupKeepsPrevious(t *testing.T) {
+	full := []byte("good-content-ok")
+	sum := sha256.Sum256(full)
+	declared := hex.EncodeToString(sum[:])
+	svc, dir := testServiceDeclared(t, pkgWithHook(), func(n int, dest string) (string, error) {
+		if err := os.WriteFile(dest, full, 0o644); err != nil {
+			return "", err
+		}
+		if n == 2 {
+			if err := os.Truncate(dest, 2); err != nil {
+				return "", err
+			}
+		}
+		return declared, nil
+	})
+	require.NoError(t, svc.SaveSchedule(context.Background(), Schedule{
+		ID: "s1", Deployment: "dep", Every: time.Hour, Keep: 2,
+		Dest: Dest{Kind: "local", Path: dir},
+	}, true))
+	first, err := svc.Run(context.Background(), "s1", time.Unix(1_700_000_000, 0))
+	require.NoError(t, err)
+	_, err = svc.Run(context.Background(), "s1", time.Unix(1_700_000_001, 0))
+	require.Error(t, err)
+	_, statErr := os.Stat(first.Path)
+	require.NoError(t, statErr)
+	list, err := svc.List(context.Background(), "s1")
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.Equal(t, first.ID, list[0].ID)
+}
+
+func TestNothingToBackup(t *testing.T) {
+	pkg, err := pkgformat.ParsePackage([]byte("apiVersion: opsx.suaniao.tech/v1alpha1\nkind: Package\nmetadata: { name: app, version: 1.0.0, revision: 1 }\n"))
+	require.NoError(t, err)
+	svc, dir := testService(t, pkg, func(int, string) error { return nil })
+	require.NoError(t, svc.SaveSchedule(context.Background(), Schedule{
+		ID: "s1", Deployment: "dep", Every: time.Hour, Keep: 1,
+		Dest: Dest{Kind: "local", Path: dir},
+	}, true))
+	_, err = svc.Run(context.Background(), "s1", time.Unix(1_700_000_000, 0))
+	require.EqualError(t, err, "这个实例没有可备份的内容")
+}
+
+func pkgWithHook() *pkgformat.Package {
+	pkg, err := pkgformat.ParsePackage([]byte("apiVersion: opsx.suaniao.tech/v1alpha1\nkind: Package\nmetadata: { name: db, version: 1.0.0, revision: 1 }\nhooks:\n  backup: { builtin: postgres.dump }\n"))
+	if err != nil {
+		panic(err)
+	}
+	return pkg
+}
+
+func testService(t *testing.T, pkg *pkgformat.Package, write func(n int, dest string) error) (*Service, string) {
+	t.Helper()
+	n := 0
+	return testServiceDeclared(t, pkg, func(call int, dest string) (string, error) {
+		n = call
+		if err := write(n, dest); err != nil {
+			return "", err
+		}
+		data, err := os.ReadFile(dest)
+		if err != nil {
+			return "", err
+		}
+		sum := sha256.Sum256(data)
+		return hex.EncodeToString(sum[:]), nil
+	})
+}
+
+func testServiceDeclared(t *testing.T, pkg *pkgformat.Package, write func(n int, dest string) (string, error)) (*Service, string) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "opsx.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { st.Close() })
+	dir := t.TempDir()
+	n := 0
+	svc := New(st, Options{
+		Package: func(string) (*pkgformat.Package, error) { return pkg, nil },
+		Write: func(dest string) (string, error) {
+			n++
+			return write(n, dest)
+		},
+	})
+	return svc, dir
+}

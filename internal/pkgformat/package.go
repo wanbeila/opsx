@@ -104,6 +104,22 @@ func (p *Package) ID() string {
 	return fmt.Sprintf("%s-%s-%d", p.Metadata.Name, p.Metadata.Version, p.Metadata.Revision)
 }
 
+// HookBuiltin returns the builtin name of one hook. A missing hook
+// returns an empty name and a nil error.
+func HookBuiltin(hooks map[string]yaml.Node, name string) (string, error) {
+	node, ok := hooks[name]
+	if !ok || node.Kind == 0 {
+		return "", nil
+	}
+	var body struct {
+		Builtin string `yaml:"builtin"`
+	}
+	if err := node.Decode(&body); err != nil {
+		return "", fmt.Errorf("pkgformat: hook %s: %w", name, err)
+	}
+	return body.Builtin, nil
+}
+
 // ParsePackage decodes a package.yaml manifest. Unknown fields are
 // tolerated; structural checks are performed separately by Validate.
 func ParsePackage(b []byte) (*Package, error) {
