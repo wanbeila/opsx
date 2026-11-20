@@ -133,6 +133,9 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 		if err != nil {
 			return nil, fmt.Errorf("product: replacement of %q: external service %q: %w", comp, extName, err)
 		}
+		if es.Retired {
+			return nil, fmt.Errorf("product: external service %q is retired", extName)
+		}
 		replaced[comp] = extName
 		extVersions[comp] = es.Version
 	}

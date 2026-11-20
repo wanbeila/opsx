@@ -239,8 +239,12 @@ func (s *Service) prepareUpgrade(ctx context.Context, p *store.InstalledProduct,
 		if !bc.ReplaceableByExternal {
 			return nil, fmt.Errorf("product: upgraded component %q is not replaceable_by_external but replaces external service %q", comp, replaced[comp])
 		}
-		if _, err := s.store.GetExternalService(ctx, replaced[comp]); err != nil {
+		es, err := s.store.GetExternalService(ctx, replaced[comp])
+		if err != nil {
 			return nil, fmt.Errorf("product: replacement of %q: external service %q: %w", comp, replaced[comp], err)
+		}
+		if es.Retired {
+			return nil, fmt.Errorf("product: external service %q is retired", replaced[comp])
 		}
 	}
 

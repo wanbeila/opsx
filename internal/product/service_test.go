@@ -799,3 +799,21 @@ func TestDeleteFailedCascades(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, deps, "component deployments must be cascade-deleted")
 }
+
+func TestRetiredExternalRejectsReplacement(t *testing.T) {
+	st := openStore(t)
+	putBundle(t, st, "agora", "2.3.0", replacementBundle)
+	putExternal(t, st, "customer-pg", "postgres", "17.5")
+	require.NoError(t, st.SetExternalServiceRetired(context.Background(), "customer-pg", true))
+	svc := newTestService(t, st, nil)
+	ctx := context.Background()
+
+	_, err := svc.Install(ctx, "agora", "2.3.0", InstallOptions{
+		Topology:     "single",
+		Replacements: map[string]string{"postgres": "customer-pg"},
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "retired")
+	_, err = st.GetInstalledProduct(ctx, "agora")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
