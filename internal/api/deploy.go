@@ -130,10 +130,6 @@ type deployPackage struct {
 // the handler must not write an audit entry itself.
 func deployHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if svc == nil {
-			writeError(w, http.StatusNotImplemented, "task service not configured")
-			return
-		}
 		var req deployRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
@@ -147,6 +143,13 @@ func deployHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 		targets, status, err := expandDeployTargets(r.Context(), st, req)
 		if err != nil {
 			writeError(w, status, err.Error())
+			return
+		}
+		if !deployTargetsInScope(w, r, st, targets) {
+			return
+		}
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "task service not configured")
 			return
 		}
 		dp, status, err := loadDeployPackage(r.Context(), st, req.PackageID)
@@ -196,13 +199,17 @@ func deployPreviewHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "node_id is required")
 			return
 		}
-		if _, err := st.GetNode(r.Context(), req.NodeID); err != nil {
+		n, err := st.GetNode(r.Context(), req.NodeID)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "node not found")
 				return
 			}
 			slog.Error("api: get node for deploy preview", "node_id", req.NodeID, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if !hideOutOfScope(w, r, st, n.Group) {
 			return
 		}
 		dp, status, err := loadDeployPackage(r.Context(), st, req.PackageID)
@@ -313,6 +320,20 @@ func expandDeployTargets(ctx context.Context, st *store.Store, req deployRequest
 		}
 		return targets, 0, nil
 	}
+}
+
+// deployTargetsInScope rejects the whole request when any resolved node
+// sits outside the caller's group scope.
+func deployTargetsInScope(w http.ResponseWriter, r *http.Request, st *store.Store, targets []deployTarget) bool {
+	for _, tgt := range targets {
+		if tgt.node == nil {
+			continue
+		}
+		if !hideOutOfScope(w, r, st, tgt.node.Group) {
+			return false
+		}
+	}
+	return true
 }
 
 // loadDeployPackage reads and parses the package record for deployment.

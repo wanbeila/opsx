@@ -139,10 +139,6 @@ func taskStepViews(spec []byte) ([]taskStepView, error) {
 // the handler must not write an audit entry itself.
 func createTaskHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if svc == nil {
-			writeError(w, http.StatusNotImplemented, "task service not configured")
-			return
-		}
 		var req createTaskRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
@@ -190,13 +186,21 @@ func createTaskHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 				TimeoutSeconds: s.TimeoutSeconds,
 			})
 		}
-		if _, err := st.GetNode(r.Context(), req.NodeID); err != nil {
+		n, err := st.GetNode(r.Context(), req.NodeID)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "node not found")
 				return
 			}
 			slog.Error("api: get node for task", "node_id", req.NodeID, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if !hideOutOfScope(w, r, st, n.Group) {
+			return
+		}
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "task service not configured")
 			return
 		}
 		t, err := svc.Create(r.Context(), req.NodeID, req.Instance, steps)

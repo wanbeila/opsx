@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -55,6 +56,17 @@ type StoredEntry struct {
 	ID       int64
 	PrevHash []byte
 	Hash     []byte
+}
+
+// AppendTx writes e on tx without committing. The caller owns the
+// transaction, so a later rollback removes the record together with the
+// caller's other writes.
+func AppendTx(ctx context.Context, tx *sql.Tx, e Entry) error {
+	prevHash, err := lastHash(ctx, tx)
+	if err != nil {
+		return err
+	}
+	return insertEntry(ctx, tx, e, prevHash, computeHash(e, prevHash))
 }
 
 // Log appends e to the audit log, chaining it to the previous record.

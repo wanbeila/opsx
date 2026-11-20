@@ -28,6 +28,33 @@ import (
 
 // openTestStore opens a fresh store in a temporary directory and
 // registers cleanup.
+func TestAppendTxRollsBackWithCaller(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, st.PutSetting(ctx, store.SeparationSetting, "on"))
+	tx, err := st.DB().BeginTx(ctx, nil)
+	require.NoError(t, err)
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO settings (name, value) VALUES (?, ?)
+		 ON CONFLICT(name) DO UPDATE SET value = excluded.value`,
+		store.SeparationSetting, "")
+	require.NoError(t, err)
+	require.NoError(t, AppendTx(ctx, tx, Entry{
+		Timestamp: time.UnixMilli(1_700_000_000_000),
+		Actor:     "cli",
+		Action:    "separation.disable",
+		Result:    "success",
+	}))
+	require.NoError(t, tx.Rollback())
+
+	got, err := st.GetSetting(ctx, store.SeparationSetting)
+	require.NoError(t, err)
+	require.Equal(t, "on", got)
+	entries, err := ListAction(ctx, st, "separation.disable", time.UnixMilli(0))
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
 func openTestStore(t *testing.T) *store.Store {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "audit.db"))

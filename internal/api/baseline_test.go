@@ -581,6 +581,7 @@ func TestBaselineEndpointsNotConfigured(t *testing.T) {
 	st := openTestStore(t)
 	h := NewRouter(st, RouterOptions{CSRFEnabled: true})
 	sess := newSession(t, st)
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "prod"))
 
 	w := getTask(t, h, sess, "/api/v1/baseline/params?node_id=node-1")
 	require.Equal(t, http.StatusNotImplemented, w.Code)

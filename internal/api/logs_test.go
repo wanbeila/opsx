@@ -348,8 +348,8 @@ func TestSSELogsStreamError(t *testing.T) {
 	require.Contains(t, errBody.Error, "journalctl exited")
 }
 
-// TestSSELogsOfflineNode503 checks that a node without a live session
-// (offline or unknown) yields 503 with the JSON error shape.
+// TestSSELogsOfflineNode503 checks that an offline node yields 503 with
+// the JSON error shape, and an unknown node is 404.
 func TestSSELogsOfflineNode503(t *testing.T) {
 	st := openTestStore(t)
 	h := newLogsTestRouter(t, st, logsSessions{})
@@ -363,11 +363,11 @@ func TestSSELogsOfflineNode503(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
 	require.Contains(t, body["error"], "offline")
 
-	// An unknown node has no session either.
+	// An unknown node is hidden before the session lookup.
 	req := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/nodes/no-such-node/logs?source=journald&unit=opsx-docker", nil), sess)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	require.Equal(t, http.StatusNotFound, rec.Code)
 }
 
 // TestSSELogsRequiresSession checks the endpoint sits behind session
@@ -388,6 +388,7 @@ func TestSSELogsRequiresSession(t *testing.T) {
 // before any agent RPC.
 func TestSSELogsValidation(t *testing.T) {
 	st := openTestStore(t)
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "prod"))
 	client := &logsAgentClient{tailFn: fixedLogLines(nil)}
 	h := newLogsTestRouter(t, st, logsSessions{"node-1": client})
 	sess := newSession(t, st)
@@ -412,6 +413,7 @@ func TestSSELogsValidation(t *testing.T) {
 // session registry is wired in.
 func TestSSELogsNotConfigured(t *testing.T) {
 	st := openTestStore(t)
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "prod"))
 	h := NewRouter(st, RouterOptions{CSRFEnabled: true})
 	sess := newSession(t, st)
 

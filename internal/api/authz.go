@@ -19,6 +19,8 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/store"
@@ -34,6 +36,12 @@ func requireAction(st *store.Store, action string, next http.Handler) http.Handl
 			return
 		}
 		if !authz.Allows(user.Role, action) {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		// No resource in this product has an environment column yet.
+		// A non-empty env scope therefore matches nothing.
+		if !authz.ScopeAllows(user.Role, user.Scope, authz.Resource{}) {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -65,4 +73,43 @@ func scopeAllows(w http.ResponseWriter, r *http.Request, st *store.Store, res au
 		return false, false
 	}
 	return authz.ScopeAllows(user.Role, user.Scope, res), true
+}
+
+// requireNodeScope returns 404 when the node in the URL is outside the
+// session user's group scope. Missing nodes are also 404.
+func requireNodeScope(st *store.Store, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		n, err := st.GetNode(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		if err != nil {
+			slog.Error("api: scope node", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if !hideOutOfScope(w, r, st, n.Group) {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// requireDeploymentScope returns 404 when the deployment id in the URL
+// is outside the session user's deployment scope.
+func requireDeploymentScope(st *store.Store, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, ok := loadActionUser(w, r, st)
+		if !ok {
+			return
+		}
+		id := chi.URLParam(r, "id")
+		if !authz.ScopeAllows(user.Role, user.Scope, authz.Resource{DeploymentID: id}) {
+			writeError(w, http.StatusNotFound, "deployment not found")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

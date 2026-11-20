@@ -27,7 +27,8 @@ import (
 const SeparationSetting = "separation_of_duties"
 
 // ErrSeparationIncomplete means the assignment map does not give every
-// existing user exactly one separation-of-duties role.
+// existing user exactly one separation-of-duties role, or it leaves nobody
+// who can manage users.
 var ErrSeparationIncomplete = errors.New("separation assignments incomplete")
 
 // EnableSeparation assigns each existing user a separation role and turns
@@ -67,6 +68,15 @@ func (s *Store) EnableSeparation(ctx context.Context, assignments map[string]str
 		return fmt.Errorf("store: list users for separation: %w", err)
 	}
 	if len(seen) != len(assignments) {
+		return ErrSeparationIncomplete
+	}
+	managers := 0
+	for _, role := range assignments {
+		if authz.Allows(role, "user.manage") {
+			managers++
+		}
+	}
+	if managers == 0 {
 		return ErrSeparationIncomplete
 	}
 	for username, role := range assignments {

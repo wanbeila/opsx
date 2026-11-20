@@ -149,7 +149,7 @@ func TestRouterRoutesRegistered(t *testing.T) {
 		{http.MethodGet, "/api/v1/metrics/query", http.StatusNotImplemented},
 		{http.MethodGet, "/api/v1/metrics/query_range", http.StatusNotImplemented},
 		{http.MethodGet, "/api/v1/audit/logs", http.StatusOK},
-		{http.MethodPost, "/api/v1/tasks", http.StatusNotImplemented},
+		{http.MethodPost, "/api/v1/tasks", http.StatusBadRequest},
 		{http.MethodGet, "/api/v1/tasks", http.StatusNotImplemented},
 		{http.MethodGet, "/api/v1/tasks/task-1", http.StatusNotImplemented},
 		{http.MethodPost, "/api/v1/tasks/task-1/cancel", http.StatusNotImplemented},

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/authz"
+	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -304,6 +306,83 @@ func TestSeparationEnableRequiresEveryUser(t *testing.T) {
 	} else {
 		require.ErrorIs(t, err, store.ErrNotFound)
 	}
+}
+
+func TestScopeBlocksOtherGroupUse(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	createTestNode(t, st, testAPINode("edge-1", store.StatusOnline, "edge"))
+	createTestNode(t, st, testAPINode("prod-1", store.StatusOnline, "prod"))
+	sess := sessionFor(t, st, "ops", "ops", authz.Scope{Groups: []string{"edge"}})
+	until := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/nodes/prod-1/maintenance", strings.NewReader(`{"until":"`+until+`","reason":"x"}`)), sess)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusNotFound, w.Code)
+
+	body := `{"node_id":"prod-1","steps":[{"id":"s","idempotency_key":"k","module":"shell"}]}`
+	req = withSession(httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(body)), sess)
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusNotFound, w.Code)
+
+	req = withSession(httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(strings.ReplaceAll(body, "prod-1", "edge-1"))), sess)
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusNotImplemented, w.Code)
+}
+
+func TestEnvScopeRejectsUntaggedNodes(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	createTestNode(t, st, testAPINode("edge-1", store.StatusOnline, "edge"))
+	sess := sessionFor(t, st, "ops", "ops", authz.Scope{Envs: []string{"prod"}})
+
+	req := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil), sess)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusForbidden, w.Code)
+}
+
+func TestDeploymentScopeHidesOther(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	for _, id := range []string{"dep-a", "dep-b"} {
+		require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{
+			ID: id, Name: id, PackageID: "pkg", Runtime: "systemd",
+			Targets: "{}", Values: "{}", Bind: "{}", Rollout: "{}",
+			CreatedAt: time.UnixMilli(1_700_000_000_000), UpdatedAt: time.UnixMilli(1_700_000_000_000),
+		}))
+	}
+	deps := deployment.NewService(st, nil, nil, nil, nil, nil, slog.Default())
+	h := NewRouter(st, RouterOptions{Deployments: deps})
+	sess := sessionFor(t, st, "release", "release", authz.Scope{Deployments: []string{"dep-a"}})
+
+	req := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/deployments/dep-b", nil), sess)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusNotFound, w.Code)
+
+	req = withSession(httptest.NewRequest(http.MethodGet, "/api/v1/deployments", nil), sess)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), "dep-a")
+	require.NotContains(t, w.Body.String(), "dep-b")
+}
+
+func TestSeparationRequiresManager(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	admin := sessionFor(t, st, "admin", "admin", authz.Scope{})
+	w := enableSeparation(t, h, admin, map[string]string{"admin": "sysadmin"})
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	_, err := st.GetSetting(context.Background(), store.SeparationSetting)
+	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
 func TestOpsCannotManageUsers(t *testing.T) {

@@ -21,6 +21,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 func newSeparationCommand() *cobra.Command {
@@ -45,10 +46,18 @@ func newSeparationDisableCommand() *cobra.Command {
 				return err
 			}
 			defer st.Close()
-			if err := st.DisableSeparation(cmd.Context()); err != nil {
+			tx, err := st.DB().BeginTx(cmd.Context(), nil)
+			if err != nil {
 				return err
 			}
-			if err := audit.Log(cmd.Context(), st, audit.Entry{
+			defer tx.Rollback()
+			if _, err := tx.ExecContext(cmd.Context(),
+				`INSERT INTO settings (name, value) VALUES (?, ?)
+				 ON CONFLICT(name) DO UPDATE SET value = excluded.value`,
+				store.SeparationSetting, ""); err != nil {
+				return err
+			}
+			if err := audit.AppendTx(cmd.Context(), tx, audit.Entry{
 				Timestamp:  time.Now(),
 				Actor:      "cli",
 				Action:     "separation.disable",
@@ -56,6 +65,9 @@ func newSeparationDisableCommand() *cobra.Command {
 				Result:     "success",
 			}); err != nil {
 				return fmt.Errorf("写入审计: %w", err)
+			}
+			if err := tx.Commit(); err != nil {
+				return err
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), "三权分立已关闭")
 			return nil

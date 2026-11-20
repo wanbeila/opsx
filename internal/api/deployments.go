@@ -29,6 +29,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/store"
@@ -346,10 +347,14 @@ func createDeploymentHandler(svc *deployment.Service, ext *external.Service) htt
 // (newest first) with its per-node rollout state, wrapped as
 // {"deployments": [...]}. When no deployment service is configured the
 // endpoint reports 501.
-func listDeploymentsHandler(svc *deployment.Service) http.HandlerFunc {
+func listDeploymentsHandler(svc *deployment.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
+			return
+		}
+		user, ok := loadActionUser(w, r, st)
+		if !ok {
 			return
 		}
 		records, err := svc.List(r.Context())
@@ -360,6 +365,9 @@ func listDeploymentsHandler(svc *deployment.Service) http.HandlerFunc {
 		}
 		views := make([]deploymentView, 0, len(records))
 		for _, rec := range records {
+			if !authz.ScopeAllows(user.Role, user.Scope, authz.Resource{DeploymentID: rec.ID}) {
+				continue
+			}
 			nodes, err := svc.Nodes(r.Context(), rec.ID)
 			if err != nil {
 				slog.Error("api: list deployment nodes", "deployment_id", rec.ID, "error", err)

@@ -105,10 +105,6 @@ type baselineLastTaskView struct {
 // the handler must not write an audit entry itself.
 func baselineApplyHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if svc == nil {
-			writeError(w, http.StatusNotImplemented, "task service not configured")
-			return
-		}
 		var req baselineApplyRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
@@ -119,13 +115,21 @@ func baselineApplyHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "node_id is required")
 			return
 		}
-		if _, err := st.GetNode(r.Context(), req.NodeID); err != nil {
+		n, err := st.GetNode(r.Context(), req.NodeID)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "node not found")
 				return
 			}
 			slog.Error("api: get node for baseline", "node_id", req.NodeID, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if !hideOutOfScope(w, r, st, n.Group) {
+			return
+		}
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "task service not configured")
 			return
 		}
 		rec, p, err := loadBaselinePackage(r.Context(), st)

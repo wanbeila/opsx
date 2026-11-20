@@ -191,11 +191,11 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/nodes", requireAction(st, "node.read", listNodesHandler(st)).ServeHTTP)
 		r.Get("/nodes/{id}", requireAction(st, "node.read", getNodeHandler(st)).ServeHTTP)
 		r.Delete("/nodes/{id}", requireAction(st, "node.write", deleteNodeHandler(st)).ServeHTTP)
-		r.Get("/nodes/{id}/facts", requireAction(st, "node.read", nodeFactsHandler(st)).ServeHTTP)
-		r.Get("/nodes/{id}/facts-history", requireAction(st, "node.read", nodeFactsHistoryHandler(st)).ServeHTTP)
+		r.Get("/nodes/{id}/facts", requireAction(st, "node.read", requireNodeScope(st, nodeFactsHandler(st))).ServeHTTP)
+		r.Get("/nodes/{id}/facts-history", requireAction(st, "node.read", requireNodeScope(st, nodeFactsHistoryHandler(st))).ServeHTTP)
 		// SSE log stream: GET is CSRF-exempt; the handler forwards the
 		// node's TailLogs stream and stores nothing.
-		r.Get("/nodes/{id}/logs", requireAction(st, "node.read", logsHandler(opts.Sessions)).ServeHTTP)
+		r.Get("/nodes/{id}/logs", requireAction(st, "node.read", requireNodeScope(st, logsHandler(opts.Sessions))).ServeHTTP)
 
 		r.Post("/relay-groups", requireAction(st, "user.manage", createRelayGroupHandler(st, opts.PushRelays)).ServeHTTP)
 		r.Get("/relay-groups", requireAction(st, "user.manage", listRelayGroupsHandler(st)).ServeHTTP)
@@ -225,10 +225,10 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/alert-silences", requireAction(st, "alert.write", createSilenceHandler(st)).ServeHTTP)
 		r.Get("/alert-silences", listSilencesHandler(st))
 		r.Delete("/alert-silences/{id}", requireAction(st, "alert.write", deleteSilenceHandler(st)).ServeHTTP)
-		r.Post("/nodes/{id}/maintenance", requireAction(st, "node.write", setMaintenanceHandler(st, "node")).ServeHTTP)
-		r.Delete("/nodes/{id}/maintenance", requireAction(st, "node.write", clearMaintenanceHandler(st, "node")).ServeHTTP)
-		r.Post("/deployments/{id}/maintenance", requireAction(st, "deployment.apply", setMaintenanceHandler(st, "deployment")).ServeHTTP)
-		r.Delete("/deployments/{id}/maintenance", requireAction(st, "deployment.apply", clearMaintenanceHandler(st, "deployment")).ServeHTTP)
+		r.Post("/nodes/{id}/maintenance", requireAction(st, "node.write", requireNodeScope(st, setMaintenanceHandler(st, "node"))).ServeHTTP)
+		r.Delete("/nodes/{id}/maintenance", requireAction(st, "node.write", requireNodeScope(st, clearMaintenanceHandler(st, "node"))).ServeHTTP)
+		r.Post("/deployments/{id}/maintenance", requireAction(st, "deployment.apply", requireDeploymentScope(st, setMaintenanceHandler(st, "deployment"))).ServeHTTP)
+		r.Delete("/deployments/{id}/maintenance", requireAction(st, "deployment.apply", requireDeploymentScope(st, clearMaintenanceHandler(st, "deployment"))).ServeHTTP)
 
 		r.Get("/metrics/query", requireAction(st, "node.read", metricsQueryHandler(opts.TSDB)).ServeHTTP)
 		r.Get("/metrics/query_range", requireAction(st, "node.read", metricsQueryRangeHandler(opts.TSDB)).ServeHTTP)
@@ -255,15 +255,15 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		// deploy/upgrade/rollback run asynchronously (202) and the UI
 		// polls the per-node state. Preview projects the plan read-only.
 		r.Post("/deployments", requireAction(st, "deployment.apply", createDeploymentHandler(opts.Deployments, opts.ExternalServices)).ServeHTTP)
-		r.Get("/deployments", requireAction(st, "deployment.read", listDeploymentsHandler(opts.Deployments)).ServeHTTP)
-		r.Get("/deployments/{id}", requireAction(st, "deployment.read", getDeploymentHandler(opts.Deployments)).ServeHTTP)
-		r.Delete("/deployments/{id}", requireAction(st, "deployment.delete", deleteDeploymentHandler(opts.Deployments)).ServeHTTP)
-		r.Post("/deployments/{id}/deploy", requireAction(st, "deployment.apply", deployDeploymentHandler(opts.Deployments, st)).ServeHTTP)
-		r.Post("/deployments/{id}/upgrade", requireAction(st, "deployment.apply", upgradeDeploymentHandler(opts.Deployments, opts.ExternalServices, st)).ServeHTTP)
-		r.Post("/deployments/{id}/rollback", requireAction(st, "deployment.apply", rollbackDeploymentHandler(opts.Deployments, st)).ServeHTTP)
-		r.Get("/deployments/{id}/preview", requireAction(st, "deployment.read", deploymentPreviewHandler(opts.Deployments)).ServeHTTP)
-		r.Get("/deployments/{id}/patches", requireAction(st, "deployment.read", listPatchesHandler(opts.Drift, opts.Deployments)).ServeHTTP)
-		r.Delete("/deployments/{id}/patches/*", requireAction(st, "deployment.apply", deletePatchHandler(opts.Drift)).ServeHTTP)
+		r.Get("/deployments", requireAction(st, "deployment.read", listDeploymentsHandler(opts.Deployments, st)).ServeHTTP)
+		r.Get("/deployments/{id}", requireAction(st, "deployment.read", requireDeploymentScope(st, getDeploymentHandler(opts.Deployments))).ServeHTTP)
+		r.Delete("/deployments/{id}", requireAction(st, "deployment.delete", requireDeploymentScope(st, deleteDeploymentHandler(opts.Deployments))).ServeHTTP)
+		r.Post("/deployments/{id}/deploy", requireAction(st, "deployment.apply", requireDeploymentScope(st, deployDeploymentHandler(opts.Deployments, st))).ServeHTTP)
+		r.Post("/deployments/{id}/upgrade", requireAction(st, "deployment.apply", requireDeploymentScope(st, upgradeDeploymentHandler(opts.Deployments, opts.ExternalServices, st))).ServeHTTP)
+		r.Post("/deployments/{id}/rollback", requireAction(st, "deployment.apply", requireDeploymentScope(st, rollbackDeploymentHandler(opts.Deployments, st))).ServeHTTP)
+		r.Get("/deployments/{id}/preview", requireAction(st, "deployment.read", requireDeploymentScope(st, deploymentPreviewHandler(opts.Deployments))).ServeHTTP)
+		r.Get("/deployments/{id}/patches", requireAction(st, "deployment.read", requireDeploymentScope(st, listPatchesHandler(opts.Drift, opts.Deployments))).ServeHTTP)
+		r.Delete("/deployments/{id}/patches/*", requireAction(st, "deployment.apply", requireDeploymentScope(st, deletePatchHandler(opts.Drift))).ServeHTTP)
 		// Configuration drift: list and detail are read-only; accept is
 		// synchronous (204); overwrite and check-now answer 202.
 		r.Get("/drift", requireAction(st, "deployment.read", listDriftHandler(opts.Drift, opts.Deployments)).ServeHTTP)
