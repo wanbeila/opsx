@@ -43,10 +43,12 @@ const (
 
 // Config is the agent configuration persisted as agent.yaml.
 type Config struct {
-	Servers    []string `yaml:"servers"`
-	PKIDir     string   `yaml:"pki_dir"`
-	StateDir   string   `yaml:"state_dir"`
-	PolicyFile string   `yaml:"policy_file"`
+	Servers     []string `yaml:"servers"`
+	PKIDir      string   `yaml:"pki_dir"`
+	StateDir    string   `yaml:"state_dir"`
+	PolicyFile  string   `yaml:"policy_file"`
+	Relays      []string `yaml:"relays,omitempty"`
+	RelayListen string   `yaml:"relay_listen,omitempty"`
 }
 
 // LoadConfig reads the YAML configuration at path. Empty directory fields

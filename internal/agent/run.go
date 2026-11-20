@@ -45,6 +45,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/fsutil"
 	"github.com/suaniao-tech/opsx/internal/identity"
+	"github.com/suaniao-tech/opsx/internal/relay"
 	"github.com/suaniao-tech/opsx/internal/version"
 	"github.com/suaniao-tech/opsx/internal/wire"
 )
@@ -164,7 +165,7 @@ func Run(ctx context.Context, o Options) error {
 	if o.Config.PKIDir == "" {
 		return errors.New("agent: run: PKI dir is required")
 	}
-	r := &runner{opts: o, log: o.Logger}
+	r := &runner{opts: o, log: o.Logger, activeRelay: -1}
 
 	// 1. Identity check before any connection: a cloned machine must not
 	// be able to use the original's certificate.
@@ -287,7 +288,10 @@ type runner struct {
 	tlsCfg *tls.Config
 
 	certMu sync.Mutex
-	cert   *tls.Certificate // Leaf is always set
+
+	activeRelay   int
+	lastPreferred time.Time
+	cert          *tls.Certificate // Leaf is always set
 
 	lastFacts []byte // deterministic serialization of the last reported facts
 
@@ -325,6 +329,11 @@ func (r *runner) loadPKI() error {
 	if err != nil {
 		return fmt.Errorf("agent: parse %s: %w", KeyFile, err)
 	}
+	if _, role, err := pki.NodeFromCert(cert); err != nil {
+		return fmt.Errorf("agent: node certificate: %w", err)
+	} else if err := relay.ValidateRole(role, r.opts.Config.Relays); err != nil {
+		return err
+	}
 	if pub, ok := cert.PublicKey.(*ecdsa.PublicKey); !ok || !pub.Equal(key.Public()) {
 		return errors.New("agent: node key does not match node certificate")
 	}
@@ -353,6 +362,28 @@ func (r *runner) currentCert() *tls.Certificate {
 // dialAny tries every configured server in order, returning the first
 // successful session.
 func (r *runner) dialAny(ctx context.Context) (*yamux.Session, bool) {
+	if len(r.opts.Config.Relays) > 0 {
+		order, next := relay.DialOrder(r.opts.Config.Relays, r.activeRelay, time.Now(), r.lastPreferred)
+		r.lastPreferred = next
+		for _, i := range order {
+			sess, err := r.dialRelay(ctx, r.opts.Config.Relays[i])
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, false
+				}
+				r.logDialError(r.opts.Config.Relays[i], err)
+				continue
+			}
+			if ctx.Err() != nil {
+				sess.Close()
+				return nil, false
+			}
+			r.activeRelay = i
+			r.log.Info("agent: connected", "relay", r.opts.Config.Relays[i])
+			return sess, true
+		}
+		return nil, false
+	}
 	for _, server := range r.opts.Config.Servers {
 		sess, err := r.dialServer(ctx, server)
 		if err != nil {
@@ -370,6 +401,16 @@ func (r *runner) dialAny(ctx context.Context) (*yamux.Session, bool) {
 		return sess, true
 	}
 	return nil, false
+}
+
+// dialRelay reaches the control plane through one relay. Task 3 replaces
+// the body with DialVia; until then a configured relay does not fall
+// back to a direct server.
+func (r *runner) dialRelay(ctx context.Context, relayAddr string) (*yamux.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("agent: relay dial %s is not wired", relayAddr)
 }
 
 // dialServer dials one server. wire.Dial ties the websocket net.Conn
