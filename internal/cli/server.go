@@ -242,14 +242,27 @@ func newBackupCommand() *cobra.Command {
 // stopped first; the CLI only warns and never touches systemd itself.
 func newRestoreCommand() *cobra.Command {
 	var (
-		backupFile string
-		dataDir    string
-		approvalID string
+		backupFile  string
+		dataDir     string
+		approvalID  string
+		drill       bool
+		liveDataDir string
 	)
 	cmd := &cobra.Command{
 		Use:   "restore",
 		Short: "从备份恢复控制面数据（需先停止运行中的服务）",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if drill {
+				if err := backup.Drill(cmd.Context(), backup.DrillOptions{
+					BackupFile:  backupFile,
+					DataDir:     dataDir,
+					LiveDataDir: liveDataDir,
+				}); err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "已在隔离目录 %s 演练 %s\n", dataDir, backupFile)
+				return nil
+			}
 			fmt.Fprintln(cmd.ErrOrStderr(),
 				"警告: 恢复将覆盖现有数据，请先停止运行中的 opsx 服务（systemctl stop opsx），恢复完成后再启动")
 			if err := consumeRestoreApproval(dataDir, approvalID, backupFile); err != nil {
@@ -266,8 +279,10 @@ func newRestoreCommand() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&backupFile, "backup-file", "", "备份文件路径（opsx-backup-*.tar.gz）")
-	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录")
+	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "控制面数据目录；演练时是隔离目录")
 	cmd.Flags().StringVar(&approvalID, "approval", "", "已批准的 backup.restore 申请")
+	cmd.Flags().BoolVar(&drill, "drill", false, "在隔离目录演练恢复，不覆盖正在使用的数据。建议每季度至少演练一次")
+	cmd.Flags().StringVar(&liveDataDir, "live-data-dir", defaultServerDataDir, "演练时写入审计的正在使用的数据目录")
 	_ = cmd.MarkFlagRequired("backup-file")
 	return cmd
 }
@@ -474,6 +489,9 @@ func newServerRunCommand() *cobra.Command {
 		Use:   "server",
 		Short: "启动控制面服务",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := refuseDrillDataDir(dataDir); err != nil {
+				return err
+			}
 			retention, err := parseRetention(tsdbRetention)
 			if err != nil {
 				return fmt.Errorf("--tsdb-retention: %w", err)
@@ -532,6 +550,18 @@ func newServerRunCommand() *cobra.Command {
 	_ = cmd.Flags().MarkHidden("heartbeat-interval")
 	_ = cmd.MarkFlagRequired("advertise")
 	return cmd
+}
+
+// refuseDrillDataDir stops a drill copy from listening or accepting agents.
+func refuseDrillDataDir(dataDir string) error {
+	_, err := os.Stat(filepath.Join(dataDir, backup.DrillMarker))
+	if err == nil {
+		return errors.New("这是恢复演练目录，不会监听，也不会连接 agent")
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // parseRetention parses a TSDB retention duration. In addition to Go
