@@ -69,6 +69,17 @@ var roleActions = map[string]map[string]struct{}{
 	},
 }
 
+// ManagementRole reports whether role can change the system and therefore
+// can be required to enroll TOTP. Unknown roles are not management roles.
+func ManagementRole(role string) bool {
+	switch role {
+	case "admin", "ops", "release", "sysadmin", "secadmin":
+		return true
+	default:
+		return false
+	}
+}
+
 // SeparationRole reports whether role is one of the three mutually
 // exclusive 三权分立 roles.
 func SeparationRole(role string) bool {

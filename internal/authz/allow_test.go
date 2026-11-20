@@ -16,6 +16,19 @@ package authz
 
 import "testing"
 
+func TestManagementRole(t *testing.T) {
+	for _, role := range []string{"admin", "ops", "release", "sysadmin", "secadmin"} {
+		if !ManagementRole(role) {
+			t.Fatalf("%s is a management role", role)
+		}
+	}
+	for _, role := range []string{"readonly", "auditor", "auditadmin", "guest"} {
+		if ManagementRole(role) {
+			t.Fatalf("%s is not a management role", role)
+		}
+	}
+}
+
 func TestAllowsReadonly(t *testing.T) {
 	if !Allows("readonly", "node.read") {
 		t.Fatal("readonly should read nodes")
