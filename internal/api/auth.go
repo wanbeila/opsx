@@ -25,6 +25,8 @@ import (
 
 	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/auth"
+	"github.com/suaniao-tech/opsx/internal/authz"
+	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -45,7 +47,15 @@ const maxLoginBodyBytes = 16 << 10 // 16 KiB
 // their audit entries (user.login / user.logout); the AuditLog
 // middleware skips both routes to avoid double records.
 type authAPI struct {
-	st *store.Store
+	st  *store.Store
+	key seal.Key
+}
+
+const totpChallengeLifetime = 5 * time.Minute
+
+func (a *authAPI) hasMasterKey() bool {
+	var zero seal.Key
+	return a.key != zero
 }
 
 // login authenticates username/password, enforces the failure lockout
@@ -112,41 +122,117 @@ func (a *authAPI) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := a.st.ClearLoginFailures(ctx, req.Username); err != nil {
-		slog.Error("api: clear login failures", "username", req.Username, "error", err)
-	}
-	if err := a.st.UpdateUserLastLogin(ctx, req.Username, time.Now()); err != nil {
-		slog.Error("api: update last login", "username", req.Username, "error", err)
-	}
-
-	// Regenerate the session on every login: destroy any session the
-	// request presented and issue a fresh random ID, so a pre-set or
-	// stolen session ID can never survive authentication (session
-	// fixation prevention).
-	if cookie, err := r.Cookie(auth.SessionCookieName); err == nil && cookie.Value != "" {
-		if old, err := auth.GetSession(ctx, a.st, cookie.Value); err == nil {
-			if err := old.Destroy(ctx, a.st); err != nil && !errors.Is(err, store.ErrNotFound) {
-				slog.Error("api: destroy previous session", "error", err)
-			}
-		}
-	}
-	sess, err := auth.CreateSession(ctx, a.st, req.Username)
+	rec, err := a.st.GetTotp(ctx, req.Username)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
+	}
+	policy, err := a.st.GetSetting(ctx, store.TotpRequiredSetting)
+	if errors.Is(err, store.ErrNotFound) {
+		policy = ""
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if rec.Enabled {
+		if !a.hasMasterKey() {
+			writeError(w, http.StatusInternalServerError, "master key unavailable")
+			return
+		}
+		id, err := auth.GenerateSessionID()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if err := a.st.CreateLoginChallenge(ctx, id, req.Username, time.Now().Add(totpChallengeLifetime)); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		a.destroyPresentedSession(r)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"totp_required": true,
+			"challenge":     id,
+		})
+		return
+	}
+	if policy == "on" && authz.ManagementRole(user.Role) {
+		a.finishLogin(w, r, req.Username, params, true)
+		return
+	}
+
+	a.finishLogin(w, r, req.Username, params, false)
+}
+
+// finishLogin clears the failure counter and issues a session. enroll
+// issues a session that can only bind TOTP and does not stamp last login.
+func (a *authAPI) finishLogin(w http.ResponseWriter, r *http.Request, username, params string, enroll bool) {
+	ctx := r.Context()
+	if err := a.st.ClearLoginFailures(ctx, username); err != nil {
+		slog.Error("api: clear login failures", "username", username, "error", err)
+	}
+	if !enroll {
+		if err := a.st.UpdateUserLastLogin(ctx, username, time.Now()); err != nil {
+			slog.Error("api: update last login", "username", username, "error", err)
+		}
+	}
+	csrfToken, err := a.issueSession(w, r, username, enroll)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if enroll {
+		a.auditAuth(r, "user.login", username, params, "enrollment_required")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"enrollment_required": true,
+			"username":            username,
+			"csrf_token":          csrfToken,
+		})
+		return
+	}
+	a.auditAuth(r, "user.login", username, params, "success")
+	writeJSON(w, http.StatusOK, map[string]string{
+		"username":   username,
+		"csrf_token": csrfToken,
+	})
+}
+
+// issueSession destroys any session the request already presented and
+// sets a fresh session cookie plus CSRF cookie.
+func (a *authAPI) issueSession(w http.ResponseWriter, r *http.Request, username string, enroll bool) (string, error) {
+	a.destroyPresentedSession(r)
+	var sess *auth.Session
+	var err error
+	if enroll {
+		sess, err = auth.CreateEnrollSession(r.Context(), a.st, username)
+	} else {
+		sess, err = auth.CreateSession(r.Context(), a.st, username)
+	}
+	if err != nil {
+		return "", err
 	}
 	csrfToken, err := auth.GenerateCSRFToken()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal error")
-		return
+		return "", err
 	}
 	auth.SetSessionCookie(w, sess.ID)
 	auth.SetCSRFCookie(w, csrfToken)
-	a.auditAuth(r, "user.login", req.Username, params, "success")
-	writeJSON(w, http.StatusOK, map[string]string{
-		"username":   req.Username,
-		"csrf_token": csrfToken,
-	})
+	return csrfToken, nil
+}
+
+// destroyPresentedSession drops the session cookie's server row so a
+// pre-set or stolen session ID cannot survive authentication.
+func (a *authAPI) destroyPresentedSession(r *http.Request) {
+	cookie, err := r.Cookie(auth.SessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return
+	}
+	old, err := auth.GetSession(r.Context(), a.st, cookie.Value)
+	if err != nil {
+		return
+	}
+	if err := old.Destroy(r.Context(), a.st); err != nil && !errors.Is(err, store.ErrNotFound) {
+		slog.Error("api: destroy previous session", "error", err)
+	}
 }
 
 // loginFailed records the failure, audits it and answers with the
@@ -189,7 +275,21 @@ func (a *authAPI) me(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	writeUser(w, http.StatusOK, user)
+	rec, err := a.st.GetTotp(r.Context(), user.Username)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	purpose := "full"
+	if sess := SessionFromContext(r.Context()); sess != nil && sess.Purpose != "" {
+		purpose = sess.Purpose
+	}
+	writeJSON(w, http.StatusOK, userView{
+		Username:    user.Username,
+		Role:        user.Role,
+		TotpEnabled: rec.Enabled,
+		Session:     purpose,
+	})
 }
 
 // auditAuth writes a user.login / user.logout audit entry. A failing

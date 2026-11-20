@@ -351,6 +351,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		PushRelays:       s.pushRelayAddresses,
 		DataDir:          o.DataDir,
 		MasterKeyFile:    o.MasterKeyFile,
+		MasterKey:        s.masterKey,
 		Limiter:          s.limiter,
 		OnSeriesDrop: func(nodeID, target string, dropped int) {
 			if s.OnSeriesDrop != nil {

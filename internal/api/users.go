@@ -29,13 +29,10 @@ const roleAdmin = "admin"
 // userView is the public JSON shape of a user. The password hash is
 // never exposed.
 type userView struct {
-	Username string `json:"username"`
-	Role     string `json:"role"`
-}
-
-// writeUser sends u as a userView JSON response with the given status.
-func writeUser(w http.ResponseWriter, status int, u store.User) {
-	writeJSON(w, status, userView{Username: u.Username, Role: u.Role})
+	Username    string `json:"username"`
+	Role        string `json:"role"`
+	TotpEnabled bool   `json:"totp_enabled"`
+	Session     string `json:"session"`
 }
 
 // sessionUser loads the user row behind the authenticated session. It

@@ -57,7 +57,7 @@ func SessionFromContext(ctx context.Context) *auth.Session {
 func SessionAuth(st *store.Store, idleTimeout time.Duration) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == loginPath || r.URL.Path == initPath {
+			if r.URL.Path == loginPath || r.URL.Path == loginTotpPath || r.URL.Path == initPath {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -101,7 +101,7 @@ func SessionAuth(st *store.Store, idleTimeout time.Duration) func(http.Handler) 
 func CSRF(enabled bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !enabled || !isMutatingMethod(r.Method) || r.URL.Path == loginPath || r.URL.Path == initPath {
+			if !enabled || !isMutatingMethod(r.Method) || r.URL.Path == loginPath || r.URL.Path == loginTotpPath || r.URL.Path == initPath {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -202,7 +202,7 @@ func handlerOwnsAudit(r *http.Request) bool {
 func AuditLog(st *store.Store) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !isMutatingMethod(r.Method) || r.URL.Path == loginPath || r.URL.Path == logoutPath || r.URL.Path == initPath {
+			if !isMutatingMethod(r.Method) || r.URL.Path == loginPath || r.URL.Path == loginTotpPath || r.URL.Path == logoutPath || r.URL.Path == initPath {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -249,6 +249,33 @@ func AuditLog(st *store.Store) func(http.Handler) http.Handler {
 				slog.Error("api: write audit log", "action", action, "error", err)
 			}
 		})
+	}
+}
+
+// rejectEnrollSession limits a session that still has to bind TOTP to
+// the enrollment routes. A full session is unchanged.
+func rejectEnrollSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sess := SessionFromContext(r.Context())
+		if sess != nil && sess.Purpose == "enroll" && !enrollSessionAllowed(r) {
+			writeError(w, http.StatusForbidden, "totp enrollment required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func enrollSessionAllowed(r *http.Request) bool {
+	switch r.Method + " " + r.URL.Path {
+	case "GET /api/v1/auth/me",
+		"POST /api/v1/auth/logout",
+		"GET /api/v1/auth/totp",
+		"POST /api/v1/auth/totp/begin",
+		"POST /api/v1/auth/totp/confirm",
+		"GET /api/v1/totp/policy":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -386,6 +413,10 @@ func maskValue(v any) {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, val := range t {
+			if strings.EqualFold(k, "code") {
+				t[k] = "***"
+				continue
+			}
 			if isSecretKey(k) {
 				t[k] = "***"
 				continue

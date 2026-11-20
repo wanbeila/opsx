@@ -1,0 +1,232 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/suaniao-tech/opsx/internal/auth"
+	"github.com/suaniao-tech/opsx/internal/store"
+)
+
+func sixDigitCode(code string) bool {
+	if len(code) != 6 {
+		return false
+	}
+	for _, c := range code {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// loginTotp completes a password login that stopped at the TOTP challenge.
+func (a *authAPI) loginTotp(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxLoginBodyBytes))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	var req struct {
+		Challenge string `json:"challenge"`
+		Code      string `json:"code"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if !sixDigitCode(req.Code) {
+		writeError(w, http.StatusBadRequest, "code must be 6 digits")
+		return
+	}
+	if !a.hasMasterKey() {
+		writeError(w, http.StatusInternalServerError, "master key unavailable")
+		return
+	}
+	ctx := r.Context()
+	username, err := a.st.ConsumeLoginChallenge(ctx, req.Challenge, time.Now())
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusUnauthorized, "invalid code")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	rec, err := a.st.GetTotp(ctx, username)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	raw, err := auth.OpenSecret(a.key, username, rec.Secret, false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	step, ok := auth.Verify(raw, req.Code, time.Now(), rec.LastStep)
+	if !ok {
+		if err := a.st.RecordLoginFailure(ctx, username); err != nil {
+			slog.Error("api: record login failure", "username", username, "error", err)
+		}
+		a.auditAuth(r, "user.login", username, maskSecrets(body), "failure")
+		writeError(w, http.StatusUnauthorized, "invalid code")
+		return
+	}
+	if err := a.st.SetTotpLastStep(ctx, username, step); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if err := a.st.ClearLoginFailures(ctx, username); err != nil {
+		slog.Error("api: clear login failures", "username", username, "error", err)
+	}
+	if err := a.st.UpdateUserLastLogin(ctx, username, time.Now()); err != nil {
+		slog.Error("api: update last login", "username", username, "error", err)
+	}
+	csrfToken, err := a.issueSession(w, r, username, false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	a.auditAuth(r, "user.login", username, maskSecrets(body), "success")
+	writeJSON(w, http.StatusOK, map[string]string{
+		"username":   username,
+		"csrf_token": csrfToken,
+	})
+}
+
+func (a *authAPI) totpStatus(w http.ResponseWriter, r *http.Request) {
+	user, err := sessionUser(r, a.st)
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, auth.ErrSessionInvalid) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	rec, err := a.st.GetTotp(r.Context(), user.Username)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"enabled": rec.Enabled})
+}
+
+func (a *authAPI) totpBegin(w http.ResponseWriter, r *http.Request) {
+	if !a.hasMasterKey() {
+		writeError(w, http.StatusInternalServerError, "master key unavailable")
+		return
+	}
+	user, err := sessionUser(r, a.st)
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, auth.ErrSessionInvalid) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	rec, err := a.st.GetTotp(r.Context(), user.Username)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if rec.Enabled {
+		writeError(w, http.StatusConflict, "totp already enabled")
+		return
+	}
+	raw, encoded, err := auth.GenerateSecret()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	blob, err := auth.SealSecret(a.key, user.Username, raw, true)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if err := a.st.SetTotpPending(r.Context(), user.Username, blob); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"secret":      encoded,
+		"otpauth_uri": auth.KeyURI(user.Username, encoded),
+	})
+}
+
+func (a *authAPI) totpConfirm(w http.ResponseWriter, r *http.Request) {
+	if !a.hasMasterKey() {
+		writeError(w, http.StatusInternalServerError, "master key unavailable")
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if !sixDigitCode(req.Code) {
+		writeError(w, http.StatusBadRequest, "code must be 6 digits")
+		return
+	}
+	user, err := sessionUser(r, a.st)
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, auth.ErrSessionInvalid) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	rec, err := a.st.GetTotp(r.Context(), user.Username)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	raw, err := auth.OpenSecret(a.key, user.Username, rec.Pending, true)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "invalid code")
+		return
+	}
+	step, ok := auth.Verify(raw, req.Code, time.Now(), 0)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "invalid code")
+		return
+	}
+	sealed, err := auth.SealSecret(a.key, user.Username, raw, false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if err := a.st.ConfirmTotp(r.Context(), user.Username, sealed, step); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if sess := SessionFromContext(r.Context()); sess != nil && sess.Purpose == "enroll" {
+		if err := a.st.SetLoginSessionPurpose(r.Context(), sess.ID, "full"); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"enabled": true})
+}

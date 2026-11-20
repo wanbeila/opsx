@@ -31,6 +31,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/config"
+	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/drift"
 	"github.com/suaniao-tech/opsx/internal/enroll"
@@ -48,8 +49,9 @@ import (
 // authentication (login must be reachable without a session) and from
 // CSRF protection (login is how a client obtains its first CSRF token).
 const (
-	loginPath  = "/api/v1/auth/login"
-	logoutPath = "/api/v1/auth/logout"
+	loginPath     = "/api/v1/auth/login"
+	loginTotpPath = "/api/v1/auth/login/totp"
+	logoutPath    = "/api/v1/auth/logout"
 )
 
 // RouterOptions configures NewRouter.
@@ -124,6 +126,9 @@ type RouterOptions struct {
 	// MasterKeyFile is the master key path, used by the key-escrow status
 	// endpoint. When empty, that endpoint returns 501.
 	MasterKeyFile string
+	// MasterKey seals and opens TOTP secrets. The zero key makes those
+	// routes answer 500.
+	MasterKey seal.Key
 	// Limiter enforces D-20 on remote_write. Nil writes every series.
 	Limiter *tsdb.SeriesLimiter
 	// OnSeriesDrop is called when a remote_write or agent batch drops
@@ -166,7 +171,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	})
 
-	authHandlers := &authAPI{st: st}
+	authHandlers := &authAPI{st: st, key: opts.MasterKey}
 
 	// Public API documentation: registered on the root router so it
 	// bypasses the session/CSRF/audit middleware of the /api/v1 group.
@@ -185,12 +190,17 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Use(CSRF(opts.CSRFEnabled))
 		r.Use(SessionAuth(st, idleTimeout))
 		r.Use(AuditLog(st))
+		r.Use(rejectEnrollSession)
 
 		r.Post("/init", initHandler(st))
 
 		r.Post("/auth/login", authHandlers.login)
+		r.Post("/auth/login/totp", authHandlers.loginTotp)
 		r.Post("/auth/logout", authHandlers.logout)
 		r.Get("/auth/me", authHandlers.me)
+		r.Get("/auth/totp", authHandlers.totpStatus)
+		r.Post("/auth/totp/begin", authHandlers.totpBegin)
+		r.Post("/auth/totp/confirm", authHandlers.totpConfirm)
 
 		r.Get("/nodes", requireAction(st, "node.read", listNodesHandler(st)).ServeHTTP)
 		r.Get("/nodes/{id}", requireAction(st, "node.read", getNodeHandler(st)).ServeHTTP)
