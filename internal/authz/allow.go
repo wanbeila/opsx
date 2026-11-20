@@ -69,6 +69,23 @@ var roleActions = map[string]map[string]struct{}{
 	},
 }
 
+// SeparationRole reports whether role is one of the three mutually
+// exclusive 三权分立 roles.
+func SeparationRole(role string) bool {
+	switch role {
+	case "sysadmin", "secadmin", "auditadmin":
+		return true
+	default:
+		return false
+	}
+}
+
+// DailyRole reports whether role is a built-in role that is not a
+// separation role. Unknown roles are not daily roles.
+func DailyRole(role string) bool {
+	return KnownRole(role) && !SeparationRole(role)
+}
+
 // KnownRole reports whether role is one of the built-in roles.
 func KnownRole(role string) bool {
 	_, ok := roleActions[role]

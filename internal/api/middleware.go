@@ -161,6 +161,7 @@ var auditActions = map[string]string{
 	"DELETE /api/v1/trusted-keys/{key_id}":                         "trustedkey.remove",
 	"POST /api/v1/backup":                                          "backup.create",
 	"PUT /api/v1/settings":                                         "settings.update",
+	"POST /api/v1/separation/enable":                               "separation.enable",
 	"POST /api/v1/users":                                           "user.create",
 	"PATCH /api/v1/users/{username}":                               "user.update",
 	"POST /api/v1/audit/verify":                                    "audit.verify",

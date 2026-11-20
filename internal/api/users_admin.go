@@ -74,6 +74,9 @@ func createUserHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "unknown role")
 			return
 		}
+		if rejectDailyRole(w, r, st, req.Role) {
+			return
+		}
 		if err := validateAdminPassword(req.Password); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -143,6 +146,9 @@ func patchUserHandler(st *store.Store) http.HandlerFunc {
 		}
 		if !authz.KnownRole(nextRole) {
 			writeError(w, http.StatusBadRequest, "unknown role")
+			return
+		}
+		if rejectDailyRole(w, r, st, nextRole) {
 			return
 		}
 		nextScope := current.Scope

@@ -245,6 +245,67 @@ func TestUnknownRoleRejected(t *testing.T) {
 	require.False(t, strings.Contains(w.Body.String(), "password_hash"))
 }
 
+func enableSeparation(t *testing.T, h http.Handler, sess *auth.Session, assignments map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"assignments": assignments})
+	require.NoError(t, err)
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/separation/enable", bytes.NewReader(body)), sess)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+func TestSeparationDisableRejectedByAPI(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	admin := sessionFor(t, st, "admin", "admin", authz.Scope{})
+
+	w := enableSeparation(t, h, admin, map[string]string{"admin": "secadmin"})
+	require.Equal(t, http.StatusOK, w.Code)
+
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/separation/disable", nil), admin)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusForbidden, w.Code)
+
+	got, err := st.GetSetting(context.Background(), "separation_of_duties")
+	require.NoError(t, err)
+	require.Equal(t, "on", got)
+}
+
+func TestSeparationRejectsDailyRole(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	admin := sessionFor(t, st, "admin", "admin", authz.Scope{})
+	require.Equal(t, http.StatusOK, enableSeparation(t, h, admin, map[string]string{"admin": "secadmin"}).Code)
+
+	req := withSession(httptest.NewRequest(http.MethodPatch, "/api/v1/users/admin", bytes.NewReader([]byte(`{"role":"ops"}`))), admin)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+
+	got, err := st.GetUser(context.Background(), "admin")
+	require.NoError(t, err)
+	require.Equal(t, "secadmin", got.Role)
+}
+
+func TestSeparationEnableRequiresEveryUser(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	admin := sessionFor(t, st, "admin", "admin", authz.Scope{})
+	sessionFor(t, st, "reader", "readonly", authz.Scope{})
+
+	w := enableSeparation(t, h, admin, map[string]string{"admin": "secadmin"})
+	require.Equal(t, http.StatusBadRequest, w.Code)
+
+	got, err := st.GetSetting(context.Background(), "separation_of_duties")
+	if err == nil {
+		require.Empty(t, got)
+	} else {
+		require.ErrorIs(t, err, store.ErrNotFound)
+	}
+}
+
 func TestOpsCannotManageUsers(t *testing.T) {
 	st := openTestStore(t)
 	h := NewRouter(st, RouterOptions{})
