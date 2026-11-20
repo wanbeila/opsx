@@ -19,6 +19,7 @@ import {
   Lock,
   ShieldCheck,
   Shield,
+  ClipboardCheck,
   Users,
   DatabaseBackup,
   Settings,
@@ -51,6 +52,7 @@ const menuItems = [
   { key: '/audit', label: '审计', icon: <ShieldCheck size={16} /> },
   { key: '/users', label: '用户', icon: <Users size={16} /> },
   { key: '/security', label: '个人安全', icon: <Shield size={16} /> },
+  { key: '/approvals', label: '审批', icon: <ClipboardCheck size={16} /> },
   { key: '/backup', label: '备份', icon: <DatabaseBackup size={16} /> },
   { key: '/settings', label: '设置', icon: <Settings size={16} /> },
 ]
@@ -76,6 +78,7 @@ const pageTitles: Record<string, string> = {
   '/audit': '审计日志',
   '/users': '用户与角色',
   '/security': '个人安全',
+  '/approvals': '审批',
   '/backup': '备份恢复',
   '/settings': '系统设置',
 }

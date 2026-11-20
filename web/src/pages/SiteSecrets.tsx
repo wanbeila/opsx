@@ -59,7 +59,11 @@ export default function SiteSecrets() {
   const doRotate = async (key: string) => {
     setBusy(true)
     try {
-      await rotateSiteSecret(key)
+      const rotated = await rotateSiteSecret(key)
+      if (rotated.status === 202) {
+        message.info('已提交审批，等待另一位有权限的人')
+        return
+      }
       message.success('已轮换：current 已更新，previous 保留。确认引用方更新后再清除 previous。')
       void refresh()
     } catch (err) {
@@ -72,7 +76,11 @@ export default function SiteSecrets() {
   const doClearPrevious = async (key: string) => {
     setBusy(true)
     try {
-      await clearSiteSecretPrevious(key)
+      const cleared = await clearSiteSecretPrevious(key)
+      if (cleared.status === 202) {
+        message.info('已提交审批，等待另一位有权限的人')
+        return
+      }
       message.info('previous 已清除，旧密钥不可恢复。')
       void refresh()
     } catch (err) {

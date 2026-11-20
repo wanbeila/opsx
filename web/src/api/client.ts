@@ -1177,4 +1177,35 @@ export function previewAdoption(name: string) {
   return client.get<{ steps: AdoptionStep[] }>(`/adoptions/${encodeURIComponent(name)}/preview`)
 }
 
+export interface ApprovalView {
+  id: string
+  operation: string
+  payload: string
+  requester: string
+  approver: string
+  status: string
+  created_at: string
+  expires_at: string
+}
+
+export function listApprovals() {
+  return client.get<{ approvals: ApprovalView[] }>('/approvals')
+}
+
+export function approveApproval(id: string) {
+  return client.post(`/approvals/${encodeURIComponent(id)}/approve`)
+}
+
+export function rejectApproval(id: string) {
+  return client.post(`/approvals/${encodeURIComponent(id)}/reject`)
+}
+
+export function getApprovalPolicy() {
+  return client.get<{ operations: string[] }>('/approvals/policy')
+}
+
+export function putApprovalPolicy(operations: string[]) {
+  return client.put<{ operations: string[] }>('/approvals/policy', { operations })
+}
+
 export default client

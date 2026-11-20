@@ -25,6 +25,7 @@ import Tasks from './pages/Tasks'
 import Tokens from './pages/Tokens'
 import Users from './pages/Users'
 import Security from './pages/Security'
+import Approvals from './pages/Approvals'
 
 export default function App() {
   return (
@@ -54,6 +55,7 @@ export default function App() {
         <Route path="/audit" element={<Audit />} />
         <Route path="/users" element={<Users />} />
         <Route path="/security" element={<Security />} />
+        <Route path="/approvals" element={<Approvals />} />
         <Route path="/backup" element={<Backup />} />
         <Route path="/settings" element={<Settings />} />
       </Route>

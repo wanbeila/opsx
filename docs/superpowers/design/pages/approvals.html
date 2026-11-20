@@ -3,327 +3,49 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>审批中心 · opsx</title>
+<title>审批 · opsx</title>
 <link rel="stylesheet" href="../assets/opsx.css">
 </head>
-<body data-page="approvals" data-title="审批中心">
+<body data-page="approvals" data-title="审批">
 <main class="content">
 
   <div class="page-head">
     <div>
-      <h1>审批中心</h1>
-      <div class="sub">高危操作双人审批 · 审批记录保留 180 天 · 超时 24 小时自动作废</div>
-    </div>
-    <div class="row">
-      <span class="dim small">当前审批人：admin（管理员）</span>
-      <button class="btn" onclick="renderAll()">↻ 刷新</button>
+      <h1>审批</h1>
+      <div class="sub">另一位有权限的人批准后，原操作才会执行。申请 30 分钟后失效。</div>
     </div>
   </div>
 
-  <div id="pageAlert" class="alert alert-success mb-16" style="display:none"></div>
-
-  <div class="tabs">
-    <div class="tab active" data-tab="pending" onclick="switchTab('pending')">待我审批 <span class="dim small" id="cntPending"></span></div>
-    <div class="tab" data-tab="mine" onclick="switchTab('mine')">我发起的 <span class="dim small" id="cntMine"></span></div>
-    <div class="tab" data-tab="done" onclick="switchTab('done')">已完成 <span class="dim small" id="cntDone"></span></div>
+  <div class="card table-wrap mb-16">
+    <table class="tbl">
+      <thead><tr>
+        <th>操作</th><th>请求方</th><th>剩余时间</th><th></th>
+      </tr></thead>
+      <tbody>
+        <tr>
+          <td>卸载实例<div class="dim small">/api/v1/deployments/dep-1</div></td>
+          <td>admin</td>
+          <td>28 分 10 秒</td>
+          <td><button class="btn btn-primary btn-sm">批准</button> <button class="btn btn-sm">拒绝</button></td>
+        </tr>
+        <tr>
+          <td>轮换站点密钥<div class="dim small">hmac_key</div></td>
+          <td>ops</td>
+          <td>12 分 04 秒</td>
+          <td><button class="btn btn-sm">撤回</button></td>
+        </tr>
+      </tbody>
+    </table>
   </div>
 
-  <!-- 待我审批 -->
-  <div id="panel-pending">
-    <div class="card table-wrap">
-      <table class="tbl">
-        <thead><tr>
-          <th>类型</th><th>标题</th><th>发起人</th><th>目标节点</th><th>风险等级</th><th>发起时间</th><th>操作</th>
-        </tr></thead>
-        <tbody id="tbPending"></tbody>
-      </table>
-    </div>
-    <div class="dim small mt-16">ℹ 批准前请仔细阅读操作详情与风险说明；驳回必须填写意见。你的审批动作将记入审计日志。</div>
-  </div>
-
-  <!-- 我发起的 -->
-  <div id="panel-mine" style="display:none">
-    <div class="card table-wrap">
-      <table class="tbl">
-        <thead><tr>
-          <th>类型</th><th>标题</th><th>目标节点</th><th>风险等级</th><th>发起时间</th><th>审批进度</th><th>操作</th>
-        </tr></thead>
-        <tbody id="tbMine"></tbody>
-      </table>
-    </div>
-  </div>
-
-  <!-- 已完成 -->
-  <div id="panel-done" style="display:none">
-    <div class="card table-wrap">
-      <table class="tbl">
-        <thead><tr>
-          <th>类型</th><th>标题</th><th>发起人</th><th>目标节点</th><th>风险等级</th><th>完成时间</th><th>结果</th><th>操作</th>
-        </tr></thead>
-        <tbody id="tbDone"></tbody>
-      </table>
-    </div>
-  </div>
-
-  <!-- 审批详情模态框 -->
-  <div id="apModal" class="modal-mask" style="display:none">
-    <div class="modal lg">
-      <div class="modal-head">
-        <h3>审批详情 <span class="dim small mono" id="apId"></span></h3>
-        <button class="modal-close" onclick="closeApproval()">✕</button>
-      </div>
-      <div class="modal-body">
-        <div class="row mb-16">
-          <span id="apType"></span><span id="apRisk"></span><span id="apResult"></span>
-        </div>
-        <div style="font-weight:600;font-size:15px" class="mb-16" id="apTitleText"></div>
-        <div class="grid grid-2 mb-16">
-          <div class="kv"><span class="k">发起人</span><span class="v" id="apInitiator"></span></div>
-          <div class="kv"><span class="k">目标节点</span><span class="v mono" id="apNode"></span></div>
-          <div class="kv"><span class="k">发起时间</span><span class="v" id="apTime"></span></div>
-          <div class="kv"><span class="k">审批策略</span><span class="v">双人审批（2 人批准方可执行）</span></div>
-        </div>
-        <div class="field">
-          <label>操作详情</label>
-          <div class="codeblock" id="apCmd"></div>
-        </div>
-        <div class="alert alert-danger mb-16" id="apRiskNote"></div>
-        <div class="card-title" style="margin-bottom:12px">审批进度</div>
-        <div id="apSteps"></div>
-        <div id="apOpinion" class="card card-pad mb-16" style="display:none;background:var(--bg-elev)">
-          <div class="card-title" style="margin-bottom:8px">最终审批意见</div>
-          <div class="small muted" id="apOpinionText"></div>
-        </div>
-        <div id="apActionArea">
-          <div id="apErr" class="alert alert-danger mb-16" style="display:none">驳回必须填写审批意见</div>
-          <div class="field" style="margin-bottom:0">
-            <label>审批意见</label>
-            <textarea class="input" id="apComment" placeholder="批准可选填；驳回必填。意见将同步给发起人并记入审计日志。"></textarea>
-          </div>
-        </div>
-      </div>
-      <div class="modal-foot" id="apFoot"></div>
-    </div>
+  <div class="card card-pad">
+    <div class="card-title">需要审批的操作</div>
+    <label class="mr-16"><input type="checkbox" checked> 卸载实例</label>
+    <label class="mr-16"><input type="checkbox" checked> 轮换站点密钥</label>
+    <label class="mr-16"><input type="checkbox"> 恢复备份</label>
+    <div class="mt-16"><button class="btn btn-primary">保存</button></div>
   </div>
 
 </main>
-<script src="../assets/opsx.js"></script>
-<script>
-  const el = id => document.getElementById(id);
-
-  /* ===== 审批单数据（mock） ===== */
-  const DATA = {
-    'AP-20261118-003': {
-      type:'磁盘格式化', risk:'高危', mode:'pending', result:null,
-      title:'格式化 db-01 数据盘 /data 并重建 ext4 文件系统',
-      node:'db-01', initiator:'zhangwei', time:'2026-11-18 11:20', finish:null,
-      command:'# 任务类型：disk-format（高危）\nopsx task run --node db-01 \\\n  --type disk-format \\\n  --device /dev/vdb --mount /data --fs ext4 \\\n  --label data-rebuild',
-      riskNote:'将清空 /dev/vdb 上全部数据（约 320 GB，含 binlog 异地副本）。执行期间 /data 挂载点不可用，影响 2 个下游实例。发起人已确认快照 snap-20261118-0600 可恢复。',
-      steps:[
-        {t:'发起', who:'zhangwei', time:'11-18 11:20', state:'done'},
-        {t:'审批 1', who:'liuna', time:'11-18 11:32', state:'done'},
-        {t:'审批 2', who:'admin（我）', time:'待审批', state:'active'}
-      ], opinion:null
-    },
-    'AP-20261118-002': {
-      type:'危险命令', risk:'高危', mode:'pending', result:null,
-      title:'清理 edge-sh-03 归档日志目录 /var/log/archive',
-      node:'edge-sh-03', initiator:'liuna', time:'2026-11-18 10:05', finish:null,
-      command:'# 任务类型：dangerous-command（高危）\nopsx task run --node edge-sh-03 \\\n  --type shell --user root \\\n  --cmd \'rm -rf /var/log/archive/*\'',
-      riskNote:'rm -rf 不可逆，目标目录约 18 GB 归档日志。合规要求日志保留 90 天，目录内含近 62 天数据，批准前请确认已完成异地归档。',
-      steps:[
-        {t:'发起', who:'liuna', time:'11-18 10:05', state:'done'},
-        {t:'审批 1', who:'zhangwei', time:'11-18 10:26', state:'done'},
-        {t:'审批 2', who:'admin（我）', time:'待审批', state:'active'}
-      ], opinion:null
-    },
-    'AP-20261117-006': {
-      type:'回滚', risk:'中危', mode:'mine', result:null,
-      title:'回滚 web-02 上 payment-service 至 v1.8.2',
-      node:'web-02', initiator:'admin', time:'2026-11-17 16:40', finish:null,
-      command:'# 任务类型：rollback（中危）\nopsx deploy rollback --node web-02 \\\n  --service payment-service \\\n  --to-version v1.8.2 --strategy canary-10',
-      riskNote:'v1.9.0 存在支付回调超时缺陷，需回滚至 v1.8.2。灰度 10% 流量先行验证；数据库 schema 向后兼容，无需回滚数据。',
-      steps:[
-        {t:'发起', who:'admin（我）', time:'11-17 16:40', state:'done'},
-        {t:'审批 1', who:'zhangwei', time:'11-17 16:52', state:'done'},
-        {t:'审批 2', who:'liuna', time:'待审批', state:'active'}
-      ], opinion:null
-    },
-    'AP-20261116-004': {
-      type:'危险命令', risk:'中危', mode:'mine', result:'已驳回',
-      title:'清空 cache-01 指定库（db3）键空间',
-      node:'cache-01', initiator:'admin', time:'2026-11-16 09:12', finish:'2026-11-16 09:41',
-      command:'# 任务类型：dangerous-command（中危）\nopsx task run --node cache-01 \\\n  --type shell \\\n  --cmd \'redis-cli -n 3 FLUSHDB\'',
-      riskNote:'FLUSHDB 将清空 db3 全部键（约 420 万），其中含未过期的会话缓存，预计造成约 5 分钟登录态失效。',
-      steps:[
-        {t:'发起', who:'admin（我）', time:'11-16 09:12', state:'done'},
-        {t:'审批 1', who:'zhangwei', time:'11-16 09:30', state:'done'},
-        {t:'审批 2', who:'liuna', time:'11-16 09:41', state:'rej'}
-      ], opinion:'liuna：改用 SCAN + TTL 定向清理，避免全量会话失效。'
-    },
-    'AP-20261117-005': {
-      type:'回滚', risk:'低危', mode:'done', result:'已通过',
-      title:'回滚 web-01 nginx 配置至基线快照 #42',
-      node:'web-01', initiator:'zhangwei', time:'2026-11-17 14:20', finish:'2026-11-17 14:35',
-      command:'# 任务类型：rollback（低危）\nopsx baseline apply --node web-01 \\\n  --snapshot 42 --scope /etc/nginx',
-      riskNote:'配置回滚将触发 nginx reload，预计中断 < 1 秒；快照 #42 已通过基线校验，无漂移项。',
-      steps:[
-        {t:'发起', who:'zhangwei', time:'11-17 14:20', state:'done'},
-        {t:'审批 1', who:'liuna', time:'11-17 14:26', state:'done'},
-        {t:'审批 2', who:'admin', time:'11-17 14:35', state:'done'}
-      ], opinion:'admin：同意，安排在低峰期执行。'
-    },
-    'AP-20261116-003': {
-      type:'磁盘格式化', risk:'高危', mode:'done', result:'已通过',
-      title:'初始化 build-01 新挂载盘 /build（xfs）',
-      node:'build-01', initiator:'liuna', time:'2026-11-16 10:00', finish:'2026-11-16 10:42',
-      command:'# 任务类型：disk-format（高危）\nopsx task run --node build-01 \\\n  --type disk-format \\\n  --device /dev/vdc --mount /build --fs xfs',
-      riskNote:'新盘无存量数据；但设备号须与装机单核对，防止误格系统盘。执行前 agent 会二次校验设备容量与序列号。',
-      steps:[
-        {t:'发起', who:'liuna', time:'11-16 10:00', state:'done'},
-        {t:'审批 1', who:'zhangwei', time:'11-16 10:15', state:'done'},
-        {t:'审批 2', who:'admin', time:'11-16 10:42', state:'done'}
-      ], opinion:'admin：设备号已与装机单核对一致，同意。'
-    },
-    'AP-20261115-002': {
-      type:'危险命令', risk:'高危', mode:'done', result:'已驳回',
-      title:'清空 cache-02 防火墙规则（iptables -F）',
-      node:'cache-02', initiator:'zhangwei', time:'2026-11-15 16:22', finish:'2026-11-15 16:40',
-      command:'# 任务类型：dangerous-command（高危）\nopsx task run --node cache-02 \\\n  --type shell --user root \\\n  --cmd \'iptables -F\'',
-      riskNote:'清空防火墙将使节点短暂暴露于内网扫描；且 cache-02 当前离线，规则恢复只能依赖带外通道，风险不可控。',
-      steps:[
-        {t:'发起', who:'zhangwei', time:'11-15 16:22', state:'done'},
-        {t:'审批 1', who:'liuna', time:'11-15 16:31', state:'done'},
-        {t:'审批 2', who:'admin', time:'11-15 16:40', state:'rej'}
-      ], opinion:'admin：节点离线期间禁止清空防火墙规则，请先恢复节点在线。'
-    }
-  };
-
-  const TYPE_TAG = {'磁盘格式化':'tag-purple','危险命令':'tag-red','回滚':'tag-yellow'};
-  const RISK_TAG = {'高危':'tag-red','中危':'tag-yellow','低危':'tag-green'};
-  const typeTag = t => `<span class="tag ${TYPE_TAG[t]}">${t}</span>`;
-  const riskTag = r => `<span class="tag ${RISK_TAG[r]}">${r}</span>`;
-  const resultTag = r => r==='已通过' ? '<span class="tag tag-green">✓ 已通过</span>' : '<span class="tag tag-red">✕ 已驳回</span>';
-
-  /* ===== 列表渲染 ===== */
-  function rowPending(id, d){
-    return `<tr>
-      <td>${typeTag(d.type)}</td>
-      <td><strong>${d.title}</strong><div class="dim small mono">${id}</div></td>
-      <td>${d.initiator}</td>
-      <td class="mono">${d.node}</td>
-      <td>${riskTag(d.risk)}</td>
-      <td class="dim small">${d.time}</td>
-      <td><div class="row">
-        <button class="btn btn-sm btn-primary" onclick="openApproval('${id}','approve')">批准</button>
-        <button class="btn btn-sm btn-danger" onclick="openApproval('${id}','reject')">驳回</button>
-        <button class="btn btn-sm btn-ghost" onclick="openApproval('${id}','view')">详情</button>
-      </div></td>
-    </tr>`;
-  }
-  function rowMine(id, d){
-    const prog = d.result ? resultTag(d.result) : '<span class="tag tag-yellow">审批中 1/2</span>';
-    return `<tr>
-      <td>${typeTag(d.type)}</td>
-      <td><strong>${d.title}</strong><div class="dim small mono">${id}</div></td>
-      <td class="mono">${d.node}</td>
-      <td>${riskTag(d.risk)}</td>
-      <td class="dim small">${d.time}</td>
-      <td>${prog}</td>
-      <td><button class="btn btn-sm btn-ghost" onclick="openApproval('${id}','view')">详情</button></td>
-    </tr>`;
-  }
-  function rowDone(id, d){
-    return `<tr>
-      <td>${typeTag(d.type)}</td>
-      <td><strong>${d.title}</strong><div class="dim small mono">${id}</div></td>
-      <td>${d.initiator}</td>
-      <td class="mono">${d.node}</td>
-      <td>${riskTag(d.risk)}</td>
-      <td class="dim small">${d.finish}</td>
-      <td>${resultTag(d.result)}</td>
-      <td><button class="btn btn-sm btn-ghost" onclick="openApproval('${id}','view')">详情</button></td>
-    </tr>`;
-  }
-  const emptyRow = (cols, txt) => `<tr><td colspan="${cols}"><div class="empty"><div class="ico">🎉</div>${txt}</div></td></tr>`;
-
-  function renderAll(){
-    const pending = Object.entries(DATA).filter(([,d]) => d.mode==='pending');
-    const mine    = Object.entries(DATA).filter(([,d]) => d.mode==='mine');
-    const done    = Object.entries(DATA).filter(([,d]) => d.mode==='done');
-    el('tbPending').innerHTML = pending.map(([id,d]) => rowPending(id,d)).join('') || emptyRow(7,'没有待我审批的事项');
-    el('tbMine').innerHTML    = mine.map(([id,d]) => rowMine(id,d)).join('') || emptyRow(7,'暂无发起记录');
-    el('tbDone').innerHTML    = done.map(([id,d]) => rowDone(id,d)).join('') || emptyRow(8,'暂无已完成的审批');
-    el('cntPending').textContent = `(${pending.length})`;
-    el('cntMine').textContent = `(${mine.length})`;
-    el('cntDone').textContent = `(${done.length})`;
-  }
-
-  function switchTab(name){
-    document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab===name));
-    ['pending','mine','done'].forEach(p => el('panel-'+p).style.display = p===name ? 'block' : 'none');
-  }
-
-  /* ===== 详情模态框 ===== */
-  let cur = null;
-  function stepsHtml(steps){
-    return '<div class="steps">' + steps.map((s,i) => {
-      const cls = s.state==='done' ? 'done' : s.state==='active' ? 'active' : '';
-      const n = s.state==='done' ? '✓' : s.state==='rej' ? '✕' : (i+1);
-      const nStyle = s.state==='rej' ? ' style="background:var(--danger);border-color:var(--danger);color:#fff"' : '';
-      return `<div class="step ${cls}"><span class="n"${nStyle}>${n}</span>
-        <div class="t">${s.t}<div class="dim" style="font-size:11px">${s.who} · ${s.time}</div></div></div>`;
-    }).join('') + '</div>';
-  }
-
-  function openApproval(id, intent){
-    const d = DATA[id]; cur = id;
-    el('apId').textContent = id;
-    el('apType').innerHTML = typeTag(d.type);
-    el('apRisk').innerHTML = riskTag(d.risk);
-    el('apResult').innerHTML = d.result ? resultTag(d.result) : '';
-    el('apTitleText').textContent = d.title;
-    el('apInitiator').textContent = d.initiator;
-    el('apNode').textContent = d.node;
-    el('apTime').textContent = d.time;
-    el('apCmd').textContent = d.command;
-    el('apRiskNote').textContent = '⚠ 风险说明：' + d.riskNote;
-    el('apSteps').innerHTML = stepsHtml(d.steps);
-    const pending = d.mode==='pending';
-    el('apActionArea').style.display = pending ? 'block' : 'none';
-    el('apOpinion').style.display = d.opinion ? 'block' : 'none';
-    el('apOpinionText').textContent = d.opinion || '';
-    el('apErr').style.display = 'none';
-    el('apComment').value = '';
-    el('apFoot').innerHTML = pending
-      ? `<button class="btn" onclick="closeApproval()">取消</button>
-         <button class="btn btn-danger" onclick="decide('reject')">✕ 驳回</button>
-         <button class="btn btn-primary" onclick="decide('approve')">✓ 批准</button>`
-      : `<button class="btn" onclick="closeApproval()">关闭</button>`;
-    el('apModal').style.display = 'flex';
-    if (intent==='reject' && pending) el('apComment').focus();
-  }
-  function closeApproval(){ el('apModal').style.display = 'none'; cur = null; }
-
-  function decide(action){
-    const d = DATA[cur];
-    const comment = el('apComment').value.trim();
-    if (action==='reject' && !comment){ el('apErr').style.display = 'flex'; el('apComment').focus(); return; }
-    d.mode = 'done';
-    d.result = action==='approve' ? '已通过' : '已驳回';
-    d.finish = '刚刚';
-    d.steps[2] = {t:'审批 2', who:'admin（我）', time:'刚刚', state: action==='approve' ? 'done' : 'rej'};
-    d.opinion = 'admin（我）：' + (comment || (action==='approve' ? '同意。' : ''));
-    const id = cur;
-    closeApproval();
-    renderAll();
-    switchTab('pending');
-    el('pageAlert').textContent = `✓ 已${action==='approve' ? '批准' : '驳回'} ${id}，审批单已归档至「已完成」，动作已记入审计日志。`;
-    el('pageAlert').style.display = 'flex';
-    setTimeout(() => el('pageAlert').style.display = 'none', 5000);
-  }
-
-  document.addEventListener('DOMContentLoaded', renderAll);
-</script>
 </body>
 </html>

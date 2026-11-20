@@ -679,7 +679,11 @@ export default function Instances() {
 
   const doDelete = async (dep: DeploymentView) => {
     try {
-      await deleteDeployment(dep.id)
+      const deleted = await deleteDeployment(dep.id)
+      if (deleted.status === 202) {
+        message.info('已提交审批，等待另一位有权限的人')
+        return
+      }
       message.success('实例已删除')
       if (detail?.id === dep.id) {
         setDetailOpen(false)
