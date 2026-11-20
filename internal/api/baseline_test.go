@@ -121,6 +121,10 @@ func (c *baselineAgentClient) ReloadScrapeTargets(context.Context, *agentv1.Scra
 	return &agentv1.Ack{}, nil
 }
 
+func (c *baselineAgentClient) SetRelays(context.Context, *agentv1.RelayList, ...grpc.CallOption) (*agentv1.Ack, error) {
+	return &agentv1.Ack{}, nil
+}
+
 func (c *baselineAgentClient) spec() *agentv1.TaskSpec {
 	c.mu.Lock()
 	defer c.mu.Unlock()

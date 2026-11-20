@@ -147,6 +147,10 @@ func (f *fakeAgentClient) ReloadScrapeTargets(context.Context, *agentv1.ScrapeTa
 	return &agentv1.Ack{}, nil
 }
 
+func (f *fakeAgentClient) SetRelays(context.Context, *agentv1.RelayList, ...grpc.CallOption) (*agentv1.Ack, error) {
+	return &agentv1.Ack{}, nil
+}
+
 // fakeSession adapts a fake client to AgentSession.
 type fakeSession struct{ client agentv1.AgentServiceClient }
 

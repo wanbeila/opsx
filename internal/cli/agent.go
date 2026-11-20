@@ -206,6 +206,7 @@ func newAgentRunCommand() *cobra.Command {
 			logger := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil))
 			err = agent.Run(ctx, agent.Options{
 				Config:          cfg,
+				ConfigPath:      configPath,
 				Policy:          policy,
 				Timing:          wire.Timing{Interval: heartbeat},
 				Logger:          logger,

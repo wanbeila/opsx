@@ -94,6 +94,10 @@ func (c *logsAgentClient) ReloadScrapeTargets(context.Context, *agentv1.ScrapeTa
 	return &agentv1.Ack{}, nil
 }
 
+func (c *logsAgentClient) SetRelays(context.Context, *agentv1.RelayList, ...grpc.CallOption) (*agentv1.Ack, error) {
+	return &agentv1.Ack{}, nil
+}
+
 // logLinesStream replays a fixed line sequence, then terminalErr (or
 // io.EOF when nil).
 type logLinesStream struct {
@@ -389,13 +393,13 @@ func TestSSELogsValidation(t *testing.T) {
 	sess := newSession(t, st)
 
 	for _, query := range []string{
-		"",                                    // missing source
-		"source=bogus",                        // unknown source
-		"source=journald",                     // missing unit
-		"source=journald&unit=nginx.service",  // non-opsx unit
-		"source=container",                    // missing container
-		"source=journald&unit=opsx-d&tail=abc", // non-numeric tail
-		"source=journald&unit=opsx-d&tail=0",   // non-positive tail
+		"",                                         // missing source
+		"source=bogus",                             // unknown source
+		"source=journald",                          // missing unit
+		"source=journald&unit=nginx.service",       // non-opsx unit
+		"source=container",                         // missing container
+		"source=journald&unit=opsx-d&tail=abc",     // non-numeric tail
+		"source=journald&unit=opsx-d&tail=0",       // non-positive tail
 		"source=journald&unit=opsx-d&follow=maybe", // non-boolean follow
 	} {
 		w := getLogs(t, h, sess, query)

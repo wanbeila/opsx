@@ -63,19 +63,41 @@ func (c *controlService) Hello(ctx context.Context, req *agentv1.HelloRequest) (
 	}); err != nil {
 		return nil, status.Errorf(codes.Internal, "record hello: %v", err)
 	}
-	if c.srv.deployments != nil {
-		nodeID := c.sess.NodeID
-		go func() {
-			pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			defer cancel()
+	nodeID := c.sess.NodeID
+	go func() {
+		pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if c.srv.deployments != nil {
 			_ = c.srv.deployments.PushScrapeTargets(pushCtx, nodeID)
-		}()
-	}
+		}
+		if err := c.pushRelays(pushCtx, nodeID); err != nil {
+			c.srv.logger.Warn("server: push relays", "node", nodeID, "err", err)
+		}
+	}()
 	return &agentv1.HelloResponse{
 		NodeId:        c.sess.NodeID,
 		ServerVersion: c.srv.opts.Version,
 		Outdated:      outdated,
 	}, nil
+}
+
+// pushRelays sends the node's relay-group addresses. An empty group clears
+// the agent's list. A missing group is reported to the caller.
+func (c *controlService) pushRelays(ctx context.Context, nodeID string) error {
+	node, err := c.srv.store.GetNode(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	var addrs []string
+	if node.RelayGroup != "" {
+		g, err := c.srv.store.GetRelayGroup(ctx, node.RelayGroup)
+		if err != nil {
+			return err
+		}
+		addrs = g.Addresses
+	}
+	_, err = c.sess.AgentClient().SetRelays(ctx, &agentv1.RelayList{Addresses: addrs})
+	return err
 }
 
 // Heartbeat refreshes last_seen, measures the agent's clock skew against

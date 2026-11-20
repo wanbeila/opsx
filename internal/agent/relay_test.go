@@ -20,6 +20,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/relay"
 )
 
@@ -32,4 +33,15 @@ func TestEmptyRelaysDialsServers(t *testing.T) {
 	cfg, err := LoadConfig(path)
 	require.NoError(t, err)
 	require.Empty(t, cfg.Relays)
+}
+
+func TestSetRelaysPersistsConfig(t *testing.T) {
+	path := t.TempDir() + "/agent.yaml"
+	require.NoError(t, SaveConfig(path, Config{Servers: []string{"https://cp.example:8443"}}))
+	svc := &agentService{configPath: path}
+	_, err := svc.SetRelays(t.Context(), &agentv1.RelayList{Addresses: []string{"10.0.0.5:7443"}})
+	require.NoError(t, err)
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	require.Equal(t, []string{"10.0.0.5:7443"}, cfg.Relays)
 }

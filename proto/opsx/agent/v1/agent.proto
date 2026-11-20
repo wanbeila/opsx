@@ -27,6 +27,7 @@ service AgentService {
   rpc OpenTerminal(stream TerminalInput) returns (stream TerminalOutput);
   rpc Probe(ProbeRequest) returns (ProbeResult); // 端口、HTTP、时钟偏差等预检
   rpc ReloadScrapeTargets(ScrapeTargets) returns (Ack);
+  rpc SetRelays(RelayList) returns (Ack);
 }
 
 // ===== 本计划（M1-P1）用到的消息 =====
@@ -227,4 +228,9 @@ message ScrapeTarget {
 // ScrapeTargets 整表替换 agent 当前的抓取目标。
 message ScrapeTargets {
   repeated ScrapeTarget targets = 1;
+}
+
+// RelayList replaces the agent's relay addresses. An empty list clears them.
+message RelayList {
+  repeated string addresses = 1;
 }

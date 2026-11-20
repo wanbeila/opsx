@@ -71,6 +71,7 @@ const (
 // (see withDefaults).
 type Options struct {
 	Config        Config
+	ConfigPath    string
 	Policy        Policy
 	Facts         facts.Collector
 	Identity      func() (identity.Features, error)
@@ -574,7 +575,13 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 		nodeID = r.cert.Leaf.Subject.CommonName
 	}
 	scraper := metrics.NewScraper(nodeID, pusher, r.log)
-	agentv1.RegisterAgentServiceServer(agentSrv, &agentService{Service: taskSvc, collector: r.opts.Facts, scraper: scraper})
+	agentv1.RegisterAgentServiceServer(agentSrv, &agentService{
+		Service: taskSvc, collector: r.opts.Facts, scraper: scraper,
+		configPath: r.opts.ConfigPath,
+		applyRelays: func(addrs []string) {
+			r.opts.Config.Relays = append([]string(nil), addrs...)
+		},
+	})
 	go func() { _ = agentSrv.Serve(sess) }()
 	defer agentSrv.Stop()
 
@@ -800,8 +807,30 @@ func (r *runner) renewIfDue(ctx context.Context, control agentv1.ControlServiceC
 // TailLogs streams host logs; every other RPC stays Unimplemented.
 type agentService struct {
 	*task.Service
-	collector facts.Collector
-	scraper   *metrics.Scraper
+	collector   facts.Collector
+	scraper     *metrics.Scraper
+	configPath  string
+	applyRelays func([]string)
+}
+
+// SetRelays writes the relay addresses into agent.yaml and the running
+// config. The current session stays up; the next dial uses the new list.
+func (s *agentService) SetRelays(_ context.Context, req *agentv1.RelayList) (*agentv1.Ack, error) {
+	addrs := append([]string(nil), req.GetAddresses()...)
+	if s.configPath != "" {
+		cfg, err := LoadConfig(s.configPath)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Relays = addrs
+		if err := SaveConfig(s.configPath, cfg); err != nil {
+			return nil, err
+		}
+	}
+	if s.applyRelays != nil {
+		s.applyRelays(addrs)
+	}
+	return &agentv1.Ack{}, nil
 }
 
 // ReloadScrapeTargets replaces the agent's scrape set. An empty list

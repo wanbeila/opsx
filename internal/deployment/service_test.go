@@ -134,6 +134,10 @@ func (f *fakeAgent) GetFacts(context.Context, *agentv1.FactsRequest, ...grpc.Cal
 	return &agentv1.Facts{}, nil
 }
 
+func (f *fakeAgent) SetRelays(context.Context, *agentv1.RelayList, ...grpc.CallOption) (*agentv1.Ack, error) {
+	return &agentv1.Ack{}, nil
+}
+
 func (f *fakeAgent) ReloadScrapeTargets(_ context.Context, in *agentv1.ScrapeTargets, _ ...grpc.CallOption) (*agentv1.Ack, error) {
 	f.mu.Lock()
 	f.reloads = append(f.reloads, in)

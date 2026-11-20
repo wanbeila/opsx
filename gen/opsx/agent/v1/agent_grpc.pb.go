@@ -378,6 +378,7 @@ const (
 	AgentService_OpenTerminal_FullMethodName        = "/opsx.agent.v1.AgentService/OpenTerminal"
 	AgentService_Probe_FullMethodName               = "/opsx.agent.v1.AgentService/Probe"
 	AgentService_ReloadScrapeTargets_FullMethodName = "/opsx.agent.v1.AgentService/ReloadScrapeTargets"
+	AgentService_SetRelays_FullMethodName           = "/opsx.agent.v1.AgentService/SetRelays"
 )
 
 // AgentServiceClient is the client API for AgentService service.
@@ -393,6 +394,7 @@ type AgentServiceClient interface {
 	OpenTerminal(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[TerminalInput, TerminalOutput], error)
 	Probe(ctx context.Context, in *ProbeRequest, opts ...grpc.CallOption) (*ProbeResult, error)
 	ReloadScrapeTargets(ctx context.Context, in *ScrapeTargets, opts ...grpc.CallOption) (*Ack, error)
+	SetRelays(ctx context.Context, in *RelayList, opts ...grpc.CallOption) (*Ack, error)
 }
 
 type agentServiceClient struct {
@@ -494,6 +496,16 @@ func (c *agentServiceClient) ReloadScrapeTargets(ctx context.Context, in *Scrape
 	return out, nil
 }
 
+func (c *agentServiceClient) SetRelays(ctx context.Context, in *RelayList, opts ...grpc.CallOption) (*Ack, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Ack)
+	err := c.cc.Invoke(ctx, AgentService_SetRelays_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AgentServiceServer is the server API for AgentService service.
 // All implementations must embed UnimplementedAgentServiceServer
 // for forward compatibility.
@@ -507,6 +519,7 @@ type AgentServiceServer interface {
 	OpenTerminal(grpc.BidiStreamingServer[TerminalInput, TerminalOutput]) error
 	Probe(context.Context, *ProbeRequest) (*ProbeResult, error)
 	ReloadScrapeTargets(context.Context, *ScrapeTargets) (*Ack, error)
+	SetRelays(context.Context, *RelayList) (*Ack, error)
 	mustEmbedUnimplementedAgentServiceServer()
 }
 
@@ -537,6 +550,9 @@ func (UnimplementedAgentServiceServer) Probe(context.Context, *ProbeRequest) (*P
 }
 func (UnimplementedAgentServiceServer) ReloadScrapeTargets(context.Context, *ScrapeTargets) (*Ack, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReloadScrapeTargets not implemented")
+}
+func (UnimplementedAgentServiceServer) SetRelays(context.Context, *RelayList) (*Ack, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetRelays not implemented")
 }
 func (UnimplementedAgentServiceServer) mustEmbedUnimplementedAgentServiceServer() {}
 func (UnimplementedAgentServiceServer) testEmbeddedByValue()                      {}
@@ -660,6 +676,24 @@ func _AgentService_ReloadScrapeTargets_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AgentService_SetRelays_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RelayList)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServiceServer).SetRelays(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AgentService_SetRelays_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServiceServer).SetRelays(ctx, req.(*RelayList))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AgentService_ServiceDesc is the grpc.ServiceDesc for AgentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -682,6 +716,10 @@ var AgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReloadScrapeTargets",
 			Handler:    _AgentService_ReloadScrapeTargets_Handler,
+		},
+		{
+			MethodName: "SetRelays",
+			Handler:    _AgentService_SetRelays_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

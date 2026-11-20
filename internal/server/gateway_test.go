@@ -143,10 +143,18 @@ type fakeAgentService struct {
 	hostname  string
 	reloadErr error
 	reloaded  chan *agentv1.ScrapeTargets
+	relays    chan []string
 }
 
 func (f *fakeAgentService) GetFacts(context.Context, *agentv1.FactsRequest) (*agentv1.Facts, error) {
 	return &agentv1.Facts{Hostname: f.hostname}, nil
+}
+
+func (f *fakeAgentService) SetRelays(_ context.Context, req *agentv1.RelayList) (*agentv1.Ack, error) {
+	if f.relays != nil {
+		f.relays <- append([]string(nil), req.GetAddresses()...)
+	}
+	return &agentv1.Ack{}, nil
 }
 
 func (f *fakeAgentService) ReloadScrapeTargets(_ context.Context, req *agentv1.ScrapeTargets) (*agentv1.Ack, error) {

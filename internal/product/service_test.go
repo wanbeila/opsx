@@ -110,6 +110,10 @@ func (f *fakeAgent) ReloadScrapeTargets(context.Context, *agentv1.ScrapeTargets,
 	return &agentv1.Ack{}, nil
 }
 
+func (f *fakeAgent) SetRelays(context.Context, *agentv1.RelayList, ...grpc.CallOption) (*agentv1.Ack, error) {
+	return &agentv1.Ack{}, nil
+}
+
 func (f *fakeAgent) TailLogs(context.Context, *agentv1.LogRequest, ...grpc.CallOption) (grpc.ServerStreamingClient[agentv1.LogLine], error) {
 	panic("fakeAgent: unexpected TailLogs call")
 }

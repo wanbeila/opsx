@@ -1915,6 +1915,51 @@ func (x *ScrapeTargets) GetTargets() []*ScrapeTarget {
 	return nil
 }
 
+// RelayList replaces the agent's relay addresses. An empty list clears them.
+type RelayList struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Addresses     []string               `protobuf:"bytes,1,rep,name=addresses,proto3" json:"addresses,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RelayList) Reset() {
+	*x = RelayList{}
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RelayList) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RelayList) ProtoMessage() {}
+
+func (x *RelayList) ProtoReflect() protoreflect.Message {
+	mi := &file_opsx_agent_v1_agent_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RelayList.ProtoReflect.Descriptor instead.
+func (*RelayList) Descriptor() ([]byte, []int) {
+	return file_opsx_agent_v1_agent_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *RelayList) GetAddresses() []string {
+	if x != nil {
+		return x.Addresses
+	}
+	return nil
+}
+
 var File_opsx_agent_v1_agent_proto protoreflect.FileDescriptor
 
 const file_opsx_agent_v1_agent_proto_rawDesc = "" +
@@ -2056,7 +2101,9 @@ const file_opsx_agent_v1_agent_proto_rawDesc = "" +
 	"\aversion\x18\x05 \x01(\tR\aversion\x12)\n" +
 	"\x10interval_seconds\x18\x06 \x01(\x05R\x0fintervalSeconds\"F\n" +
 	"\rScrapeTargets\x125\n" +
-	"\atargets\x18\x01 \x03(\v2\x1b.opsx.agent.v1.ScrapeTargetR\atargets2\xbf\x04\n" +
+	"\atargets\x18\x01 \x03(\v2\x1b.opsx.agent.v1.ScrapeTargetR\atargets\")\n" +
+	"\tRelayList\x12\x1c\n" +
+	"\taddresses\x18\x01 \x03(\tR\taddresses2\xbf\x04\n" +
 	"\x0eControlService\x12B\n" +
 	"\x05Hello\x12\x1b.opsx.agent.v1.HelloRequest\x1a\x1c.opsx.agent.v1.HelloResponse\x12N\n" +
 	"\tHeartbeat\x12\x1f.opsx.agent.v1.HeartbeatRequest\x1a .opsx.agent.v1.HeartbeatResponse\x127\n" +
@@ -2065,7 +2112,7 @@ const file_opsx_agent_v1_agent_proto_rawDesc = "" +
 	"\x10ReportTaskEvents\x12\x18.opsx.agent.v1.TaskEvent\x1a\x12.opsx.agent.v1.Ack(\x01\x12D\n" +
 	"\vReportAudit\x12\x1f.opsx.agent.v1.LocalAuditRecord\x1a\x12.opsx.agent.v1.Ack(\x01\x12E\n" +
 	"\x12ReportPolicyDenial\x12\x1b.opsx.agent.v1.PolicyDenial\x1a\x12.opsx.agent.v1.Ack\x12M\n" +
-	"\x10RenewCertificate\x12\x1b.opsx.agent.v1.RenewRequest\x1a\x1c.opsx.agent.v1.RenewResponse2\xea\x03\n" +
+	"\x10RenewCertificate\x12\x1b.opsx.agent.v1.RenewRequest\x1a\x1c.opsx.agent.v1.RenewResponse2\xa5\x04\n" +
 	"\fAgentService\x12>\n" +
 	"\aRunTask\x12\x17.opsx.agent.v1.TaskSpec\x1a\x18.opsx.agent.v1.TaskEvent0\x01\x12>\n" +
 	"\n" +
@@ -2074,7 +2121,8 @@ const file_opsx_agent_v1_agent_proto_rawDesc = "" +
 	"\bTailLogs\x12\x19.opsx.agent.v1.LogRequest\x1a\x16.opsx.agent.v1.LogLine0\x01\x12O\n" +
 	"\fOpenTerminal\x12\x1c.opsx.agent.v1.TerminalInput\x1a\x1d.opsx.agent.v1.TerminalOutput(\x010\x01\x12@\n" +
 	"\x05Probe\x12\x1b.opsx.agent.v1.ProbeRequest\x1a\x1a.opsx.agent.v1.ProbeResult\x12G\n" +
-	"\x13ReloadScrapeTargets\x12\x1c.opsx.agent.v1.ScrapeTargets\x1a\x12.opsx.agent.v1.AckB8Z6github.com/suaniao-tech/opsx/gen/opsx/agent/v1;agentv1b\x06proto3"
+	"\x13ReloadScrapeTargets\x12\x1c.opsx.agent.v1.ScrapeTargets\x1a\x12.opsx.agent.v1.Ack\x129\n" +
+	"\tSetRelays\x12\x18.opsx.agent.v1.RelayList\x1a\x12.opsx.agent.v1.AckB8Z6github.com/suaniao-tech/opsx/gen/opsx/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_opsx_agent_v1_agent_proto_rawDescOnce sync.Once
@@ -2088,7 +2136,7 @@ func file_opsx_agent_v1_agent_proto_rawDescGZIP() []byte {
 	return file_opsx_agent_v1_agent_proto_rawDescData
 }
 
-var file_opsx_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
+var file_opsx_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
 var file_opsx_agent_v1_agent_proto_goTypes = []any{
 	(*HelloRequest)(nil),          // 0: opsx.agent.v1.HelloRequest
 	(*PolicySummary)(nil),         // 1: opsx.agent.v1.PolicySummary
@@ -2122,12 +2170,13 @@ var file_opsx_agent_v1_agent_proto_goTypes = []any{
 	(*TerminalOutput)(nil),        // 29: opsx.agent.v1.TerminalOutput
 	(*ScrapeTarget)(nil),          // 30: opsx.agent.v1.ScrapeTarget
 	(*ScrapeTargets)(nil),         // 31: opsx.agent.v1.ScrapeTargets
-	(*timestamppb.Timestamp)(nil), // 32: google.protobuf.Timestamp
+	(*RelayList)(nil),             // 32: opsx.agent.v1.RelayList
+	(*timestamppb.Timestamp)(nil), // 33: google.protobuf.Timestamp
 }
 var file_opsx_agent_v1_agent_proto_depIdxs = []int32{
 	1,  // 0: opsx.agent.v1.HelloRequest.policy:type_name -> opsx.agent.v1.PolicySummary
-	32, // 1: opsx.agent.v1.HeartbeatRequest.agent_time:type_name -> google.protobuf.Timestamp
-	32, // 2: opsx.agent.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
+	33, // 1: opsx.agent.v1.HeartbeatRequest.agent_time:type_name -> google.protobuf.Timestamp
+	33, // 2: opsx.agent.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
 	6,  // 3: opsx.agent.v1.Facts.disks:type_name -> opsx.agent.v1.Disk
 	7,  // 4: opsx.agent.v1.Facts.nics:type_name -> opsx.agent.v1.Nic
 	13, // 5: opsx.agent.v1.MetricsBatch.timeseries:type_name -> opsx.agent.v1.TimeSeries
@@ -2152,23 +2201,25 @@ var file_opsx_agent_v1_agent_proto_depIdxs = []int32{
 	28, // 24: opsx.agent.v1.AgentService.OpenTerminal:input_type -> opsx.agent.v1.TerminalInput
 	22, // 25: opsx.agent.v1.AgentService.Probe:input_type -> opsx.agent.v1.ProbeRequest
 	31, // 26: opsx.agent.v1.AgentService.ReloadScrapeTargets:input_type -> opsx.agent.v1.ScrapeTargets
-	2,  // 27: opsx.agent.v1.ControlService.Hello:output_type -> opsx.agent.v1.HelloResponse
-	4,  // 28: opsx.agent.v1.ControlService.Heartbeat:output_type -> opsx.agent.v1.HeartbeatResponse
-	10, // 29: opsx.agent.v1.ControlService.ReportFacts:output_type -> opsx.agent.v1.Ack
-	10, // 30: opsx.agent.v1.ControlService.PushMetrics:output_type -> opsx.agent.v1.Ack
-	10, // 31: opsx.agent.v1.ControlService.ReportTaskEvents:output_type -> opsx.agent.v1.Ack
-	10, // 32: opsx.agent.v1.ControlService.ReportAudit:output_type -> opsx.agent.v1.Ack
-	10, // 33: opsx.agent.v1.ControlService.ReportPolicyDenial:output_type -> opsx.agent.v1.Ack
-	9,  // 34: opsx.agent.v1.ControlService.RenewCertificate:output_type -> opsx.agent.v1.RenewResponse
-	18, // 35: opsx.agent.v1.AgentService.RunTask:output_type -> opsx.agent.v1.TaskEvent
-	10, // 36: opsx.agent.v1.AgentService.CancelTask:output_type -> opsx.agent.v1.Ack
-	5,  // 37: opsx.agent.v1.AgentService.GetFacts:output_type -> opsx.agent.v1.Facts
-	27, // 38: opsx.agent.v1.AgentService.TailLogs:output_type -> opsx.agent.v1.LogLine
-	29, // 39: opsx.agent.v1.AgentService.OpenTerminal:output_type -> opsx.agent.v1.TerminalOutput
-	24, // 40: opsx.agent.v1.AgentService.Probe:output_type -> opsx.agent.v1.ProbeResult
-	10, // 41: opsx.agent.v1.AgentService.ReloadScrapeTargets:output_type -> opsx.agent.v1.Ack
-	27, // [27:42] is the sub-list for method output_type
-	12, // [12:27] is the sub-list for method input_type
+	32, // 27: opsx.agent.v1.AgentService.SetRelays:input_type -> opsx.agent.v1.RelayList
+	2,  // 28: opsx.agent.v1.ControlService.Hello:output_type -> opsx.agent.v1.HelloResponse
+	4,  // 29: opsx.agent.v1.ControlService.Heartbeat:output_type -> opsx.agent.v1.HeartbeatResponse
+	10, // 30: opsx.agent.v1.ControlService.ReportFacts:output_type -> opsx.agent.v1.Ack
+	10, // 31: opsx.agent.v1.ControlService.PushMetrics:output_type -> opsx.agent.v1.Ack
+	10, // 32: opsx.agent.v1.ControlService.ReportTaskEvents:output_type -> opsx.agent.v1.Ack
+	10, // 33: opsx.agent.v1.ControlService.ReportAudit:output_type -> opsx.agent.v1.Ack
+	10, // 34: opsx.agent.v1.ControlService.ReportPolicyDenial:output_type -> opsx.agent.v1.Ack
+	9,  // 35: opsx.agent.v1.ControlService.RenewCertificate:output_type -> opsx.agent.v1.RenewResponse
+	18, // 36: opsx.agent.v1.AgentService.RunTask:output_type -> opsx.agent.v1.TaskEvent
+	10, // 37: opsx.agent.v1.AgentService.CancelTask:output_type -> opsx.agent.v1.Ack
+	5,  // 38: opsx.agent.v1.AgentService.GetFacts:output_type -> opsx.agent.v1.Facts
+	27, // 39: opsx.agent.v1.AgentService.TailLogs:output_type -> opsx.agent.v1.LogLine
+	29, // 40: opsx.agent.v1.AgentService.OpenTerminal:output_type -> opsx.agent.v1.TerminalOutput
+	24, // 41: opsx.agent.v1.AgentService.Probe:output_type -> opsx.agent.v1.ProbeResult
+	10, // 42: opsx.agent.v1.AgentService.ReloadScrapeTargets:output_type -> opsx.agent.v1.Ack
+	10, // 43: opsx.agent.v1.AgentService.SetRelays:output_type -> opsx.agent.v1.Ack
+	28, // [28:44] is the sub-list for method output_type
+	12, // [12:28] is the sub-list for method input_type
 	12, // [12:12] is the sub-list for extension type_name
 	12, // [12:12] is the sub-list for extension extendee
 	0,  // [0:12] is the sub-list for field type_name
@@ -2185,7 +2236,7 @@ func file_opsx_agent_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_opsx_agent_v1_agent_proto_rawDesc), len(file_opsx_agent_v1_agent_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   32,
+			NumMessages:   33,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

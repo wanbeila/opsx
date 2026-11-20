@@ -409,6 +409,9 @@ func (a *scriptedAgent) GetFacts(context.Context, *agentv1.FactsRequest, ...grpc
 func (a *scriptedAgent) ReloadScrapeTargets(context.Context, *agentv1.ScrapeTargets, ...grpc.CallOption) (*agentv1.Ack, error) {
 	return &agentv1.Ack{}, nil
 }
+func (a *scriptedAgent) SetRelays(context.Context, *agentv1.RelayList, ...grpc.CallOption) (*agentv1.Ack, error) {
+	return &agentv1.Ack{}, nil
+}
 func (a *scriptedAgent) TailLogs(context.Context, *agentv1.LogRequest, ...grpc.CallOption) (grpc.ServerStreamingClient[agentv1.LogLine], error) {
 	panic("scriptedAgent: unexpected TailLogs")
 }
