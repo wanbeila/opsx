@@ -72,6 +72,7 @@ type Service struct {
 	write       func(string) (string, error)
 	sameDisk    func(dest string) bool
 	instanceDir func(deployment string) string
+	verifyRoot  string
 }
 
 // New binds the service to the control-plane store.
@@ -159,7 +160,13 @@ func (s *Service) Run(ctx context.Context, scheduleID string, now time.Time) (Ba
 	if err := s.prune(ctx, sch.ID, sch.Keep); err != nil {
 		return Backup{}, err
 	}
-	return Backup{ID: id, Path: path, SHA256: got}, nil
+	b := Backup{ID: id, Path: path, SHA256: got}
+	if sch.Verify {
+		if err := s.Verify(ctx, id); err != nil {
+			return b, err
+		}
+	}
+	return b, nil
 }
 
 // List returns the kept copies of a schedule, oldest first.

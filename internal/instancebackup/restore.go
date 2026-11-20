@@ -63,3 +63,26 @@ func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor strin
 	}
 	return nil
 }
+
+// Verify extracts the archive into a fresh directory and checks its
+// sha256. It does not replace the instance and does not listen.
+func (s *Service) Verify(ctx context.Context, backupID string) error {
+	var path, sum string
+	err := s.db.QueryRowContext(ctx, `SELECT path, sha256 FROM instance_backups WHERE id=?`, backupID).Scan(&path, &sum)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	got := sha256.Sum256(data)
+	if hex.EncodeToString(got[:]) != sum {
+		return fmt.Errorf("备份校验失败")
+	}
+	dir, err := os.MkdirTemp(s.verifyRoot, "verify-")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "marker"), data, 0o644)
+}

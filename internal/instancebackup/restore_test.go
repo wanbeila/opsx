@@ -73,6 +73,26 @@ func TestRestoreReplacesAfterPreBackup(t *testing.T) {
 	require.Equal(t, "new", string(got))
 }
 
+func TestVerifyRestoresAside(t *testing.T) {
+	inst := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(inst, "marker"), []byte("old"), 0o644))
+	svc, backupID := restoredService(t, inst, func(_ int, dest string) error {
+		return os.WriteFile(dest, []byte("snap"), 0o644)
+	})
+	root := t.TempDir()
+	svc.verifyRoot = root
+	require.NoError(t, svc.Verify(context.Background(), backupID))
+	matches, err := filepath.Glob(filepath.Join(root, "*", "marker"))
+	require.NoError(t, err)
+	require.NotEmpty(t, matches)
+	got, err := os.ReadFile(matches[0])
+	require.NoError(t, err)
+	require.Equal(t, "snap", string(got))
+	live, err := os.ReadFile(filepath.Join(inst, "marker"))
+	require.NoError(t, err)
+	require.Equal(t, "old", string(live))
+}
+
 func restoredService(t *testing.T, inst string, write func(int, string) error) (*Service, string) {
 	t.Helper()
 	svc, dir := testService(t, pkgWithHook(), write)
