@@ -27,6 +27,8 @@ type JoinToken struct {
 	ID         string
 	SecretHash []byte
 	Group      string
+	RelayGroup string
+	Role       string
 	ExpiresAt  time.Time
 	UsedAt     *time.Time
 	UsedBy     string
@@ -36,9 +38,9 @@ type JoinToken struct {
 // CreateJoinToken inserts a new join token.
 func (s *Store) CreateJoinToken(ctx context.Context, t JoinToken) error {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO join_tokens (id, secret_hash, group_name, expires_at, used_at, used_by, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.SecretHash, t.Group, t.ExpiresAt.UnixMilli(), nullMS(t.UsedAt), t.UsedBy, t.CreatedAt.UnixMilli())
+		`INSERT INTO join_tokens (id, secret_hash, group_name, expires_at, used_at, used_by, created_at, relay_group, role)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.SecretHash, t.Group, t.ExpiresAt.UnixMilli(), nullMS(t.UsedAt), t.UsedBy, t.CreatedAt.UnixMilli(), t.RelayGroup, t.Role)
 	if err != nil {
 		return fmt.Errorf("store: create join token %q: %w", t.ID, err)
 	}
@@ -77,7 +79,7 @@ func (s *Store) GetJoinToken(ctx context.Context, id string) (JoinToken, error) 
 
 // joinTokenColumns is the canonical column list used by join token
 // queries; it must stay in sync with scanJoinToken.
-const joinTokenColumns = `id, secret_hash, group_name, expires_at, used_at, used_by, created_at`
+const joinTokenColumns = `id, secret_hash, group_name, expires_at, used_at, used_by, created_at, relay_group, role`
 
 // ListJoinTokens returns all join tokens, newest first (ties broken by id).
 func (s *Store) ListJoinTokens(ctx context.Context) ([]JoinToken, error) {
@@ -148,7 +150,7 @@ func scanJoinToken(row interface{ Scan(dest ...any) error }) (JoinToken, error) 
 	var t JoinToken
 	var expiresAt, createdAt int64
 	var usedAt sql.NullInt64
-	err := row.Scan(&t.ID, &t.SecretHash, &t.Group, &expiresAt, &usedAt, &t.UsedBy, &createdAt)
+	err := row.Scan(&t.ID, &t.SecretHash, &t.Group, &expiresAt, &usedAt, &t.UsedBy, &createdAt, &t.RelayGroup, &t.Role)
 	if err != nil {
 		return JoinToken{}, err
 	}

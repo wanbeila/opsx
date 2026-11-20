@@ -284,3 +284,43 @@ func TestTokensDeleteNotFound(t *testing.T) {
 	h.ServeHTTP(w, req)
 	require.Equal(t, http.StatusNotFound, w.Code)
 }
+
+func TestCreateTokenStoresRelayRole(t *testing.T) {
+	st := openTestStore(t)
+	svc, _ := newTestEnroll(t, st)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Enroll: svc})
+	sess := newSession(t, st)
+	ctx := context.Background()
+
+	req := withCSRF(withSession(httptest.NewRequest(http.MethodPost, "/api/v1/relay-groups", strings.NewReader(`{"name":"edge","addresses":["10.0.0.5:7443"]}`)), sess), newCSRFToken(t))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+
+	w = postTokens(t, h, sess, `{"group":"prod","relay_group":"edge","role":"agent"}`)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body struct {
+		Token string `json:"token"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	tok, err := st.GetJoinToken(ctx, tokenID(t, body.Token))
+	require.NoError(t, err)
+	require.Equal(t, "edge", tok.RelayGroup)
+	require.Equal(t, "agent", tok.Role)
+
+	w = postTokens(t, h, sess, `{"group":"prod"}`)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	tok, err = st.GetJoinToken(ctx, tokenID(t, body.Token))
+	require.NoError(t, err)
+	require.Empty(t, tok.RelayGroup)
+	require.Equal(t, "agent", tok.Role)
+
+	w = postTokens(t, h, sess, `{"group":"prod","relay_group":"edge","role":"relay"}`)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	w = postTokens(t, h, sess, `{"group":"prod","role":"gateway"}`)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	w = postTokens(t, h, sess, `{"group":"prod","relay_group":"missing"}`)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+}

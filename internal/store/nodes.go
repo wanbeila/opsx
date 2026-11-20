@@ -51,12 +51,13 @@ type Node struct {
 	AgentVersion  string
 	Outdated      bool
 	CreatedAt     time.Time
+	RelayGroup    string
 }
 
 // nodeColumns is the canonical column list used by node queries; it must
 // stay in sync with scanNode.
 const nodeColumns = `id, hostname, role, group_name, identity, cert_serial, cert_not_after,
-	status, last_addr, last_seen, clock_skew, suspected_copy, agent_version, outdated, created_at`
+	status, last_addr, last_seen, clock_skew, suspected_copy, agent_version, outdated, created_at, relay_group`
 
 // CreateNode inserts a new node record.
 func (s *Store) CreateNode(ctx context.Context, n Node) error {
@@ -65,11 +66,11 @@ func (s *Store) CreateNode(ctx context.Context, n Node) error {
 		return fmt.Errorf("store: marshal identity: %w", err)
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO nodes (`+nodeColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO nodes (`+nodeColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		n.ID, n.Hostname, string(n.Role), n.Group, string(identityJSON),
 		n.CertSerial, n.CertNotAfter.UnixMilli(), n.Status, n.LastAddr, nullMS(n.LastSeen),
 		int64(n.ClockSkew), boolToInt(n.SuspectedCopy), n.AgentVersion, boolToInt(n.Outdated),
-		n.CreatedAt.UnixMilli())
+		n.CreatedAt.UnixMilli(), n.RelayGroup)
 	if err != nil {
 		return fmt.Errorf("store: create node %q: %w", n.ID, err)
 	}
@@ -228,7 +229,7 @@ func scanNode(row interface{ Scan(dest ...any) error }) (Node, error) {
 	var suspectedCopy, outdated int
 	err := row.Scan(&n.ID, &n.Hostname, &role, &n.Group, &identityJSON,
 		&n.CertSerial, &certNotAfter, &n.Status, &n.LastAddr, &lastSeen,
-		&clockSkew, &suspectedCopy, &n.AgentVersion, &outdated, &createdAt)
+		&clockSkew, &suspectedCopy, &n.AgentVersion, &outdated, &createdAt, &n.RelayGroup)
 	if err != nil {
 		return Node{}, err
 	}

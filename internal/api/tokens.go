@@ -32,8 +32,10 @@ import (
 // createTokenRequest is the body of POST /api/v1/tokens. TTL is a Go
 // duration string such as "1h"; empty selects enroll.DefaultTokenTTL.
 type createTokenRequest struct {
-	Group string `json:"group"`
-	TTL   string `json:"ttl"`
+	Group      string `json:"group"`
+	TTL        string `json:"ttl"`
+	Role       string `json:"role"`
+	RelayGroup string `json:"relay_group"`
 }
 
 // createTokenHandler serves POST /api/v1/tokens: it creates a one-time
@@ -68,7 +70,34 @@ func createTokenHandler(svc *enroll.Service) http.HandlerFunc {
 			}
 			ttl = d
 		}
-		token, err := svc.CreateToken(r.Context(), group, ttl)
+		role := strings.TrimSpace(req.Role)
+		if role == "" {
+			role = "agent"
+		}
+		if role != "agent" && role != "relay" {
+			writeError(w, http.StatusBadRequest, "role must be agent or relay")
+			return
+		}
+		relayGroup := strings.TrimSpace(req.RelayGroup)
+		if role == "relay" && relayGroup != "" {
+			writeError(w, http.StatusBadRequest, "a relay token cannot bind a relay group")
+			return
+		}
+		if relayGroup != "" {
+			_, err := svc.Store.GetRelayGroup(r.Context(), relayGroup)
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusBadRequest, "unknown relay group")
+				return
+			}
+			if err != nil {
+				slog.Error("api: relay group", "error", err)
+				writeError(w, http.StatusInternalServerError, "internal error")
+				return
+			}
+		}
+		token, err := svc.IssueToken(r.Context(), enroll.TokenSpec{
+			Group: group, TTL: ttl, Role: role, RelayGroup: relayGroup,
+		})
 		if err != nil {
 			slog.Error("api: create token", "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")

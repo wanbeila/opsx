@@ -193,6 +193,10 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		// node's TailLogs stream and stores nothing.
 		r.Get("/nodes/{id}/logs", logsHandler(opts.Sessions))
 
+		r.Post("/relay-groups", createRelayGroupHandler(st))
+		r.Get("/relay-groups", listRelayGroupsHandler(st))
+		r.Delete("/relay-groups/{name}", deleteRelayGroupHandler(st))
+
 		r.Post("/tokens", createTokenHandler(opts.Enroll))
 		r.Get("/tokens", listTokensHandler(st))
 		r.Delete("/tokens/{id}", deleteTokenHandler(st))
