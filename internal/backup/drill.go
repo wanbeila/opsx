@@ -45,6 +45,9 @@ func Drill(ctx context.Context, opts DrillOptions) error {
 		return err
 	}
 	if err := Restore(RestoreOptions{BackupFile: opts.BackupFile, DataDir: opts.DataDir}); err != nil {
+		if aErr := writeDrillAudit(ctx, opts, "failure"); aErr != nil {
+			return aErr
+		}
 		return err
 	}
 	marker := filepath.Join(opts.DataDir, DrillMarker)
@@ -53,11 +56,17 @@ func Drill(ctx context.Context, opts DrillOptions) error {
 	}
 	st, err := store.Open(filepath.Join(opts.DataDir, "opsx.db"))
 	if err != nil {
+		if aErr := writeDrillAudit(ctx, opts, "failure"); aErr != nil {
+			return aErr
+		}
 		return err
 	}
 	vErr := audit.VerifyChain(ctx, st)
 	st.Close()
 	if vErr != nil {
+		if aErr := writeDrillAudit(ctx, opts, "failure"); aErr != nil {
+			return aErr
+		}
 		return vErr
 	}
 	return writeDrillAudit(ctx, opts, "success")

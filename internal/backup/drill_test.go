@@ -94,3 +94,26 @@ func TestDrillRefusesNonEmptyDir(t *testing.T) {
 	_, statErr := os.Stat(filepath.Join(isolated, "opsx.db"))
 	require.ErrorIs(t, statErr, os.ErrNotExist)
 }
+
+func TestDrillTamperedBackup(t *testing.T) {
+	ctx := context.Background()
+	live, st := setupDataDir(t)
+	require.NoError(t, st.PutSetting(ctx, "marker", "live"))
+	backupFile, err := Create(BackupOptions{DataDir: live, OutputDir: t.TempDir()})
+	require.NoError(t, err)
+	files := extractArchive(t, backupFile)
+	files["tsdb/01J0000000000000000000000/index"] = []byte("tampered-content")
+	repackArchive(t, files, backupFile)
+
+	isolated := filepath.Join(t.TempDir(), "isolated")
+	err = Drill(ctx, DrillOptions{BackupFile: backupFile, DataDir: isolated, LiveDataDir: live})
+	require.ErrorIs(t, err, ErrBackupTampered)
+	_, statErr := os.Stat(filepath.Join(isolated, "opsx.db"))
+	require.True(t, os.IsNotExist(statErr))
+	_, statErr = os.Stat(filepath.Join(isolated, DrillMarker))
+	require.True(t, os.IsNotExist(statErr))
+	rows, err := audit.ListAction(ctx, st, "backup.drill", time.Unix(0, 0))
+	require.NoError(t, err)
+	require.NotEmpty(t, rows)
+	require.Equal(t, "failure", rows[len(rows)-1].Result)
+}
