@@ -192,6 +192,18 @@ export function listPackages() {
   return client.get<{ packages: PackageView[] }>('/packages')
 }
 
+export interface CatalogItem {
+  package_id: string
+  name: string
+  version: string
+  runtimes: string[]
+  recommended: string
+}
+
+export function listCatalog(arch?: string) {
+  return client.get<{ catalog: CatalogItem[] }>('/catalog', { params: arch ? { arch } : undefined })
+}
+
 export interface DeployTargetResult {
   node_id: string
   task_id: string

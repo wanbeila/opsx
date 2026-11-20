@@ -15,6 +15,7 @@ import Login from './pages/Login'
 import Logs from './pages/Logs'
 import NodeDetail from './pages/NodeDetail'
 import Nodes from './pages/Nodes'
+import Catalog from './pages/Catalog'
 import Packages from './pages/Packages'
 import Products from './pages/Products'
 import Settings from './pages/Settings'
@@ -38,6 +39,7 @@ export default function App() {
         <Route path="/tasks" element={<Tasks />} />
         <Route path="/logs" element={<Logs />} />
         <Route path="/packages" element={<Packages />} />
+        <Route path="/catalog" element={<Catalog />} />
         <Route path="/instances" element={<Instances />} />
         <Route path="/drift" element={<Drift />} />
         <Route path="/products" element={<Products />} />
