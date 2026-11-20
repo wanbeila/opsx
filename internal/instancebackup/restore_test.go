@@ -84,13 +84,65 @@ func TestVerifyRestoresAside(t *testing.T) {
 	require.NoError(t, svc.Verify(context.Background(), backupID))
 	matches, err := filepath.Glob(filepath.Join(root, "*", "marker"))
 	require.NoError(t, err)
-	require.NotEmpty(t, matches)
-	got, err := os.ReadFile(matches[0])
-	require.NoError(t, err)
-	require.Equal(t, "snap", string(got))
+	require.Empty(t, matches)
 	live, err := os.ReadFile(filepath.Join(inst, "marker"))
 	require.NoError(t, err)
 	require.Equal(t, "old", string(live))
+}
+
+func TestRestoreKeepOneKeepsBytes(t *testing.T) {
+	inst := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(inst, "marker"), []byte("live"), 0o644))
+	n := 0
+	svc, backupID := restoredService(t, inst, func(call int, dest string) error {
+		n = call
+		body := "kept"
+		if n > 1 {
+			body = "pre"
+		}
+		return os.WriteFile(dest, []byte(body), 0o644)
+	})
+	// Shrink retention to 1 after the first copy exists.
+	require.NoError(t, svc.SaveSchedule(context.Background(), Schedule{
+		ID: "s1", Deployment: "dep", Every: time.Hour, Keep: 1,
+		Dest: Dest{Kind: "local", Path: filepath.Dir(mustBackupPath(t, svc, backupID))},
+	}, true))
+	now := time.Now()
+	require.NoError(t, svc.st.CreateApproval(context.Background(), "appr-k", "instance.restore", backupID, "admin", now))
+	require.NoError(t, svc.st.ApproveApproval(context.Background(), "appr-k", "sec", now))
+	require.NoError(t, svc.Restore(context.Background(), backupID, "appr-k", "admin"))
+	got, err := os.ReadFile(filepath.Join(inst, "marker"))
+	require.NoError(t, err)
+	require.Equal(t, "kept", string(got))
+}
+
+func TestRejectedApprovalDoesNotBackup(t *testing.T) {
+	inst := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(inst, "marker"), []byte("old"), 0o644))
+	svc, backupID := restoredService(t, inst, func(_ int, dest string) error {
+		return os.WriteFile(dest, []byte("new"), 0o644)
+	})
+	now := time.Now()
+	require.NoError(t, svc.st.CreateApproval(context.Background(), "appr-r", "instance.restore", backupID, "admin", now))
+	require.NoError(t, svc.st.RejectApproval(context.Background(), "appr-r", now))
+	err := svc.Restore(context.Background(), backupID, "appr-r", "admin")
+	require.Error(t, err)
+	list, err := svc.List(context.Background(), "s1")
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+}
+
+func mustBackupPath(t *testing.T, svc *Service, id string) string {
+	t.Helper()
+	list, err := svc.List(context.Background(), "s1")
+	require.NoError(t, err)
+	for _, b := range list {
+		if b.ID == id {
+			return b.Path
+		}
+	}
+	t.Fatal("missing backup")
+	return ""
 }
 
 func restoredService(t *testing.T, inst string, write func(int, string) error) (*Service, string) {

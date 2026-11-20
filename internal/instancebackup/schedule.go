@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
@@ -62,6 +63,8 @@ type Options struct {
 	Package  func(deployment string) (*pkgformat.Package, error)
 	Write    func(dest string) (declaredSHA string, err error)
 	SameDisk func(dest string) bool
+	S3Key    string
+	S3Secret string
 }
 
 // Service stores schedules and runs them.
@@ -73,11 +76,13 @@ type Service struct {
 	sameDisk    func(dest string) bool
 	instanceDir func(deployment string) string
 	verifyRoot  string
+	s3Key       string
+	s3Secret    string
 }
 
 // New binds the service to the control-plane store.
 func New(st *store.Store, opts Options) *Service {
-	return &Service{st: st, db: st.DB(), pkg: opts.Package, write: opts.Write, sameDisk: opts.SameDisk}
+	return &Service{st: st, db: st.DB(), pkg: opts.Package, write: opts.Write, sameDisk: opts.SameDisk, s3Key: opts.S3Key, s3Secret: opts.S3Secret}
 }
 
 // SaveSchedule inserts or replaces a schedule. The interval cannot be
@@ -89,7 +94,7 @@ func (s *Service) SaveSchedule(ctx context.Context, sch Schedule, sameDiskAck bo
 	if sch.Keep < 1 {
 		return fmt.Errorf("保留份数至少为 1")
 	}
-	if s.sameDisk != nil && s.sameDisk(sch.Dest.Path) && !sameDiskAck {
+	if sch.Dest.Kind != "s3" && s.sameDisk != nil && s.sameDisk(sch.Dest.Path) && !sameDiskAck {
 		return fmt.Errorf("备份位置与业务数据同盘，需要确认")
 	}
 	ack := 0
@@ -132,11 +137,15 @@ func (s *Service) Run(ctx context.Context, scheduleID string, now time.Time) (Ba
 	if !ok {
 		return Backup{}, fmt.Errorf("这个实例没有可备份的内容")
 	}
-	if err := os.MkdirAll(sch.Dest.Path, 0o755); err != nil {
+	localDir := sch.Dest.Path
+	if sch.Dest.Kind == "s3" {
+		localDir = os.TempDir()
+	}
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
 		return Backup{}, err
 	}
-	id := fmt.Sprintf("%s-%d", sch.ID, now.Unix())
-	path := filepath.Join(sch.Dest.Path, id)
+	id := fmt.Sprintf("%s-%d", sch.ID, now.UnixNano())
+	path := filepath.Join(localDir, id)
 	declared, err := s.write(path)
 	if err != nil {
 		os.Remove(path)
@@ -151,6 +160,15 @@ func (s *Service) Run(ctx context.Context, scheduleID string, now time.Time) (Ba
 	if got != declared {
 		os.Remove(path)
 		return Backup{}, fmt.Errorf("备份校验失败")
+	}
+	if sch.Dest.Kind == "s3" {
+		object := strings.Trim(sch.Dest.Path, "/") + "/" + id
+		if err := NewS3(sch.Dest.Endpoint, s.s3Key, s.s3Secret).Put(ctx, object, data); err != nil {
+			os.Remove(path)
+			return Backup{}, err
+		}
+		os.Remove(path)
+		path = object
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO instance_backups (id, schedule_id, path, sha256, created_at) VALUES (?, ?, ?, ?, ?)`,
 		id, sch.ID, path, got, now.UnixMilli())

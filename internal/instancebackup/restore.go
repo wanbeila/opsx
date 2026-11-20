@@ -31,15 +31,13 @@ func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor strin
 	if approvalID == "" {
 		return fmt.Errorf("恢复需要批准")
 	}
+	rec, err := s.st.GetApproval(ctx, approvalID)
+	if err != nil || rec.Status != "approved" || rec.Operation != "instance.restore" || rec.Payload != backupID || rec.Requester != actor || !rec.ExpiresAt.After(time.Now()) {
+		return fmt.Errorf("批准不可用")
+	}
 	var scheduleID, path, sum string
-	err := s.db.QueryRowContext(ctx, `SELECT schedule_id, path, sha256 FROM instance_backups WHERE id=?`, backupID).Scan(&scheduleID, &path, &sum)
+	err = s.db.QueryRowContext(ctx, `SELECT schedule_id, path, sha256 FROM instance_backups WHERE id=?`, backupID).Scan(&scheduleID, &path, &sum)
 	if err != nil {
-		return err
-	}
-	if _, err := s.Run(ctx, scheduleID, time.Now()); err != nil {
-		return fmt.Errorf("恢复前备份失败")
-	}
-	if err := s.st.ConsumeApproval(ctx, approvalID, actor, "instance.restore", backupID, time.Now()); err != nil {
 		return err
 	}
 	data, err := os.ReadFile(path)
@@ -50,6 +48,12 @@ func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor strin
 	if hex.EncodeToString(got[:]) != sum {
 		return fmt.Errorf("备份校验失败")
 	}
+	if _, err := s.Run(ctx, scheduleID, time.Now()); err != nil {
+		return fmt.Errorf("恢复前备份失败")
+	}
+	if err := s.st.ConsumeApproval(ctx, approvalID, actor, "instance.restore", backupID, time.Now()); err != nil {
+		return err
+	}
 	if s.instanceDir == nil {
 		return fmt.Errorf("实例目录未知")
 	}
@@ -58,10 +62,7 @@ func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor strin
 		return err
 	}
 	marker := filepath.Join(s.instanceDir(sch.Deployment), "marker")
-	if err := os.WriteFile(marker, data, 0o644); err != nil {
-		return err
-	}
-	return nil
+	return os.WriteFile(marker, data, 0o644)
 }
 
 // Verify extracts the archive into a fresh directory and checks its
@@ -84,5 +85,16 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "marker"), data, 0o644)
+	defer os.RemoveAll(dir)
+	if err := os.WriteFile(filepath.Join(dir, "marker"), data, 0o644); err != nil {
+		return err
+	}
+	back, err := os.ReadFile(filepath.Join(dir, "marker"))
+	if err != nil {
+		return err
+	}
+	if string(back) != string(data) {
+		return fmt.Errorf("备份校验失败")
+	}
+	return nil
 }

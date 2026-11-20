@@ -139,6 +139,8 @@ func (r *Registry) CheckPolicy(name string, args json.RawMessage) error {
 		return r.checkReleaseSwitch(args)
 	case name == "compose.up", name == "compose.down":
 		return r.checkCompose(args)
+	case name == "backup.run":
+		return r.checkBackupPaths(args)
 	}
 	return nil
 }
@@ -167,6 +169,26 @@ func (r *Registry) checkFilePaths(args json.RawMessage) error {
 	}
 	for _, target := range targets {
 		if !r.writableContains(target) {
+			return fmt.Errorf("%w: %q outside writable paths", ErrPolicyDenied, target)
+		}
+	}
+	return nil
+}
+
+func (r *Registry) checkBackupPaths(args json.RawMessage) error {
+	var a struct {
+		Dest  string   `json:"dest"`
+		Paths []string `json:"paths"`
+	}
+	if err := json.Unmarshal(args, &a); err != nil {
+		return fmt.Errorf("%w: parse backup args: %v", ErrPolicyDenied, err)
+	}
+	if a.Dest == "" {
+		return fmt.Errorf("%w: module requires dest", ErrPolicyDenied)
+	}
+	targets := append([]string{a.Dest}, a.Paths...)
+	for _, target := range targets {
+		if target == "" || !r.writableContains(target) {
 			return fmt.Errorf("%w: %q outside writable paths", ErrPolicyDenied, target)
 		}
 	}

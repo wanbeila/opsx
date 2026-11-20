@@ -236,3 +236,23 @@ func TestDriftCheckPolicyDenied(t *testing.T) {
 		t.Errorf("monitor drift.check = %v, want ErrPolicyDenied", err)
 	}
 }
+
+func TestBackupRunStaysInWritable(t *testing.T) {
+	dir := t.TempDir()
+	r := NewRegistry("manage", nil, []string{dir}, "opsx-")
+	outside, err := json.Marshal(map[string]any{"dest": "/etc/cron.d/x", "paths": []string{"/etc/shadow"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.CheckPolicy("backup.run", outside); !errors.Is(err, ErrPolicyDenied) {
+		t.Fatalf("outside = %v, want ErrPolicyDenied", err)
+	}
+	inside := filepath.Join(dir, "a.bak")
+	ok, err := json.Marshal(map[string]any{"dest": inside, "paths": []string{filepath.Join(dir, "data")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.CheckPolicy("backup.run", ok); err != nil {
+		t.Fatalf("inside = %v", err)
+	}
+}
