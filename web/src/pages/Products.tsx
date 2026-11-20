@@ -48,6 +48,7 @@ import {
 } from 'lucide-react'
 import {
   apiErrorMessage,
+  approvalPending,
   checkRouteConflicts,
   confirmBackup,
   deleteProduct,
@@ -62,6 +63,7 @@ import {
   listProducts,
   pendingBackups,
   productPlan,
+  retryWhenApproved,
   resumeProduct,
   rollbackProductComponent,
   upgradeProduct,
@@ -1279,7 +1281,11 @@ export default function Products() {
     }
     setBusy(true)
     try {
-      await upgradeProduct(upProduct.name, uVersion, values, changeOverride)
+      const started = await retryWhenApproved((id) => upgradeProduct(upProduct.name, uVersion, values, changeOverride, id))
+      if (approvalPending(started)) {
+        message.info('已提交审批，等待另一位有权限的人')
+        return
+      }
       message.success('升级任务已提交，按阶段执行')
       const name = upProduct.name
       setUpProduct(null)
@@ -1551,17 +1557,24 @@ export default function Products() {
     setWInstalling(true)
     setWInstallError('')
     try {
-      await installProduct(
-        {
-          bundle: wBundle.name,
-          version: wBundle.version,
-          topology: wTopo,
-          placement,
-          replacements,
-          values,
-        },
-        changeOverride,
+      const installed = await retryWhenApproved((id) =>
+        installProduct(
+          {
+            bundle: wBundle.name,
+            version: wBundle.version,
+            topology: wTopo,
+            placement,
+            replacements,
+            values,
+          },
+          changeOverride,
+          id,
+        ),
       )
+      if (approvalPending(installed)) {
+        message.info('已提交审批，等待另一位有权限的人')
+        return
+      }
       setWInstallDone(true)
       message.success(`产品 ${wBundle.name} ${wBundle.version} 安装完成`)
       trackAsyncAction()

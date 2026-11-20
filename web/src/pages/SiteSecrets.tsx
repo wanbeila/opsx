@@ -5,8 +5,10 @@ import { useNavigate } from 'react-router-dom'
 import { EyeOff, Lock, RefreshCw, RotateCw, ShieldCheck, Unlock } from 'lucide-react'
 import {
   apiErrorMessage,
+  approvalPending,
   clearSiteSecretPrevious,
   listSiteSecrets,
+  retryWhenApproved,
   rotateSiteSecret,
   type SiteSecretMeta,
 } from '../api/client'
@@ -59,8 +61,8 @@ export default function SiteSecrets() {
   const doRotate = async (key: string) => {
     setBusy(true)
     try {
-      const rotated = await rotateSiteSecret(key)
-      if (rotated.status === 202) {
+      const rotated = await retryWhenApproved((id) => rotateSiteSecret(key, id))
+      if (approvalPending(rotated)) {
         message.info('已提交审批，等待另一位有权限的人')
         return
       }
@@ -76,8 +78,8 @@ export default function SiteSecrets() {
   const doClearPrevious = async (key: string) => {
     setBusy(true)
     try {
-      const cleared = await clearSiteSecretPrevious(key)
-      if (cleared.status === 202) {
+      const cleared = await retryWhenApproved((id) => clearSiteSecretPrevious(key, id))
+      if (approvalPending(cleared)) {
         message.info('已提交审批，等待另一位有权限的人')
         return
       }

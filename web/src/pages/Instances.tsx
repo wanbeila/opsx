@@ -26,6 +26,7 @@ import type { TableProps } from 'antd'
 import { useNavigate } from 'react-router-dom'
 import {
   apiErrorMessage,
+  approvalPending,
   createDeployment,
   deleteDeployment,
   deployDeployment,
@@ -37,6 +38,7 @@ import {
   listMaintenance,
   listNodes,
   listPackages,
+  retryWhenApproved,
   rollbackDeployment,
   setDeploymentMaintenance,
   clearDeploymentMaintenance,
@@ -659,7 +661,11 @@ export default function Instances() {
 
   const doDeploy = async (dep: DeploymentView) => {
     try {
-      await deployDeployment(dep.id, changeOverride)
+      const started = await retryWhenApproved((id) => deployDeployment(dep.id, changeOverride, id))
+      if (approvalPending(started)) {
+        message.info('已提交审批，等待另一位有权限的人')
+        return
+      }
       message.success('部署任务已提交，节点状态将自动刷新')
       trackAsyncAction()
     } catch (err) {
@@ -679,8 +685,8 @@ export default function Instances() {
 
   const doDelete = async (dep: DeploymentView) => {
     try {
-      const deleted = await deleteDeployment(dep.id)
-      if (deleted.status === 202) {
+      const deleted = await retryWhenApproved((id) => deleteDeployment(dep.id, id))
+      if (approvalPending(deleted)) {
         message.info('已提交审批，等待另一位有权限的人')
         return
       }
@@ -902,7 +908,13 @@ export default function Instances() {
     }
     setBusy(true)
     try {
-      await upgradeDeployment(upgradeDep.id, uPkgId, { bind, values: secretValues, override: changeOverride })
+      const started = await retryWhenApproved((id) =>
+        upgradeDeployment(upgradeDep.id, uPkgId, { bind, values: secretValues, override: changeOverride, approvalId: id }),
+      )
+      if (approvalPending(started)) {
+        message.info('已提交审批，等待另一位有权限的人')
+        return
+      }
       message.success('升级任务已提交，节点状态将自动刷新')
       setUpgradeDep(null)
       trackAsyncAction()

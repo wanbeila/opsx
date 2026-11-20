@@ -227,8 +227,8 @@ export interface DeployRequest {
   instance?: string
 }
 
-export function deployPackage(req: DeployRequest) {
-  return client.post<{ tasks: DeployTargetResult[] }>('/packages/deploy', req)
+export function deployPackage(req: DeployRequest, approvalId?: string) {
+  return client.post<{ tasks: DeployTargetResult[] }>('/packages/deploy', req, approvalConfig(approvalId))
 }
 
 export interface PreviewFile {
@@ -328,14 +328,14 @@ export function createDeployment(req: CreateDeploymentRequest) {
   return client.post<DeploymentView>('/deployments', req)
 }
 
-export function deleteDeployment(id: string) {
-  return client.delete(`/deployments/${encodeURIComponent(id)}`)
+export function deleteDeployment(id: string, approvalId?: string) {
+  return client.delete(`/deployments/${encodeURIComponent(id)}`, approvalConfig(approvalId))
 }
 
 // deploy/upgrade/rollback are asynchronous: the backend answers 202 and
 // the UI polls deployment node state until the rollout settles.
-export function deployDeployment(id: string, override?: boolean) {
-  return client.post(`/deployments/${encodeURIComponent(id)}/deploy`, null, withOverride(override))
+export function deployDeployment(id: string, override?: boolean, approvalId?: string) {
+  return client.post(`/deployments/${encodeURIComponent(id)}/deploy`, null, withOverride(override, approvalId))
 }
 
 // extra carries optional bind/values updates alongside the target package
@@ -344,7 +344,7 @@ export function deployDeployment(id: string, override?: boolean) {
 export function upgradeDeployment(
   id: string,
   packageID: string,
-  extra?: { bind?: Record<string, string>; values?: Record<string, unknown>; override?: boolean },
+  extra?: { bind?: Record<string, string>; values?: Record<string, unknown>; override?: boolean; approvalId?: string },
 ) {
   return client.post(
     `/deployments/${encodeURIComponent(id)}/upgrade`,
@@ -353,7 +353,7 @@ export function upgradeDeployment(
       ...(extra?.bind && Object.keys(extra.bind).length > 0 ? { bind: extra.bind } : {}),
       ...(extra?.values && Object.keys(extra.values).length > 0 ? { values: extra.values } : {}),
     },
-    withOverride(extra?.override),
+    withOverride(extra?.override, extra?.approvalId),
   )
 }
 
@@ -371,8 +371,44 @@ export interface DeploymentPreview {
   applied_patches?: string[]
 }
 
-function withOverride(override?: boolean) {
-  return override ? { params: { override: 'true' } } : {}
+function approvalConfig(approvalId?: string) {
+  return approvalId ? { headers: { 'X-Approval-Id': approvalId } } : {}
+}
+
+function withOverride(override?: boolean, approvalId?: string) {
+  return {
+    ...(override ? { params: { override: 'true' } } : {}),
+    ...approvalConfig(approvalId),
+  }
+}
+
+export interface ApprovalHold {
+  id: string
+  status?: string
+}
+
+export function approvalHold(data: unknown): ApprovalHold | null {
+  if (!data || typeof data !== 'object') return null
+  const body = data as { approval_required?: boolean; id?: string; status?: string }
+  if (body.approval_required !== true || !body.id) return null
+  return { id: body.id, status: body.status }
+}
+
+// retryWhenApproved repeats the original request once when the gate
+// reports that another person has already approved it.
+export async function retryWhenApproved<T extends { status: number; data: unknown }>(
+  run: (approvalId?: string) => Promise<T>,
+): Promise<T> {
+  const first = await run()
+  const hold = approvalHold(first.data)
+  if (first.status === 202 && hold?.status === 'approved') {
+    return run(hold.id)
+  }
+  return first
+}
+
+export function approvalPending(res: { status: number; data: unknown }): boolean {
+  return res.status === 202 && approvalHold(res.data) != null
 }
 
 export function deploymentPreview(id: string, packageID: string) {
@@ -749,8 +785,8 @@ export interface InstallProductRequest {
 
 // installProduct is synchronous: the backend answers 201 with the stored
 // product once every stage settled (small bundles install in seconds).
-export function installProduct(req: InstallProductRequest, override?: boolean) {
-  return client.post<ProductView>('/products/install', req, withOverride(override))
+export function installProduct(req: InstallProductRequest, override?: boolean, approvalId?: string) {
+  return client.post<ProductView>('/products/install', req, withOverride(override, approvalId))
 }
 
 // upgrade/resume/rollback answer 202; the UI polls product state every 3s.
@@ -761,6 +797,7 @@ export function upgradeProduct(
   version: string,
   values?: Record<string, Record<string, unknown>>,
   override?: boolean,
+  approvalId?: string,
 ) {
   return client.post(
     `/products/${encodeURIComponent(name)}/upgrade`,
@@ -768,7 +805,7 @@ export function upgradeProduct(
       version,
       ...(values && Object.keys(values).length > 0 ? { values } : {}),
     },
-    withOverride(override),
+    withOverride(override, approvalId),
   )
 }
 
@@ -911,12 +948,12 @@ export function listSiteSecrets() {
   return client.get<{ secrets: SiteSecretMeta[] }>('/site-secrets')
 }
 
-export function rotateSiteSecret(key: string) {
-  return client.post(`/site-secrets/${encodeURIComponent(key)}/rotate`)
+export function rotateSiteSecret(key: string, approvalId?: string) {
+  return client.post(`/site-secrets/${encodeURIComponent(key)}/rotate`, null, approvalConfig(approvalId))
 }
 
-export function clearSiteSecretPrevious(key: string) {
-  return client.post(`/site-secrets/${encodeURIComponent(key)}/clear-previous`)
+export function clearSiteSecretPrevious(key: string, approvalId?: string) {
+  return client.post(`/site-secrets/${encodeURIComponent(key)}/clear-previous`, null, approvalConfig(approvalId))
 }
 
 // ---- Drift and accepted patches (internal/api/drift.go) ----

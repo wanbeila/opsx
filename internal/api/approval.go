@@ -20,6 +20,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -108,7 +109,7 @@ func writePendingApproval(w http.ResponseWriter, r *http.Request, st *store.Stor
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		rec = store.Approval{ID: id, Operation: operation}
+		rec = store.Approval{ID: id, Operation: operation, Status: "pending"}
 	} else if err != nil {
 		slog.Error("api: find open approval", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
@@ -118,6 +119,7 @@ func writePendingApproval(w http.ResponseWriter, r *http.Request, st *store.Stor
 		"approval_required": true,
 		"id":                rec.ID,
 		"operation":         operation,
+		"status":            rec.Status,
 	})
 }
 
@@ -188,7 +190,7 @@ func listApprovalsHandler(st *store.Store) http.HandlerFunc {
 		}
 		out := make([]approvalView, 0)
 		for _, rec := range rows {
-			if rec.Requester == user.Username || (rec.Status == "pending" && callerMayApprove(user, rec.Operation)) {
+			if rec.Requester == user.Username || (rec.Status == "pending" && callerMayApprove(user, rec)) {
 				out = append(out, newApprovalView(rec))
 			}
 		}
@@ -218,7 +220,7 @@ func approveApprovalHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusConflict, "approval is not pending")
 			return
 		}
-		if !callerMayApprove(user, rec.Operation) {
+		if !callerMayApprove(user, rec) {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -245,7 +247,7 @@ func rejectApprovalHandler(st *store.Store) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if rec.Requester != user.Username && !callerMayApprove(user, rec.Operation) {
+		if rec.Requester != user.Username && !callerMayApprove(user, rec) {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -354,9 +356,42 @@ func loadApproval(w http.ResponseWriter, r *http.Request, st *store.Store) (stor
 	return rec, true
 }
 
-func callerMayApprove(user store.User, operation string) bool {
-	action, ok := approval.ActionFor(operation)
-	return ok && authz.Allows(user.Role, action)
+func callerMayApprove(user store.User, rec store.Approval) bool {
+	action, ok := approval.ActionFor(rec.Operation)
+	if !ok || !authz.Allows(user.Role, action) {
+		return false
+	}
+	return authz.ScopeAllows(user.Role, user.Scope, approvalResource(rec))
+}
+
+// approvalResource is the resource the matching route would check.
+// deployment.delete and a scripted change of one deployment carry that
+// deployment id. Other operations have no resource column, so the check
+// is the same empty resource requireAction uses.
+func approvalResource(rec store.Approval) authz.Resource {
+	switch rec.Operation {
+	case "deployment.delete":
+		return authz.Resource{DeploymentID: path.Base(rec.Payload)}
+	case "package.script":
+		if id, ok := scriptDeploymentID(rec.Payload); ok {
+			return authz.Resource{DeploymentID: id}
+		}
+	default:
+	}
+	return authz.Resource{}
+}
+
+func scriptDeploymentID(payload string) (string, bool) {
+	if rest, ok := strings.CutPrefix(payload, "deployment:"); ok && rest != "" && !strings.Contains(rest, "|") {
+		return rest, true
+	}
+	if rest, ok := strings.CutPrefix(payload, "upgrade:"); ok {
+		id, _, found := strings.Cut(rest, "|")
+		if found && id != "" {
+			return id, true
+		}
+	}
+	return "", false
 }
 
 func approvalRequired(ctx context.Context, st *store.Store, operation string) (bool, error) {

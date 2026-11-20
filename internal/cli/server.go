@@ -276,9 +276,16 @@ func newRestoreCommand() *cobra.Command {
 // directory's policy requires one. The store is closed before return so
 // backup.Restore can replace opsx.db. An empty policy skips the check.
 func consumeRestoreApproval(dataDir, approvalID, backupFile string) error {
-	st, err := store.Open(filepath.Join(dataDir, "opsx.db"))
+	dbPath := filepath.Join(dataDir, "opsx.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("无法读取现有数据库，恢复已停止: %w", err)
+	}
+	st, err := store.Open(dbPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("无法读取现有数据库，恢复已停止: %w", err)
 	}
 	defer st.Close()
 	ctx := context.Background()

@@ -3,7 +3,9 @@ import { Alert, Button, Collapse, Input, Modal, Radio, Select, Space, Table, Typ
 import { useNavigate } from 'react-router-dom'
 import {
   apiErrorMessage,
+  approvalPending,
   deployPackage,
+  retryWhenApproved,
   deployPreview,
   listNodes,
   type DeployPreview,
@@ -95,12 +97,21 @@ export default function DeployPackageModal({
     }
     setBusy(true)
     try {
-      const res = await deployPackage({
-        package_id: packageID,
-        ...(targetMode === 'nodes' ? { node_ids: selectedNodes } : { group: group.trim() }),
-        params,
-        ...(instance ? { instance } : {}),
-      })
+      const res = await retryWhenApproved((id) =>
+        deployPackage(
+          {
+            package_id: packageID,
+            ...(targetMode === 'nodes' ? { node_ids: selectedNodes } : { group: group.trim() }),
+            params,
+            ...(instance ? { instance } : {}),
+          },
+          id,
+        ),
+      )
+      if (approvalPending(res)) {
+        message.info('已提交审批，等待另一位有权限的人')
+        return
+      }
       setResults(res.data.tasks ?? [])
       message.success('部署请求已提交')
     } catch (err) {

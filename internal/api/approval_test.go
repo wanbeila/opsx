@@ -548,3 +548,42 @@ func callGate(t *testing.T, st *store.Store, sess *auth.Session, operation, payl
 	}
 	return w.Code, proceed, body
 }
+
+func TestApprovedRetryWithoutHeaderReportsStatus(t *testing.T) {
+	st := openTestStore(t)
+	admin := newSession(t, st)
+	now := time.Now()
+	require.NoError(t, st.CreateApproval(context.Background(), "appr-ready", "deployment.delete", "/api/v1/deployments/dep-1", admin.Username, now))
+	require.NoError(t, st.ApproveApproval(context.Background(), "appr-ready", "other", now))
+
+	code, proceed, body := callGate(t, st, admin, "deployment.delete", "/api/v1/deployments/dep-1", "")
+	require.Equal(t, http.StatusAccepted, code)
+	require.False(t, proceed)
+	require.Equal(t, true, body["approval_required"])
+	require.Equal(t, "approved", body["status"])
+	require.Equal(t, "appr-ready", body["id"])
+}
+
+func TestScopedReleaseCannotApproveOtherDeployment(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	admin := newSession(t, st)
+	scoped := sessionFor(t, st, "scoped", "release", authz.Scope{Deployments: []string{"dep-other"}})
+	envScoped := sessionFor(t, st, "envuser", "release", authz.Scope{Envs: []string{"prod"}})
+	open := sessionFor(t, st, "open", "release", authz.Scope{})
+
+	w := postApproval(t, h, admin, "deployment.delete", "/api/v1/deployments/dep-1")
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	id := decodeApproval(t, w).ID
+
+	for _, sess := range []*auth.Session{scoped, envScoped} {
+		denied := httptest.NewRecorder()
+		h.ServeHTTP(denied, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/approvals/"+id+"/approve", nil), sess))
+		require.Equal(t, http.StatusForbidden, denied.Code, denied.Body.String())
+		require.Empty(t, listApprovals(t, h, sess))
+	}
+
+	ok := httptest.NewRecorder()
+	h.ServeHTTP(ok, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/approvals/"+id+"/approve", nil), open))
+	require.Equal(t, http.StatusOK, ok.Code, ok.Body.String())
+}
