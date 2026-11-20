@@ -17,9 +17,12 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/suaniao-tech/opsx/internal/authz"
 )
 
 // User is a management-UI account. M1 ships a single "admin" role.
@@ -31,15 +34,20 @@ type User struct {
 	Role         string
 	CreatedAt    time.Time
 	LastLoginAt  *time.Time
+	Scope        authz.Scope
 }
 
 // CreateUser inserts a new user. It fails when the username already
 // exists (primary key conflict).
 func (s *Store) CreateUser(ctx context.Context, u User) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO users (username, password_hash, role, created_at, last_login_at)
-		 VALUES (?, ?, ?, ?, ?)`,
-		u.Username, u.PasswordHash, u.Role, u.CreatedAt.UnixMilli(), nullMS(u.LastLoginAt))
+	scope, err := encodeScope(u.Scope)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO users (username, password_hash, role, created_at, last_login_at, scope)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		u.Username, u.PasswordHash, u.Role, u.CreatedAt.UnixMilli(), nullMS(u.LastLoginAt), scope)
 	if err != nil {
 		return fmt.Errorf("store: create user %q: %w", u.Username, err)
 	}
@@ -62,10 +70,11 @@ func (s *Store) GetUser(ctx context.Context, username string) (User, error) {
 	var u User
 	var createdAt int64
 	var lastLoginAt sql.NullInt64
+	var scope string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT username, password_hash, role, created_at, last_login_at
+		`SELECT username, password_hash, role, created_at, last_login_at, scope
 		 FROM users WHERE username = ?`, username).
-		Scan(&u.Username, &u.PasswordHash, &u.Role, &createdAt, &lastLoginAt)
+		Scan(&u.Username, &u.PasswordHash, &u.Role, &createdAt, &lastLoginAt, &scope)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
@@ -74,7 +83,46 @@ func (s *Store) GetUser(ctx context.Context, username string) (User, error) {
 	}
 	u.CreatedAt = time.UnixMilli(createdAt)
 	u.LastLoginAt = timeFromNull(lastLoginAt)
+	u.Scope, err = decodeScope(scope)
+	if err != nil {
+		return User{}, fmt.Errorf("store: get user %q: %w", username, err)
+	}
 	return u, nil
+}
+
+func encodeScope(scope authz.Scope) (string, error) {
+	if len(scope.Groups) == 0 && len(scope.Deployments) == 0 && len(scope.Envs) == 0 {
+		return "{}", nil
+	}
+	scope.Groups = emptyIfNil(scope.Groups)
+	scope.Deployments = emptyIfNil(scope.Deployments)
+	scope.Envs = emptyIfNil(scope.Envs)
+	raw, err := json.Marshal(scope)
+	if err != nil {
+		return "", fmt.Errorf("store: encode user scope: %w", err)
+	}
+	return string(raw), nil
+}
+
+func decodeScope(raw string) (authz.Scope, error) {
+	scope := authz.Scope{Groups: []string{}, Deployments: []string{}, Envs: []string{}}
+	if raw == "" || raw == "{}" {
+		return scope, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &scope); err != nil {
+		return authz.Scope{}, fmt.Errorf("decode user scope: %w", err)
+	}
+	scope.Groups = emptyIfNil(scope.Groups)
+	scope.Deployments = emptyIfNil(scope.Deployments)
+	scope.Envs = emptyIfNil(scope.Envs)
+	return scope, nil
+}
+
+func emptyIfNil(items []string) []string {
+	if items == nil {
+		return []string{}
+	}
+	return items
 }
 
 // UpdateUserLastLogin records a successful login time for username. It

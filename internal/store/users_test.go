@@ -20,7 +20,30 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/suaniao-tech/opsx/internal/authz"
 )
+
+func TestUserScopeRoundTrip(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, s.CreateUser(ctx, User{
+		Username:     "reader",
+		PasswordHash: []byte("hash"),
+		Role:         "readonly",
+		CreatedAt:    time.UnixMilli(1_700_000_000_000),
+		Scope:        authz.Scope{Groups: []string{"edge"}},
+	}))
+
+	got, err := s.GetUser(ctx, "reader")
+	require.NoError(t, err)
+	require.Equal(t, "readonly", got.Role)
+	require.Equal(t, []string{"edge"}, got.Scope.Groups)
+	require.NotNil(t, got.Scope.Deployments)
+	require.Empty(t, got.Scope.Deployments)
+	require.NotNil(t, got.Scope.Envs)
+	require.Empty(t, got.Scope.Envs)
+}
 
 func TestUserCreateGetRoundTrip(t *testing.T) {
 	s := openTestStore(t)
