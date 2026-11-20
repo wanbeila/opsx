@@ -173,6 +173,10 @@ var auditActions = map[string]string{
 	"POST /api/v1/users/{username}/totp/reset":                     "user.totp_reset",
 	"POST /api/v1/totp/policy":                                     "totp.policy",
 	"POST /api/v1/audit/verify":                                    "audit.verify",
+	"POST /api/v1/approvals":                                       "approval.request",
+	"POST /api/v1/approvals/{id}/approve":                          "approval.approve",
+	"POST /api/v1/approvals/{id}/reject":                           "approval.reject",
+	"PUT /api/v1/approvals/policy":                                 "approval.policy",
 }
 
 // handlerOwnedAuditRoutes lists mutating routes whose handlers write

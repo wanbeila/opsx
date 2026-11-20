@@ -1,0 +1,384 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/suaniao-tech/opsx/internal/approval"
+	"github.com/suaniao-tech/opsx/internal/auth"
+	"github.com/suaniao-tech/opsx/internal/authz"
+	"github.com/suaniao-tech/opsx/internal/store"
+)
+
+// requireReadyApproval is the gate in front of a high-risk side effect.
+// It returns true only when the caller may proceed. Otherwise the response
+// is already written: 202 when an approval is still needed, or an error.
+func requireReadyApproval(w http.ResponseWriter, r *http.Request, st *store.Store, operation, payload string) bool {
+	sess := SessionFromContext(r.Context())
+	if sess == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+	now := time.Now()
+	required, err := approvalRequired(r.Context(), st, operation)
+	if err != nil {
+		slog.Error("api: read approval policy", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return false
+	}
+	if !required {
+		return true
+	}
+	id := strings.TrimSpace(r.Header.Get("X-Approval-Id"))
+	if id == "" {
+		writePendingApproval(w, r, st, sess.Username, operation, payload, now)
+		return false
+	}
+	rec, err := st.GetApproval(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "approval not found")
+		return false
+	}
+	if err != nil {
+		slog.Error("api: get approval", "id", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return false
+	}
+	if rec.Requester != sess.Username || rec.Operation != operation || rec.Payload != payload {
+		writeError(w, http.StatusConflict, "approval does not match this request")
+		return false
+	}
+	if !rec.ExpiresAt.After(now) {
+		writeError(w, http.StatusConflict, "approval expired")
+		return false
+	}
+	if rec.Status != "approved" {
+		writeError(w, http.StatusConflict, "approval is not approved")
+		return false
+	}
+	if err := st.ConsumeApproval(r.Context(), id, sess.Username, operation, payload, now); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			fresh, gerr := st.GetApproval(r.Context(), id)
+			if gerr == nil && !fresh.ExpiresAt.After(time.Now()) {
+				writeError(w, http.StatusConflict, "approval expired")
+				return false
+			}
+			writeError(w, http.StatusConflict, "approval is not approved")
+			return false
+		}
+		slog.Error("api: consume approval", "id", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return false
+	}
+	return true
+}
+
+func writePendingApproval(w http.ResponseWriter, r *http.Request, st *store.Store, requester, operation, payload string, now time.Time) {
+	rec, err := st.FindOpenApproval(r.Context(), requester, operation, payload, now)
+	if errors.Is(err, store.ErrNotFound) {
+		id, genErr := auth.GenerateSessionID()
+		if genErr != nil {
+			slog.Error("api: generate approval id", "error", genErr)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if err := st.CreateApproval(r.Context(), id, operation, payload, requester, now); err != nil {
+			slog.Error("api: create approval", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		rec = store.Approval{ID: id, Operation: operation}
+	} else if err != nil {
+		slog.Error("api: find open approval", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"approval_required": true,
+		"id":                rec.ID,
+		"operation":         operation,
+	})
+}
+
+func createApprovalHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, ok := loadActionUser(w, r, st)
+		if !ok {
+			return
+		}
+		var body struct {
+			Operation string `json:"operation"`
+			Payload   string `json:"payload"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		action, known := approval.ActionFor(body.Operation)
+		if !known {
+			writeError(w, http.StatusBadRequest, "unknown operation")
+			return
+		}
+		if !authz.Allows(user.Role, action) {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		now := time.Now()
+		rec, err := st.FindOpenApproval(r.Context(), user.Username, body.Operation, body.Payload, now)
+		if errors.Is(err, store.ErrNotFound) {
+			id, genErr := auth.GenerateSessionID()
+			if genErr != nil {
+				slog.Error("api: generate approval id", "error", genErr)
+				writeError(w, http.StatusInternalServerError, "internal error")
+				return
+			}
+			if err := st.CreateApproval(r.Context(), id, body.Operation, body.Payload, user.Username, now); err != nil {
+				slog.Error("api: create approval", "error", err)
+				writeError(w, http.StatusInternalServerError, "internal error")
+				return
+			}
+			writeJSON(w, http.StatusCreated, map[string]string{
+				"id": id, "operation": body.Operation, "status": "pending",
+			})
+			return
+		}
+		if err != nil {
+			slog.Error("api: find open approval", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]string{
+			"id": rec.ID, "operation": rec.Operation, "status": rec.Status,
+		})
+	}
+}
+
+func listApprovalsHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, ok := loadActionUser(w, r, st)
+		if !ok {
+			return
+		}
+		rows, err := st.ListApprovals(r.Context())
+		if err != nil {
+			slog.Error("api: list approvals", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		out := make([]approvalView, 0)
+		for _, rec := range rows {
+			if rec.Requester == user.Username || (rec.Status == "pending" && callerMayApprove(user, rec.Operation)) {
+				out = append(out, newApprovalView(rec))
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"approvals": out})
+	}
+}
+
+func approveApprovalHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, ok := loadActionUser(w, r, st)
+		if !ok {
+			return
+		}
+		rec, ok := loadApproval(w, r, st)
+		if !ok {
+			return
+		}
+		if rec.Requester == user.Username {
+			writeError(w, http.StatusForbidden, "cannot approve your own request")
+			return
+		}
+		if !rec.ExpiresAt.After(time.Now()) {
+			writeError(w, http.StatusConflict, "approval expired")
+			return
+		}
+		if rec.Status != "pending" {
+			writeError(w, http.StatusConflict, "approval is not pending")
+			return
+		}
+		if !callerMayApprove(user, rec.Operation) {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if err := st.ApproveApproval(r.Context(), rec.ID, user.Username, time.Now()); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusConflict, "approval is not pending")
+				return
+			}
+			slog.Error("api: approve approval", "id", rec.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"id": rec.ID, "status": "approved"})
+	}
+}
+
+func rejectApprovalHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, ok := loadActionUser(w, r, st)
+		if !ok {
+			return
+		}
+		rec, ok := loadApproval(w, r, st)
+		if !ok {
+			return
+		}
+		if rec.Requester != user.Username && !callerMayApprove(user, rec.Operation) {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		if !rec.ExpiresAt.After(time.Now()) {
+			writeError(w, http.StatusConflict, "approval expired")
+			return
+		}
+		if rec.Status != "pending" {
+			writeError(w, http.StatusConflict, "approval is not pending")
+			return
+		}
+		if err := st.RejectApproval(r.Context(), rec.ID, time.Now()); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusConflict, "approval is not pending")
+				return
+			}
+			slog.Error("api: reject approval", "id", rec.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"id": rec.ID, "status": "rejected"})
+	}
+}
+
+func getApprovalPolicyHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := loadActionUser(w, r, st); !ok {
+			return
+		}
+		ops, err := effectiveOperations(r.Context(), st)
+		if err != nil {
+			slog.Error("api: read approval policy", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"operations": ops})
+	}
+}
+
+func putApprovalPolicyHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Operations *[]string `json:"operations"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body")
+			return
+		}
+		if body.Operations == nil {
+			writeError(w, http.StatusBadRequest, "operations is required")
+			return
+		}
+		seen := map[string]bool{}
+		ops := make([]string, 0, len(*body.Operations))
+		for _, name := range *body.Operations {
+			name = strings.TrimSpace(name)
+			if name == "" || seen[name] {
+				continue
+			}
+			if _, ok := approval.ActionFor(name); !ok {
+				writeError(w, http.StatusBadRequest, "unknown operation")
+				return
+			}
+			seen[name] = true
+			ops = append(ops, name)
+		}
+		if err := st.PutSetting(r.Context(), store.ApprovalOperationsSetting, strings.Join(ops, ",")); err != nil {
+			slog.Error("api: write approval policy", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"operations": ops})
+	}
+}
+
+type approvalView struct {
+	ID        string    `json:"id"`
+	Operation string    `json:"operation"`
+	Payload   string    `json:"payload"`
+	Requester string    `json:"requester"`
+	Approver  string    `json:"approver"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+func newApprovalView(rec store.Approval) approvalView {
+	return approvalView{
+		ID: rec.ID, Operation: rec.Operation, Payload: rec.Payload,
+		Requester: rec.Requester, Approver: rec.Approver, Status: rec.Status,
+		CreatedAt: rec.CreatedAt, ExpiresAt: rec.ExpiresAt,
+	}
+}
+
+func loadApproval(w http.ResponseWriter, r *http.Request, st *store.Store) (store.Approval, bool) {
+	rec, err := st.GetApproval(r.Context(), chi.URLParam(r, "id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "approval not found")
+		return store.Approval{}, false
+	}
+	if err != nil {
+		slog.Error("api: get approval", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return store.Approval{}, false
+	}
+	return rec, true
+}
+
+func callerMayApprove(user store.User, operation string) bool {
+	action, ok := approval.ActionFor(operation)
+	return ok && authz.Allows(user.Role, action)
+}
+
+func approvalRequired(ctx context.Context, st *store.Store, operation string) (bool, error) {
+	ops, err := effectiveOperations(ctx, st)
+	if err != nil {
+		return false, err
+	}
+	for _, name := range ops {
+		if name == operation {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func effectiveOperations(ctx context.Context, st *store.Store) ([]string, error) {
+	val, err := st.GetSetting(ctx, store.ApprovalOperationsSetting)
+	if errors.Is(err, store.ErrNotFound) {
+		return approval.DefaultOperations(), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return approval.ParseOperations(val)
+}

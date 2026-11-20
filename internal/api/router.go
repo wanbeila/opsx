@@ -357,6 +357,13 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 
 		r.Get("/settings", requireAction(st, "node.read", getSettingsHandler(st)).ServeHTTP)
 		r.Put("/settings", requireAction(st, "user.manage", putSettingsHandler(st)).ServeHTTP)
+
+		r.Post("/approvals", createApprovalHandler(st).ServeHTTP)
+		r.Get("/approvals", listApprovalsHandler(st).ServeHTTP)
+		r.Get("/approvals/policy", getApprovalPolicyHandler(st).ServeHTTP)
+		r.Put("/approvals/policy", requireAction(st, "user.manage", putApprovalPolicyHandler(st)).ServeHTTP)
+		r.Post("/approvals/{id}/approve", approveApprovalHandler(st).ServeHTTP)
+		r.Post("/approvals/{id}/reject", rejectApprovalHandler(st).ServeHTTP)
 	})
 	return r
 }
