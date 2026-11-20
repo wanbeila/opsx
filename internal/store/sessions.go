@@ -30,14 +30,19 @@ type LoginSession struct {
 	CreatedAt    time.Time
 	LastActiveAt time.Time
 	ExpiresAt    time.Time
+	Purpose      string
 }
 
 // CreateLoginSession inserts a new login session.
 func (s *Store) CreateLoginSession(ctx context.Context, sess LoginSession) error {
+	purpose := sess.Purpose
+	if purpose == "" {
+		purpose = "full"
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO sessions (id, username, created_at, last_active_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?)`,
-		sess.ID, sess.Username, sess.CreatedAt.UnixMilli(), sess.LastActiveAt.UnixMilli(), sess.ExpiresAt.UnixMilli())
+		`INSERT INTO sessions (id, username, created_at, last_active_at, expires_at, purpose)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.Username, sess.CreatedAt.UnixMilli(), sess.LastActiveAt.UnixMilli(), sess.ExpiresAt.UnixMilli(), purpose)
 	if err != nil {
 		return fmt.Errorf("store: create login session %q: %w", sess.ID, err)
 	}
@@ -50,9 +55,9 @@ func (s *Store) GetLoginSession(ctx context.Context, id string) (LoginSession, e
 	var sess LoginSession
 	var createdAt, lastActiveAt, expiresAt int64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, username, created_at, last_active_at, expires_at
+		`SELECT id, username, created_at, last_active_at, expires_at, purpose
 		 FROM sessions WHERE id = ?`, id).
-		Scan(&sess.ID, &sess.Username, &createdAt, &lastActiveAt, &expiresAt)
+		Scan(&sess.ID, &sess.Username, &createdAt, &lastActiveAt, &expiresAt, &sess.Purpose)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LoginSession{}, ErrNotFound
 	}
@@ -78,6 +83,14 @@ func (s *Store) TouchLoginSession(ctx context.Context, id string, at time.Time) 
 func (s *Store) DeleteLoginSession(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
 	return checkUpdated(res, err, "delete login session", id)
+}
+
+// SetLoginSessionPurpose changes a session's purpose. A missing session
+// is ErrNotFound.
+func (s *Store) SetLoginSessionPurpose(ctx context.Context, id, purpose string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET purpose = ? WHERE id = ?`, purpose, id)
+	return checkUpdated(res, err, "set login session purpose", id)
 }
 
 // DeleteExpiredLoginSessions removes every session whose expires_at is

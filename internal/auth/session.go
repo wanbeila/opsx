@@ -53,6 +53,7 @@ type Session struct {
 	CreatedAt    time.Time
 	LastActiveAt time.Time
 	ExpiresAt    time.Time
+	Purpose      string
 }
 
 // GenerateSessionID returns a fresh session ID: 32 random bytes encoded as
@@ -81,6 +82,28 @@ func CreateSession(ctx context.Context, st *store.Store, username string) (*Sess
 		CreatedAt:    now,
 		LastActiveAt: now,
 		ExpiresAt:    now.Add(sessionLifetime),
+		Purpose:      "full",
+	}
+	if err := st.CreateLoginSession(ctx, sess); err != nil {
+		return nil, err
+	}
+	return sessionFromStore(sess), nil
+}
+
+// CreateEnrollSession creates a session that may only finish TOTP enrollment.
+func CreateEnrollSession(ctx context.Context, st *store.Store, username string) (*Session, error) {
+	id, err := GenerateSessionID()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Truncate(time.Millisecond)
+	sess := store.LoginSession{
+		ID:           id,
+		Username:     username,
+		CreatedAt:    now,
+		LastActiveAt: now,
+		ExpiresAt:    now.Add(sessionLifetime),
+		Purpose:      "enroll",
 	}
 	if err := st.CreateLoginSession(ctx, sess); err != nil {
 		return nil, err
@@ -149,5 +172,6 @@ func sessionFromStore(sess store.LoginSession) *Session {
 		CreatedAt:    sess.CreatedAt,
 		LastActiveAt: sess.LastActiveAt,
 		ExpiresAt:    sess.ExpiresAt,
+		Purpose:      sess.Purpose,
 	}
 }

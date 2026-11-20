@@ -56,6 +56,46 @@ func insertExpiredSession(t *testing.T, s *store.Store, id string) {
 	}
 }
 
+func TestSessionPurposeDefaultsFull(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	full, err := CreateSession(ctx, s, "admin")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	got, err := GetSession(ctx, s, full.ID)
+	if err != nil {
+		t.Fatalf("GetSession full: %v", err)
+	}
+	if got.Purpose != "full" {
+		t.Fatalf("purpose = %q, want full", got.Purpose)
+	}
+
+	enroll, err := CreateEnrollSession(ctx, s, "admin")
+	if err != nil {
+		t.Fatalf("CreateEnrollSession: %v", err)
+	}
+	got, err = GetSession(ctx, s, enroll.ID)
+	if err != nil {
+		t.Fatalf("GetSession enroll: %v", err)
+	}
+	if got.Purpose != "enroll" {
+		t.Fatalf("purpose = %q, want enroll", got.Purpose)
+	}
+
+	if err := s.SetLoginSessionPurpose(ctx, enroll.ID, "full"); err != nil {
+		t.Fatalf("SetLoginSessionPurpose: %v", err)
+	}
+	got, err = GetSession(ctx, s, enroll.ID)
+	if err != nil {
+		t.Fatalf("GetSession upgraded: %v", err)
+	}
+	if got.Purpose != "full" {
+		t.Fatalf("purpose = %q, want full", got.Purpose)
+	}
+}
+
 func TestGenerateSessionID(t *testing.T) {
 	id, err := GenerateSessionID()
 	if err != nil {
