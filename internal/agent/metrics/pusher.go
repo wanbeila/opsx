@@ -54,6 +54,10 @@ type Pusher struct {
 	// Zero uses DefaultBackfillRate.
 	BackfillRate int
 
+	// Forward, when set, supplies the role and the relay byte counter
+	// appended to each host batch. Target stays "agent".
+	Forward func() (role string, n int64)
+
 	mu          sync.Mutex
 	backfilling bool
 }
@@ -103,6 +107,10 @@ func (p *Pusher) round(ctx context.Context) {
 		}
 		return
 	}
+	if batch != nil && p.Forward != nil {
+		role, n := p.Forward()
+		AppendForwardSample(batch, role, n)
+	}
 	if batch == nil || len(batch.Samples) == 0 {
 		return
 	}
@@ -112,6 +120,16 @@ func (p *Pusher) round(ctx context.Context) {
 		}
 		return
 	}
+}
+
+// AppendForwardSample adds relay_forward_bytes when role is relay.
+func AppendForwardSample(b *Batch, role string, n int64) {
+	if role != "relay" || b == nil {
+		return
+	}
+	b.Samples = append(b.Samples, Sample{
+		Name: "relay_forward_bytes", Value: float64(n), Timestamp: time.Now(),
+	})
 }
 
 // PushTarget sends one batch on a PushMetrics stream tagged with target

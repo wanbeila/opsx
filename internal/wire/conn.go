@@ -34,13 +34,19 @@ func Accept(w http.ResponseWriter, r *http.Request) (*yamux.Session, error) {
 
 // Dial connects to the server WebSocket endpoint and creates a yamux client session.
 func Dial(ctx context.Context, serverURL string, tlsCfg *tls.Config, agentVersion string) (*yamux.Session, error) {
+	return DialVia(ctx, serverURL, tlsCfg, agentVersion, nil)
+}
+
+// DialVia is Dial with an optional raw dialer. A non-nil dial connects the
+// TCP session (for example through a relay) while TLS still uses serverURL.
+func DialVia(ctx context.Context, serverURL string, tlsCfg *tls.Config, agentVersion string, dial func(ctx context.Context, network, addr string) (net.Conn, error)) (*yamux.Session, error) {
 	url := fmt.Sprintf("%s%s?proto=%s&agent=%s", serverURL, WSPath, ProtoVersion, agentVersion)
 
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: tlsCfg,
-		},
+	transport := &http.Transport{TLSClientConfig: tlsCfg}
+	if dial != nil {
+		transport.DialContext = dial
 	}
+	httpClient := &http.Client{Transport: transport}
 
 	conn, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{
 		HTTPClient: httpClient,

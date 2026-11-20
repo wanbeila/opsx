@@ -3,11 +3,15 @@ package wire
 import (
 	"context"
 	"crypto/tls"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/suaniao-tech/opsx/internal/relay"
 )
 
 func TestDialAcceptEchoOverYamux(t *testing.T) {
@@ -94,4 +98,32 @@ func TestDialSendsProtoAndAgentVersion(t *testing.T) {
 	Dial(context.Background(), srv.URL, tlsCfg, "0.3.2")
 	require.Equal(t, "1.0", gotProto)
 	require.Equal(t, "0.3.2", gotAgent)
+}
+
+func TestDialViaUsesCustomDial(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sess, err := Accept(w, r)
+		if err != nil {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+		sess.Close()
+	}))
+	defer srv.Close()
+
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	spliceAddr := probe.Addr().String()
+	probe.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go (&relay.Server{}).Serve(ctx, spliceAddr, srv.Listener.Addr().String())
+
+	sess, err := DialVia(ctx, srv.URL, &tls.Config{InsecureSkipVerify: true}, "test", func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", spliceAddr)
+	})
+	require.NoError(t, err)
+	sess.Close()
 }

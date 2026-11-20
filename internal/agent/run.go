@@ -25,7 +25,9 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -185,6 +187,9 @@ func Run(ctx context.Context, o Options) error {
 	if err := r.loadPKI(); err != nil {
 		return err
 	}
+	if err := r.listenRelay(ctx); err != nil {
+		return err
+	}
 
 	// 3. Task engine: the registry enforces the local policy and the
 	// executor persists task state under StateDir. Both are shared
@@ -291,6 +296,8 @@ type runner struct {
 
 	activeRelay   int
 	lastPreferred time.Time
+	role          pki.Role
+	fwd           *relay.Server
 	cert          *tls.Certificate // Leaf is always set
 
 	lastFacts []byte // deterministic serialization of the last reported facts
@@ -329,11 +336,14 @@ func (r *runner) loadPKI() error {
 	if err != nil {
 		return fmt.Errorf("agent: parse %s: %w", KeyFile, err)
 	}
-	if _, role, err := pki.NodeFromCert(cert); err != nil {
+	_, role, err := pki.NodeFromCert(cert)
+	if err != nil {
 		return fmt.Errorf("agent: node certificate: %w", err)
-	} else if err := relay.ValidateRole(role, r.opts.Config.Relays); err != nil {
+	}
+	if err := relay.ValidateRole(role, r.opts.Config.Relays); err != nil {
 		return err
 	}
+	r.role = role
 	if pub, ok := cert.PublicKey.(*ecdsa.PublicKey); !ok || !pub.Equal(key.Public()) {
 		return errors.New("agent: node key does not match node certificate")
 	}
@@ -407,10 +417,49 @@ func (r *runner) dialAny(ctx context.Context) (*yamux.Session, bool) {
 // the body with DialVia; until then a configured relay does not fall
 // back to a direct server.
 func (r *runner) dialRelay(ctx context.Context, relayAddr string) (*yamux.Session, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if len(r.opts.Config.Servers) == 0 {
+		return nil, errors.New("agent: no servers configured")
 	}
-	return nil, fmt.Errorf("agent: relay dial %s is not wired", relayAddr)
+	return wire.DialVia(ctx, r.opts.Config.Servers[0], r.tlsCfg, r.opts.Version, func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", relayAddr)
+	})
+}
+
+func (r *runner) listenRelay(ctx context.Context) error {
+	if r.role != pki.RoleRelay {
+		return nil
+	}
+	listen := r.opts.Config.RelayListen
+	if listen == "" {
+		listen = ":7443"
+	}
+	up, err := controlTCP(r.opts.Config.Servers[0])
+	if err != nil {
+		return err
+	}
+	r.fwd = &relay.Server{}
+	go func() {
+		if err := r.fwd.Serve(ctx, listen, up); err != nil && ctx.Err() == nil {
+			r.log.Error("agent: relay listen", "err", err)
+		}
+	}()
+	return nil
+}
+
+func controlTCP(serverURL string) (string, error) {
+	u, err := url.Parse(serverURL)
+	if err != nil {
+		return "", fmt.Errorf("agent: control address: %w", err)
+	}
+	if u.Port() != "" {
+		return u.Host, nil
+	}
+	port := "443"
+	if u.Scheme == "http" {
+		port = "80"
+	}
+	return net.JoinHostPort(u.Hostname(), port), nil
 }
 
 // dialServer dials one server. wire.Dial ties the websocket net.Conn
@@ -491,6 +540,9 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 		grpc.MaxSendMsgSize(wire.MaxMessageBytes),
 	)
 	pusher := metrics.NewPusher(control, r.collector, r.wal, r.opts.MetricsInterval, r.log)
+	if r.fwd != nil {
+		pusher.Forward = func() (string, int64) { return string(pki.RoleRelay), r.fwd.ForwardBytes() }
+	}
 	nodeID := ""
 	if r.cert != nil && r.cert.Leaf != nil {
 		nodeID = r.cert.Leaf.Subject.CommonName
