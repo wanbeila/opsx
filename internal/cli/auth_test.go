@@ -232,6 +232,53 @@ func TestPkgDeployTargetValidation(t *testing.T) {
 	require.ErrorContains(t, err, "二选一")
 }
 
+func TestLoginTotpSavesSession(t *testing.T) {
+	t.Setenv("OPSX_PASSWORD", "pw")
+	t.Setenv("OPSX_TOTP_CODE", "123456")
+	t.Setenv("OPSX_SESSION_FILE", filepath.Join(t.TempDir(), "session.json"))
+	srv, caFile, _ := fakeAPIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/login":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"totp_required":true,"challenge":"abc"}`))
+		case "/api/v1/auth/login/totp":
+			http.SetCookie(w, &http.Cookie{Name: "opsx_session", Value: "sess-totp", Path: "/"})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"username":"admin","csrf_token":"` + strings.Repeat("ab", 32) + `"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	cmd := newLoginCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--server", srv.URL, "--username", "admin", "--ca-file", caFile})
+	require.NoError(t, cmd.Execute())
+	sess, err := loadCLISession()
+	require.NoError(t, err)
+	require.Equal(t, "sess-totp", sess.SessionCookie)
+	require.Contains(t, out.String(), "登录成功")
+}
+
+func TestLoginEnrollmentRequiredDoesNotSave(t *testing.T) {
+	t.Setenv("OPSX_PASSWORD", "pw")
+	t.Setenv("OPSX_SESSION_FILE", filepath.Join(t.TempDir(), "session.json"))
+	srv, caFile, _ := fakeAPIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "opsx_session", Value: "enroll", Path: "/"})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"enrollment_required":true,"username":"ops","csrf_token":"csrf"}`))
+	})
+	cmd := newLoginCommand()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"--server", srv.URL, "--username", "ops", "--ca-file", caFile})
+	err := cmd.Execute()
+	require.ErrorContains(t, err, "个人安全")
+	_, loadErr := loadCLISession()
+	require.Error(t, loadErr)
+}
+
 func TestMissingSessionHint(t *testing.T) {
 	t.Setenv("OPSX_SESSION_FILE", filepath.Join(t.TempDir(), "absent.json"))
 	cmd := newTaskCancelCommand()

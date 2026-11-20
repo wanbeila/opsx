@@ -55,8 +55,10 @@ export default function Login() {
       navigate('/nodes', { replace: true })
     } catch (err) {
       if (axios.isAxiosError(err) && err.response?.status === 401) {
-        messageApi.error('验证码错误')
+        setChallenge('')
+        messageApi.error('验证码错误，请重新输入密码')
       } else if (axios.isAxiosError(err) && err.response?.status === 429) {
+        setChallenge('')
         messageApi.error('登录尝试次数过多，请稍后再试')
       } else {
         messageApi.error(loginErrorMessage(err))

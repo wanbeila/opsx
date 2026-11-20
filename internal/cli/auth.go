@@ -199,6 +199,24 @@ func readPassword(prompt string) (string, error) {
 	return string(pw), nil
 }
 
+// readTotpCode reads the 6-digit code, or OPSX_TOTP_CODE when stdin is
+// not a terminal.
+func readTotpCode(prompt string) (string, error) {
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		if code := os.Getenv("OPSX_TOTP_CODE"); code != "" {
+			return code, nil
+		}
+		return "", fmt.Errorf("非交互终端请设置 OPSX_TOTP_CODE 环境变量")
+	}
+	fmt.Fprint(os.Stderr, prompt)
+	code, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(os.Stderr)
+	if err != nil {
+		return "", fmt.Errorf("读取动态码: %w", err)
+	}
+	return string(code), nil
+}
+
 // newLoginCommand builds "opsx login", authenticating against the
 // management API and persisting the session for later commands.
 func newLoginCommand() *cobra.Command {
@@ -240,11 +258,43 @@ func newLoginCommand() *cobra.Command {
 				return fmt.Errorf("登录失败: %s", apiError(&apiResponse{Status: resp.StatusCode, Body: body}))
 			}
 			var out struct {
-				Username  string `json:"username"`
-				CSRFToken string `json:"csrf_token"`
+				Username           string `json:"username"`
+				CSRFToken          string `json:"csrf_token"`
+				TotpRequired       bool   `json:"totp_required"`
+				Challenge          string `json:"challenge"`
+				EnrollmentRequired bool   `json:"enrollment_required"`
 			}
 			if err := json.Unmarshal(body, &out); err != nil {
 				return fmt.Errorf("解析登录响应: %w", err)
+			}
+			if out.EnrollmentRequired {
+				return fmt.Errorf("请先在网页「个人安全」绑定 TOTP")
+			}
+			if out.TotpRequired {
+				code, err := readTotpCode("动态码: ")
+				if err != nil {
+					return err
+				}
+				step, err := json.Marshal(map[string]string{"challenge": out.Challenge, "code": code})
+				if err != nil {
+					return err
+				}
+				stepResp, err := client.Post(url+"/totp", "application/json", bytes.NewReader(step))
+				if err != nil {
+					return fmt.Errorf("请求控制面失败: %w", err)
+				}
+				defer stepResp.Body.Close()
+				body, err = io.ReadAll(io.LimitReader(stepResp.Body, 1<<20))
+				if err != nil {
+					return err
+				}
+				if stepResp.StatusCode != http.StatusOK {
+					return fmt.Errorf("登录失败: %s", apiError(&apiResponse{Status: stepResp.StatusCode, Body: body}))
+				}
+				if err := json.Unmarshal(body, &out); err != nil {
+					return fmt.Errorf("解析登录响应: %w", err)
+				}
+				resp = stepResp
 			}
 			var sessionCookie string
 			for _, c := range resp.Cookies() {

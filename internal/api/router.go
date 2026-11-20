@@ -204,9 +204,6 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/auth/totp/disable", authHandlers.totpDisable)
 		r.Get("/totp/policy", authHandlers.totpPolicy)
 		r.Post("/totp/policy", requireAction(st, "user.manage", http.HandlerFunc(authHandlers.setTotpPolicy)).ServeHTTP)
-		r.Post("/auth/totp/disable", authHandlers.totpDisable)
-		r.Get("/totp/policy", authHandlers.totpPolicy)
-		r.Post("/totp/policy", requireAction(st, "user.manage", http.HandlerFunc(authHandlers.setTotpPolicy)).ServeHTTP)
 
 		r.Get("/nodes", requireAction(st, "node.read", listNodesHandler(st)).ServeHTTP)
 		r.Get("/nodes/{id}", requireAction(st, "node.read", getNodeHandler(st)).ServeHTTP)
@@ -227,7 +224,6 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/users", requireAction(st, "user.manage", listUsersHandler(st)).ServeHTTP)
 		r.Post("/users", requireAction(st, "user.manage", createUserHandler(st)).ServeHTTP)
 		r.Patch("/users/{username}", requireAction(st, "user.manage", patchUserHandler(st)).ServeHTTP)
-		r.Post("/users/{username}/totp/reset", requireAction(st, "user.manage", http.HandlerFunc(authHandlers.totpReset)).ServeHTTP)
 		r.Post("/users/{username}/totp/reset", requireAction(st, "user.manage", http.HandlerFunc(authHandlers.totpReset)).ServeHTTP)
 
 		r.Post("/tokens", requireAction(st, "user.manage", createTokenHandler(opts.Enroll)).ServeHTTP)

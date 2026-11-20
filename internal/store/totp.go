@@ -97,6 +97,22 @@ func (s *Store) ClearTotp(ctx context.Context, username string) error {
 	return checkUpdated(res, err, "clear totp", username)
 }
 
+// AdvanceTotpStep records step when it is newer than the stored step.
+// A false result means this step, or an older one, was already accepted.
+func (s *Store) AdvanceTotpStep(ctx context.Context, username string, step int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE users SET totp_last_step = ? WHERE username = ? AND totp_last_step < ?`,
+		step, username, step)
+	if err != nil {
+		return false, fmt.Errorf("store: advance totp step %q: %w", username, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: advance totp step %q: %w", username, err)
+	}
+	return n == 1, nil
+}
+
 // SetTotpLastStep records the newest accepted time step.
 func (s *Store) SetTotpLastStep(ctx context.Context, username string, step int64) error {
 	res, err := s.db.ExecContext(ctx,

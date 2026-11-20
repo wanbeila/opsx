@@ -74,6 +74,22 @@ func (a *authAPI) loginTotp(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	count, last, err := a.st.GetLoginFailures(ctx, username)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if count > 0 && time.Since(last) >= loginFailureWindow {
+		if err := a.st.ClearLoginFailures(ctx, username); err != nil {
+			slog.Error("api: clear expired login failures", "username", username, "error", err)
+		}
+		count = 0
+	}
+	if count >= maxLoginFailures {
+		a.auditAuth(r, "user.login", username, maskSecrets(body), "failure")
+		writeError(w, http.StatusTooManyRequests, "too many login attempts, try again later")
+		return
+	}
 	rec, err := a.st.GetTotp(ctx, username)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error")
@@ -93,8 +109,17 @@ func (a *authAPI) loginTotp(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid code")
 		return
 	}
-	if err := a.st.SetTotpLastStep(ctx, username, step); err != nil {
+	advanced, err := a.st.AdvanceTotpStep(ctx, username, step)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if !advanced {
+		if err := a.st.RecordLoginFailure(ctx, username); err != nil {
+			slog.Error("api: record login failure", "username", username, "error", err)
+		}
+		a.auditAuth(r, "user.login", username, maskSecrets(body), "failure")
+		writeError(w, http.StatusUnauthorized, "invalid code")
 		return
 	}
 	if err := a.st.ClearLoginFailures(ctx, username); err != nil {

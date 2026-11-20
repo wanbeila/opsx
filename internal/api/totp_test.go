@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -278,6 +279,87 @@ func TestWrongCodeLocksLikePassword(t *testing.T) {
 	count, _, err := st.GetLoginFailures(context.Background(), "admin")
 	require.NoError(t, err)
 	require.Equal(t, 5, count)
+}
+
+func TestStockpiledChallengesStopAtLockout(t *testing.T) {
+	st := openTestStore(t)
+	key := testMasterKey(t)
+	seedPasswordUser(t, st, "admin", "admin", "correct-password")
+	raw := confirmUserTotp(t, st, key, "admin")
+	h := NewRouter(st, RouterOptions{MasterKey: key})
+	challenges := make([]string, 0, 6)
+	for i := 0; i < 6; i++ {
+		login := doLogin(t, h, "admin", "correct-password")
+		require.Equal(t, http.StatusOK, login.Code)
+		var body struct {
+			Challenge string `json:"challenge"`
+		}
+		require.NoError(t, json.Unmarshal(login.Body.Bytes(), &body))
+		challenges = append(challenges, body.Challenge)
+	}
+	wrong := "000000"
+	if wrong == currentCode(t, raw) {
+		wrong = "111111"
+	}
+	for i := 0; i < 5; i++ {
+		got := postJSON(t, h, "/api/v1/auth/login/totp", map[string]string{
+			"challenge": challenges[i],
+			"code":      wrong,
+		}, nil)
+		require.Equal(t, http.StatusUnauthorized, got.Code)
+	}
+	got := postJSON(t, h, "/api/v1/auth/login/totp", map[string]string{
+		"challenge": challenges[5],
+		"code":      currentCode(t, raw),
+	}, nil)
+	require.Equal(t, http.StatusTooManyRequests, got.Code, got.Body.String())
+	require.Nil(t, cookieNamed(got, auth.SessionCookieName))
+	count, _, err := st.GetLoginFailures(context.Background(), "admin")
+	require.NoError(t, err)
+	require.Equal(t, 5, count)
+}
+
+func TestParallelSameCodeIssuesOneSession(t *testing.T) {
+	st := openTestStore(t)
+	key := testMasterKey(t)
+	seedPasswordUser(t, st, "admin", "admin", "correct-password")
+	raw := confirmUserTotp(t, st, key, "admin")
+	h := NewRouter(st, RouterOptions{MasterKey: key})
+	code := currentCode(t, raw)
+	challenges := make([]string, 0, 8)
+	for i := 0; i < 8; i++ {
+		login := doLogin(t, h, "admin", "correct-password")
+		require.Equal(t, http.StatusOK, login.Code)
+		var body struct {
+			Challenge string `json:"challenge"`
+		}
+		require.NoError(t, json.Unmarshal(login.Body.Bytes(), &body))
+		challenges = append(challenges, body.Challenge)
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	codes := make([]int, len(challenges))
+	wg.Add(len(challenges))
+	for i, id := range challenges {
+		go func(i int, id string) {
+			defer wg.Done()
+			<-start
+			got := postJSON(t, h, "/api/v1/auth/login/totp", map[string]string{
+				"challenge": id,
+				"code":      code,
+			}, nil)
+			codes[i] = got.Code
+		}(i, id)
+	}
+	close(start)
+	wg.Wait()
+	okN := 0
+	for _, status := range codes {
+		if status == http.StatusOK {
+			okN++
+		}
+	}
+	require.Equal(t, 1, okN, "statuses %v", codes)
 }
 
 func TestBeginRejectsWhenEnabled(t *testing.T) {
