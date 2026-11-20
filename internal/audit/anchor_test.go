@@ -15,6 +15,11 @@
 package audit
 
 import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -36,4 +41,40 @@ func TestParseRetentionFloor(t *testing.T) {
 		_, err = ParseRetention(raw)
 		require.ErrorContains(t, err, "audit retention below 180d")
 	}
+}
+
+func TestWriteAnchorReplacesHead(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "head.txt")
+
+	head, err := ChainHead(ctx, st)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte{0}, 32), head)
+	require.NoError(t, WriteAnchor(path, head))
+	body, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "sha256:"+hex.EncodeToString(head)+"\n", string(body))
+
+	require.NoError(t, Log(ctx, st, testEntry(time.UnixMilli(1_700_000_000_000), "node.adopt")))
+	head, err = ChainHead(ctx, st)
+	require.NoError(t, err)
+	require.NotEqual(t, bytes.Repeat([]byte{0}, 32), head)
+	require.NoError(t, WriteAnchor(path, head))
+	body, err = os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "sha256:"+hex.EncodeToString(head)+"\n", string(body))
+
+	missing := filepath.Join(dir, "no-such", "head.txt")
+	err = WriteAnchor(missing, bytes.Repeat([]byte{0}, 32))
+	require.Error(t, err)
+	_, statErr := os.Stat(missing)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+
+	bad := filepath.Join(dir, "bad.txt")
+	err = WriteAnchor(bad, []byte{1, 2, 3})
+	require.Error(t, err)
+	_, statErr = os.Stat(bad)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
 }

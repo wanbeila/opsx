@@ -15,10 +15,16 @@
 package audit
 
 import (
+	"context"
+	"encoding/hex"
 	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 // ParseRetention parses an audit retention duration. Whole days use a
@@ -48,4 +54,66 @@ func ParseRetention(s string) (time.Duration, error) {
 		return 0, below
 	}
 	return d, nil
+}
+
+// ChainHead returns the newest audit hash. An empty log is 32 zero bytes.
+func ChainHead(ctx context.Context, st *store.Store) ([]byte, error) {
+	hash, err := lastHash(ctx, st.DB())
+	if err != nil {
+		return nil, err
+	}
+	if hash == nil {
+		return make([]byte, 32), nil
+	}
+	return hash, nil
+}
+
+// WriteAnchor writes one sha256 line for head. The file is replaced by
+// renaming a temporary file in the same directory. A head that is not 32
+// bytes is rejected before any file is created. A missing parent directory
+// is an error; this function does not create it.
+func WriteAnchor(path string, head []byte) error {
+	if len(head) != 32 {
+		return errors.New("audit anchor head")
+	}
+	dir := filepath.Dir(path)
+	if _, err := os.Stat(dir); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".audit-anchor-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.WriteString("sha256:" + hex.EncodeToString(head) + "\n"); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := replaceFile(tmp, path); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// replaceFile renames tmp onto path. Windows refuses to rename over an
+// existing file, so a failed rename removes the destination and retries.
+func replaceFile(tmp, path string) error {
+	err := os.Rename(tmp, path)
+	if err == nil {
+		return nil
+	}
+	if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
