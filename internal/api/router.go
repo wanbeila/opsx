@@ -232,6 +232,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/baseline/apply", baselineApplyHandler(opts.Tasks, st))
 		r.Get("/baseline/params", baselineParamsHandler(opts.Tasks, st))
 
+		r.Get("/catalog", catalogHandler(st))
 		r.Get("/packages", listPackagesHandler(st))
 		r.Get("/packages/{id}", getPackageHandler(st))
 		r.Post("/packages/import", importPackageHandler(opts.Packages, st))
