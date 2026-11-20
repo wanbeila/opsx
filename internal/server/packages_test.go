@@ -25,11 +25,13 @@ import (
 	"net/http"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
+	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 // pkgTarGz builds a small tar.gz archive from a file map, for exercising
@@ -86,6 +88,12 @@ func TestArtifactsListRouteSession(t *testing.T) {
 	meta, err := srv.Artifacts().Put(ctx, "demo.bin", bytes.NewReader(content))
 	require.NoError(t, err)
 
+	require.NoError(t, srv.store.CreateUser(ctx, store.User{
+		Username:     "admin",
+		PasswordHash: []byte("test-hash"),
+		Role:         "admin",
+		CreatedAt:    time.Now(),
+	}))
 	sess, err := auth.CreateSession(ctx, srv.store, "admin")
 	require.NoError(t, err)
 	client := adminClient(t, srv)

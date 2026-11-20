@@ -142,3 +142,42 @@ func TestAuditorReadsAudit(t *testing.T) {
 	h.ServeHTTP(w, req)
 	require.Equal(t, http.StatusForbidden, w.Code)
 }
+
+func TestAuditorCannotUseSecret(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	sess := sessionFor(t, st, "auditor", "auditor", authz.Scope{})
+
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/site-secrets/example/rotate", nil), sess)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusForbidden, w.Code)
+}
+
+func TestReleaseCanImportPackage(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	release := sessionFor(t, st, "release", "release", authz.Scope{})
+	reader := sessionFor(t, st, "reader", "readonly", authz.Scope{})
+
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/packages/import", nil), release)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.NotEqual(t, http.StatusForbidden, w.Code)
+
+	req = withSession(httptest.NewRequest(http.MethodPost, "/api/v1/packages/import", nil), reader)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusForbidden, w.Code)
+}
+
+func TestOpsCannotManageUsers(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	sess := sessionFor(t, st, "ops", "ops", authz.Scope{})
+
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/tokens", nil), sess)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusForbidden, w.Code)
+}
