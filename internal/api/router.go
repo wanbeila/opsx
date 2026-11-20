@@ -27,6 +27,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/suaniao-tech/opsx/internal/adoption"
 	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/config"
@@ -110,6 +111,9 @@ type RouterOptions struct {
 	// PushRelays is called after a relay group is saved, with the group
 	// name and its addresses. Nil means nobody is connected to notify.
 	PushRelays func(ctx context.Context, group string, addresses []string)
+	// Adoptions backs the migration-plan endpoints. When nil, they return
+	// 501 until the adoption service is wired in.
+	Adoptions *adoption.Service
 	// Drift backs the configuration-drift and file-patch endpoints.
 	// When nil, they return 501 until the drift service is wired in.
 	Drift *drift.Service
@@ -264,6 +268,12 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/deployments/{id}/preview", requireAction(st, "deployment.read", requireDeploymentScope(st, deploymentPreviewHandler(opts.Deployments))).ServeHTTP)
 		r.Get("/deployments/{id}/patches", requireAction(st, "deployment.read", requireDeploymentScope(st, listPatchesHandler(opts.Drift, opts.Deployments))).ServeHTTP)
 		r.Delete("/deployments/{id}/patches/*", requireAction(st, "deployment.apply", requireDeploymentScope(st, deletePatchHandler(opts.Drift))).ServeHTTP)
+		r.Post("/adoptions", requireAction(st, "deployment.apply", createAdoptionHandler(opts.Adoptions, st)).ServeHTTP)
+		r.Get("/adoptions", requireAction(st, "deployment.read", listAdoptionsHandler(opts.Adoptions, st)).ServeHTTP)
+		r.Get("/adoptions/{name}", requireAction(st, "deployment.read", getAdoptionHandler(opts.Adoptions, st)).ServeHTTP)
+		r.Get("/adoptions/{name}/preview", requireAction(st, "deployment.read", previewAdoptionHandler(opts.Adoptions, st)).ServeHTTP)
+		r.Post("/adoptions/{name}/advance", requireAction(st, "deployment.apply", advanceAdoptionHandler(opts.Adoptions, st)).ServeHTTP)
+		r.Post("/adoptions/{name}/abort", requireAction(st, "deployment.delete", abortAdoptionHandler(opts.Adoptions, st)).ServeHTTP)
 		// Configuration drift: list and detail are read-only; accept is
 		// synchronous (204); overwrite and check-now answer 202.
 		r.Get("/drift", requireAction(st, "deployment.read", listDriftHandler(opts.Drift, opts.Deployments)).ServeHTTP)
