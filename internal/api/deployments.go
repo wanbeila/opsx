@@ -420,10 +420,13 @@ func getDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
 //
 // The AuditLog middleware already records deployment.delete for this
 // route; the handler must not write an audit entry itself.
-func deleteDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
+func deleteDeploymentHandler(svc *deployment.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
+			return
+		}
+		if !requireReadyApproval(w, r, st, "deployment.delete", r.URL.Path) {
 			return
 		}
 		id := chi.URLParam(r, "id")

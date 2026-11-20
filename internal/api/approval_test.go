@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,10 @@ import (
 	"github.com/suaniao-tech/opsx/internal/approval"
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/authz"
+	"github.com/suaniao-tech/opsx/internal/crypto/seal"
+	"github.com/suaniao-tech/opsx/internal/deployment"
+	"github.com/suaniao-tech/opsx/internal/pkgformat"
+	"github.com/suaniao-tech/opsx/internal/sitesecret"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -278,6 +283,203 @@ func TestEnrollSessionRejectedFromApprovals(t *testing.T) {
 	rows, err := st.ListApprovals(context.Background())
 	require.NoError(t, err)
 	require.Empty(t, rows)
+}
+
+func TestRequesterCannotApproveOwnDelete(t *testing.T) {
+	st := openTestStore(t)
+	h := deploymentRouter(t, st)
+	seedDeployment(t, st, "dep-1")
+	admin := newSession(t, st)
+	other, err := auth.CreateSession(context.Background(), st, "admin")
+	require.NoError(t, err)
+
+	w := deleteDeploymentReq(t, h, admin, "dep-1", "")
+	require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+	id := decodeApproval(t, w).ID
+	requireDeployment(t, st, "dep-1")
+
+	approve := httptest.NewRecorder()
+	h.ServeHTTP(approve, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/approvals/"+id+"/approve", nil), other))
+	require.Equal(t, http.StatusForbidden, approve.Code)
+	require.JSONEq(t, `{"error":"cannot approve your own request"}`, approve.Body.String())
+	requireDeployment(t, st, "dep-1")
+}
+
+func TestReadonlyCannotApproveDelete(t *testing.T) {
+	st := openTestStore(t)
+	h := deploymentRouter(t, st)
+	seedDeployment(t, st, "dep-1")
+	admin := newSession(t, st)
+	reader := sessionFor(t, st, "reader", "readonly", authz.Scope{})
+
+	w := deleteDeploymentReq(t, h, admin, "dep-1", "")
+	require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+	id := decodeApproval(t, w).ID
+
+	approve := httptest.NewRecorder()
+	h.ServeHTTP(approve, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/approvals/"+id+"/approve", nil), reader))
+	require.Equal(t, http.StatusForbidden, approve.Code)
+	require.JSONEq(t, `{"error":"forbidden"}`, approve.Body.String())
+	requireDeployment(t, st, "dep-1")
+}
+
+func TestApprovalConsumedOnce(t *testing.T) {
+	st := openTestStore(t)
+	h := deploymentRouter(t, st)
+	seedDeployment(t, st, "dep-1")
+	admin := newSession(t, st)
+	release := sessionFor(t, st, "rel", "release", authz.Scope{})
+
+	w := deleteDeploymentReq(t, h, admin, "dep-1", "")
+	require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+	id := decodeApproval(t, w).ID
+	ok := httptest.NewRecorder()
+	h.ServeHTTP(ok, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/approvals/"+id+"/approve", nil), release))
+	require.Equal(t, http.StatusOK, ok.Code, ok.Body.String())
+
+	deleted := deleteDeploymentReq(t, h, admin, "dep-1", id)
+	require.Equal(t, http.StatusNoContent, deleted.Code, deleted.Body.String())
+	_, err := st.GetDeployment(context.Background(), "dep-1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	again := deleteDeploymentReq(t, h, admin, "dep-1", id)
+	require.Equal(t, http.StatusConflict, again.Code, again.Body.String())
+	require.JSONEq(t, `{"error":"approval is not approved"}`, again.Body.String())
+	_, err = st.GetDeployment(context.Background(), "dep-1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	var successes int
+	require.NoError(t, st.DB().QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE action = ? AND result = 'success'`, "deployment.delete").Scan(&successes))
+	require.Equal(t, 2, successes, "the 202 and the real delete are both 2xx; a second delete would be a third success")
+}
+
+func TestExpiredApprovalDoesNotDelete(t *testing.T) {
+	st := openTestStore(t)
+	h := deploymentRouter(t, st)
+	seedDeployment(t, st, "dep-1")
+	admin := newSession(t, st)
+
+	w := deleteDeploymentReq(t, h, admin, "dep-1", "")
+	require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+	id := decodeApproval(t, w).ID
+	_, err := st.DB().Exec(`UPDATE approvals SET expires_at = ? WHERE id = ?`, time.Now().Add(-time.Minute).UnixMilli(), id)
+	require.NoError(t, err)
+
+	again := deleteDeploymentReq(t, h, admin, "dep-1", id)
+	require.Equal(t, http.StatusConflict, again.Code, again.Body.String())
+	require.JSONEq(t, `{"error":"approval expired"}`, again.Body.String())
+	requireDeployment(t, st, "dep-1")
+}
+
+func TestSoleAdminUsesPolicyNotSelfApproval(t *testing.T) {
+	st := openTestStore(t)
+	h := deploymentRouter(t, st)
+	seedDeployment(t, st, "dep-1")
+	admin := newSession(t, st)
+
+	w := deleteDeploymentReq(t, h, admin, "dep-1", "")
+	require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+	id := decodeApproval(t, w).ID
+	approve := httptest.NewRecorder()
+	h.ServeHTTP(approve, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/approvals/"+id+"/approve", nil), admin))
+	require.Equal(t, http.StatusForbidden, approve.Code)
+	requireDeployment(t, st, "dep-1")
+
+	kept := make([]string, 0, len(approval.DefaultOperations()))
+	for _, name := range approval.DefaultOperations() {
+		if name != "deployment.delete" {
+			kept = append(kept, name)
+		}
+	}
+	body, err := json.Marshal(map[string]any{"operations": kept})
+	require.NoError(t, err)
+	put := httptest.NewRecorder()
+	h.ServeHTTP(put, withSession(httptest.NewRequest(http.MethodPut, "/api/v1/approvals/policy", strings.NewReader(string(body))), admin))
+	require.Equal(t, http.StatusOK, put.Code, put.Body.String())
+
+	deleted := deleteDeploymentReq(t, h, admin, "dep-1", "")
+	require.Equal(t, http.StatusNoContent, deleted.Code, deleted.Body.String())
+	_, err = st.GetDeployment(context.Background(), "dep-1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+func TestSecretRotateNeedsApproval(t *testing.T) {
+	st := openTestStore(t)
+	key, err := seal.LoadOrCreateKey(filepath.Join(t.TempDir(), "master.key"), true)
+	require.NoError(t, err)
+	secrets := sitesecret.NewService(st, key)
+	h := NewRouter(st, RouterOptions{SiteSecrets: secrets})
+	admin := newSession(t, st)
+	ops := sessionFor(t, st, "ops1", "ops", authz.Scope{})
+	ctx := context.Background()
+	spec := pkgformat.ParamSpec{Name: "hmac", Type: "string", Secret: true, Scope: "site", SiteKey: "hmac_key", Generate: "random32", Rotate: "dual"}
+	_, err = secrets.Ensure(ctx, sitesecret.Scope{SiteKey: "hmac_key"}, spec)
+	require.NoError(t, err)
+	before, err := secrets.Get(ctx, sitesecret.Scope{SiteKey: "hmac_key"})
+	require.NoError(t, err)
+	beforeCurrent := before.(map[string]any)["current"]
+
+	w := postWithApproval(t, h, admin, "/api/v1/site-secrets/hmac_key/rotate", "")
+	require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), `"approval_required":true`)
+	id := decodeApproval(t, w).ID
+	current, err := secrets.Get(ctx, sitesecret.Scope{SiteKey: "hmac_key"})
+	require.NoError(t, err)
+	require.Equal(t, beforeCurrent, current.(map[string]any)["current"])
+
+	ok := httptest.NewRecorder()
+	h.ServeHTTP(ok, withSession(httptest.NewRequest(http.MethodPost, "/api/v1/approvals/"+id+"/approve", nil), ops))
+	require.Equal(t, http.StatusOK, ok.Code, ok.Body.String())
+
+	rotated := postWithApproval(t, h, admin, "/api/v1/site-secrets/hmac_key/rotate", id)
+	require.Equal(t, http.StatusNoContent, rotated.Code, rotated.Body.String())
+	after, err := secrets.Get(ctx, sitesecret.Scope{SiteKey: "hmac_key"})
+	require.NoError(t, err)
+	got, okMap := after.(map[string]any)
+	require.True(t, okMap)
+	require.NotEqual(t, beforeCurrent, got["current"])
+}
+
+func deploymentRouter(t *testing.T, st *store.Store) http.Handler {
+	t.Helper()
+	return NewRouter(st, RouterOptions{Deployments: deployment.NewService(st, nil, nil, nil, nil, nil, nil)})
+}
+
+func seedDeployment(t *testing.T, st *store.Store, id string) {
+	t.Helper()
+	now := time.UnixMilli(1_700_000_000_000)
+	require.NoError(t, st.CreateDeployment(context.Background(), store.DeploymentRecord{
+		ID: id, Name: id, PackageID: "pkg", Runtime: "systemd",
+		Targets: `{"group":"prod"}`, Values: `{}`, Bind: `{}`, Rollout: `{"batch":1,"max_failures":0}`,
+		Replicas: 1, CreatedAt: now, UpdatedAt: now,
+	}))
+}
+
+func requireDeployment(t *testing.T, st *store.Store, id string) {
+	t.Helper()
+	_, err := st.GetDeployment(context.Background(), id)
+	require.NoError(t, err)
+}
+
+func deleteDeploymentReq(t *testing.T, h http.Handler, sess *auth.Session, id, approvalID string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := withSession(httptest.NewRequest(http.MethodDelete, "/api/v1/deployments/"+id, nil), sess)
+	if approvalID != "" {
+		req.Header.Set("X-Approval-Id", approvalID)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+func postWithApproval(t *testing.T, h http.Handler, sess *auth.Session, path, approvalID string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := withSession(httptest.NewRequest(http.MethodPost, path, nil), sess)
+	if approvalID != "" {
+		req.Header.Set("X-Approval-Id", approvalID)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
 }
 
 type approvalJSON struct {

@@ -275,7 +275,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/deployments", requireAction(st, "deployment.apply", createDeploymentHandler(opts.Deployments, opts.ExternalServices)).ServeHTTP)
 		r.Get("/deployments", requireAction(st, "deployment.read", listDeploymentsHandler(opts.Deployments, st)).ServeHTTP)
 		r.Get("/deployments/{id}", requireAction(st, "deployment.read", requireDeploymentScope(st, getDeploymentHandler(opts.Deployments))).ServeHTTP)
-		r.Delete("/deployments/{id}", requireAction(st, "deployment.delete", requireDeploymentScope(st, deleteDeploymentHandler(opts.Deployments))).ServeHTTP)
+		r.Delete("/deployments/{id}", requireAction(st, "deployment.delete", requireDeploymentScope(st, deleteDeploymentHandler(opts.Deployments, st))).ServeHTTP)
 		r.Post("/deployments/{id}/deploy", requireAction(st, "deployment.apply", requireDeploymentScope(st, deployDeploymentHandler(opts.Deployments, st))).ServeHTTP)
 		r.Post("/deployments/{id}/upgrade", requireAction(st, "deployment.apply", requireDeploymentScope(st, upgradeDeploymentHandler(opts.Deployments, opts.ExternalServices, st))).ServeHTTP)
 		r.Post("/deployments/{id}/rollback", requireAction(st, "deployment.apply", requireDeploymentScope(st, rollbackDeploymentHandler(opts.Deployments, st))).ServeHTTP)
@@ -339,8 +339,8 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		// Site secrets: metadata only (never values), rotate:dual rotation
 		// and explicit previous-value cleanup, keyed by siteKey.
 		r.Get("/site-secrets", requireAction(st, "secret.use", listSiteSecretsHandler(opts.SiteSecrets)).ServeHTTP)
-		r.Post("/site-secrets/{key}/rotate", requireAction(st, "secret.use", rotateSiteSecretHandler(opts.SiteSecrets)).ServeHTTP)
-		r.Post("/site-secrets/{key}/clear-previous", requireAction(st, "secret.use", clearPreviousSiteSecretHandler(opts.SiteSecrets)).ServeHTTP)
+		r.Post("/site-secrets/{key}/rotate", requireAction(st, "secret.use", rotateSiteSecretHandler(opts.SiteSecrets, st)).ServeHTTP)
+		r.Post("/site-secrets/{key}/clear-previous", requireAction(st, "secret.use", clearPreviousSiteSecretHandler(opts.SiteSecrets, st)).ServeHTTP)
 		// Exact-path metadata list; artifact bytes are downloaded via
 		// the mTLS endpoint /api/v1/artifacts/{sha256} served elsewhere.
 		// The server's root mux must also register this exact path (see

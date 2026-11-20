@@ -28,6 +28,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/sitesecret"
+	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 // siteSecretMetaShape mirrors the Meta JSON of GET /api/v1/site-secrets:
@@ -44,6 +45,7 @@ type siteSecretMetaShape struct {
 
 func TestSiteSecretAPI(t *testing.T) {
 	st := openTestStore(t)
+	require.NoError(t, st.PutSetting(context.Background(), store.ApprovalOperationsSetting, ""))
 	h, _, _, secrets, _ := newSecretsTestRouter(t, st, offlineSessions{})
 	sess := newSession(t, st)
 	ctx := context.Background()

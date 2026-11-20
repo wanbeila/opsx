@@ -91,13 +91,16 @@ func listSiteSecretsHandler(svc *sitesecret.Service) http.HandlerFunc {
 //
 // The AuditLog middleware already records sitesecret.rotate for this
 // route; the handler must not write an audit entry itself.
-func rotateSiteSecretHandler(svc *sitesecret.Service) http.HandlerFunc {
+func rotateSiteSecretHandler(svc *sitesecret.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "sitesecret service not configured")
 			return
 		}
 		key := chi.URLParam(r, "key")
+		if !requireReadyApproval(w, r, st, "site_secret.rotate", key) {
+			return
+		}
 		if err := svc.Rotate(r.Context(), key); err != nil {
 			writeSiteSecretError(w, "rotate site secret", key, err)
 			return
@@ -114,13 +117,16 @@ func rotateSiteSecretHandler(svc *sitesecret.Service) http.HandlerFunc {
 //
 // The AuditLog middleware already records sitesecret.clear_previous for
 // this route; the handler must not write an audit entry itself.
-func clearPreviousSiteSecretHandler(svc *sitesecret.Service) http.HandlerFunc {
+func clearPreviousSiteSecretHandler(svc *sitesecret.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "sitesecret service not configured")
 			return
 		}
 		key := chi.URLParam(r, "key")
+		if !requireReadyApproval(w, r, st, "site_secret.clear_previous", key) {
+			return
+		}
 		if err := svc.ClearPrevious(r.Context(), key); err != nil {
 			writeSiteSecretError(w, "clear site secret previous", key, err)
 			return

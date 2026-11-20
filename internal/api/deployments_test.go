@@ -204,6 +204,7 @@ func waitDeploymentNode(t *testing.T, h http.Handler, sess *auth.Session, depID,
 
 func TestDeploymentAPICRUD(t *testing.T) {
 	st := openTestStore(t)
+	require.NoError(t, st.PutSetting(context.Background(), store.ApprovalOperationsSetting, ""))
 	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
 	pkgID := putDeploymentTestPackage(t, st, arts, "testapp", "1.0.0", "true")
 	h, _, _ := newDeploymentTestRouter(t, st, offlineSessions{})
@@ -485,6 +486,7 @@ func TestDeploymentAPIPreview(t *testing.T) {
 
 func TestDeploymentAPIAudit(t *testing.T) {
 	st := openTestStore(t)
+	require.NoError(t, st.PutSetting(context.Background(), store.ApprovalOperationsSetting, ""))
 	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
 	v1 := putDeploymentTestPackage(t, st, arts, "testapp", "1.0.0", "true")
 	v2 := putDeploymentTestPackage(t, st, arts, "testapp", "2.0.0", "true")
