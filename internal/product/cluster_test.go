@@ -309,6 +309,57 @@ cluster:
 	require.Equal(t, []string{"replica", "sentinel", "master"}, gate.upgradeRoles)
 }
 
+func TestFailedMasterUpgradeRollsBackReplica(t *testing.T) {
+	st := openStore(t)
+	arts := newArts(t, st)
+	for _, version := range []string{"7.2.0", "7.2.1"} {
+		id := putStubPackage(t, st, arts, "redis", version, stubOpts{})
+		appendPackageYAML(t, st, id, `
+cluster:
+  engine: redis
+  roles:
+    master: { count: 1 }
+    replica: { count: 1 }
+`)
+	}
+	putBundle(t, st, "agora", "2.3.0", redisPairBundle("2.3.0", "7.2.0"))
+	putBundle(t, st, "agora", "2.4.0", redisPairBundle("2.4.0", "7.2.1"))
+	agent := &fakeAgent{failIf: func(spec *agentv1.TaskSpec) bool {
+		if spec.GetInstance() != "agora-redis" {
+			return false
+		}
+		for _, step := range spec.GetSteps() {
+			if strings.Contains(string(step.GetArgs()), "7.2.1") {
+				return true
+			}
+		}
+		return false
+	}}
+	sessions := fakeSessions{"A": agent, "B": agent}
+	for _, id := range []string{"A", "B"} {
+		createNode(t, st, id)
+		saveFacts(t, st, id)
+	}
+	svc := newTestService(t, st, sessions)
+	ctx := context.Background()
+	_, err := svc.Install(ctx, "agora", "2.3.0", InstallOptions{Topology: "pair"})
+	require.NoError(t, err)
+	err = svc.Upgrade(ctx, "agora", "2.4.0")
+	require.Error(t, err)
+	var replicaID string
+	for _, m := range listClusterMembers(t, st, "agora", "redis") {
+		if m.role == "replica" {
+			replicaID = m.deploymentID
+		}
+	}
+	require.NotEmpty(t, replicaID)
+	nodes, err := st.ListDeploymentNodes(ctx, replicaID)
+	require.NoError(t, err)
+	require.Len(t, nodes, 1)
+	require.Equal(t, store.DeploymentNodeStatusRolledBack, nodes[0].Status)
+	require.Equal(t, "7.2.0", nodes[0].CurrentVersion)
+}
+
 func TestInitWaitsForReady(t *testing.T) {
 	st := openStore(t)
 	svc := newTestService(t, st, fakeSessions{})
@@ -340,6 +391,27 @@ func TestInitWaitsForReady(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, n)
 	require.Equal(t, 1, countBuiltin(t, st, "redis.sentinel_init"))
+}
+
+func redisPairBundle(bundleVersion, pkgVersion string) string {
+	return `apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Bundle
+metadata:
+  name: agora
+  version: ` + bundleVersion + `
+components:
+  redis: { package: redis, version: ` + pkgVersion + ` }
+stages:
+  - name: middleware
+    components: [redis]
+upgrade:
+  from: [">=2.1.0"]
+topologies:
+  pair:
+    nodes: 2
+    place:
+      redis: { cluster: { master: 1, replica: 1 }, spread: true }
+`
 }
 
 func redisRoleBundle(bundleVersion, pkgVersion string) string {

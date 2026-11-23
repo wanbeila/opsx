@@ -383,11 +383,18 @@ func (s *Service) upgradeMembers(ctx context.Context, product, component string,
 		plain[i] = m.Member
 		byKey[memberKey(m.Member)] = m
 	}
+	var upgraded []string
 	for _, m := range upgradeOrder(plain) {
 		stored := byKey[memberKey(m)]
 		if err := s.deps.Upgrade(ctx, stored.DeploymentID, packageID); err != nil {
+			for i := len(upgraded) - 1; i >= 0; i-- {
+				if rbErr := s.deps.Rollback(ctx, upgraded[i]); rbErr != nil {
+					s.log.Error("product: roll back upgraded cluster member", "deployment", upgraded[i], "err", rbErr)
+				}
+			}
 			return err
 		}
+		upgraded = append(upgraded, stored.DeploymentID)
 	}
 	if _, err := s.dispatchClusterInit(ctx, product, component); err != nil {
 		return err
