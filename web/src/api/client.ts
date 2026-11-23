@@ -168,6 +168,15 @@ export interface TaskEventView {
   result?: Record<string, unknown>
 }
 
+export interface PackageJobView {
+  name: string
+  next_run: string
+}
+
+export function listPackageJobs() {
+  return client.get<{ jobs: PackageJobView[] }>('/package-jobs')
+}
+
 export function listTasks(nodeID?: string, status?: string) {
   return client.get<{ tasks: TaskView[] }>('/tasks', {
     params: { node_id: nodeID || undefined, status: status || undefined },
