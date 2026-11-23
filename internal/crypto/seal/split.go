@@ -16,6 +16,8 @@ package seal
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -37,6 +39,8 @@ var (
 // reconstructs it. Fewer parts must not.
 //
 // Each share is version || threshold || x || y, with x in 1..shares.
+// The hidden value is key || SHA-256(key). Combine returns a nil slice
+// when the digest does not match, so a damaged share cannot become a key.
 // Arithmetic is Shamir over GF(2^8). The leading coefficient is nonzero,
 // so a single share is not the key.
 func Split(key []byte, threshold, shares int) ([][]byte, error) {
@@ -47,17 +51,22 @@ func Split(key []byte, threshold, shares int) ([][]byte, error) {
 		return nil, fmt.Errorf("主密钥分片最多 %d 份", maxShares)
 	}
 
+	sum := sha256.Sum256(key)
+	payload := make([]byte, len(key)+len(sum))
+	copy(payload, key)
+	copy(payload[len(key):], sum[:])
+
 	parts := make([][]byte, shares)
 	for i := range parts {
-		parts[i] = make([]byte, shareHeader+len(key))
+		parts[i] = make([]byte, shareHeader+len(payload))
 		parts[i][0] = shareVersion
 		parts[i][1] = byte(threshold)
 		parts[i][2] = byte(i + 1)
 	}
 
 	coeff := make([]byte, threshold)
-	for i := range key {
-		coeff[0] = key[i]
+	for i := range payload {
+		coeff[0] = payload[i]
 		if err := readLeading(coeff[1:]); err != nil {
 			return nil, err
 		}
@@ -123,7 +132,17 @@ func Combine(parts [][]byte) ([]byte, error) {
 		}
 		secret[i] = acc
 	}
-	return secret, nil
+	if len(secret) < sha256.Size {
+		return nil, errBadShare
+	}
+	keyLen := len(secret) - sha256.Size
+	sum := sha256.Sum256(secret[:keyLen])
+	if subtle.ConstantTimeCompare(secret[keyLen:], sum[:]) != 1 {
+		return nil, errBadShare
+	}
+	key := make([]byte, keyLen)
+	copy(key, secret[:keyLen])
+	return key, nil
 }
 
 // readLeading fills coeff, redrawing until the leading byte is nonzero.

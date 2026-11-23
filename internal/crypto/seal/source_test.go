@@ -97,6 +97,20 @@ func TestSplitNeedsThreshold(t *testing.T) {
 	}
 }
 
+func TestCombineRejectsTamperedShare(t *testing.T) {
+	key := bytes.Repeat([]byte{0x5A}, 32)
+	parts, err := Split(key, 2, 3)
+	if err != nil {
+		t.Fatalf("Split: %v", err)
+	}
+	parts[0][len(parts[0])-1] ^= 0xff
+
+	got, err := Combine([][]byte{parts[0], parts[1]})
+	if err == nil || got != nil {
+		t.Fatalf("tampered combine = %x, %v; want nil key and an error", got, err)
+	}
+}
+
 func TestSplitRejectsBadThreshold(t *testing.T) {
 	key := bytes.Repeat([]byte{0x5A}, 32)
 	cases := []struct {
