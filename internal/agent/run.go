@@ -202,6 +202,7 @@ func Run(ctx context.Context, o Options) error {
 	reg.Register(task.NewBackupRun())
 	reg.Register(task.NewFileExtract())
 	reg.Register(task.NewExecCommand())
+	reg.Register(task.NewCommandExec(p.AdhocCommand.Enabled, p.AdhocCommand.ReadonlyAllowlist))
 	reg.Register(task.NewSystemd("start"))
 	reg.Register(task.NewSystemd("stop"))
 	reg.Register(task.NewSystemd("restart"))
