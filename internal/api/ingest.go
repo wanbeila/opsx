@@ -15,9 +15,12 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/golang/snappy"
 	"github.com/prometheus/prometheus/prompb"
@@ -92,7 +95,7 @@ func (a *ingestAPI) remoteWrite(w http.ResponseWriter, r *http.Request) {
 	if dropped > 0 && a.onDrop != nil {
 		a.onDrop(remoteNodeKey, target, dropped)
 	}
-	if err := a.db.Write(series); err != nil {
+	if err := a.writeSeries(r.Context(), series); err != nil {
 		writeError(w, http.StatusInternalServerError, "write metrics")
 		return
 	}
@@ -131,11 +134,33 @@ func (a *ingestAPI) otlpMetrics(w http.ResponseWriter, r *http.Request) {
 	if dropped > 0 && a.onDrop != nil {
 		a.onDrop(remoteNodeKey, target, dropped)
 	}
-	if err := a.db.Write(series); err != nil {
+	if err := a.writeSeries(r.Context(), series); err != nil {
 		writeError(w, http.StatusInternalServerError, "write metrics")
 		return
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+// writeSeries stores the batch locally unless metrics_local=false, then
+// forwards it to metrics_remote_write.
+func (a *ingestAPI) writeSeries(ctx context.Context, series []*prompb.TimeSeries) error {
+	if a.db == nil {
+		return errors.New("metrics storage not configured")
+	}
+	local, endpoint := metricsSink(ctx, a.st)
+	return a.db.Maintain(ctx, local, endpoint, series)
+}
+
+func metricsSink(ctx context.Context, st *store.Store) (bool, string) {
+	local := true
+	if raw, err := st.GetSetting(ctx, tsdb.SettingMetricsLocal); err == nil && strings.TrimSpace(raw) == "false" {
+		local = false
+	}
+	endpoint := ""
+	if raw, err := st.GetSetting(ctx, tsdb.SettingMetricsRemoteWrite); err == nil {
+		endpoint = strings.TrimSpace(raw)
+	}
+	return local, endpoint
 }
 
 func otlpSeries(req *colmetricspb.ExportMetricsServiceRequest) ([]*prompb.TimeSeries, string) {

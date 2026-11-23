@@ -465,7 +465,7 @@ func (s *Server) Start() error {
 		ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelError),
 	}
 	tlsLn := tls.NewListener(ln, s.tlsCfg)
-	s.wg.Add(3)
+	s.wg.Add(4)
 	go func() {
 		defer s.wg.Done()
 		if err := s.httpSrv.Serve(tlsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -474,6 +474,7 @@ func (s *Server) Start() error {
 	}()
 	go s.denySweepLoop()
 	go s.auditMaintainLoop()
+	go s.metricsForwardLoop()
 	s.started = true
 	return nil
 }
@@ -491,6 +492,24 @@ func (s *Server) auditMaintainLoop() {
 		case <-ticker.C:
 			if err := audit.Maintain(s.ctx, s.store); err != nil && s.ctx.Err() == nil {
 				s.logger.Error("server: audit maintain", "err", err)
+			}
+		}
+	}
+}
+
+// metricsForwardLoop retries outward remote_write once a minute. Samples
+// already stored locally are not removed when a send fails.
+func (s *Server) metricsForwardLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			if err := s.writeMetrics(s.ctx, nil); err != nil && s.ctx.Err() == nil {
+				s.logger.Warn("server: metrics forward", "err", err)
 			}
 		}
 	}

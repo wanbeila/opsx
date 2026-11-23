@@ -20,6 +20,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/prometheus/prometheus/prompb"
@@ -32,6 +33,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
+	"github.com/suaniao-tech/opsx/internal/tsdb"
 	"github.com/suaniao-tech/opsx/internal/wire"
 )
 
@@ -163,11 +165,33 @@ func (c *controlService) PushMetrics(stream agentv1.ControlService_PushMetricsSe
 		if dropped > 0 && c.srv.OnSeriesDrop != nil {
 			c.srv.OnSeriesDrop(c.sess.NodeID, target, dropped)
 		}
-		if err := c.srv.tsdb.Write(allowed); err != nil {
+		if err := c.srv.writeMetrics(stream.Context(), allowed); err != nil {
 			return status.Errorf(codes.Internal, "write metrics: %v", err)
 		}
 		c.srv.recordWALBacklog(c.sess.NodeID, batch.GetWalBytes(), batch.GetWalOldestTs())
 	}
+}
+
+// writeMetrics stores the batch locally unless metrics_local=false, then
+// forwards it to metrics_remote_write. Forward failures stay in the TSDB
+// and are retried by the maintenance loop.
+func (s *Server) writeMetrics(ctx context.Context, series []*prompb.TimeSeries) error {
+	local, endpoint := s.metricsSink(ctx)
+	return s.tsdb.Maintain(ctx, local, endpoint, series)
+}
+
+// metricsSink reads metrics_local and metrics_remote_write. A missing
+// setting keeps the local TSDB and does not forward.
+func (s *Server) metricsSink(ctx context.Context) (bool, string) {
+	local := true
+	if raw, err := s.store.GetSetting(ctx, tsdb.SettingMetricsLocal); err == nil && strings.TrimSpace(raw) == "false" {
+		local = false
+	}
+	endpoint := ""
+	if raw, err := s.store.GetSetting(ctx, tsdb.SettingMetricsRemoteWrite); err == nil {
+		endpoint = strings.TrimSpace(raw)
+	}
+	return local, endpoint
 }
 
 // toPromTimeSeries converts one wire TimeSeries to the Prometheus
