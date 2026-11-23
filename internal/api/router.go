@@ -49,9 +49,13 @@ import (
 // authentication (login must be reachable without a session) and from
 // CSRF protection (login is how a client obtains its first CSRF token).
 const (
-	loginPath     = "/api/v1/auth/login"
-	loginTotpPath = "/api/v1/auth/login/totp"
-	logoutPath    = "/api/v1/auth/logout"
+	loginPath        = "/api/v1/auth/login"
+	loginTotpPath    = "/api/v1/auth/login/totp"
+	logoutPath       = "/api/v1/auth/logout"
+	externalAuthPath = "/api/v1/auth/external"
+	oidcStartPath    = "/api/v1/auth/oidc/start"
+	oidcCallbackPath = "/api/v1/auth/oidc/callback"
+	ldapLoginPath    = "/api/v1/auth/ldap"
 )
 
 // RouterOptions configures NewRouter.
@@ -197,6 +201,10 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/auth/login", authHandlers.login)
 		r.Post("/auth/login/totp", authHandlers.loginTotp)
 		r.Post("/auth/logout", authHandlers.logout)
+		r.Get("/auth/external", authHandlers.externalMethods)
+		r.Get("/auth/oidc/start", authHandlers.oidcStart)
+		r.Get("/auth/oidc/callback", authHandlers.oidcCallback)
+		r.Post("/auth/ldap", authHandlers.ldapLogin)
 		r.Get("/auth/me", authHandlers.me)
 		r.Get("/auth/totp", authHandlers.totpStatus)
 		r.Post("/auth/totp/begin", authHandlers.totpBegin)
@@ -362,7 +370,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/key-escrow/status", requireAction(st, "user.manage", keyEscrowStatusHandler(opts.MasterKeyFile)).ServeHTTP)
 
 		r.Get("/settings", requireAction(st, "node.read", getSettingsHandler(st)).ServeHTTP)
-		r.Put("/settings", requireAction(st, "user.manage", putSettingsHandler(st)).ServeHTTP)
+		r.Put("/settings", requireAction(st, "user.manage", putSettingsHandler(st, opts.MasterKey)).ServeHTTP)
 		r.Get("/environments", requireAction(st, "node.read", listEnvironmentsHandler(st)).ServeHTTP)
 		r.Post("/environments", requireAction(st, "user.manage", createEnvironmentHandler(st)).ServeHTTP)
 		r.Put("/environments/{name}", requireAction(st, "user.manage", updateEnvironmentHandler(st)).ServeHTTP)

@@ -1,8 +1,8 @@
-import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { Button, Card, Form, Input, message } from 'antd'
+import { useEffect, useState } from 'react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
+import { Alert, Button, Card, Form, Input, message } from 'antd'
 import axios from 'axios'
-import { login, loginTotp } from '../api/client'
+import { externalLoginMethods, login, loginLDAP, loginTotp } from '../api/client'
 
 interface LoginForm {
   username: string
@@ -24,14 +24,41 @@ function loginErrorMessage(err: unknown): string {
 
 export default function Login() {
   const navigate = useNavigate()
+  const [params] = useSearchParams()
   const [submitting, setSubmitting] = useState(false)
   const [challenge, setChallenge] = useState('')
+  const [ldapMode, setLdapMode] = useState(false)
+  const [providers, setProviders] = useState({ oidc: false, ldap: false })
+  const [notice, setNotice] = useState('')
   const [messageApi, contextHolder] = message.useMessage()
+
+  useEffect(() => {
+    const fromQuery = params.get('challenge') ?? ''
+    if (fromQuery) setChallenge(fromQuery)
+    const error = params.get('error') ?? ''
+    if (error) setNotice(error)
+  }, [params])
+
+  useEffect(() => {
+    let cancelled = false
+    externalLoginMethods()
+      .then((res) => {
+        if (!cancelled) setProviders({ oidc: Boolean(res.data.oidc), ldap: Boolean(res.data.ldap) })
+      })
+      .catch(() => {
+        // An empty issuer leaves the password form as it is today.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const onFinish = async (values: LoginForm) => {
     setSubmitting(true)
     try {
-      const res = await login(values.username, values.password)
+      const res = ldapMode
+        ? await loginLDAP(values.username, values.password)
+        : await login(values.username, values.password)
       if (res.data.totp_required && res.data.challenge) {
         setChallenge(res.data.challenge)
         return
@@ -95,6 +122,7 @@ export default function Login() {
           <h1 style={{ margin: 0, fontSize: 28, fontWeight: 600, color: '#18181b' }}>opsx</h1>
           <p style={{ margin: '8px 0 0', fontSize: 14, color: '#6b7280' }}>服务器管理系统</p>
         </div>
+        {notice ? <Alert type="error" showIcon message={notice} style={{ marginBottom: 16 }} /> : null}
         {challenge === '' ? (
           <Form<LoginForm> layout="vertical" onFinish={onFinish} requiredMark={false} size="large">
             <Form.Item label="用户名" name="username" rules={[{ required: true, message: '请输入用户名' }]}>
@@ -105,9 +133,25 @@ export default function Login() {
             </Form.Item>
             <Form.Item style={{ marginBottom: 0, marginTop: 8 }}>
               <Button type="primary" htmlType="submit" block loading={submitting}>
-                登 录
+                {ldapMode ? 'LDAP 登录' : '登 录'}
               </Button>
             </Form.Item>
+            {providers.oidc ? (
+              <Button
+                block
+                style={{ marginTop: 12 }}
+                onClick={() => {
+                  window.location.assign('/api/v1/auth/oidc/start')
+                }}
+              >
+                使用 OIDC 登录
+              </Button>
+            ) : null}
+            {providers.ldap ? (
+              <Button block style={{ marginTop: 12 }} onClick={() => setLdapMode((on) => !on)}>
+                {ldapMode ? '改用本地密码登录' : '使用 LDAP 登录'}
+              </Button>
+            ) : null}
           </Form>
         ) : (
           <Form<{ code: string }> layout="vertical" onFinish={onTotp} requiredMark={false} size="large">

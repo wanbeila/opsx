@@ -99,7 +99,7 @@ export default function Users() {
         <Form
           form={createForm}
           layout="inline"
-          onFinish={async (values: { username: string; password: string; role: string; groups?: string }) => {
+          onFinish={async (values: { username: string; password: string; role: string; groups?: string; email?: string }) => {
             const groups = (values.groups ?? '')
               .split(',')
               .map((item) => item.trim())
@@ -109,6 +109,7 @@ export default function Users() {
                 username: values.username,
                 password: values.password,
                 role: values.role,
+                email: values.email?.trim() ?? '',
                 scope: { ...emptyScope(), groups },
               })
               message.success('已创建用户')
@@ -121,6 +122,9 @@ export default function Users() {
         >
           <Form.Item name="username" rules={[{ required: true, message: '请输入用户名' }]}>
             <Input placeholder="用户名" />
+          </Form.Item>
+          <Form.Item name="email">
+            <Input placeholder="邮箱，用于 OIDC" />
           </Form.Item>
           <Form.Item name="password" rules={[{ required: true, message: '请输入密码' }]}>
             <Input.Password placeholder="密码" />
@@ -188,6 +192,7 @@ export default function Users() {
         scroll={{ y: TABLE_SCROLL_Y }}
         columns={[
           { title: '用户名', dataIndex: 'username' },
+          { title: '邮箱', dataIndex: 'email' },
           {
             title: '角色',
             dataIndex: 'role',
@@ -214,6 +219,7 @@ export default function Users() {
                     editForm.setFieldsValue({
                       role: row.role,
                       groups: (row.scope?.groups ?? []).join(', '),
+                      email: row.email ?? '',
                     })
                   }}
                 >
@@ -255,7 +261,7 @@ export default function Users() {
         <Form
           form={editForm}
           layout="vertical"
-          onFinish={async (values: { role: string; groups?: string }) => {
+          onFinish={async (values: { role: string; groups?: string; email?: string }) => {
             if (!editing) return
             const groups = (values.groups ?? '')
               .split(',')
@@ -264,6 +270,7 @@ export default function Users() {
             try {
               await updateUser(editing.username, {
                 role: values.role,
+                email: values.email?.trim() ?? '',
                 scope: {
                   groups,
                   deployments: editing.scope?.deployments ?? [],
@@ -283,6 +290,9 @@ export default function Users() {
           </Form.Item>
           <Form.Item name="groups" label="服务器分组">
             <Input placeholder="留空表示这一维不限制" />
+          </Form.Item>
+          <Form.Item name="email" label="邮箱">
+            <Input placeholder="用于 OIDC，留空表示没有外部邮箱" />
           </Form.Item>
         </Form>
       </Modal>

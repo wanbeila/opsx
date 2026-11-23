@@ -48,6 +48,20 @@ func SessionFromContext(ctx context.Context) *auth.Session {
 	return sess
 }
 
+// isPublicAuthPath reports routes that must be reachable without a
+// session or a CSRF cookie. An empty issuer or LDAP URL makes the
+// corresponding handler answer 404; the route stays mounted so a later
+// settings change does not require a restart, and password login is
+// unchanged.
+func isPublicAuthPath(path string) bool {
+	switch path {
+	case loginPath, loginTotpPath, initPath, externalAuthPath, oidcStartPath, oidcCallbackPath, ldapLoginPath:
+		return true
+	default:
+		return false
+	}
+}
+
 // SessionAuth authenticates requests via the opsx_session cookie: it
 // loads the session, rejects expired sessions (absolute lifetime) and
 // sessions idle beyond idleTimeout, and refreshes LastActiveAt on every
@@ -57,7 +71,7 @@ func SessionFromContext(ctx context.Context) *auth.Session {
 func SessionAuth(st *store.Store, idleTimeout time.Duration) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == loginPath || r.URL.Path == loginTotpPath || r.URL.Path == initPath {
+			if isPublicAuthPath(r.URL.Path) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -101,7 +115,7 @@ func SessionAuth(st *store.Store, idleTimeout time.Duration) func(http.Handler) 
 func CSRF(enabled bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !enabled || !isMutatingMethod(r.Method) || r.URL.Path == loginPath || r.URL.Path == loginTotpPath || r.URL.Path == initPath {
+			if !enabled || !isMutatingMethod(r.Method) || isPublicAuthPath(r.URL.Path) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -212,7 +226,7 @@ func handlerOwnsAudit(r *http.Request) bool {
 func AuditLog(st *store.Store) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !isMutatingMethod(r.Method) || r.URL.Path == loginPath || r.URL.Path == loginTotpPath || r.URL.Path == logoutPath || r.URL.Path == initPath {
+			if !isMutatingMethod(r.Method) || r.URL.Path == loginPath || r.URL.Path == loginTotpPath || r.URL.Path == logoutPath || r.URL.Path == initPath || r.URL.Path == ldapLoginPath {
 				next.ServeHTTP(w, r)
 				return
 			}

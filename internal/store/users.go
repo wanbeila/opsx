@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/suaniao-tech/opsx/internal/authz"
@@ -38,6 +39,7 @@ type User struct {
 	// ExpiresAt is set only for a vendor assistance account. Nil means
 	// the account does not expire.
 	ExpiresAt *time.Time
+	Email     string
 }
 
 // CreateUser inserts a new user. It fails when the username already
@@ -52,9 +54,9 @@ func (s *Store) CreateUser(ctx context.Context, u User) error {
 		expiresAt = u.ExpiresAt.UnixMilli()
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO users (username, password_hash, role, created_at, last_login_at, scope, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		u.Username, u.PasswordHash, u.Role, u.CreatedAt.UnixMilli(), nullMS(u.LastLoginAt), scope, expiresAt)
+		`INSERT INTO users (username, password_hash, role, created_at, last_login_at, scope, expires_at, email)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.Username, u.PasswordHash, u.Role, u.CreatedAt.UnixMilli(), nullMS(u.LastLoginAt), scope, expiresAt, strings.TrimSpace(u.Email))
 	if err != nil {
 		return fmt.Errorf("store: create user %q: %w", u.Username, err)
 	}
@@ -65,7 +67,7 @@ func (s *Store) CreateUser(ctx context.Context, u User) error {
 // Scope slices are empty, not nil.
 func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT username, password_hash, role, created_at, last_login_at, scope
+		`SELECT username, password_hash, role, created_at, last_login_at, scope, email
 		 FROM users ORDER BY username`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list users: %w", err)
@@ -114,7 +116,7 @@ func (s *Store) CountUsers(ctx context.Context) (int, error) {
 // does not exist.
 func (s *Store) GetUser(ctx context.Context, username string) (User, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT username, password_hash, role, created_at, last_login_at, scope
+		`SELECT username, password_hash, role, created_at, last_login_at, scope, email
 		 FROM users WHERE username = ?`, username)
 	u, err := scanUser(row)
 	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrNotFound) {
@@ -135,7 +137,7 @@ func scanUser(row userScanner) (User, error) {
 	var createdAt int64
 	var lastLoginAt sql.NullInt64
 	var scope string
-	err := row.Scan(&u.Username, &u.PasswordHash, &u.Role, &createdAt, &lastLoginAt, &scope)
+	err := row.Scan(&u.Username, &u.PasswordHash, &u.Role, &createdAt, &lastLoginAt, &scope, &u.Email)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}
