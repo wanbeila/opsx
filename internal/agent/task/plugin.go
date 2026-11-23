@@ -28,6 +28,18 @@ func LoadFromDisk(path string) error {
 	return errRefuseDisk
 }
 
+// Names returns the names registered in this process. The caller may
+// sort the result; map iteration order is not stable.
+func (r *Registry) Names() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	names := make([]string, 0, len(r.modules))
+	for name := range r.modules {
+		names = append(names, name)
+	}
+	return names
+}
+
 // Must returns the module registered under name. A name that was not
 // registered in this process returns an error containing 未知模块.
 // Nothing is executed for that name.
