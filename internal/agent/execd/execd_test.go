@@ -19,8 +19,15 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,6 +35,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/agent/task"
 )
 
 // countingModule records Execute calls. The network process must leave
@@ -140,5 +148,242 @@ func TestMissingExecDoesNotRunLocally(t *testing.T) {
 	}
 	if calls := mod.calls.Load(); calls != 0 {
 		t.Fatalf("module Execute calls after failed dial = %d, want 0", calls)
+	}
+}
+
+// injectedListener is a caller-supplied listener. Serve must Accept on
+// this value and must not replace it with one whose permissions are wider.
+type injectedListener struct {
+	net.Listener
+	addr     net.Addr
+	accepted chan struct{}
+	once     sync.Once
+}
+
+func (l *injectedListener) Accept() (net.Conn, error) {
+	l.once.Do(func() { close(l.accepted) })
+	return l.Listener.Accept()
+}
+
+func (l *injectedListener) Addr() net.Addr {
+	if l.addr != nil {
+		return l.addr
+	}
+	return l.Listener.Addr()
+}
+
+type pathAddr struct{ path string }
+
+func (a pathAddr) Network() string { return "unix" }
+func (a pathAddr) String() string  { return a.path }
+
+// chanListener yields connections pushed by the test, then blocks until Close.
+type chanListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newChanListener() *chanListener {
+	return &chanListener{ch: make(chan net.Conn, 1), closed: make(chan struct{})}
+}
+
+func (l *chanListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *chanListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *chanListener) Addr() net.Addr { return pathAddr{path: "injected"} }
+
+// serveOne runs Serve on a single piped connection. The denial or result
+// is what Serve writes back on that connection. Serve itself keeps
+// listening until ctx is cancelled.
+func serveOne(t *testing.T, reg *task.Registry, spec *agentv1.TaskSpec) error {
+	t.Helper()
+	client, server := net.Pipe()
+	ln := newChanListener()
+	ln.ch <- server
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Serve(ctx, ln, reg, "")
+	}()
+	defer func() {
+		cancel()
+		_ = ln.Close()
+		_ = client.Close()
+		_ = server.Close()
+		select {
+		case <-errCh:
+		case <-time.After(2 * time.Second):
+			t.Error("Serve did not return after cancel")
+		}
+	}()
+	if err := Dispatch(context.Background(), client, spec); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	return readStepOutcome(client)
+}
+
+// readStepOutcome reads Serve's reply. A policy denial comes back as the
+// existing ErrPolicyDenied so the caller can use errors.Is.
+func readStepOutcome(conn net.Conn) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for {
+		payload, err := readFrame(ctx, conn)
+		if err != nil {
+			return err
+		}
+		if len(payload) == 0 {
+			return errors.New("execd: empty result")
+		}
+		switch payload[0] {
+		case frameLog:
+			continue
+		case frameResult:
+			return nil
+		case frameError:
+			text := string(payload[1:])
+			if strings.Contains(text, "policy denied") {
+				return fmt.Errorf("%w: %s", task.ErrPolicyDenied, text)
+			}
+			return errors.New(text)
+		default:
+			return errors.New("execd: unknown result frame")
+		}
+	}
+}
+
+func TestExecChecksPolicyAgain(t *testing.T) {
+	mod := &countingModule{name: "demo.mod"}
+	spec := demoSpec(mod.Name())
+
+	denied := task.NewRegistry("manage", []string{"other.mod"}, nil, "")
+	denied.Register(mod)
+	err := serveOne(t, denied, spec)
+	if err == nil || !errors.Is(err, task.ErrPolicyDenied) {
+		t.Fatalf("denied err = %v, want policy denied", err)
+	}
+	if calls := mod.calls.Load(); calls != 0 {
+		t.Fatalf("execute count when denied = %d, want 0", calls)
+	}
+
+	allowed := task.NewRegistry("manage", []string{"demo.mod"}, nil, "")
+	allowed.Register(mod)
+	if err := serveOne(t, allowed, spec); err != nil {
+		t.Fatalf("allowed err = %v", err)
+	}
+	if calls := mod.calls.Load(); calls != 1 {
+		t.Fatalf("execute count when allowed = %d, want 1", calls)
+	}
+}
+
+func TestExecSocketPerm(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		testExecSocketUnixMode(t)
+		return
+	}
+	testExecSocketInjected(t)
+}
+
+func testExecSocketInjected(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "listener-marker")
+	if err := os.WriteFile(marker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write marker: %v", err)
+	}
+	before, err := os.Stat(marker)
+	if err != nil {
+		t.Fatalf("stat marker: %v", err)
+	}
+
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	inner := newChanListener()
+	inner.ch <- server
+	ln := &injectedListener{
+		Listener: inner,
+		addr:     pathAddr{path: marker},
+		accepted: make(chan struct{}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Serve(ctx, ln, task.NewRegistry("monitor", nil, nil, ""), "")
+	}()
+
+	select {
+	case <-ln.accepted:
+	case err := <-errCh:
+		t.Fatalf("Serve returned before using the injected listener: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not accept on the injected listener")
+	}
+
+	after, err := os.Stat(marker)
+	if err != nil {
+		t.Fatalf("stat marker after Serve: %v", err)
+	}
+	if after.Mode().Perm() != before.Mode().Perm() {
+		t.Fatalf("Serve changed listener permissions from %o to %o", before.Mode().Perm(), after.Mode().Perm())
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read marker: %v", err)
+	}
+	if string(got) != "x" {
+		t.Fatalf("Serve replaced the injected listener path, contents %q", got)
+	}
+	cancel()
+	_ = ln.Close()
+}
+
+func testExecSocketUnixMode(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "exec.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	if err := os.Chmod(path, 0o666); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	err = Serve(context.Background(), ln, task.NewRegistry("manage", nil, nil, ""), "")
+	if err == nil || !strings.Contains(err.Error(), "执行套接字权限过宽") {
+		t.Fatalf("Serve err = %v, want 执行套接字权限过宽", err)
+	}
+
+	okPath := filepath.Join(dir, "ok.sock")
+	okLn, err := net.Listen("unix", okPath)
+	if err != nil {
+		t.Fatalf("listen 0600: %v", err)
+	}
+	t.Cleanup(func() { _ = okLn.Close() })
+	if err := os.Chmod(okPath, 0o600); err != nil {
+		t.Fatalf("chmod 0600: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	err = Serve(ctx, okLn, task.NewRegistry("manage", nil, nil, ""), "")
+	if err != nil && strings.Contains(err.Error(), "执行套接字权限过宽") {
+		t.Fatalf("0600 socket rejected: %v", err)
 	}
 }

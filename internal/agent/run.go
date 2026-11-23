@@ -204,24 +204,12 @@ func Run(ctx context.Context, o Options) error {
 	// 3. Task engine: the registry enforces the local policy and the
 	// executor persists task state under StateDir. Both are shared
 	// across reconnects so running tasks stay cancellable and
-	// idempotency records survive session changes.
+	// idempotency records survive session changes. Steps are dispatched
+	// to the execution process; this process does not call Execute.
 	p := o.Policy
-	reg := task.NewRegistry(p.Mode, p.Modules.Allow, p.Paths.Writable, p.Systemd.UnitPrefix)
-	reg.Register(task.NewFileWrite())
-	reg.Register(task.NewBackupRun())
-	reg.Register(task.NewFileExtract())
-	reg.Register(task.NewExecCommand())
-	reg.Register(task.NewSystemd("start"))
-	reg.Register(task.NewSystemd("stop"))
-	reg.Register(task.NewSystemd("restart"))
-	reg.Register(task.NewSystemdInstall())
-	reg.Register(task.NewHealthWait())
-	artifactCache := artifact.NewCache(o.ArtifactCacheDir, o.ArtifactCacheMaxBytes)
-	fetcher := NewFetcher(o.Config.Servers, o.Config.PKIDir, artifactCache)
-	if len(o.Config.Relays) > 0 {
-		if err := fetcher.UseRelay(o.Config.Relays[0]); err != nil {
-			return err
-		}
+	reg, fetcher, artifactCache, err := buildTaskRegistry(o)
+	if err != nil {
+		return err
 	}
 	r.fetcher = fetcher
 	if r.role == pki.RoleRelay {
@@ -239,29 +227,6 @@ func Run(ctx context.Context, o Options) error {
 			}
 		}()
 	}
-	reg.Register(task.NewArtifactFetch(fetcher))
-	// Baseline modules (M2-P3): the node-level system baseline steps
-	// used by the built-in server-baseline package. Like the other
-	// modules they are gated by mode=manage and Modules.Allow.
-	reg.Register(task.NewHostnameSet())
-	reg.Register(task.NewUserCreate())
-	reg.Register(task.NewSysctlSet())
-	reg.Register(task.NewUlimitSet())
-	reg.Register(task.NewTimeSync())
-	reg.Register(task.NewSwapOff())
-	reg.Register(task.NewFirewallOpen())
-	reg.Register(task.NewSelinuxCheck())
-	reg.Register(task.NewDiskIdentify())
-	// Deployment modules (M3-P1): offline image import, atomic current
-	// symlink switch and compose lifecycle for the deployment runtimes.
-	reg.Register(task.NewDockerLoad())
-	reg.Register(task.NewReleaseSwitch())
-	reg.Register(task.NewComposeUp())
-	reg.Register(task.NewComposeDown())
-	// Drift detection (M3-P4): read-only expected-hash comparison of
-	// managed config files. Like the write modules it is gated by
-	// mode=manage, Modules.Allow and the writable path prefixes.
-	reg.Register(task.NewDriftCheck())
 	maxConcurrent := p.MaxConcurrentTasks
 	if maxConcurrent <= 0 {
 		maxConcurrent = 2

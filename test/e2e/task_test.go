@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -148,18 +149,20 @@ func (e *taskEnv) runAgent(t *testing.T, workDir string, servers []string) *sync
 	agentCtx, agentCancel := context.WithCancel(context.Background())
 	agentLog := &syncBuffer{}
 	agentDone := make(chan error, 1)
+	opts := agent.Options{
+		Config: cfg,
+		Policy: agent.Policy{
+			Mode:  agent.ModeManage,
+			Paths: agent.Paths{Writable: []string{workDir}},
+		},
+		Timing:          wire.Timing{Interval: 100 * time.Millisecond},
+		MetricsInterval: time.Hour,
+		WALDir:          filepath.Join(e.agentDir, "wal"),
+		Logger:          slog.New(slog.NewTextHandler(agentLog, nil)),
+	}
+	opts = startLocalExec(t, agentCtx, opts)
 	go func() {
-		agentDone <- agent.Run(agentCtx, agent.Options{
-			Config: cfg,
-			Policy: agent.Policy{
-				Mode:  agent.ModeManage,
-				Paths: agent.Paths{Writable: []string{workDir}},
-			},
-			Timing:          wire.Timing{Interval: 100 * time.Millisecond},
-			MetricsInterval: time.Hour,
-			WALDir:          filepath.Join(e.agentDir, "wal"),
-			Logger:          slog.New(slog.NewTextHandler(agentLog, nil)),
-		})
+		agentDone <- agent.Run(agentCtx, opts)
 	}()
 	t.Cleanup(func() {
 		agentCancel()
@@ -661,4 +664,70 @@ func TestTaskOfflineCompletion(t *testing.T) {
 	require.True(t, succeededSteps["s3"], "s3 (executed while disconnected) must have a step_succeeded event")
 	require.Equal(t, "tcp", healthResult.Type)
 	require.Positive(t, healthResult.Attempts, "health.wait must have probed before the listener started")
+}
+
+// execPipeListener joins the network process to an in-process execution
+// server with net.Pipe, so tests do not need a Unix socket.
+type execPipeListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newExecPipeListener() *execPipeListener {
+	return &execPipeListener{ch: make(chan net.Conn), closed: make(chan struct{})}
+}
+
+func (l *execPipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *execPipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *execPipeListener) Addr() net.Addr { return pipeAddr("exec") }
+
+func (l *execPipeListener) Dial(ctx context.Context) (net.Conn, error) {
+	client, server := net.Pipe()
+	select {
+	case l.ch <- server:
+		return client, nil
+	case <-ctx.Done():
+		_ = client.Close()
+		_ = server.Close()
+		return nil, ctx.Err()
+	case <-l.closed:
+		_ = client.Close()
+		_ = server.Close()
+		return nil, net.ErrClosed
+	}
+}
+
+type pipeAddr string
+
+func (a pipeAddr) Network() string { return "pipe" }
+func (a pipeAddr) String() string  { return string(a) }
+
+// startLocalExec runs the execution process beside the network agent.
+// Tasks are dispatched over the pipe; the network process does not
+// execute modules.
+func startLocalExec(t *testing.T, ctx context.Context, opts agent.Options) agent.Options {
+	t.Helper()
+	ln := newExecPipeListener()
+	go func() {
+		err := agent.ServeExecListener(ctx, opts, ln, "")
+		if err != nil && ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("exec serve: %v", err)
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close() })
+	opts.ExecDial = ln.Dial
+	return opts
 }
