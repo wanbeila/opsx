@@ -410,12 +410,17 @@ func (s *Service) loadClusterMembers(ctx context.Context, depID string) (map[str
 }
 
 // clusterMasterDeployment resolves a component name to the master deployment
-// of the same product as dependentID. A component name shared by another
-// product is not a match.
+// of the same product as dependentID. The caller may be the primary recorded
+// on product_components or a replica or sentinel recorded only in
+// cluster_members. A component name shared by another product is not a match.
 func (s *Service) clusterMasterDeployment(ctx context.Context, dependentID, component string) (store.DeploymentRecord, error) {
 	var product string
 	err := s.store.DB().QueryRowContext(ctx,
 		`SELECT product_name FROM product_components WHERE deployment_id = ?`, dependentID).Scan(&product)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = s.store.DB().QueryRowContext(ctx,
+			`SELECT product_name FROM cluster_members WHERE deployment_id = ?`, dependentID).Scan(&product)
+	}
 	if err != nil {
 		return store.DeploymentRecord{}, err
 	}

@@ -147,6 +147,56 @@ requires:
 	require.Equal(t, []string{"host=10.1.0.1\n"}, appConfWrites(t, st, "alpha-app"))
 }
 
+func TestReplicaBindsOwnProductMaster(t *testing.T) {
+	st := openStore(t)
+	arts := newArts(t, st)
+	pg := putStubPackage(t, st, arts, "postgres", "17.5.0", stubOpts{})
+	appendPackageYAML(t, st, pg, `
+outputs:
+  host: "{{ (index .Members.master 0).Node.ip }}"
+cluster:
+  engine: postgres
+  failover: manual
+  roles:
+    master: { count: 1 }
+    replica: { count: 1 }
+`)
+	redis := putStubPackage(t, st, arts, "redis", "7.2.0", stubOpts{})
+	appendPackageYAML(t, st, redis, `
+requires:
+  db:
+    provides: postgres
+    version: ">=15"
+cluster:
+  engine: redis
+  roles:
+    master: { count: 1 }
+    replica: { count: 1 }
+`)
+	setPackageTemplate(t, st, redis, "templates/app.conf.tmpl", "host={{ .Deps.db.host }}\n")
+	putBundle(t, st, "beta", "1.0.0", productPostgresBundle("beta", "1.0.0", false))
+	putBundle(t, st, "alpha", "1.0.0", redisBindsPostgresBundle("alpha", "1.0.0"))
+	sessions := fakeSessions{}
+	for _, id := range []string{"C", "D"} {
+		createNode(t, st, id)
+		sessions[id] = &fakeAgent{}
+	}
+	saveFactsIP(t, st, "C", "10.9.0.1")
+	saveFactsIP(t, st, "D", "10.9.0.2")
+	svc := newTestService(t, st, sessions)
+	_, err := svc.Install(context.Background(), "beta", "1.0.0", InstallOptions{Topology: "pair"})
+	require.NoError(t, err)
+	for _, id := range []string{"A", "B"} {
+		createNode(t, st, id)
+		sessions[id] = &fakeAgent{}
+	}
+	saveFactsIP(t, st, "A", "10.1.0.1")
+	saveFactsIP(t, st, "B", "10.1.0.2")
+	_, err = svc.Install(context.Background(), "alpha", "1.0.0", InstallOptions{Topology: "pair"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"host=10.1.0.1\n"}, appConfWrites(t, st, "alpha-redis-replica-0"))
+}
+
 func TestPromoteRewritesDependents(t *testing.T) {
 	svc, st, replicaID := setupPromote(t)
 	err := svc.PromotePostgres(context.Background(), replicaID, 1<<20)
@@ -418,6 +468,32 @@ components:
     nodes: 2
     place:
 ` + place
+}
+
+func redisBindsPostgresBundle(name, version string) string {
+	return `apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Bundle
+metadata:
+  name: ` + name + `
+  version: ` + version + `
+components:
+  postgres: { package: postgres, version: 17.5.0 }
+  redis: { package: redis, version: 7.2.0 }
+bindings:
+  redis:
+    db: postgres
+stages:
+  - name: middleware
+    components: [postgres]
+  - name: data
+    components: [redis]
+topologies:
+  pair:
+    nodes: 2
+    place:
+      postgres: { cluster: { master: 1, replica: 1 }, spread: true }
+      redis: { cluster: { master: 1, replica: 1 }, spread: true }
+`
 }
 
 const promoteBundle = `apiVersion: opsx.suaniao.tech/v1alpha1
