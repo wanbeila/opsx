@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -292,7 +293,7 @@ func TestExecutorIdempotentReplay(t *testing.T) {
 		events := rec2.snapshot()
 		assertEventTypes(t, events, []string{
 			EventTaskStarted,
-			EventStepSucceeded, // s1 replayed, no step_started
+			EventStepSucceeded,                   // s1 replayed, no step_started
 			EventStepStarted, EventStepSucceeded, // s2 executed
 			EventTaskSucceeded,
 		})
@@ -708,5 +709,37 @@ func TestExecutorRejectsUnsafeTaskID(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Errorf("state dir has %d entries, want 0", len(entries))
+	}
+}
+
+func TestExecutorStepRunnerSkipsExecute(t *testing.T) {
+	dir := t.TempDir()
+	mod := &testModule{name: "demo.mod", timeout: time.Second}
+	e := newTestExecutor(t, dir, 1, mod)
+	e.SetStepRunner(func(ctx context.Context, taskID string, step *agentv1.Step, emit func(string)) (json.RawMessage, error) {
+		if taskID != "t-remote" || step.GetModule() != "demo.mod" {
+			t.Errorf("runner got task %q module %q", taskID, step.GetModule())
+		}
+		emit("remote")
+		return json.RawMessage(`{"ok":true}`), nil
+	})
+	spec := &agentv1.TaskSpec{TaskId: "t-remote", Steps: []*agentv1.Step{testStep("s1", "k1", "demo.mod")}}
+	if err := e.Run(context.Background(), spec, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if mod.Calls() != 0 {
+		t.Fatalf("module Execute calls = %d, want 0", mod.Calls())
+	}
+
+	e.SetStepRunner(func(context.Context, string, *agentv1.Step, func(string)) (json.RawMessage, error) {
+		return nil, errors.New("执行进程不可用")
+	})
+	spec = &agentv1.TaskSpec{TaskId: "t-down", Steps: []*agentv1.Step{testStep("s1", "k2", "demo.mod")}}
+	err := e.Run(context.Background(), spec, nil)
+	if err == nil || !strings.Contains(err.Error(), "执行进程不可用") {
+		t.Fatalf("Run err = %v, want 执行进程不可用", err)
+	}
+	if mod.Calls() != 0 {
+		t.Fatalf("module Execute calls after unavailable runner = %d, want 0", mod.Calls())
 	}
 }

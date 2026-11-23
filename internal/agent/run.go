@@ -20,6 +20,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -40,6 +41,7 @@ import (
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/agent/artifact"
+	"github.com/suaniao-tech/opsx/internal/agent/execd"
 	"github.com/suaniao-tech/opsx/internal/agent/facts"
 	"github.com/suaniao-tech/opsx/internal/agent/metrics"
 	"github.com/suaniao-tech/opsx/internal/agent/probe"
@@ -97,6 +99,13 @@ type Options struct {
 	// entries first.
 	ArtifactCacheDir      string
 	ArtifactCacheMaxBytes int64
+
+	// ExecSocket is the execution process socket. Empty uses
+	// execd.DefaultSocket. ExecDial, when set, replaces the dial
+	// (tests inject a net.Pipe listener). The network process never
+	// runs a module locally when the dial fails.
+	ExecSocket string
+	ExecDial   func(context.Context) (net.Conn, error)
 }
 
 // withDefaults fills zero-valued options.
@@ -258,6 +267,9 @@ func Run(ctx context.Context, o Options) error {
 		maxConcurrent = 2
 	}
 	r.exec = task.NewExecutor(reg, o.Config.StateDir, maxConcurrent, r.log)
+	// Tasks received on the network are written to the execution
+	// process. Module.Execute is not called in this process.
+	r.exec.SetStepRunner(r.dispatchStep)
 
 	// 4. Metrics pipeline: the host collector and the offline WAL are
 	// shared across reconnects. The node ID is the certificate's
@@ -331,6 +343,36 @@ type runner struct {
 	collector metrics.Collector
 	wal       *metrics.WAL
 	exec      *task.Executor
+}
+
+// dialExec opens the execution process. A missing listener is reported
+// by dispatchStep as 执行进程不可用; this process does not run the step.
+func (r *runner) dialExec(ctx context.Context) (net.Conn, error) {
+	if r.opts.ExecDial != nil {
+		return r.opts.ExecDial(ctx)
+	}
+	socket := r.opts.ExecSocket
+	if socket == "" {
+		socket = execd.DefaultSocket
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, "unix", socket)
+}
+
+// dispatchStep is the network process step body. It writes the step to
+// the execution socket and waits for the result. It does not call the
+// module registered in this process.
+func (r *runner) dispatchStep(ctx context.Context, taskID string, step *agentv1.Step, emit func(string)) (json.RawMessage, error) {
+	conn, err := r.dialExec(ctx)
+	if err != nil {
+		return nil, execd.ErrExecUnavailable
+	}
+	defer conn.Close()
+	spec := &agentv1.TaskSpec{TaskId: taskID, Steps: []*agentv1.Step{step}}
+	if err := execd.Dispatch(ctx, conn, spec); err != nil {
+		return nil, err
+	}
+	return execd.ReadStepResult(ctx, conn, emit)
 }
 
 // loadPKI reads ca.crt, node.crt and node.key from the PKI dir and builds
