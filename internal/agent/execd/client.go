@@ -22,8 +22,10 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -91,7 +93,11 @@ func ReadStepResult(ctx context.Context, conn net.Conn, emit func(string)) (json
 		case frameResult:
 			return json.RawMessage(append([]byte(nil), payload[1:]...)), nil
 		case frameError:
-			return nil, errors.New(string(payload[1:]))
+			text := string(payload[1:])
+			if strings.Contains(text, task.ErrPolicyDenied.Error()) {
+				return nil, fmt.Errorf("%w: %s", task.ErrPolicyDenied, text)
+			}
+			return nil, errors.New(text)
 		default:
 			return nil, errors.New("execd: unknown result frame")
 		}

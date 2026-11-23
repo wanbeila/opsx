@@ -28,6 +28,21 @@ import (
 	"github.com/suaniao-tech/opsx/internal/agent/task"
 )
 
+// LoadedPolicyPath is the policy file Serve should keep checking.
+// A file that is absent at startup was not loaded: LoadPolicy already
+// fell back to collect-only, and passing the missing path would deny
+// every step, including health.wait. A file that was loaded is still
+// checked, so deleting it later denies the step.
+func LoadedPolicyPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	return path
+}
+
 // Serve reads TaskSpec frames from ln and runs each step after a fresh
 // local policy check. A listener the caller supplied (anything other than
 // a Unix socket with a stat-able path) is used as-is. A Unix socket whose

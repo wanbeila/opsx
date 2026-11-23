@@ -50,7 +50,7 @@ func newExecCommand() *cobra.Command {
 				Config: cfg,
 				Policy: policy,
 				Logger: logger,
-			}, socketPath, cfg.PolicyFile)
+			}, socketPath, execd.LoadedPolicyPath(cfg.PolicyFile))
 		},
 	}
 	cmd.Flags().StringVar(&configPath, "config", "/etc/opsx/agent.yaml", "配置文件路径")

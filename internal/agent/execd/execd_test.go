@@ -209,6 +209,11 @@ func (l *chanListener) Addr() net.Addr { return pathAddr{path: "injected"} }
 // listening until ctx is cancelled.
 func serveOne(t *testing.T, reg *task.Registry, spec *agentv1.TaskSpec) error {
 	t.Helper()
+	return serveOnePath(t, reg, spec, "")
+}
+
+func serveOnePath(t *testing.T, reg *task.Registry, spec *agentv1.TaskSpec, policyPath string) error {
+	t.Helper()
 	client, server := net.Pipe()
 	ln := newChanListener()
 	ln.ch <- server
@@ -216,7 +221,7 @@ func serveOne(t *testing.T, reg *task.Registry, spec *agentv1.TaskSpec) error {
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- Serve(ctx, ln, reg, "")
+		errCh <- Serve(ctx, ln, reg, policyPath)
 	}()
 	defer func() {
 		cancel()
@@ -385,5 +390,77 @@ func testExecSocketUnixMode(t *testing.T) {
 	err = Serve(ctx, okLn, task.NewRegistry("manage", nil, nil, ""), "")
 	if err != nil && strings.Contains(err.Error(), "执行套接字权限过宽") {
 		t.Fatalf("0600 socket rejected: %v", err)
+	}
+}
+
+func TestReadStepResultKeepsPolicyDenial(t *testing.T) {
+	denied := task.NewRegistry("manage", []string{"other.mod"}, nil, "")
+	text := denied.CheckPolicy("demo.mod", []byte(`{}`)).Error()
+	err := readFrameError(t, text)
+	if !errors.Is(err, task.ErrPolicyDenied) {
+		t.Fatalf("ReadStepResult err = %v, want policy denied", err)
+	}
+
+	other := readFrameError(t, "exec failed")
+	if errors.Is(other, task.ErrPolicyDenied) {
+		t.Fatalf("unrelated error identified as policy denied: %v", other)
+	}
+	if other == nil || other.Error() != "exec failed" {
+		t.Fatalf("unrelated err = %v, want exec failed", other)
+	}
+}
+
+func readFrameError(t *testing.T, text string) error {
+	t.Helper()
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = writeTyped(ctx, server, frameError, []byte(text))
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := ReadStepResult(ctx, client, nil)
+	return err
+}
+
+func TestAbsentPolicyDoesNotDenyHealthWait(t *testing.T) {
+	mod := &countingModule{name: "health.wait"}
+	reg := task.NewRegistry("monitor", nil, nil, "")
+	reg.Register(mod)
+	missing := filepath.Join(t.TempDir(), "policy.yaml")
+	spec := demoSpec(mod.Name())
+	err := serveOnePath(t, reg, spec, LoadedPolicyPath(missing))
+	if err != nil {
+		t.Fatalf("absent policy denied health.wait: %v", err)
+	}
+	if calls := mod.calls.Load(); calls != 1 {
+		t.Fatalf("health.wait calls = %d, want 1", calls)
+	}
+
+	present := filepath.Join(t.TempDir(), "loaded.yaml")
+	if err := os.WriteFile(present, []byte("mode: monitor\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded := LoadedPolicyPath(present)
+	if loaded != present {
+		t.Fatalf("loaded path = %q, want the file that was present", loaded)
+	}
+	if err := os.Remove(present); err != nil {
+		t.Fatal(err)
+	}
+	removed := &countingModule{name: "health.wait"}
+	regRemoved := task.NewRegistry("monitor", nil, nil, "")
+	regRemoved.Register(removed)
+	err = serveOnePath(t, regRemoved, spec, loaded)
+	if err == nil || !errors.Is(err, task.ErrPolicyDenied) {
+		t.Fatalf("removed loaded policy err = %v, want policy denied", err)
+	}
+	if calls := removed.calls.Load(); calls != 0 {
+		t.Fatalf("calls after a loaded file disappeared = %d, want 0", calls)
 	}
 }
