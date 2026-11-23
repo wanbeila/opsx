@@ -108,6 +108,31 @@ func resolveEnvironment(ctx context.Context, tx *sql.Tx, name string) (string, e
 	return name, nil
 }
 
+// RecordEnvironmentRelease remembers that product version reached a
+// successful install or upgrade in the environment. Repeating the same
+// triple is not an error.
+func (s *Store) RecordEnvironmentRelease(ctx context.Context, environment, product, version string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO environment_releases (environment, product, version) VALUES (?, ?, ?)
+		 ON CONFLICT(environment, product, version) DO NOTHING`,
+		environment, product, version)
+	if err != nil {
+		return fmt.Errorf("store: record environment release %s/%s/%s: %w", environment, product, version, err)
+	}
+	return nil
+}
+
+// HasEnvironmentRelease reports whether a successful install record exists.
+func (s *Store) HasEnvironmentRelease(ctx context.Context, environment, product, version string) (bool, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM environment_releases WHERE environment = ? AND product = ? AND version = ?`,
+		environment, product, version).Scan(&n); err != nil {
+		return false, fmt.Errorf("store: environment release %s/%s/%s: %w", environment, product, version, err)
+	}
+	return n > 0, nil
+}
+
 func scanEnvironment(row interface{ Scan(dest ...any) error }) (Environment, error) {
 	var e Environment
 	err := row.Scan(&e.Name, &e.PromoteFrom, &e.WindowJSON, &e.FreezeJSON)

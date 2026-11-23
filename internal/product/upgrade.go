@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/suaniao-tech/opsx/internal/env"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
@@ -61,6 +62,13 @@ func (s *Service) Upgrade(ctx context.Context, productName, newVersion string) e
 	}
 	p, err := s.store.GetInstalledProduct(ctx, productName)
 	if err != nil {
+		return err
+	}
+	envName, err := s.environmentOf(ctx, productName)
+	if err != nil {
+		return err
+	}
+	if err := env.CheckPromotion(ctx, s.store, envName, productName, newVersion); err != nil {
 		return err
 	}
 	if p.Status != store.ProductStatusRunning && p.Status != store.ProductStatusFailed {
@@ -373,7 +381,14 @@ func (s *Service) runUpgradeStages(ctx context.Context, run *upgradeRun, startId
 	p.CurrentStage = ""
 	p.Error = ""
 	p.UpdatedAt = time.Now()
-	return s.store.UpdateInstalledProduct(ctx, *p)
+	if err := s.store.UpdateInstalledProduct(ctx, *p); err != nil {
+		return err
+	}
+	envName, err := s.environmentOf(ctx, p.Name)
+	if err != nil {
+		return err
+	}
+	return s.store.RecordEnvironmentRelease(ctx, envName, p.Name, run.target)
 }
 
 // recordFailedUpgradeComponent settles the failed component's state from

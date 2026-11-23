@@ -37,6 +37,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/suaniao-tech/opsx/internal/deployment"
+	"github.com/suaniao-tech/opsx/internal/env"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
 	"github.com/suaniao-tech/opsx/internal/store"
@@ -82,18 +83,42 @@ func (s *Service) CheckChange(ctx context.Context) error {
 	return s.enforceChange(ctx)
 }
 
+// environmentOf returns the environment of the product's deployments.
+// A product with no deployment yet is in the default environment.
+func (s *Service) environmentOf(ctx context.Context, productName string) (string, error) {
+	comps, err := s.store.ListProductComponents(ctx, productName)
+	if err != nil {
+		return "", err
+	}
+	for _, c := range comps {
+		if c.DeploymentID == "" {
+			continue
+		}
+		d, err := s.store.GetDeployment(ctx, c.DeploymentID)
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(d.Environment) != "" {
+			return d.Environment, nil
+		}
+	}
+	return "default", nil
+}
+
 // InstallOptions carries the operator's install choices. Topology selects a
 // scale template from the bundle. Placement overrides the template's
 // automatic node allocation per component. Replacements substitutes
 // replaceable_by_external components with registered external services.
 // Values supplies per-component parameter values; Bindings overrides the
-// bundle's default per-component bindings.
+// bundle's default per-component bindings. Environment selects the
+// deployment environment; empty means default.
 type InstallOptions struct {
 	Topology     string
 	Placement    map[string][]string
 	Replacements map[string]string
 	Values       map[string]map[string]any
 	Bindings     map[string]map[string]string
+	Environment  string
 }
 
 // Install expands bundleName/version into Deployments and rolls them out in
@@ -104,6 +129,13 @@ type InstallOptions struct {
 // is persisted as failed (already-deployed components kept) and a non-nil
 // error is returned. Validation failures leave no product behind.
 func (s *Service) Install(ctx context.Context, bundleName, version string, opts InstallOptions) (*store.InstalledProduct, error) {
+	envName := strings.TrimSpace(opts.Environment)
+	if envName == "" {
+		envName = "default"
+	}
+	if err := env.CheckPromotion(ctx, s.store, envName, bundleName, version); err != nil {
+		return nil, err
+	}
 	if err := s.enforceChange(ctx); err != nil {
 		return nil, err
 	}
@@ -270,11 +302,12 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 			Targets: toJSON(struct {
 				Nodes []string `json:"nodes"`
 			}{Nodes: placement[comp]}),
-			Values:    toJSON(opts.Values[comp]),
-			Bind:      toJSON(bindings[comp]),
-			Replicas:  len(placement[comp]),
-			CreatedAt: now,
-			UpdatedAt: now,
+			Values:      toJSON(opts.Values[comp]),
+			Bind:        toJSON(bindings[comp]),
+			Replicas:    len(placement[comp]),
+			Environment: envName,
+			CreatedAt:   now,
+			UpdatedAt:   now,
 		}
 		if err := s.deps.Create(ctx, dep); err != nil {
 			return nil, s.failInstall(ctx, &prod, comp, err)
@@ -329,6 +362,9 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 	prod.Error = ""
 	prod.UpdatedAt = time.Now()
 	if err := s.store.UpdateInstalledProduct(ctx, prod); err != nil {
+		return nil, err
+	}
+	if err := s.store.RecordEnvironmentRelease(ctx, envName, productName, version); err != nil {
 		return nil, err
 	}
 	final, err := s.store.GetInstalledProduct(ctx, productName)
