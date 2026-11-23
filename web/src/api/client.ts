@@ -1245,4 +1245,22 @@ export function putApprovalPolicy(operations: string[]) {
   return client.put<{ operations: string[] }>('/approvals/policy', { operations })
 }
 
+export interface LicenseView {
+  license_id: string
+  type: string
+  customer: string
+  not_after: string
+  grace_days: number
+}
+
+export interface LicenseReminder {
+  summary: string
+  window: string
+  license_id: string
+}
+
+export function getLicense() {
+  return client.get<{ current: LicenseView | null; reminders: LicenseReminder[] }>('/license')
+}
+
 export default client

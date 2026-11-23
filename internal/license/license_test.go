@@ -20,6 +20,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -153,4 +154,45 @@ func TestOverlapKeepsLater(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "LIC-EARLY", kept.LicenseID)
 	require.True(t, kept.NotAfter.Before(cur.NotAfter))
+}
+
+func firingLicenseAlerts(t *testing.T, st *ControlPlane) []store.Alert {
+	t.Helper()
+	rows, err := st.Backend().ListAlerts(context.Background(), store.AlertFiring)
+	require.NoError(t, err)
+	var out []store.Alert
+	for _, row := range rows {
+		if row.RuleID == "license_expiry" {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func TestReminderWindows(t *testing.T) {
+	for _, days := range []int{30, 7, 1} {
+		t.Run(strconv.Itoa(days), func(t *testing.T) {
+			st := openCP(t)
+			pub, priv := vendorKey(t)
+			now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+			body := licenseDoc("LIC-R", "standard", now.Add(-time.Hour), now.Add(time.Duration(days)*24*time.Hour), 15)
+			require.NoError(t, importSigned(t, st, priv, pub, body))
+			require.NoError(t, Evaluate(context.Background(), st, now))
+			alerts := firingLicenseAlerts(t, st)
+			require.Len(t, alerts, 1)
+			var ann map[string]string
+			require.NoError(t, json.Unmarshal([]byte(alerts[0].Annotations), &ann))
+			require.Contains(t, ann["summary"], "到期")
+			require.Equal(t, strconv.Itoa(days), ann["window"])
+		})
+	}
+	t.Run("31", func(t *testing.T) {
+		st := openCP(t)
+		pub, priv := vendorKey(t)
+		now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+		body := licenseDoc("LIC-R", "standard", now.Add(-time.Hour), now.Add(31*24*time.Hour), 15)
+		require.NoError(t, importSigned(t, st, priv, pub, body))
+		require.NoError(t, Evaluate(context.Background(), st, now))
+		require.Empty(t, firingLicenseAlerts(t, st))
+	})
 }

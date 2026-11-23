@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,6 +38,8 @@ const (
 	typeDeliveryTemp = "delivery_temp"
 
 	settingVendorPub = "license_vendor_pub"
+
+	ruleLicenseExpiry = "license_expiry"
 )
 
 // Store is the control-plane state Import and the exporters read.
@@ -314,4 +317,149 @@ func loadVendorPub(ctx context.Context, db *store.Store) (ed25519.PublicKey, err
 		return nil, errors.New("授权公钥无效")
 	}
 	return ed25519.PublicKey(raw), nil
+}
+
+// Evaluate writes or resolves the license_expiry alert for the current
+// license. Days are counted in 24 hour steps from now until not_after.
+// A license inside 30 days, including one already past not_after, raises
+// one firing alert. A license 31 or more days out resolves that alert.
+// grace_days is copied from the file into the alert and is not enforced.
+func Evaluate(ctx context.Context, st Store, now time.Time) error {
+	db, err := backend(st)
+	if err != nil {
+		return err
+	}
+	cur, err := Current(ctx, st)
+	if errors.Is(err, store.ErrNotFound) {
+		return resolveLicenseAlerts(ctx, db, now)
+	}
+	if err != nil {
+		return err
+	}
+	window, summary, ok := reminderWindow(int(cur.NotAfter.Sub(now) / (24 * time.Hour)))
+	if !ok {
+		return resolveLicenseAlerts(ctx, db, now)
+	}
+	labels, err := json.Marshal(map[string]string{
+		"license_id": cur.LicenseID,
+		"window":     window,
+	})
+	if err != nil {
+		return err
+	}
+	ann, err := json.Marshal(map[string]string{
+		"summary":    summary,
+		"window":     window,
+		"grace_days": strconv.Itoa(cur.GraceDays),
+		"license_id": cur.LicenseID,
+	})
+	if err != nil {
+		return err
+	}
+	fp := ruleLicenseExpiry + "|" + cur.LicenseID
+	return db.PutAlert(ctx, store.Alert{
+		ID:          fp,
+		RuleID:      ruleLicenseExpiry,
+		Fingerprint: fp,
+		State:       store.AlertFiring,
+		Labels:      string(labels),
+		Annotations: string(ann),
+		StartsAt:    now,
+	})
+}
+
+// CurrentView is the license the management page shows.
+type CurrentView struct {
+	LicenseID string    `json:"license_id"`
+	Type      string    `json:"type"`
+	Customer  string    `json:"customer"`
+	NotAfter  time.Time `json:"not_after"`
+	GraceDays int       `json:"grace_days"`
+}
+
+// Reminder is one firing expiry reminder.
+type Reminder struct {
+	Summary   string `json:"summary"`
+	Window    string `json:"window"`
+	LicenseID string `json:"license_id"`
+}
+
+// Snapshot evaluates reminders and returns the current license plus firing
+// reminders. A site with no license returns a nil current and no reminders.
+func Snapshot(ctx context.Context, st Store, now time.Time) (*CurrentView, []Reminder, error) {
+	if err := Evaluate(ctx, st, now); err != nil {
+		return nil, nil, err
+	}
+	reminders, err := listReminders(ctx, st)
+	if err != nil {
+		return nil, nil, err
+	}
+	file, err := Current(ctx, st)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, reminders, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return &CurrentView{
+		LicenseID: file.LicenseID,
+		Type:      file.Type,
+		Customer:  file.Customer,
+		NotAfter:  file.NotAfter,
+		GraceDays: file.GraceDays,
+	}, reminders, nil
+}
+
+func listReminders(ctx context.Context, st Store) ([]Reminder, error) {
+	db, err := backend(st)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.ListAlertsByRule(ctx, ruleLicenseExpiry, store.AlertFiring)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Reminder, 0, len(rows))
+	for _, row := range rows {
+		var ann map[string]string
+		if err := json.Unmarshal([]byte(row.Annotations), &ann); err != nil {
+			continue
+		}
+		out = append(out, Reminder{
+			Summary:   ann["summary"],
+			Window:    ann["window"],
+			LicenseID: ann["license_id"],
+		})
+	}
+	return out, nil
+}
+
+func reminderWindow(days int) (window, summary string, ok bool) {
+	if days > 30 {
+		return "", "", false
+	}
+	summary = "产品授权即将到期"
+	switch {
+	case days < 0:
+		return "expired", "产品授权已到期", true
+	case days <= 1:
+		return "1", summary, true
+	case days <= 7:
+		return "7", summary, true
+	default:
+		return "30", summary, true
+	}
+}
+
+func resolveLicenseAlerts(ctx context.Context, db *store.Store, now time.Time) error {
+	rows, err := db.ListAlertsByRule(ctx, ruleLicenseExpiry, store.AlertFiring)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if err := db.ResolveAlert(ctx, row.ID, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
