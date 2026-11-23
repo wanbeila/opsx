@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -176,25 +177,87 @@ func metricsPort(srv *httptest.Server) string {
 	return u.Port()
 }
 
+func TestStartFastAgentRunsExecSteps(t *testing.T) {
+	e := startTaskEnv(t)
+	startFastAgent(t, e)
+	require.Eventually(t, func() bool {
+		resp, body := adminCall(t, e.client, http.MethodGet, e.base+"/api/v1/nodes", "", nil)
+		if resp.StatusCode != http.StatusOK {
+			return false
+		}
+		var parsed struct {
+			Nodes []adminNodeEntry `json:"nodes"`
+		}
+		if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+			return false
+		}
+		for _, n := range parsed.Nodes {
+			if n.ID == e.nodeID && n.Status == "online" {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 100*time.Millisecond)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	created := taskCreate(t, e, "fast-exec", []e2eTaskStep{{
+		ID:             "wait",
+		IdempotencyKey: "fast-exec-wait",
+		Module:         "health.wait",
+		Args: map[string]any{
+			"type": "tcp", "addr": ln.Addr().String(),
+			"period": "50ms", "timeout": "2s", "failures": 3,
+		},
+		TimeoutSeconds: 10,
+	}})
+	deadline := time.Now().Add(15 * time.Second)
+	var task e2eTask
+	var events []e2eTaskEvent
+	for time.Now().Before(deadline) {
+		task, events = taskGet(t, e, created.ID)
+		if task.Status == "succeeded" || task.Status == "failed" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if task.Status != "succeeded" {
+		t.Fatalf("status %q events %+v", task.Status, events)
+	}
+}
+
 func startFastAgent(t *testing.T, e *taskEnv) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
+	opts := agent.Options{
+		Config: e.cfg,
+		Policy: agent.Policy{
+			Mode:    agent.ModeManage,
+			Paths:   agent.Paths{Writable: []string{"/opt/opsx/apps"}},
+			Systemd: agent.Systemd{UnitPrefix: "opsx-"},
+		},
+		Timing:                wire.Timing{Interval: 100 * time.Millisecond},
+		MetricsInterval:       time.Second,
+		WALDir:                filepath.Join(e.agentDir, "wal"),
+		ArtifactCacheDir:      filepath.Join(e.agentDir, "cache"),
+		ArtifactCacheMaxBytes: 64 << 20,
+		Logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	opts = startLocalExec(t, ctx, opts)
 	go func() {
-		done <- agent.Run(ctx, agent.Options{
-			Config: e.cfg,
-			Policy: agent.Policy{
-				Mode:    agent.ModeManage,
-				Paths:   agent.Paths{Writable: []string{"/opt/opsx/apps"}},
-				Systemd: agent.Systemd{UnitPrefix: "opsx-"},
-			},
-			Timing:                wire.Timing{Interval: 100 * time.Millisecond},
-			MetricsInterval:       time.Second,
-			WALDir:                filepath.Join(e.agentDir, "wal"),
-			ArtifactCacheDir:      filepath.Join(e.agentDir, "cache"),
-			ArtifactCacheMaxBytes: 64 << 20,
-			Logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
-		})
+		done <- agent.Run(ctx, opts)
 	}()
 	t.Cleanup(func() {
 		cancel()
