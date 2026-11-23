@@ -358,7 +358,7 @@ func installProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if !gateProductScript(w, r, svc, st, req.Bundle, req.Version, raw) {
+		if !gateProductScript(w, r, svc, st, req.Bundle, req.Bundle, req.Version, raw) {
 			return
 		}
 		p, err := svc.Install(ctx, req.Bundle, req.Version, product.InstallOptions{
@@ -500,7 +500,7 @@ func upgradeProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		if !gateProductScript(w, r, svc, st, bundleName, req.Version, raw) {
+		if !gateProductScript(w, r, svc, st, bundleName, name, req.Version, raw) {
 			return
 		}
 		r = r.WithContext(svc.ContextFor(r.Context(), name))
@@ -531,7 +531,11 @@ func upgradeProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 // gateProductScript requires an approval when any component package in
 // the bundle declares hooks. A bundle without hooks proceeds. Lookup
 // failures stop the handler before it installs or changes saved values.
-func gateProductScript(w http.ResponseWriter, r *http.Request, svc *product.Service, st *store.Store, bundleName, version string, body []byte) bool {
+// bundleName is the registered bundle. approvalSubject is the stored
+// product id for an upgrade (agora@test versus agora@prod) and the
+// bundle name for an install, so two environments do not share one
+// open script approval.
+func gateProductScript(w http.ResponseWriter, r *http.Request, svc *product.Service, st *store.Store, bundleName, approvalSubject, version string, body []byte) bool {
 	scripted, err := svc.AnyHooks(r.Context(), bundleName, version)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -545,7 +549,7 @@ func gateProductScript(w http.ResponseWriter, r *http.Request, svc *product.Serv
 	if !scripted {
 		return true
 	}
-	payload, err := approval.BindPayload("product", bundleName+"@"+version, body)
+	payload, err := approval.BindPayload("product", approvalSubject+"@"+version, body)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return false

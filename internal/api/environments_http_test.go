@@ -15,14 +15,19 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/suaniao-tech/opsx/internal/artifact"
+	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/change"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/store"
@@ -109,4 +114,84 @@ func TestCreateEnvironmentDuplicateIsConflict(t *testing.T) {
 		counts[e.Name]++
 	}
 	require.Equal(t, map[string]int{"default": 1, "staging": 1}, counts)
+}
+
+// TestUpgradeApprovalStaysWithStoredProduct checks that a script approval
+// opened for agora@test is not consumed by the same upgrade body on
+// agora@prod. Bundle lookup still uses the bare name agora.
+func TestUpgradeApprovalStaysWithStoredProduct(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, st.CreateEnvironment(ctx, store.Environment{Name: "test"}))
+	require.NoError(t, st.CreateEnvironment(ctx, store.Environment{Name: "prod", PromoteFrom: "test"}))
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	pkgID := putProductTestPackage(t, st, arts, "server", "1.0.0", productPkgOpts{})
+	rec, err := st.GetPackage(ctx, pkgID)
+	require.NoError(t, err)
+	rec.Manifest = append(rec.Manifest, []byte("\nhooks:\n  backup: { builtin: postgres.dump }\n")...)
+	require.NoError(t, st.PutPackage(ctx, rec))
+	putTestBundle(t, st, "agora", "1.1.0", `apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Bundle
+metadata:
+  name: agora
+  version: 1.1.0
+components:
+  server: { package: server, version: 1.0.0 }
+stages:
+  - name: app
+    components: [server]
+topologies:
+  single:
+    nodes: 1
+    place:
+      server: { count: 1 }
+`)
+	now := time.Now()
+	for _, env := range []string{"test", "prod"} {
+		require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{
+			ID: "dep-" + env, Name: "agora-server@" + env, PackageID: pkgID, Runtime: "systemd",
+			Targets: `{"nodes":["node-1"]}`, Values: `{}`, Bind: `{}`,
+			Rollout: `{"batch":1,"max_failures":0}`, Replicas: 1, Environment: env,
+			CreatedAt: now, UpdatedAt: now,
+		}))
+		require.NoError(t, st.CreateInstalledProduct(ctx, store.InstalledProduct{
+			Name: "agora@" + env, BundleVersion: "1.0.0", Topology: "single",
+			Status: store.ProductStatusRunning, Values: `{}`, Bindings: `{}`,
+			Replacements: `{}`, Placement: `{}`, CreatedAt: now, UpdatedAt: now,
+		}))
+		require.NoError(t, st.UpsertProductComponent(ctx, store.ProductComponent{
+			ProductName: "agora@" + env, Component: "server", DeploymentID: "dep-" + env,
+			CurrentVersion: "1.0.0", Status: store.ProductComponentStatusRunning,
+		}))
+	}
+	h, _ := newProductTestRouter(t, st, nil)
+	admin := newSession(t, st)
+	approver := sessionFor(t, st, "approver", "admin", authz.Scope{})
+	body := map[string]any{"version": "1.1.0"}
+
+	opened := postTask(t, h, admin, "/api/v1/products/agora@test/upgrade", body)
+	require.Equal(t, http.StatusAccepted, opened.Code, opened.Body.String())
+	var pending struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(opened.Body.Bytes(), &pending))
+	require.NotEmpty(t, pending.ID)
+
+	approved := postTask(t, h, approver, "/api/v1/approvals/"+pending.ID+"/approve", map[string]any{})
+	require.Equal(t, http.StatusOK, approved.Code, approved.Body.String())
+
+	blob, err := json.Marshal(body)
+	require.NoError(t, err)
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/products/agora@prod/upgrade", bytes.NewReader(blob)), admin)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Approval-Id", pending.ID)
+	withCSRF(req, newCSRFToken(t))
+	replay := httptest.NewRecorder()
+	h.ServeHTTP(replay, req)
+	require.Equal(t, http.StatusConflict, replay.Code, replay.Body.String())
+	require.Contains(t, replay.Body.String(), "approval does not match this request")
+
+	got, err := st.GetApproval(ctx, pending.ID)
+	require.NoError(t, err)
+	require.Equal(t, "approved", got.Status)
 }
