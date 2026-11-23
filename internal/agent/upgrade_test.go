@@ -67,6 +67,29 @@ func TestStageSwapsAndKeepsPrevious(t *testing.T) {
 	require.Equal(t, []byte("current-v1"), prev)
 }
 
+func TestStageAgainKeepsLatestPrevious(t *testing.T) {
+	dir := t.TempDir()
+	current := filepath.Join(dir, "opsx-agent")
+	next := filepath.Join(dir, "opsx-agent.next")
+	require.NoError(t, os.WriteFile(current, []byte("v1"), 0o755))
+	require.NoError(t, os.WriteFile(next, []byte("v2"), 0o755))
+
+	now := time.Date(2026, 11, 23, 8, 0, 0, 0, time.UTC)
+	_, err := Stage(context.Background(), current, next, true, now)
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(next, []byte("v3"), 0o755))
+	_, err = Stage(context.Background(), current, next, true, now.Add(time.Minute))
+	require.NoError(t, err)
+
+	got, err := os.ReadFile(current)
+	require.NoError(t, err)
+	require.Equal(t, []byte("v3"), got)
+	prev, err := os.ReadFile(current + ".prev")
+	require.NoError(t, err)
+	require.Equal(t, []byte("v2"), prev)
+}
+
 func TestRollbackAfterFiveMinutes(t *testing.T) {
 	dir := t.TempDir()
 	current := filepath.Join(dir, "opsx-agent")

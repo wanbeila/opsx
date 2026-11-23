@@ -17,6 +17,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -92,10 +93,30 @@ func TestUpgradeStopsLaterBatches(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code)
+	var resp map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, true, resp["stopped"])
+	require.NotEqual(t, "completed", resp["status"])
 
 	got, err := os.ReadFile(secondCurrent)
 	require.NoError(t, err)
 	require.Equal(t, []byte("node-2-old"), got)
 	_, err = os.Stat(secondCurrent + ".prev")
 	require.True(t, os.IsNotExist(err))
+}
+
+func TestUpgradeWithNoNodesIsNotSuccess(t *testing.T) {
+	up := NewAgentUpgrader(func() time.Time {
+		return time.Date(2026, 11, 23, 8, 0, 0, 0, time.UTC)
+	}, stageForTest)
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{AgentUpgrade: up})
+	sess := newSession(t, st)
+
+	body := bytes.NewBufferString(`{"artifact_id":"sha256-agent","batch":1,"max_failures":0}`)
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/agents/upgrade", body), sess)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.NotContains(t, w.Body.String(), "completed")
 }

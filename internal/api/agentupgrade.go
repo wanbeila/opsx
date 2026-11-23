@@ -94,18 +94,28 @@ func (u *AgentUpgrader) setState(id, state string) {
 	u.state[id] = state
 }
 
+// AgentUpgradeResult is what Start reports after a requested upgrade.
+// Stopped means a batch exceeded max_failures and later batches were not
+// touched. Status is "stopped" in that case and "completed" otherwise.
+type AgentUpgradeResult struct {
+	Status  string
+	Stopped bool
+	Failed  int
+}
+
 // Start upgrades the registered nodes in batches of batch. Each node is
 // staged through the injected Stage function and the injected clock. When
 // a batch's failures exceed maxFailures, later batches are left untouched.
-func (u *AgentUpgrader) Start(ctx context.Context, artifactID string, batch, maxFailures int) error {
+// No registered nodes is an error: the call must not look like success.
+func (u *AgentUpgrader) Start(ctx context.Context, artifactID string, batch, maxFailures int) (AgentUpgradeResult, error) {
 	if strings.TrimSpace(artifactID) == "" {
-		return errors.New("artifact_id is required")
+		return AgentUpgradeResult{}, errors.New("artifact_id is required")
 	}
 	if batch <= 0 {
-		return errors.New("batch must be positive")
+		return AgentUpgradeResult{}, errors.New("batch must be positive")
 	}
 	if maxFailures < 0 {
-		return errors.New("max_failures must be >= 0")
+		return AgentUpgradeResult{}, errors.New("max_failures must be >= 0")
 	}
 
 	u.mu.Lock()
@@ -113,13 +123,18 @@ func (u *AgentUpgrader) Start(ctx context.Context, artifactID string, batch, max
 	now := u.now()
 	stage := u.stage
 	u.mu.Unlock()
+	if len(nodes) == 0 {
+		return AgentUpgradeResult{}, errors.New("no upgrade targets")
+	}
 	if stage == nil {
-		return errors.New("agent stage is not configured")
+		return AgentUpgradeResult{}, errors.New("agent stage is not configured")
 	}
 
+	failed := 0
+	stopped := false
 	for i := 0; i < len(nodes); i += batch {
 		if err := ctx.Err(); err != nil {
-			return err
+			return AgentUpgradeResult{}, err
 		}
 		end := i + batch
 		if end > len(nodes) {
@@ -131,15 +146,21 @@ func (u *AgentUpgrader) Start(ctx context.Context, artifactID string, batch, max
 			if err := stage(ctx, node.CurrentPath, node.NextPath, node.SigOK, now); err != nil {
 				u.setState(node.ID, "failed")
 				failures++
+				failed++
 				continue
 			}
 			u.setState(node.ID, "upgraded")
 		}
 		if failures > maxFailures {
+			stopped = true
 			break
 		}
 	}
-	return nil
+	status := "completed"
+	if stopped {
+		status = "stopped"
+	}
+	return AgentUpgradeResult{Status: status, Stopped: stopped, Failed: failed}, nil
 }
 
 type agentUpgradeRequest struct {
@@ -161,10 +182,15 @@ func agentUpgradeHandler(u *AgentUpgrader) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
-		if err := u.Start(r.Context(), req.ArtifactID, req.Batch, req.MaxFailures); err != nil {
+		result, err := u.Start(r.Context(), req.ArtifactID, req.Batch, req.MaxFailures)
+		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "completed"})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":  result.Status,
+			"stopped": result.Stopped,
+			"failed":  result.Failed,
+		})
 	}
 }
