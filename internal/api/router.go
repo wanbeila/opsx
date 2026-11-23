@@ -255,6 +255,8 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 
 		r.Post("/tasks", requireAction(st, "node.exec", createTaskHandler(opts.Tasks, st)).ServeHTTP)
 		r.Get("/tasks", requireAction(st, "deployment.read", listTasksHandler(opts.Tasks)).ServeHTTP)
+		r.Get("/package-jobs", requireAction(st, "deployment.read", listPackageJobsHandler(st)).ServeHTTP)
+		r.Post("/package-jobs", requireAction(st, "deployment.apply", http.HandlerFunc(rejectPackageJobCron)).ServeHTTP)
 		r.Get("/tasks/{id}", requireAction(st, "deployment.read", getTaskHandler(opts.Tasks)).ServeHTTP)
 		r.Post("/tasks/{id}/cancel", requireAction(st, "node.exec", cancelTaskHandler(opts.Tasks)).ServeHTTP)
 

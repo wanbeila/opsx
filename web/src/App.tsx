@@ -18,6 +18,7 @@ import Logs from './pages/Logs'
 import NodeDetail from './pages/NodeDetail'
 import Nodes from './pages/Nodes'
 import Catalog from './pages/Catalog'
+import PackageJobs from './pages/PackageJobs'
 import Packages from './pages/Packages'
 import Products from './pages/Products'
 import Settings from './pages/Settings'
@@ -42,6 +43,7 @@ export default function App() {
         <Route path="/dashboard" element={<Dashboard />} />
         <Route path="/alerts" element={<Alerts />} />
         <Route path="/tasks" element={<Tasks />} />
+        <Route path="/package-jobs" element={<PackageJobs />} />
         <Route path="/logs" element={<Logs />} />
         <Route path="/packages" element={<Packages />} />
         <Route path="/catalog" element={<Catalog />} />
