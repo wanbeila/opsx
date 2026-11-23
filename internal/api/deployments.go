@@ -488,6 +488,7 @@ func deployDeploymentHandler(svc *deployment.Service, st *store.Store) http.Hand
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		r = requestInEnvironment(r, rec.Environment)
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "deployment", id)
 		if !ok {
 			return
@@ -561,6 +562,7 @@ func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service, st
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		r = requestInEnvironment(r, rec.Environment)
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "deployment", id)
 		if !ok {
 			return
@@ -594,7 +596,8 @@ func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store) http.Ha
 			return
 		}
 		id := chi.URLParam(r, "id")
-		if _, err := svc.Get(r.Context(), id); err != nil {
+		rec, err := svc.Get(r.Context(), id)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "deployment not found")
 				return
@@ -620,6 +623,7 @@ func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store) http.Ha
 			writeError(w, http.StatusConflict, "no previous version to roll back to")
 			return
 		}
+		r = requestInEnvironment(r, rec.Environment)
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "deployment", id)
 		if !ok {
 			return

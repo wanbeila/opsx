@@ -18,12 +18,24 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/change"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
+
+// requestInEnvironment tags r so authorizeChange evaluates that
+// environment's window and freeze. An empty name leaves the site settings
+// in effect.
+func requestInEnvironment(r *http.Request, name string) *http.Request {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return r
+	}
+	return r.WithContext(change.WithEnvironment(r.Context(), name))
+}
 
 // authorizeChange applies ?override=true and the service gate before a
 // mutating deployment or product call. A denied gate is 403. When the

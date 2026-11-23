@@ -84,6 +84,12 @@ func (s *Service) CheckChange(ctx context.Context) error {
 	return s.enforceChange(ctx)
 }
 
+// ContextFor tags ctx with the installed product's environment so the
+// HTTP change gate sees the same window and freeze as the service.
+func (s *Service) ContextFor(ctx context.Context, productName string) context.Context {
+	return s.bindProductEnvironment(ctx, productName)
+}
+
 // bindProductEnvironment attaches the installed product's environment so
 // the change gate can prefer that environment's window and freeze. A
 // missing product leaves ctx unchanged.

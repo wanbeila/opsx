@@ -800,6 +800,7 @@ export interface InstallProductRequest {
   replacements?: Record<string, string>
   values?: Record<string, Record<string, unknown>>
   bindings?: Record<string, Record<string, string>>
+  environment?: string
 }
 
 // installProduct is synchronous: the backend answers 201 with the stored

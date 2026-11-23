@@ -30,6 +30,7 @@ import (
 
 	"github.com/suaniao-tech/opsx/internal/approval"
 	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/env"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/product"
 	"github.com/suaniao-tech/opsx/internal/store"
@@ -203,6 +204,7 @@ type installProductRequest struct {
 	Replacements map[string]string            `json:"replacements"`
 	Values       map[string]map[string]any    `json:"values"`
 	Bindings     map[string]map[string]string `json:"bindings"`
+	Environment  string                       `json:"environment"`
 }
 
 // upgradeProductRequest is the body of POST
@@ -318,10 +320,6 @@ func installProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 			writeError(w, http.StatusNotImplemented, "product service not configured")
 			return
 		}
-		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", "")
-		if !ok {
-			return
-		}
 		raw, err := io.ReadAll(r.Body)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
@@ -335,6 +333,15 @@ func installProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 		req.Bundle = strings.TrimSpace(req.Bundle)
 		req.Version = strings.TrimSpace(req.Version)
 		req.Topology = strings.TrimSpace(req.Topology)
+		envName := strings.TrimSpace(req.Environment)
+		if envName == "" {
+			envName = "default"
+		}
+		r = requestInEnvironment(r, envName)
+		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", "")
+		if !ok {
+			return
+		}
 		if req.Bundle == "" {
 			writeError(w, http.StatusBadRequest, "bundle is required")
 			return
@@ -347,6 +354,10 @@ func installProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 			writeError(w, http.StatusBadRequest, "topology is required")
 			return
 		}
+		if err := env.CheckPromotion(r.Context(), st, envName, req.Bundle, req.Version); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if !gateProductScript(w, r, svc, st, req.Bundle, req.Version, raw) {
 			return
 		}
@@ -356,6 +367,7 @@ func installProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 			Replacements: req.Replacements,
 			Values:       req.Values,
 			Bindings:     req.Bindings,
+			Environment:  envName,
 		})
 		if err != nil {
 			switch {
@@ -485,6 +497,7 @@ func upgradeProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 		if !gateProductScript(w, r, svc, st, name, req.Version, raw) {
 			return
 		}
+		r = r.WithContext(svc.ContextFor(r.Context(), name))
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
 		if !ok {
 			return
@@ -615,6 +628,7 @@ func resumeProductHandler(svc *product.Service, st *store.Store) http.HandlerFun
 			writeError(w, http.StatusConflict, fmt.Sprintf("product: cannot resume %q in status %q; only failed products may be resumed", name, p.Status))
 			return
 		}
+		r = r.WithContext(svc.ContextFor(r.Context(), name))
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
 		if !ok {
 			return
@@ -716,6 +730,7 @@ func confirmProductBackupHandler(svc *product.Service, st *store.Store) http.Han
 			return
 		}
 		name := chi.URLParam(r, "name")
+		r = r.WithContext(svc.ContextFor(r.Context(), name))
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
 		if !ok {
 			return
@@ -892,6 +907,7 @@ func rollbackProductComponentHandler(svc *product.Service, st *store.Store) http
 			writeError(w, http.StatusConflict, fmt.Sprintf("product: component %q of %q 越过回滚边界，只能修复后继续或恢复备份", component, name))
 			return
 		}
+		r = r.WithContext(svc.ContextFor(r.Context(), name))
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
 		if !ok {
 			return
