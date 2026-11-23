@@ -53,6 +53,7 @@ type Package struct {
 	Uses      []string               `yaml:"uses"`      // referenced config groups (spec 8)
 	Params    yaml.Node              `yaml:"params"`    // JSON Schema subset; extension keywords parsed by ParseParamSpecs
 	Outputs   map[string]string      `yaml:"outputs"`   // template values exposed to dependents (spec 4)
+	Cluster   yaml.Node              `yaml:"cluster"`   // role counts, init builtin, mode and failover (spec 13)
 	Runtimes  map[string]yaml.Node   `yaml:"runtimes"`  // systemd/compose/static; at least one required
 	Resources yaml.Node              `yaml:"resources"` // memory/cpu request+limit (spec 7.3); stored, not validated in M2
 	Preflight []yaml.Node            `yaml:"preflight"`

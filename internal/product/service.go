@@ -190,17 +190,20 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 	if len(nodeIDs) < topo.Nodes {
 		return nil, fmt.Errorf("product: topology %q needs %d nodes, only %d registered", opts.Topology, topo.Nodes, len(nodeIDs))
 	}
-	for _, comp := range deployable {
-		if place := topo.Place[comp]; place.Cluster.Kind != 0 {
-			return nil, fmt.Errorf("product: component %q uses a cluster topology; 集群拓扑留 P6", comp)
-		}
+	clusterMembers, clusterInits, err := planClusters(pkgs, topo, deployable, nodeIDs)
+	if err != nil {
+		return nil, err
+	}
+	clusterNodes := make(map[string][]string, len(clusterMembers))
+	for comp, members := range clusterMembers {
+		clusterNodes[comp] = memberNodes(members)
 	}
 	for comp := range opts.Placement {
 		if _, ok := bundle.Components[comp]; !ok {
 			return nil, fmt.Errorf("product: placement references unknown component %q", comp)
 		}
 	}
-	placement, err := allocatePlacement(topo, deployable, opts.Placement, nodeIDs, nodeSet)
+	placement, err := allocatePlacement(topo, deployable, opts.Placement, nodeIDs, nodeSet, clusterNodes)
 	if err != nil {
 		return nil, err
 	}
@@ -252,10 +255,23 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 		return nil, fmt.Errorf("product: create installed product %q: %w", productName, err)
 	}
 	depIDs := make(map[string]string, len(deployable))
+	clusterPlans := make(map[string]clusterInstall, len(clusterMembers))
 	for _, comp := range deployable {
 		runtime, err := selectRuntime(pkgs[comp])
 		if err != nil {
 			return nil, s.failInstall(ctx, &prod, comp, err)
+		}
+		if members, ok := clusterMembers[comp]; ok {
+			plan, err := s.createClusterDeployments(ctx, productName, comp, runtime, pkgIDs[comp], bindings[comp], opts.Values[comp], members, clusterInits[comp], pkgs[comp], now)
+			if err != nil {
+				return nil, s.failInstall(ctx, &prod, comp, err)
+			}
+			clusterPlans[comp] = plan
+			depIDs[comp] = plan.masterID
+			if err := s.upsertComponent(ctx, productName, comp, plan.masterID, store.ProductComponentStatusPending, ""); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		u, err := uuid.NewV7()
 		if err != nil {
@@ -305,6 +321,24 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 			depID := depIDs[comp]
 			if err := s.upsertComponent(ctx, productName, comp, depID, store.ProductComponentStatusDeploying, ""); err != nil {
 				return nil, err
+			}
+			if plan, ok := clusterPlans[comp]; ok {
+				if err := s.deployCluster(ctx, plan); err != nil {
+					if upErr := s.upsertComponent(ctx, productName, comp, depID, store.ProductComponentStatusFailed, ""); upErr != nil {
+						s.log.Error("product: record failed component", "product", productName, "component", comp, "err", upErr)
+					}
+					prod.Status = store.ProductStatusFailed
+					prod.Error = fmt.Sprintf("stage %s component %s: %v", stage.Name, comp, err)
+					prod.UpdatedAt = time.Now()
+					if upErr := s.store.UpdateInstalledProduct(ctx, prod); upErr != nil {
+						s.log.Error("product: record failed product", "product", productName, "err", upErr)
+					}
+					return nil, fmt.Errorf("product: install %s: stage %s component %s: %w", productName, stage.Name, comp, err)
+				}
+				if err := s.upsertComponent(ctx, productName, comp, depID, store.ProductComponentStatusRunning, bundle.Components[comp].Version); err != nil {
+					return nil, err
+				}
+				continue
 			}
 			if err := s.deps.Deploy(ctx, depID); err != nil {
 				if upErr := s.upsertComponent(ctx, productName, comp, depID, store.ProductComponentStatusFailed, ""); upErr != nil {
@@ -372,8 +406,22 @@ func (s *Service) Delete(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
+	removed := map[string]bool{}
+	memberDeps, err := s.clusterDeploymentIDs(ctx, name)
+	if err != nil {
+		return err
+	}
+	for _, id := range memberDeps {
+		if id == "" || removed[id] {
+			continue
+		}
+		if err := s.deps.Delete(ctx, id); err != nil {
+			return fmt.Errorf("product: delete cluster deployment %q of %q: %w", id, name, err)
+		}
+		removed[id] = true
+	}
 	for _, c := range comps {
-		if c.DeploymentID == "" {
+		if c.DeploymentID == "" || removed[c.DeploymentID] {
 			continue
 		}
 		if err := s.deps.Delete(ctx, c.DeploymentID); err != nil {
@@ -525,10 +573,14 @@ func (s *Service) checkRouteConflicts(ctx context.Context, entries []pkgformat.R
 // count is allocated round-robin over the registered nodes, with spread
 // preferring distinct nodes. A single cursor is shared across components so
 // spread distributes replicas across the node list.
-func allocatePlacement(topo pkgformat.Topology, deployable []string, provided map[string][]string, nodeIDs []string, nodeSet map[string]bool) (map[string][]string, error) {
+func allocatePlacement(topo pkgformat.Topology, deployable []string, provided map[string][]string, nodeIDs []string, nodeSet map[string]bool, clusterNodes map[string][]string) (map[string][]string, error) {
 	placement := make(map[string][]string, len(deployable))
 	cursor := 0
 	for _, comp := range deployable {
+		if nodes, ok := clusterNodes[comp]; ok {
+			placement[comp] = nodes
+			continue
+		}
 		if nodes, ok := provided[comp]; ok && len(nodes) > 0 {
 			for _, id := range nodes {
 				if !nodeSet[id] {

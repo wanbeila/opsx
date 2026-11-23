@@ -484,22 +484,33 @@ topologies:
       postgres: { cluster: { master: 1, replica: 1 }, spread: true }
 `
 
-func TestInstallRejectsCluster(t *testing.T) {
+func TestInstallPlacesPrimaryAndReplica(t *testing.T) {
 	st := openStore(t)
 	arts := newArts(t, st)
 	putStubPackage(t, st, arts, "postgres", "17.5.0", stubOpts{})
 	putBundle(t, st, "agora", "2.3.0", clusterBundle)
-	svc := newTestService(t, st, fakeSessions{"node-1": &fakeAgent{}})
+	sessions := fakeSessions{}
 	ctx := context.Background()
-	createNode(t, st, "node-1")
-	createNode(t, st, "node-2")
-	createNode(t, st, "node-3")
+	for _, id := range []string{"node-1", "node-2", "node-3"} {
+		createNode(t, st, id)
+		saveFacts(t, st, id)
+		sessions[id] = &fakeAgent{}
+	}
+	svc := newTestService(t, st, sessions)
 
-	_, err := svc.Install(ctx, "agora", "2.3.0", InstallOptions{Topology: "medium"})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "P6")
-	_, err = st.GetInstalledProduct(ctx, "agora")
-	require.ErrorIs(t, err, store.ErrNotFound)
+	prod, err := svc.Install(ctx, "agora", "2.3.0", InstallOptions{Topology: "medium"})
+	require.NoError(t, err)
+	require.Equal(t, store.ProductStatusRunning, prod.Status)
+	var masterNode, replicaNode string
+	for _, m := range listClusterMembers(t, st, "agora", "postgres") {
+		switch m.role {
+		case "master":
+			masterNode = m.nodeID
+		case "replica":
+			replicaNode = m.nodeID
+		}
+	}
+	require.NotEqual(t, masterNode, replicaNode)
 }
 
 func TestInstallRejectsNonReplaceable(t *testing.T) {

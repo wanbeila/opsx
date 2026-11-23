@@ -49,8 +49,8 @@ type BundleUpgrade struct {
 
 // TopologyPlace is the placement of one component in a scale template
 // (decision D-36): count replicas optionally spread across nodes, or a
-// cluster shape kept as a raw yaml.Node. Cluster placements parse but are
-// rejected at install time (cluster topology is deferred to P6).
+// cluster shape kept as a raw yaml.Node. Install places supported cluster
+// shapes and rejects Redis Cluster sharding and PostgreSQL automatic failover.
 type TopologyPlace struct {
 	Count   int       `yaml:"count"`
 	Spread  bool      `yaml:"spread"`
