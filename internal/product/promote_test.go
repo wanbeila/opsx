@@ -40,6 +40,25 @@ topologies:
       server: { count: 1 }
 `
 
+const promoBundleNext = `apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Bundle
+metadata:
+  name: agora
+  version: 1.1.0
+components:
+  server: { package: server, version: 1.1.0 }
+stages:
+  - name: app
+    components: [server]
+upgrade:
+  from: [">=1.0.0"]
+topologies:
+  single:
+    nodes: 1
+    place:
+      server: { count: 1 }
+`
+
 func TestPromotionOffByDefault(t *testing.T) {
 	st := openStore(t)
 	ctx := context.Background()
@@ -119,4 +138,36 @@ func TestSameBundleInstallsInSourceAndTarget(t *testing.T) {
 		envs[d.Environment]++
 	}
 	require.Equal(t, map[string]int{"test": 1, "prod": 1}, envs)
+}
+
+// TestScopedInstallUpgradesByBundleName installs agora into test, where
+// the stored id is agora@test, then upgrades that install. The bundle row
+// stays agora, so the upgrade must not look the bundle up by the stored id.
+// Prod can still install the same 1.0.0 bundle afterwards.
+func TestScopedInstallUpgradesByBundleName(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	require.NoError(t, st.CreateEnvironment(ctx, store.Environment{Name: "test"}))
+	require.NoError(t, st.CreateEnvironment(ctx, store.Environment{Name: "prod", PromoteFrom: "test"}))
+	arts := newArts(t, st)
+	putStubPackage(t, st, arts, "server", "1.0.0", stubOpts{})
+	putStubPackage(t, st, arts, "server", "1.1.0", stubOpts{})
+	putBundle(t, st, "agora", "1.0.0", promoBundle)
+	putBundle(t, st, "agora", "1.1.0", promoBundleNext)
+	svc := newTestService(t, st, fakeSessions{"node-1": &fakeAgent{}})
+	createNode(t, st, "node-1")
+	saveFacts(t, st, "node-1")
+
+	src, err := svc.Install(ctx, "agora", "1.0.0", InstallOptions{Topology: "single", Environment: "test"})
+	require.NoError(t, err)
+	require.Equal(t, store.ProductStatusRunning, src.Status)
+
+	require.NoError(t, svc.Upgrade(ctx, src.Name, "1.1.0"))
+	upgraded, err := st.GetInstalledProduct(ctx, src.Name)
+	require.NoError(t, err)
+	require.Equal(t, "1.1.0", upgraded.BundleVersion)
+
+	dst, err := svc.Install(ctx, "agora", "1.0.0", InstallOptions{Topology: "single", Environment: "prod"})
+	require.NoError(t, err)
+	require.Equal(t, store.ProductStatusRunning, dst.Status)
 }

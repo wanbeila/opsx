@@ -116,6 +116,17 @@ func scopedName(env, name string) string {
 	return name + "@" + env
 }
 
+// BundleName is the registered bundle name for a stored product id.
+// agora@test is stored so test and prod can both exist; the bundle row
+// stays agora.
+func (s *Service) BundleName(ctx context.Context, stored string) (string, error) {
+	envName, err := s.environmentOf(ctx, stored)
+	if err != nil {
+		return "", err
+	}
+	return logicalProduct(envName, stored), nil
+}
+
 // logicalProduct is the bundle product name recorded for promotion.
 // A stored name keyed by environment strips that suffix.
 func logicalProduct(env, stored string) string {

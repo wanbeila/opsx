@@ -485,16 +485,22 @@ func upgradeProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 			writeError(w, http.StatusConflict, fmt.Sprintf("product: cannot upgrade %q in status %q; only running or failed products may be upgraded", name, p.Status))
 			return
 		}
-		if _, err := st.GetProductBundle(r.Context(), name, req.Version); err != nil {
+		bundleName, err := svc.BundleName(r.Context(), name)
+		if err != nil {
+			slog.Error("api: bundle name for upgrade", "product", name, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if _, err := st.GetProductBundle(r.Context(), bundleName, req.Version); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
-				writeError(w, http.StatusNotFound, fmt.Sprintf("bundle %s/%s is not registered", name, req.Version))
+				writeError(w, http.StatusNotFound, fmt.Sprintf("bundle %s/%s is not registered", bundleName, req.Version))
 				return
 			}
 			slog.Error("api: get bundle for upgrade", "product", name, "version", req.Version, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		if !gateProductScript(w, r, svc, st, name, req.Version, raw) {
+		if !gateProductScript(w, r, svc, st, bundleName, req.Version, raw) {
 			return
 		}
 		r = r.WithContext(svc.ContextFor(r.Context(), name))
@@ -893,7 +899,13 @@ func rollbackProductComponentHandler(svc *product.Service, st *store.Store) http
 			writeError(w, http.StatusConflict, fmt.Sprintf("product: component %q of %q has no previous version to roll back to", component, name))
 			return
 		}
-		blocked, err := rollbackBoundaryBlocked(r.Context(), st, p, comps, component)
+		bundleName, err := svc.BundleName(r.Context(), name)
+		if err != nil {
+			slog.Error("api: bundle name for rollback", "product", name, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		blocked, err := rollbackBoundaryBlocked(r.Context(), st, p, comps, component, bundleName)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "product bundle not found")
@@ -929,24 +941,24 @@ func rollbackProductComponentHandler(svc *product.Service, st *store.Store) http
 // governed by the in-flight target bundle (when recoverable from the
 // component state) stopped at CurrentStage. Past the boundary only
 // independent_rollback components may be rolled back (D-31).
-func rollbackBoundaryBlocked(ctx context.Context, st *store.Store, p *store.InstalledProduct, comps []store.ProductComponent, component string) (bool, error) {
+func rollbackBoundaryBlocked(ctx context.Context, st *store.Store, p *store.InstalledProduct, comps []store.ProductComponent, component, bundleName string) (bool, error) {
 	version := p.BundleVersion
 	if p.Status == store.ProductStatusFailed {
-		if target, ok := recoverUpgradeTarget(ctx, st, p, comps); ok {
+		if target, ok := recoverUpgradeTarget(ctx, st, p, comps, bundleName); ok {
 			version = target
 		}
 	}
-	rec, err := st.GetProductBundle(ctx, p.Name, version)
+	rec, err := st.GetProductBundle(ctx, bundleName, version)
 	if err != nil {
 		return false, err
 	}
 	bundle, err := pkgformat.ParseBundle([]byte(rec.Manifest))
 	if err != nil {
-		return false, fmt.Errorf("parse bundle %s/%s: %w", p.Name, version, err)
+		return false, fmt.Errorf("parse bundle %s/%s: %w", bundleName, version, err)
 	}
 	bc, ok := bundle.Components[component]
 	if !ok {
-		return false, fmt.Errorf("component %q is not part of bundle %s/%s", component, p.Name, version)
+		return false, fmt.Errorf("component %q is not part of bundle %s/%s", component, bundleName, version)
 	}
 	boundary := bundle.BoundaryStage()
 	if boundary == "" {
@@ -979,7 +991,7 @@ func rollbackBoundaryBlocked(ctx context.Context, st *store.Store, p *store.Inst
 // than the installed version) whose component versions match every
 // upgraded component's current version. It reports false when the target
 // is unrecoverable or ambiguous, leaving the current bundle to govern.
-func recoverUpgradeTarget(ctx context.Context, st *store.Store, p *store.InstalledProduct, comps []store.ProductComponent) (string, bool) {
+func recoverUpgradeTarget(ctx context.Context, st *store.Store, p *store.InstalledProduct, comps []store.ProductComponent, bundleName string) (string, bool) {
 	var signals []store.ProductComponent
 	for _, c := range comps {
 		if c.DeploymentID != "" && c.PreviousVersion != "" {
@@ -995,7 +1007,7 @@ func recoverUpgradeTarget(ctx context.Context, st *store.Store, p *store.Install
 	}
 	var candidates []string
 	for _, rec := range bundles {
-		if rec.Name != p.Name || rec.Version == p.BundleVersion {
+		if rec.Name != bundleName || rec.Version == p.BundleVersion {
 			continue
 		}
 		bundle, err := pkgformat.ParseBundle([]byte(rec.Manifest))

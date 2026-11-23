@@ -273,13 +273,17 @@ func parseUpgradeBefore(manifest []byte) ([]string, error) {
 // upgrade.from constraint; upgraded components (when present) must match
 // the candidate's versions. Exactly one registered bundle must match.
 func (s *Service) awaitingBackupTargetVersion(ctx context.Context, p *store.InstalledProduct, comps []store.ProductComponent) (string, error) {
+	bundleID, err := s.BundleName(ctx, p.Name)
+	if err != nil {
+		return "", err
+	}
 	bundles, err := s.store.ListProductBundles(ctx)
 	if err != nil {
 		return "", err
 	}
 	var candidates []string
 	for _, rec := range bundles {
-		if rec.Name != p.Name || rec.Version == p.BundleVersion {
+		if rec.Name != bundleID || rec.Version == p.BundleVersion {
 			continue
 		}
 		bundle, err := pkgformat.ParseBundle([]byte(rec.Manifest))
