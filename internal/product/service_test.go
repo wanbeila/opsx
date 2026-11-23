@@ -172,7 +172,9 @@ func newTestService(t *testing.T, st *store.Store, sessions task.SessionLookup) 
 	tasks := task.NewService(st, sessions, discardLogger())
 	deps := deployment.NewService(st, tasks, sessions, nil, nil, nil, discardLogger())
 	deps.PollInterval = 5 * time.Millisecond
-	return NewService(st, deps, discardLogger())
+	svc := NewService(st, deps, discardLogger())
+	svc.SetTaskCreator(tasks)
+	return svc
 }
 
 func createNode(t *testing.T, st *store.Store, id string) {

@@ -20,8 +20,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/google/uuid"
-
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
@@ -64,8 +62,12 @@ func (s *Service) PromotePostgres(ctx context.Context, replicaDeploymentID strin
 	if builtin == "" {
 		return fmt.Errorf("这个包没有提升动作")
 	}
-	if err := s.insertBuiltinTask(ctx, rec.NodeID, "promote-"+replicaDeploymentID, builtin, "{}"); err != nil {
+	final, err := s.dispatchClusterTask(ctx, rec.NodeID, "promote-"+replicaDeploymentID, builtin, "{}", true)
+	if err != nil {
 		return err
+	}
+	if final.Status != store.TaskStatusSucceeded {
+		return fmt.Errorf("product: promote task %s ended with status %s", final.ID, final.Status)
 	}
 	members, err := s.listStoredMembers(ctx, rec.Product, rec.Component)
 	if err != nil {
@@ -241,7 +243,7 @@ func (s *Service) restartDependents(ctx context.Context, product, component stri
 		if err != nil {
 			return err
 		}
-		if err := s.insertBuiltinTask(ctx, targets.Nodes[0], "restart-"+dep.ID, "systemd.restart", string(raw)); err != nil {
+		if _, err := s.dispatchClusterTask(ctx, targets.Nodes[0], "restart-"+dep.ID, "systemd.restart", string(raw), false); err != nil {
 			return err
 		}
 	}
@@ -259,25 +261,40 @@ func (s *Service) upsertRendered(ctx context.Context, depID, host, body string) 
 	return nil
 }
 
-func (s *Service) insertBuiltinTask(ctx context.Context, nodeID, instance, module, args string) error {
-	spec, err := json.Marshal([]*agentv1.Step{{
+func (s *Service) dispatchClusterTask(ctx context.Context, nodeID, instance, module, args string, wait bool) (store.Task, error) {
+	if s.tasks == nil {
+		return store.Task{}, fmt.Errorf("product: task creator is not configured")
+	}
+	created, err := s.tasks.Create(ctx, nodeID, instance, []*agentv1.Step{{
 		Id:     module,
 		Module: module,
 		Args:   []byte(args),
 	}})
 	if err != nil {
-		return err
+		return store.Task{}, fmt.Errorf("product: dispatch %s: %w", module, err)
 	}
-	u, err := uuid.NewV7()
-	if err != nil {
-		return err
+	if !wait {
+		return created, nil
 	}
-	now := time.Now()
-	if err := s.store.CreateTask(ctx, store.Task{
-		ID: u.String(), NodeID: nodeID, Instance: instance,
-		Status: store.TaskStatusPending, Spec: spec, CreatedAt: now, UpdatedAt: now,
-	}); err != nil {
-		return fmt.Errorf("product: dispatch %s: %w", module, err)
+	return s.awaitClusterTask(ctx, created.ID)
+}
+
+func (s *Service) awaitClusterTask(ctx context.Context, taskID string) (store.Task, error) {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		task, err := s.store.GetTask(ctx, taskID)
+		if err != nil {
+			return store.Task{}, err
+		}
+		switch task.Status {
+		case store.TaskStatusSucceeded, store.TaskStatusFailed, store.TaskStatusCancelled:
+			return task, nil
+		}
+		select {
+		case <-ctx.Done():
+			return task, ctx.Err()
+		case <-ticker.C:
+		}
 	}
-	return nil
 }

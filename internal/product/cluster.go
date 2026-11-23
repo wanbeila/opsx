@@ -16,7 +16,6 @@ package product
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
 	"sort"
@@ -433,23 +432,7 @@ func (s *Service) dispatchClusterInit(ctx context.Context, product, component st
 			return 0, nil
 		}
 	}
-	spec, err := json.Marshal([]*agentv1.Step{{
-		Id:     "init",
-		Module: builtin,
-		Args:   []byte(`{}`),
-	}})
-	if err != nil {
-		return 0, err
-	}
-	u, err := uuid.NewV7()
-	if err != nil {
-		return 0, err
-	}
-	now := time.Now()
-	if err := s.store.CreateTask(ctx, store.Task{
-		ID: u.String(), NodeID: nodeID, Instance: instance,
-		Status: store.TaskStatusPending, Spec: spec, CreatedAt: now, UpdatedAt: now,
-	}); err != nil {
+	if _, err := s.dispatchClusterTask(ctx, nodeID, instance, builtin, "{}", false); err != nil {
 		return 0, err
 	}
 	return 1, nil

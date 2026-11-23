@@ -267,6 +267,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	gw := gateway.NewService(st)
 	s.deployments.SetGateway(gw)
 	products := product.NewService(st, s.deployments, o.Logger)
+	products.SetTaskCreator(s.tasks)
 	changeGate := func(ctx context.Context) error {
 		return change.CheckOverride(ctx, st, time.Now())
 	}

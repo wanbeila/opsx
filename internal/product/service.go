@@ -36,17 +36,25 @@ import (
 
 	"github.com/google/uuid"
 
+	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
+// taskCreator persists a task and dispatches it when the node is online.
+// *task.Service implements it. Tests inject a creator that needs no agent.
+type taskCreator interface {
+	Create(ctx context.Context, nodeID, instance string, steps []*agentv1.Step) (store.Task, error)
+}
+
 // Service orchestrates installed products over the store and the deployment
 // service.
 type Service struct {
 	store *store.Store
 	deps  *deployment.Service
+	tasks taskCreator
 	log   *slog.Logger
 
 	// changeGate, when set, rejects Install/Upgrade/Resume/ConfirmBackup.
@@ -67,6 +75,13 @@ func NewService(st *store.Store, deps *deployment.Service, logger *slog.Logger) 
 // disables it.
 func (s *Service) SetChangeGate(gate func(context.Context) error) {
 	s.changeGate = gate
+}
+
+// SetTaskCreator installs the creator used for cluster init, promote and
+// dependent restart. Production passes *task.Service so Create dispatches
+// a live session. A nil creator leaves those tasks undispatched.
+func (s *Service) SetTaskCreator(c taskCreator) {
+	s.tasks = c
 }
 
 func (s *Service) enforceChange(ctx context.Context) error {

@@ -19,9 +19,12 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -35,6 +38,33 @@ func TestPromoteStopsWhenReplicaLags(t *testing.T) {
 	require.Equal(t, before, dependentBody(t, st))
 	require.Equal(t, "replica", memberRole(t, st, replicaID))
 	require.Equal(t, 0, countBuiltin(t, st, "systemd.restart"))
+}
+
+func TestPromoteLeavesMasterWhenTaskFails(t *testing.T) {
+	svc, st, replicaID := setupPromote(t)
+	var masterID string
+	for _, m := range listClusterMembers(t, st, "agora", "postgres") {
+		if m.role == "master" {
+			masterID = m.deploymentID
+		}
+	}
+	require.NotEmpty(t, masterID)
+	body := dependentBody(t, st)
+	svc.SetTaskCreator(&scriptedTasks{st: st, status: store.TaskStatusFailed})
+	err := svc.PromotePostgres(context.Background(), replicaID, 1<<20)
+	require.Error(t, err)
+	require.Equal(t, "master", memberRole(t, st, masterID), "a promote that has not succeeded must leave the old master")
+	require.Equal(t, "replica", memberRole(t, st, replicaID))
+	require.Equal(t, body, dependentBody(t, st))
+	tasks, err := st.ListTasks(context.Background(), "", "")
+	require.NoError(t, err)
+	var promote int
+	for _, task := range tasks {
+		if strings.Contains(string(task.Spec), "postgres.promote") && task.Status == store.TaskStatusFailed {
+			promote++
+		}
+	}
+	require.Equal(t, 1, promote)
 }
 
 func TestPromoteRewritesDependents(t *testing.T) {
@@ -122,6 +152,32 @@ func dependentBody(t *testing.T, st *store.Store) string {
 		`SELECT body FROM cluster_rendered WHERE deployment_id = ?`, dep.ID,
 	).Scan(&body))
 	return body
+}
+
+// scriptedTasks records a task at a terminal status and does not talk to an agent.
+type scriptedTasks struct {
+	st     *store.Store
+	status string
+}
+
+func (s *scriptedTasks) Create(ctx context.Context, nodeID, instance string, steps []*agentv1.Step) (store.Task, error) {
+	spec, err := json.Marshal(steps)
+	if err != nil {
+		return store.Task{}, err
+	}
+	u, err := uuid.NewV7()
+	if err != nil {
+		return store.Task{}, err
+	}
+	now := time.Now()
+	task := store.Task{
+		ID: u.String(), NodeID: nodeID, Instance: instance,
+		Status: s.status, Spec: spec, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.st.CreateTask(ctx, task); err != nil {
+		return store.Task{}, err
+	}
+	return task, nil
 }
 
 func memberRole(t *testing.T, st *store.Store, depID string) string {
