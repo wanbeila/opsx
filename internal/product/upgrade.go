@@ -38,6 +38,7 @@ package product
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -457,7 +458,7 @@ func (s *Service) rollbackBoundary(ctx context.Context, run *upgradeRun, failedI
 			}
 			continue
 		}
-		if err := s.deps.Rollback(ctx, cs.DeploymentID); err != nil {
+		if err := s.rollbackUpgraded(ctx, run, comp); err != nil {
 			errs = append(errs, fmt.Errorf("component %s: %w", comp, err))
 			if upErr := s.upsertComponentVersion(ctx, run.prod.Name, comp, cs.DeploymentID, store.ProductComponentStatusFailed, cs.CurrentVersion, cs.PreviousVersion); upErr != nil {
 				s.log.Error("product: record component", "product", run.prod.Name, "component", comp, "err", upErr)
@@ -478,6 +479,35 @@ func (s *Service) rollbackBoundary(ctx context.Context, run *upgradeRun, failedI
 		}
 	}
 	return errs
+}
+
+// rollbackUpgraded rolls one component back to its previous release. A
+// cluster is every stored member in reverse upgrade order, not only the
+// primary deployment recorded on the component.
+func (s *Service) rollbackUpgraded(ctx context.Context, run *upgradeRun, comp string) error {
+	cs := run.compState[comp]
+	members, err := s.listStoredMembers(ctx, run.prod.Name, comp)
+	if err != nil {
+		return err
+	}
+	if len(members) == 0 {
+		return s.deps.Rollback(ctx, cs.DeploymentID)
+	}
+	plain := make([]Member, len(members))
+	byKey := make(map[string]storedMember, len(members))
+	for i, m := range members {
+		plain[i] = m.Member
+		byKey[memberKey(m.Member)] = m
+	}
+	ordered := upgradeOrder(plain)
+	var errs []error
+	for i := len(ordered) - 1; i >= 0; i-- {
+		id := byKey[memberKey(ordered[i])].DeploymentID
+		if rbErr := s.deps.Rollback(ctx, id); rbErr != nil {
+			errs = append(errs, rbErr)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // resumeTargetVersion recovers the in-flight upgrade's target version from

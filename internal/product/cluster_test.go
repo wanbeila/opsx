@@ -360,6 +360,76 @@ cluster:
 	require.Equal(t, "7.2.0", nodes[0].CurrentVersion)
 }
 
+func TestFailedRedisUpgradeRollsBackPostgresReplica(t *testing.T) {
+	st := openStore(t)
+	arts := newArts(t, st)
+	for _, version := range []string{"17.5.0", "17.5.1"} {
+		id := putStubPackage(t, st, arts, "postgres", version, stubOpts{})
+		appendPackageYAML(t, st, id, `
+cluster:
+  engine: postgres
+  roles:
+    master: { count: 1 }
+    replica: { count: 1 }
+`)
+	}
+	for _, version := range []string{"7.2.0", "7.2.1"} {
+		id := putStubPackage(t, st, arts, "redis", version, stubOpts{})
+		appendPackageYAML(t, st, id, `
+cluster:
+  engine: redis
+  roles:
+    master: { count: 1 }
+    replica: { count: 1 }
+`)
+	}
+	putBundle(t, st, "agora", "2.3.0", postgresThenRedisBundle("2.3.0", "17.5.0", "7.2.0"))
+	putBundle(t, st, "agora", "2.4.0", postgresThenRedisBundle("2.4.0", "17.5.1", "7.2.1"))
+	agent := &fakeAgent{failIf: func(spec *agentv1.TaskSpec) bool {
+		if spec.GetInstance() != "agora-redis" {
+			return false
+		}
+		for _, step := range spec.GetSteps() {
+			if strings.Contains(string(step.GetArgs()), "7.2.1") {
+				return true
+			}
+		}
+		return false
+	}}
+	sessions := fakeSessions{"A": agent, "B": agent}
+	for _, id := range []string{"A", "B"} {
+		createNode(t, st, id)
+		saveFacts(t, st, id)
+	}
+	svc := newTestService(t, st, sessions)
+	ctx := context.Background()
+	_, err := svc.Install(ctx, "agora", "2.3.0", InstallOptions{Topology: "pair"})
+	require.NoError(t, err)
+	err = svc.Upgrade(ctx, "agora", "2.4.0")
+	require.Error(t, err)
+	var primaryID, replicaID string
+	for _, m := range listClusterMembers(t, st, "agora", "postgres") {
+		switch m.role {
+		case "master":
+			primaryID = m.deploymentID
+		case "replica":
+			replicaID = m.deploymentID
+		}
+	}
+	require.NotEmpty(t, primaryID)
+	require.NotEmpty(t, replicaID)
+	primary, err := st.ListDeploymentNodes(ctx, primaryID)
+	require.NoError(t, err)
+	require.Len(t, primary, 1)
+	require.Equal(t, store.DeploymentNodeStatusRolledBack, primary[0].Status)
+	require.Equal(t, "17.5.0", primary[0].CurrentVersion)
+	replica, err := st.ListDeploymentNodes(ctx, replicaID)
+	require.NoError(t, err)
+	require.Len(t, replica, 1)
+	require.Equal(t, store.DeploymentNodeStatusRolledBack, replica[0].Status)
+	require.Equal(t, "17.5.0", replica[0].CurrentVersion)
+}
+
 func TestClusterUpgradeReportsReplicaRollbackAndRollsBackEarlier(t *testing.T) {
 	st := openStore(t)
 	arts := newArts(t, st)
@@ -451,6 +521,31 @@ func TestInitWaitsForReady(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, n)
 	require.Equal(t, 1, countBuiltin(t, st, "redis.sentinel_init"))
+}
+
+func postgresThenRedisBundle(bundleVersion, pgVersion, redisVersion string) string {
+	return `apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Bundle
+metadata:
+  name: agora
+  version: ` + bundleVersion + `
+components:
+  postgres: { package: postgres, version: ` + pgVersion + ` }
+  redis: { package: redis, version: ` + redisVersion + ` }
+stages:
+  - name: middleware
+    components: [postgres]
+  - name: data
+    components: [redis]
+upgrade:
+  from: [">=2.1.0"]
+topologies:
+  pair:
+    nodes: 2
+    place:
+      postgres: { cluster: { master: 1, replica: 1 }, spread: true }
+      redis: { cluster: { master: 1, replica: 1 }, spread: true }
+`
 }
 
 func webThenRedisBundle(bundleVersion, webVersion, redisVersion string) string {
