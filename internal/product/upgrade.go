@@ -352,10 +352,7 @@ func (s *Service) runUpgradeStages(ctx context.Context, run *upgradeRun, startId
 			}
 			if err != nil {
 				s.recordFailedUpgradeComponent(ctx, run, comp)
-				var rbErrs []error
-				if len(members) == 0 {
-					rbErrs = s.rollbackBoundary(ctx, run, i)
-				}
+				rbErrs := s.rollbackBoundary(ctx, run, i)
 				p.Status = store.ProductStatusFailed
 				p.Error = fmt.Sprintf("stage %s component %s: %v", stage.Name, comp, err)
 				if len(rbErrs) > 0 {

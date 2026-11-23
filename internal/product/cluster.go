@@ -16,6 +16,7 @@ package product
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
@@ -387,10 +388,14 @@ func (s *Service) upgradeMembers(ctx context.Context, product, component string,
 	for _, m := range upgradeOrder(plain) {
 		stored := byKey[memberKey(m)]
 		if err := s.deps.Upgrade(ctx, stored.DeploymentID, packageID); err != nil {
+			var rbErrs []error
 			for i := len(upgraded) - 1; i >= 0; i-- {
 				if rbErr := s.deps.Rollback(ctx, upgraded[i]); rbErr != nil {
-					s.log.Error("product: roll back upgraded cluster member", "deployment", upgraded[i], "err", rbErr)
+					rbErrs = append(rbErrs, rbErr)
 				}
+			}
+			if len(rbErrs) > 0 {
+				return fmt.Errorf("%w; %w", err, errors.Join(rbErrs...))
 			}
 			return err
 		}
