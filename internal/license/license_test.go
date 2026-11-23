@@ -1,0 +1,156 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package license
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/suaniao-tech/opsx/internal/store"
+)
+
+func openCP(t *testing.T) *ControlPlane {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "license.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	return &ControlPlane{Store: db}
+}
+
+func vendorKey(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	return pub, priv
+}
+
+func licenseDoc(id, kind string, notBefore, notAfter time.Time, grace int) []byte {
+	raw, err := json.Marshal(map[string]any{
+		"license_id": id,
+		"type":       kind,
+		"not_before": notBefore.UTC().Format(time.RFC3339),
+		"not_after":  notAfter.UTC().Format(time.RFC3339),
+		"grace_days": grace,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
+func importSigned(t *testing.T, st Store, priv ed25519.PrivateKey, pub ed25519.PublicKey, body []byte) error {
+	t.Helper()
+	return Import(context.Background(), st, body, ed25519.Sign(priv, body), pub)
+}
+
+func TestImportNeedsPublicKey(t *testing.T) {
+	st := openCP(t)
+	body := []byte(`{"license_id":"LIC-X"}`)
+	err := Import(context.Background(), st, body, nil, nil)
+	require.EqualError(t, err, "未配置授权公钥")
+	err = Import(context.Background(), st, body, nil, ed25519.PublicKey{})
+	require.EqualError(t, err, "未配置授权公钥")
+	_, err = Get(context.Background(), st, "LIC-X")
+	require.Error(t, err)
+}
+
+func TestImportVerifiesSignature(t *testing.T) {
+	st := openCP(t)
+	pub, priv := vendorKey(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	bad := licenseDoc("LIC-BAD", "standard", now.Add(-time.Hour), now.Add(48*time.Hour), 15)
+	err := Import(ctx, st, bad, make([]byte, ed25519.SignatureSize), pub)
+	require.Error(t, err)
+	_, err = Get(ctx, st, "LIC-BAD")
+	require.Error(t, err)
+
+	// Indented bytes are what gets signed. Re-marshaling before verify would fail.
+	compact := licenseDoc("LIC-OK", "standard", now.Add(-time.Hour), now.Add(48*time.Hour), 15)
+	var pretty []byte
+	pretty, err = json.MarshalIndent(json.RawMessage(compact), "", "  ")
+	require.NoError(t, err)
+	pretty = append(pretty, '\n')
+	require.NoError(t, importSigned(t, st, priv, pub, pretty))
+
+	got, err := Get(ctx, st, "LIC-OK")
+	require.NoError(t, err)
+	require.Equal(t, "LIC-OK", got.LicenseID)
+	cur, err := Current(ctx, st)
+	require.NoError(t, err)
+	require.Equal(t, "LIC-OK", cur.LicenseID)
+	require.Equal(t, pretty, got.Raw)
+}
+
+func TestDeliveryTempOnce(t *testing.T) {
+	st := openCP(t)
+	pub, priv := vendorKey(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	tempUntil := now.Add(30 * 24 * time.Hour)
+
+	first := licenseDoc("LIC-T1", "delivery_temp", now.Add(-time.Hour), tempUntil, 15)
+	require.NoError(t, importSigned(t, st, priv, pub, first))
+	cur, err := Current(ctx, st)
+	require.NoError(t, err)
+	require.Equal(t, "LIC-T1", cur.LicenseID)
+
+	second := licenseDoc("LIC-T2", "delivery_temp", now.Add(-time.Hour), tempUntil, 15)
+	err = importSigned(t, st, priv, pub, second)
+	require.EqualError(t, err, "临时授权只能导入一次")
+	_, err = Get(ctx, st, "LIC-T2")
+	require.Error(t, err)
+
+	// The formal license ends sooner than the temp file. Current must still
+	// switch to it, and the temp file must remain readable.
+	formal := licenseDoc("LIC-S", "standard", now.Add(-time.Hour), now.Add(10*24*time.Hour), 15)
+	require.NoError(t, importSigned(t, st, priv, pub, formal))
+	cur, err = Current(ctx, st)
+	require.NoError(t, err)
+	require.Equal(t, "LIC-S", cur.LicenseID)
+	kept, err := Get(ctx, st, "LIC-T1")
+	require.NoError(t, err)
+	require.Equal(t, "LIC-T1", kept.LicenseID)
+	require.Equal(t, "delivery_temp", kept.Type)
+}
+
+func TestOverlapKeepsLater(t *testing.T) {
+	st := openCP(t)
+	pub, priv := vendorKey(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	early := licenseDoc("LIC-EARLY", "standard", now.Add(-time.Hour), now.Add(10*24*time.Hour), 15)
+	late := licenseDoc("LIC-LATE", "standard", now.Add(-time.Hour), now.Add(400*24*time.Hour), 15)
+	require.NoError(t, importSigned(t, st, priv, pub, early))
+	require.NoError(t, importSigned(t, st, priv, pub, late))
+
+	cur, err := Current(ctx, st)
+	require.NoError(t, err)
+	require.Equal(t, "LIC-LATE", cur.LicenseID)
+
+	kept, err := Get(ctx, st, "LIC-EARLY")
+	require.NoError(t, err)
+	require.Equal(t, "LIC-EARLY", kept.LicenseID)
+	require.True(t, kept.NotAfter.Before(cur.NotAfter))
+}
