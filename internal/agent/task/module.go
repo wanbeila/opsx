@@ -127,6 +127,10 @@ func (r *Registry) CheckPolicy(name string, args json.RawMessage) error {
 		}
 	}
 	switch {
+	case name == "file.distribute":
+		// Same writable-prefix gate as file.write. checkFilePaths cleans
+		// the destination before comparing it to a prefix.
+		return r.checkFilePaths(args)
 	case strings.HasPrefix(name, "file."), name == "artifact.fetch", name == "docker.load":
 		return r.checkFilePaths(args)
 	case name == "drift.check":

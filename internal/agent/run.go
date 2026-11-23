@@ -199,6 +199,7 @@ func Run(ctx context.Context, o Options) error {
 	p := o.Policy
 	reg := task.NewRegistry(p.Mode, p.Modules.Allow, p.Paths.Writable, p.Systemd.UnitPrefix)
 	reg.Register(task.NewFileWrite())
+	reg.Register(task.NewFileDistribute(p.Paths.Writable))
 	reg.Register(task.NewBackupRun())
 	reg.Register(task.NewFileExtract())
 	reg.Register(task.NewExecCommand())
