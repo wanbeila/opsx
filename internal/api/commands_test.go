@@ -169,6 +169,12 @@ func TestShellNeverAccepted(t *testing.T) {
 		require.Contains(t, w.Body.String(), "不通过 shell 执行")
 	}
 	require.Empty(t, listNodeTasks(t, st, "node-1"))
+	var audits int
+	require.NoError(t, st.DB().QueryRow(
+		`SELECT COUNT(*) FROM audit_logs WHERE action = ? AND params LIKE ?`,
+		"command.exec", "%bash%",
+	).Scan(&audits))
+	require.Equal(t, 2, audits, "a refused shell is still an audit record")
 }
 
 func postCommand(t *testing.T, h http.Handler, sess *auth.Session, body any, approvalID string) *httptest.ResponseRecorder {

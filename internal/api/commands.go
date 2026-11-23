@@ -79,6 +79,7 @@ func createCommandHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 			return
 		}
 		if isShellCommand(req.Argv[0]) {
+			auditCommand(r, st, req.NodeID, req.Argv, http.StatusBadRequest)
 			writeError(w, http.StatusBadRequest, "不通过 shell 执行")
 			return
 		}
