@@ -23,11 +23,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/suaniao-tech/opsx/internal/agent/task"
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
@@ -190,4 +193,29 @@ func TestRouterMethodNotAllowedReturns405(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	require.Equal(t, http.StatusMethodNotAllowed, w.Code)
+}
+
+// TestNoModuleRegisterRoute fails if POST /api/v1/modules is a success,
+// or if that request changes the in-process module name set.
+func TestNoModuleRegisterRoute(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	sess := newSession(t, st)
+
+	reg := task.NewRegistry("manage", nil, nil, "")
+	reg.Register(task.NewExecCommand())
+	before := append([]string(nil), reg.Names()...)
+	slices.Sort(before)
+
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/modules", strings.NewReader(`{"name":"extra.thing"}`)), sess)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	after := append([]string(nil), reg.Names()...)
+	slices.Sort(after)
+	want := []string{"exec.command"}
+	if (w.Code >= 200 && w.Code < 300) || !slices.Equal(before, want) || !slices.Equal(after, want) {
+		t.Fatalf("status = %d, modules %v -> %v, want non-2xx and names %v", w.Code, before, after, want)
+	}
 }
