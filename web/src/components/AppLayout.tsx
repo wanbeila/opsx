@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Layout, Menu } from 'antd'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { currentUser } from '../api/client'
+import { canOpenTerminal, currentUser } from '../api/client'
 import {
   Server,
   KeyRound,
@@ -10,6 +10,7 @@ import {
   Clock,
   ListChecks,
   ScrollText,
+  Terminal,
   Package,
   Boxes,
   GitCompare,
@@ -41,6 +42,7 @@ const menuItems = [
   { key: '/tasks', label: '任务', icon: <ListChecks size={16} /> },
   { key: '/package-jobs', label: '定时任务', icon: <Clock size={16} /> },
   { key: '/logs', label: '日志', icon: <ScrollText size={16} /> },
+  { key: '/terminal', label: '终端', icon: <Terminal size={16} /> },
   { key: '/packages', label: '安装包', icon: <Package size={16} /> },
   { key: '/catalog', label: '目录', icon: <BookOpen size={16} /> },
   { key: '/instances', label: '实例', icon: <Boxes size={16} /> },
@@ -69,6 +71,7 @@ const pageTitles: Record<string, string> = {
   '/tasks': '任务管理',
   '/package-jobs': '定时任务',
   '/logs': '实时日志',
+  '/terminal': 'Web 终端',
   '/packages': '安装包管理',
   '/catalog': '目录',
   '/instances': '实例管理',
@@ -92,10 +95,14 @@ export default function AppLayout() {
   const navigate = useNavigate()
   const { pathname } = useLocation()
   const [session, setSession] = useState('')
+  const [role, setRole] = useState('')
 
   useEffect(() => {
     currentUser()
-      .then((res) => setSession(res.data.session ?? 'full'))
+      .then((res) => {
+        setSession(res.data.session ?? 'full')
+        setRole(res.data.role ?? '')
+      })
       .catch(() => setSession(''))
   }, [pathname])
 
@@ -153,7 +160,11 @@ export default function AppLayout() {
         <Menu
           mode="inline"
           selectedKeys={[selectedKey]}
-          items={session === 'enroll' ? menuItems.filter((item) => item.key === '/security') : menuItems}
+          items={menuItems.filter((item) => {
+            if (session === 'enroll') return item.key === '/security'
+            if (item.key === '/terminal') return canOpenTerminal(role)
+            return true
+          })}
           onClick={({ key }) => navigate(key)}
           style={{ background: 'transparent', borderInlineEnd: 'none', padding: '0 12px' }}
         />

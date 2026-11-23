@@ -208,12 +208,20 @@ message LogLine {
   string message = 3;
 }
 
-// ===== 其他消息 =====
-// TerminalInput / TerminalOutput 仍为空，留给后续计划。
+// ===== 终端（M4-P13） =====
 
-message TerminalInput {}
+message TerminalInput {
+  string session_id = 1;
+  bytes data = 2;
+  bool close = 3;
+}
 
-message TerminalOutput {}
+message TerminalOutput {
+  string session_id = 1;
+  bytes data = 2;
+  int64 timestamp_ms = 3;
+  bool closed = 4;
+}
 
 // ScrapeTarget 是控制面下发给 agent 的一个本机抓取目标。
 message ScrapeTarget {
