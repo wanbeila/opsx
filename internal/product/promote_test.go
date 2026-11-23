@@ -54,7 +54,7 @@ func TestPromotionOffByDefault(t *testing.T) {
 	prod, err := svc.Install(ctx, "agora", "1.0.0", InstallOptions{Topology: "single", Environment: "prod"})
 	require.NoError(t, err)
 	require.Equal(t, store.ProductStatusRunning, prod.Status)
-	require.Equal(t, "prod", deploymentByName(t, st, "agora-server").Environment)
+	require.Equal(t, "prod", deploymentByName(t, st, "agora-server@prod").Environment)
 }
 
 func TestPromotionRequiresSource(t *testing.T) {
@@ -85,5 +85,38 @@ func TestPromotionRequiresSource(t *testing.T) {
 	after, err = st.ListDeployments(ctx)
 	require.NoError(t, err)
 	require.Greater(t, len(after), len(before))
-	require.Equal(t, "prod", deploymentByName(t, st, "agora-server").Environment)
+	require.Equal(t, "prod", deploymentByName(t, st, "agora-server@prod").Environment)
+}
+
+// TestSameBundleInstallsInSourceAndTarget installs one bundle into the
+// source environment and then into the target. Promotion is satisfied by
+// the source install, and that install must not occupy the target's
+// product or deployment name.
+func TestSameBundleInstallsInSourceAndTarget(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	require.NoError(t, st.CreateEnvironment(ctx, store.Environment{Name: "test"}))
+	require.NoError(t, st.CreateEnvironment(ctx, store.Environment{Name: "prod", PromoteFrom: "test"}))
+	arts := newArts(t, st)
+	putStubPackage(t, st, arts, "server", "1.0.0", stubOpts{})
+	putBundle(t, st, "agora", "1.0.0", promoBundle)
+	svc := newTestService(t, st, fakeSessions{"node-1": &fakeAgent{}})
+	createNode(t, st, "node-1")
+	saveFacts(t, st, "node-1")
+
+	src, err := svc.Install(ctx, "agora", "1.0.0", InstallOptions{Topology: "single", Environment: "test"})
+	require.NoError(t, err)
+	require.Equal(t, store.ProductStatusRunning, src.Status)
+
+	dst, err := svc.Install(ctx, "agora", "1.0.0", InstallOptions{Topology: "single", Environment: "prod"})
+	require.NoError(t, err)
+	require.Equal(t, store.ProductStatusRunning, dst.Status)
+
+	deps, err := st.ListDeployments(ctx)
+	require.NoError(t, err)
+	envs := map[string]int{}
+	for _, d := range deps {
+		envs[d.Environment]++
+	}
+	require.Equal(t, map[string]int{"test": 1, "prod": 1}, envs)
 }

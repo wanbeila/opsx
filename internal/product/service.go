@@ -104,6 +104,29 @@ func (s *Service) bindProductEnvironment(ctx context.Context, productName string
 	return change.WithEnvironment(ctx, name)
 }
 
+// scopedName keys a product or deployment name by environment. The
+// default environment keeps the bare name so existing installs stay
+// addressable. Any other environment gets a suffix, so a successful
+// install there does not occupy the same name in another environment.
+func scopedName(env, name string) string {
+	env = strings.TrimSpace(env)
+	if env == "" || env == "default" {
+		return name
+	}
+	return name + "@" + env
+}
+
+// logicalProduct is the bundle product name recorded for promotion.
+// A stored name keyed by environment strips that suffix.
+func logicalProduct(env, stored string) string {
+	env = strings.TrimSpace(env)
+	suffix := "@" + env
+	if env != "" && env != "default" && strings.HasSuffix(stored, suffix) {
+		return strings.TrimSuffix(stored, suffix)
+	}
+	return stored
+}
+
 // environmentOf returns the environment of the product's deployments.
 // A product with no deployment yet is in the default environment.
 func (s *Service) environmentOf(ctx context.Context, productName string) (string, error) {
@@ -290,8 +313,9 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 	// Step 6: persist the installing product, its Deployments and component
 	// state (replaced components are recorded running against the external).
 	now := time.Now()
+	storedName := scopedName(envName, productName)
 	prod := store.InstalledProduct{
-		Name:          productName,
+		Name:          storedName,
 		BundleVersion: version,
 		Topology:      opts.Topology,
 		Status:        store.ProductStatusInstalling,
@@ -318,7 +342,7 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 		depID := u.String()
 		dep := store.DeploymentRecord{
 			ID:        depID,
-			Name:      productName + "-" + comp,
+			Name:      scopedName(envName, productName+"-"+comp),
 			PackageID: pkgIDs[comp],
 			Runtime:   runtime,
 			Targets: toJSON(struct {
@@ -335,12 +359,12 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 			return nil, s.failInstall(ctx, &prod, comp, err)
 		}
 		depIDs[comp] = depID
-		if err := s.upsertComponent(ctx, productName, comp, depID, store.ProductComponentStatusPending, ""); err != nil {
+		if err := s.upsertComponent(ctx, storedName, comp, depID, store.ProductComponentStatusPending, ""); err != nil {
 			return nil, err
 		}
 	}
 	for _, comp := range sortedKeys(replaced) {
-		if err := s.upsertComponent(ctx, productName, comp, "", store.ProductComponentStatusRunning, extVersions[comp]); err != nil {
+		if err := s.upsertComponent(ctx, storedName, comp, "", store.ProductComponentStatusRunning, extVersions[comp]); err != nil {
 			return nil, err
 		}
 	}
@@ -358,11 +382,11 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 				continue
 			}
 			depID := depIDs[comp]
-			if err := s.upsertComponent(ctx, productName, comp, depID, store.ProductComponentStatusDeploying, ""); err != nil {
+			if err := s.upsertComponent(ctx, storedName, comp, depID, store.ProductComponentStatusDeploying, ""); err != nil {
 				return nil, err
 			}
 			if err := s.deps.Deploy(ctx, depID); err != nil {
-				if upErr := s.upsertComponent(ctx, productName, comp, depID, store.ProductComponentStatusFailed, ""); upErr != nil {
+				if upErr := s.upsertComponent(ctx, storedName, comp, depID, store.ProductComponentStatusFailed, ""); upErr != nil {
 					s.log.Error("product: record failed component", "product", productName, "component", comp, "err", upErr)
 				}
 				prod.Status = store.ProductStatusFailed
@@ -373,7 +397,7 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 				}
 				return nil, fmt.Errorf("product: install %s: stage %s component %s: %w", productName, stage.Name, comp, err)
 			}
-			if err := s.upsertComponent(ctx, productName, comp, depID, store.ProductComponentStatusRunning, bundle.Components[comp].Version); err != nil {
+			if err := s.upsertComponent(ctx, storedName, comp, depID, store.ProductComponentStatusRunning, bundle.Components[comp].Version); err != nil {
 				return nil, err
 			}
 		}
@@ -389,7 +413,7 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 	if err := s.store.RecordEnvironmentRelease(ctx, envName, productName, version); err != nil {
 		return nil, err
 	}
-	final, err := s.store.GetInstalledProduct(ctx, productName)
+	final, err := s.store.GetInstalledProduct(ctx, storedName)
 	if err != nil {
 		return nil, err
 	}

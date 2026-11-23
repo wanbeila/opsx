@@ -69,7 +69,7 @@ func (s *Service) Upgrade(ctx context.Context, productName, newVersion string) e
 	if err != nil {
 		return err
 	}
-	if err := env.CheckPromotion(ctx, s.store, envName, productName, newVersion); err != nil {
+	if err := env.CheckPromotion(ctx, s.store, envName, logicalProduct(envName, productName), newVersion); err != nil {
 		return err
 	}
 	if p.Status != store.ProductStatusRunning && p.Status != store.ProductStatusFailed {
@@ -390,7 +390,7 @@ func (s *Service) runUpgradeStages(ctx context.Context, run *upgradeRun, startId
 	if err != nil {
 		return err
 	}
-	return s.store.RecordEnvironmentRelease(ctx, envName, p.Name, run.target)
+	return s.store.RecordEnvironmentRelease(ctx, envName, logicalProduct(envName, p.Name), run.target)
 }
 
 // recordFailedUpgradeComponent settles the failed component's state from
