@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -33,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
@@ -50,6 +52,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/gateway"
+	"github.com/suaniao-tech/opsx/internal/ha"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
 	"github.com/suaniao-tech/opsx/internal/product"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
@@ -101,6 +104,11 @@ type Options struct {
 	// POST /api/v1/agents/upgrade. Nil leaves that endpoint at 501.
 	// The server does not call it until the request arrives.
 	AgentStage api.AgentStageFunc
+
+	// Standby runs this process in active/standby mode. MetaDSN must be
+	// an external PostgreSQL URL; otherwise Start returns before it listens.
+	Standby bool
+	MetaDSN string
 }
 
 // withDefaults fills zero-valued options.
@@ -185,6 +193,10 @@ type Server struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup // serve loop, deny sweep and session goroutines
+
+	leaseDB    *sql.DB
+	instanceID string
+	leader     atomic.Bool
 
 	mu      sync.Mutex // guards started/closed/addr/httpSrv
 	started bool
@@ -321,6 +333,11 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	enrollSvc := &enroll.Service{Store: st, CA: ca, CertTTL: o.CertTTL}
 	enrollHandler := enrollSvc.Handler()
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
 	mux.Handle("/api/v1/agent/ca", enrollHandler)
 	mux.Handle("/api/v1/agent/join", enrollHandler)
 	mux.HandleFunc(wire.WSPath, s.handleConnect)
@@ -457,7 +474,11 @@ func newUIHandler() http.Handler {
 
 // Start begins listening and serving. It is non-blocking; the actual
 // listen address is available via Addr afterwards.
+// Standby mode without an external PostgreSQL DSN returns before listen.
 func (s *Server) Start() error {
+	if err := ha.RequireExternal(s.opts.MetaDSN, s.opts.Standby); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -465,6 +486,9 @@ func (s *Server) Start() error {
 	}
 	if s.started {
 		return errors.New("server: already started")
+	}
+	if err := s.acquireLease(); err != nil {
+		return err
 	}
 	ln, err := net.Listen("tcp", s.opts.Listen)
 	if err != nil {
@@ -477,7 +501,11 @@ func (s *Server) Start() error {
 		ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelError),
 	}
 	tlsLn := tls.NewListener(ln, s.tlsCfg)
-	s.wg.Add(3)
+	workers := 3
+	if s.opts.Standby {
+		workers++
+	}
+	s.wg.Add(workers)
 	go func() {
 		defer s.wg.Done()
 		if err := s.httpSrv.Serve(tlsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -486,8 +514,61 @@ func (s *Server) Start() error {
 	}()
 	go s.denySweepLoop()
 	go s.auditMaintainLoop()
+	if s.opts.Standby {
+		go s.leaseLoop()
+	}
 	s.started = true
 	return nil
+}
+
+// acquireLease takes the lease before the process listens. Without
+// --standby the process is the only control plane and stays the leader.
+func (s *Server) acquireLease() error {
+	if !s.opts.Standby {
+		s.leader.Store(true)
+		return nil
+	}
+	id, err := ha.InstanceID(s.opts.DataDir)
+	if err != nil {
+		return err
+	}
+	db, err := ha.OpenPostgres(s.opts.MetaDSN)
+	if err != nil {
+		return err
+	}
+	s.instanceID = id
+	s.leaseDB = db
+	leader, err := ha.Acquire(s.ctx, db, id, time.Now())
+	if err != nil {
+		return err
+	}
+	s.leader.Store(leader)
+	s.handler = ha.Guard(s.leader.Load, s.handler)
+	return nil
+}
+
+// leaseLoop renews the lease. A failed renew demotes this process so it
+// cannot keep accepting writes after the database becomes unreachable.
+func (s *Server) leaseLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(ha.LeaseRefresh)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case now := <-ticker.C:
+			leader, err := ha.Acquire(s.ctx, s.leaseDB, s.instanceID, now)
+			if err != nil {
+				s.leader.Store(false)
+				if s.ctx.Err() == nil {
+					s.logger.Error("server: lease", "err", err)
+				}
+				continue
+			}
+			s.leader.Store(leader)
+		}
+	}
 }
 
 // auditMaintainLoop writes the audit chain head and forwards new records
@@ -643,7 +724,11 @@ func (s *Server) Close() error {
 		httpSrv.Close()
 	}
 	s.wg.Wait()
-	return errors.Join(s.tsdb.Close(), s.store.Close())
+	var leaseErr error
+	if s.leaseDB != nil {
+		leaseErr = s.leaseDB.Close()
+	}
+	return errors.Join(leaseErr, s.tsdb.Close(), s.store.Close())
 }
 
 // TSDB returns the embedded metrics storage, for querying and tests.

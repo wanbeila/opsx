@@ -47,6 +47,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/fsutil"
+	"github.com/suaniao-tech/opsx/internal/ha"
 	"github.com/suaniao-tech/opsx/internal/install"
 	"github.com/suaniao-tech/opsx/internal/keyfile"
 	"github.com/suaniao-tech/opsx/internal/server"
@@ -485,6 +486,7 @@ func newServerRunCommand() *cobra.Command {
 		seriesLimitTarget     int
 		seriesLimitPerNode    int
 		allowUnsignedPackages bool
+		standby               bool
 	)
 	cmd := &cobra.Command{
 		Use:   "server",
@@ -496,6 +498,10 @@ func newServerRunCommand() *cobra.Command {
 			retention, err := parseRetention(tsdbRetention)
 			if err != nil {
 				return fmt.Errorf("--tsdb-retention: %w", err)
+			}
+			metaDSN := os.Getenv("OPSX_META_DSN")
+			if err := ha.RequireExternal(metaDSN, standby); err != nil {
+				return err
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -517,6 +523,8 @@ func newServerRunCommand() *cobra.Command {
 					_, err := agent.Stage(ctx, currentPath, nextPath, sigOK, now)
 					return err
 				},
+				Standby: standby,
+				MetaDSN: metaDSN,
 			})
 			if err != nil {
 				return err
@@ -551,6 +559,7 @@ func newServerRunCommand() *cobra.Command {
 	cmd.Flags().IntVar(&seriesLimitTarget, "series-limit-per-target", tsdb.DefaultSeriesLimitPerTarget, "单采集目标活跃序列数上限")
 	cmd.Flags().IntVar(&seriesLimitPerNode, "series-limit-per-node", tsdb.DefaultSeriesLimitPerNode, "单节点活跃序列数上限")
 	cmd.Flags().BoolVar(&allowUnsignedPackages, "allow-unsigned-packages", false, "允许导入未签名安装包（含 scripts/ 的未签名包仍会被拒绝）")
+	cmd.Flags().BoolVar(&standby, "standby", false, "以主备模式启动；元数据必须是外部 PostgreSQL")
 	_ = cmd.Flags().MarkHidden("deny-sweep-interval")
 	_ = cmd.Flags().MarkHidden("heartbeat-interval")
 	_ = cmd.MarkFlagRequired("advertise")

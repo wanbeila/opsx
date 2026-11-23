@@ -323,11 +323,19 @@ type runner struct {
 
 	relayMu       sync.Mutex
 	activeRelay   int
+	activeServer  int
 	lastPreferred time.Time
-	role          pki.Role
-	fwd           *relay.Server
-	fetcher       *Fetcher
-	cert          *tls.Certificate // Leaf is always set
+	now           func() time.Time
+	// serverDial, when set, replaces dialServer. Tests use it to record
+	// which control-plane address would be dialed.
+	serverDial func(context.Context, string) (*yamux.Session, error)
+	// session is the yamux session already in use. A preferred-address
+	// retry must not close it.
+	session *yamux.Session
+	role    pki.Role
+	fwd     *relay.Server
+	fetcher *Fetcher
+	cert    *tls.Certificate // Leaf is always set
 
 	lastFacts []byte // deterministic serialization of the last reported facts
 
@@ -412,9 +420,24 @@ func (r *runner) setRelays(addrs []string) {
 	r.relayMu.Unlock()
 }
 
+func (r *runner) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
 func (r *runner) dialAny(ctx context.Context) (*yamux.Session, bool) {
+	// A live session stays up. The preferred-address decision is recorded
+	// for the next dial and does not close the session that is already open.
+	if r.session != nil && !r.session.IsClosed() {
+		if len(r.relays()) == 0 {
+			_, _ = relay.DialOrder(r.opts.Config.Servers, r.activeServer, r.clock(), r.lastPreferred)
+		}
+		return r.session, true
+	}
 	if relays := r.relays(); len(relays) > 0 {
-		order, next := relay.DialOrder(relays, r.activeRelay, time.Now(), r.lastPreferred)
+		order, next := relay.DialOrder(relays, r.activeRelay, r.clock(), r.lastPreferred)
 		r.lastPreferred = next
 		for _, i := range order {
 			sess, err := r.dialRelay(ctx, relays[i])
@@ -430,6 +453,7 @@ func (r *runner) dialAny(ctx context.Context) (*yamux.Session, bool) {
 				return nil, false
 			}
 			r.activeRelay = i
+			r.session = sess
 			if r.fetcher != nil {
 				_ = r.fetcher.UseRelay(relays[i])
 			}
@@ -438,7 +462,11 @@ func (r *runner) dialAny(ctx context.Context) (*yamux.Session, bool) {
 		}
 		return nil, false
 	}
-	for _, server := range r.opts.Config.Servers {
+	servers := r.opts.Config.Servers
+	order, next := relay.DialOrder(servers, r.activeServer, r.clock(), r.lastPreferred)
+	r.lastPreferred = next
+	for _, i := range order {
+		server := servers[i]
 		sess, err := r.dialServer(ctx, server)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -451,6 +479,8 @@ func (r *runner) dialAny(ctx context.Context) (*yamux.Session, bool) {
 			sess.Close()
 			return nil, false
 		}
+		r.activeServer = i
+		r.session = sess
 		r.log.Info("agent: connected", "server", server)
 		return sess, true
 	}
@@ -514,6 +544,9 @@ func controlTCP(serverURL string) (string, error) {
 // cancellation long enough to send the shutting-down heartbeat, and is
 // torn down explicitly instead. ctx still bounds the dial attempt itself.
 func (r *runner) dialServer(ctx context.Context, server string) (*yamux.Session, error) {
+	if r.serverDial != nil {
+		return r.serverDial(ctx, server)
+	}
 	return r.dialDetached(ctx, func(ctx context.Context) (*yamux.Session, error) {
 		return wire.Dial(ctx, server, r.tlsCfg, r.opts.Version)
 	})
