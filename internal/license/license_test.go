@@ -16,9 +16,14 @@ package license
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"net"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -26,6 +31,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -195,4 +201,100 @@ func TestReminderWindows(t *testing.T) {
 		require.NoError(t, Evaluate(context.Background(), st, now))
 		require.Empty(t, firingLicenseAlerts(t, st))
 	})
+}
+
+func verifySiteSig(t *testing.T, ca *pki.CA, raw []byte) []byte {
+	t.Helper()
+	var env struct {
+		Body json.RawMessage `json:"body"`
+		Sig  string          `json:"sig"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &env))
+	sig, err := base64.StdEncoding.DecodeString(env.Sig)
+	require.NoError(t, err)
+	sum := sha256.Sum256(env.Body)
+	require.True(t, ecdsa.VerifyASN1(&ca.Key.PublicKey, sum[:], sig))
+	return env.Body
+}
+
+func TestActivationIsSignedBySiteCA(t *testing.T) {
+	st := openCP(t)
+	ca, err := pki.NewCA(time.Now())
+	require.NoError(t, err)
+	st.CA = ca
+	ctx := context.Background()
+	require.NoError(t, st.Backend().CreateNode(ctx, store.Node{
+		ID: "n1", Hostname: "n1", Status: store.StatusOnline,
+		CertNotAfter: time.Now().Add(365 * 24 * time.Hour),
+		CreatedAt:    time.Now(),
+	}))
+	now := time.Date(2026, 11, 23, 8, 0, 0, 0, time.UTC)
+	out, err := ExportActivation(ctx, st, "2.0.0", now)
+	require.NoError(t, err)
+	var doc struct {
+		SiteID         string `json:"site_id"`
+		CAFingerprint  string `json:"ca_fingerprint"`
+		ProductVersion string `json:"product_version"`
+		ServerCount    int    `json:"server_count"`
+		GeneratedAt    string `json:"generated_at"`
+	}
+	require.NoError(t, json.Unmarshal(verifySiteSig(t, ca, out), &doc))
+	require.NotEmpty(t, doc.SiteID)
+	require.Equal(t, 1, doc.ServerCount)
+	require.Equal(t, "2.0.0", doc.ProductVersion)
+	require.Equal(t, pki.Fingerprint(ca.Cert), doc.CAFingerprint)
+	require.Equal(t, now.UTC().Format(time.RFC3339), doc.GeneratedAt)
+
+	again, err := ExportActivation(ctx, st, "2.0.0", now)
+	require.NoError(t, err)
+	var doc2 struct {
+		SiteID string `json:"site_id"`
+	}
+	require.NoError(t, json.Unmarshal(verifySiteSig(t, ca, again), &doc2))
+	require.Equal(t, doc.SiteID, doc2.SiteID)
+}
+
+func TestUsageExportDoesNotDial(t *testing.T) {
+	st := openCP(t)
+	ca, err := pki.NewCA(time.Now())
+	require.NoError(t, err)
+	st.CA = ca
+	var dials int
+	st.Dial = func(context.Context, string, string) (net.Conn, error) {
+		dials++
+		return nil, errors.New("usage export dialed")
+	}
+	ctx := context.Background()
+	month := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, st.Backend().CreateNode(ctx, store.Node{
+		ID: "n1", Hostname: "n1", Status: store.StatusOnline,
+		CertNotAfter: month.Add(365 * 24 * time.Hour),
+		CreatedAt:    month,
+	}))
+	require.NoError(t, st.Backend().CreateDeployment(ctx, store.DeploymentRecord{
+		ID: "dep-1", Name: "app", PackageID: "pkg", Runtime: "systemd",
+		Targets:   `{"nodes":["n1"]}`,
+		Values:    `{}`,
+		Bind:      `{}`,
+		Rollout:   `{"batch":1,"max_failures":0}`,
+		CreatedAt: month,
+		UpdatedAt: month,
+	}))
+
+	out, err := ExportUsage(ctx, st, month)
+	require.NoError(t, err)
+	require.Equal(t, 0, dials)
+	var doc struct {
+		Month          string `json:"month"`
+		ServerPeak     int    `json:"server_peak"`
+		InstancePeak   int    `json:"instance_peak"`
+		TenantPeak     int    `json:"tenant_peak"`
+		ActiveUserPeak int    `json:"active_user_peak"`
+	}
+	require.NoError(t, json.Unmarshal(verifySiteSig(t, ca, out), &doc))
+	require.Equal(t, "2026-11", doc.Month)
+	require.Equal(t, 1, doc.ServerPeak)
+	require.Equal(t, 1, doc.InstancePeak)
+	require.Equal(t, 0, doc.TenantPeak)
+	require.Equal(t, 0, doc.ActiveUserPeak)
 }

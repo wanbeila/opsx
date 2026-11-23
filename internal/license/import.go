@@ -38,6 +38,7 @@ const (
 	typeDeliveryTemp = "delivery_temp"
 
 	settingVendorPub = "license_vendor_pub"
+	settingSiteID    = "site_id"
 
 	ruleLicenseExpiry = "license_expiry"
 )
