@@ -512,6 +512,22 @@ func TestLDAPBindsKnownUser(t *testing.T) {
 	require.Equal(t, "right-secret", srv.bindPassword)
 }
 
+func TestLDAPBindDNWithoutPlaceholderDoesNotBind(t *testing.T) {
+	st := openAuthStore(t)
+	ctx := context.Background()
+	seedLocalUser(t, st, "alice", "", "readonly")
+	srv := newLDAPTestServer(t, "shared-secret", false, false)
+	require.NoError(t, st.PutSetting(ctx, SettingLDAPURL, srv.url))
+	require.NoError(t, st.PutSetting(ctx, SettingLDAPBindDN, "cn=svc,dc=example"))
+
+	got, err := LoginLDAP(ctx, DB{Store: st}, "alice", "shared-secret")
+	require.EqualError(t, err, "LDAP 绑定 DN 必须包含 %s")
+	require.Empty(t, got)
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	require.False(t, srv.sawSimpleBind)
+}
+
 func TestLDAPEmptyURLIsOff(t *testing.T) {
 	st := openAuthStore(t)
 	dialed := false

@@ -40,6 +40,11 @@ var ErrLDAPTLS = errors.New("LDAP 需要 TLS")
 
 var errLDAPBindFailed = errors.New("LDAP 绑定失败")
 
+// errLDAPBindDN means the template names one directory entry for every
+// username. An empty template uses the username itself. A template must
+// contain %s so each person binds as a different entry.
+var errLDAPBindDN = errors.New("LDAP 绑定 DN 必须包含 %s")
+
 const ldapInvalidCredentials = 49
 
 // ldapDial opens a TCP connection. Tests replace it to prove an empty
@@ -156,7 +161,7 @@ func ldapBindDN(ctx context.Context, st Store, username string) (string, error) 
 	if strings.Contains(tmpl, "%s") {
 		return strings.ReplaceAll(tmpl, "%s", username), nil
 	}
-	return tmpl, nil
+	return "", errLDAPBindDN
 }
 
 func ldapStartTLS(ctx context.Context, conn net.Conn, cfg *tls.Config) (*tls.Conn, error) {
