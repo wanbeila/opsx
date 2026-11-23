@@ -63,3 +63,53 @@ func TestEnvSource(t *testing.T) {
 		t.Fatalf("key file should still be unused and readable: %v", err)
 	}
 }
+
+func TestSplitNeedsThreshold(t *testing.T) {
+	key := bytes.Repeat([]byte{0x5A}, 32)
+	parts, err := Split(key, 2, 3)
+	if err != nil {
+		t.Fatalf("Split: %v", err)
+	}
+	if len(parts) != 3 {
+		t.Fatalf("shares = %d, want 3", len(parts))
+	}
+
+	pairs := [][2]int{{0, 1}, {0, 2}, {1, 2}}
+	for _, pair := range pairs {
+		got, err := Combine([][]byte{parts[pair[0]], parts[pair[1]]})
+		if err != nil {
+			t.Fatalf("Combine %v: %v", pair, err)
+		}
+		if !bytes.Equal(got, key) {
+			t.Fatalf("Combine %v changed the key", pair)
+		}
+	}
+
+	got, err := Combine([][]byte{parts[0]})
+	if err == nil || err.Error() != "主密钥分片不足" {
+		t.Fatalf("one share error = %v, want 主密钥分片不足", err)
+	}
+	if got != nil {
+		t.Fatalf("one share returned %#v, want nil", got)
+	}
+}
+
+func TestSplitRejectsBadThreshold(t *testing.T) {
+	key := bytes.Repeat([]byte{0x5A}, 32)
+	cases := []struct {
+		threshold int
+		shares    int
+	}{
+		{threshold: 1, shares: 3},
+		{threshold: 4, shares: 3},
+	}
+	for _, tc := range cases {
+		parts, err := Split(key, tc.threshold, tc.shares)
+		if err == nil || err.Error() != "门限至少为 2 且不能大于份数" {
+			t.Fatalf("threshold %d shares %d: err = %v", tc.threshold, tc.shares, err)
+		}
+		if parts != nil {
+			t.Fatalf("threshold %d shares %d: parts = %#v, want nil", tc.threshold, tc.shares, parts)
+		}
+	}
+}
