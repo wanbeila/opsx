@@ -138,6 +138,10 @@ type RouterOptions struct {
 	// OnSeriesDrop is called when a remote_write or agent batch drops
 	// series. Nil only logs at the caller.
 	OnSeriesDrop func(nodeID, target string, dropped int)
+	// AgentUpgrade backs POST /api/v1/agents/upgrade. When nil, that
+	// endpoint returns 501. Nothing stages a binary until the endpoint
+	// is called.
+	AgentUpgrade *AgentUpgrader
 }
 
 // NewRouter assembles the management REST API. The middleware chain is
@@ -216,6 +220,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/nodes", requireAction(st, "node.read", listNodesHandler(st)).ServeHTTP)
 		r.Get("/nodes/{id}", requireAction(st, "node.read", getNodeHandler(st)).ServeHTTP)
 		r.Delete("/nodes/{id}", requireAction(st, "node.write", deleteNodeHandler(st)).ServeHTTP)
+		r.Post("/agents/upgrade", requireAction(st, "node.write", agentUpgradeHandler(opts.AgentUpgrade)).ServeHTTP)
 		r.Get("/nodes/{id}/facts", requireAction(st, "node.read", requireNodeScope(st, nodeFactsHandler(st))).ServeHTTP)
 		r.Get("/nodes/{id}/facts-history", requireAction(st, "node.read", requireNodeScope(st, nodeFactsHistoryHandler(st))).ServeHTTP)
 		// SSE log stream: GET is CSRF-exempt; the handler forwards the

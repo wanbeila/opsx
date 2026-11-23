@@ -96,6 +96,11 @@ type Options struct {
 	// signature. It defaults to false (reject unsigned packages);
 	// unsigned packages carrying scripts/ are rejected regardless.
 	AllowUnsignedPackages bool
+
+	// AgentStage replaces one agent binary when a person calls
+	// POST /api/v1/agents/upgrade. Nil leaves that endpoint at 501.
+	// The server does not call it until the request arrives.
+	AgentStage api.AgentStageFunc
 }
 
 // withDefaults fills zero-valued options.
@@ -334,6 +339,11 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	// Management REST API on the same port. The agent endpoints above are
 	// exact patterns, so ServeMux routes them ahead of this subtree; the
 	// SPA fallback below never sees /api/ paths.
+	var agentUpgrade *api.AgentUpgrader
+	if o.AgentStage != nil {
+		agentUpgrade = api.NewAgentUpgrader(time.Now, o.AgentStage)
+	}
+
 	mux.Handle("/api/v1/", api.NewRouter(st, api.RouterOptions{
 		CSRFEnabled:      true,
 		Enroll:           enrollSvc,
@@ -360,6 +370,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 				s.OnSeriesDrop(nodeID, target, dropped)
 			}
 		},
+		AgentUpgrade: agentUpgrade,
 	}))
 
 	if *o.UIEnabled {
