@@ -48,7 +48,7 @@ func TestLoadFromDiskRefused(t *testing.T) {
 func TestUnknownModuleDoesNotRun(t *testing.T) {
 	standIn := &testModule{name: "extra.thing", timeout: time.Second}
 	reg := NewRegistry("manage", nil, nil, "")
-	if _, err := reg.Must("extra.thing"); err == nil || !strings.Contains(err.Error(), "未知模块") {
+	if _, err := reg.Must("extra.thing"); err == nil || err.Error() != "未知模块" {
 		t.Fatalf("Must(extra.thing) = %v, want 未知模块", err)
 	}
 

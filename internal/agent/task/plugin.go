@@ -41,12 +41,12 @@ func (r *Registry) Names() []string {
 }
 
 // Must returns the module registered under name. A name that was not
-// registered in this process returns an error containing 未知模块.
-// Nothing is executed for that name.
+// registered in this process returns exactly 未知模块. Nothing is
+// executed for that name.
 func (r *Registry) Must(name string) (Module, error) {
 	m, err := r.Get(name)
 	if err != nil {
-		return nil, errors.Join(errors.New("未知模块"), err)
+		return nil, errors.New("未知模块")
 	}
 	return m, nil
 }
