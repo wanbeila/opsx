@@ -18,6 +18,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -125,6 +126,76 @@ func TestTerminalEchoesWhenEnabled(t *testing.T) {
 		got = append(got, out.GetData()...)
 	}
 	require.Equal(t, []byte("ping"), got)
+}
+
+// TestTerminalReadyBeforePTYRead requires one empty output after the PTY
+// opens and before the stand-in is read. The control plane waits for that
+// frame before it records a successful open.
+func TestTerminalReadyBeforePTYRead(t *testing.T) {
+	var ready atomic.Bool
+	var readBeforeReady atomic.Bool
+	pty := &readHookPTY{
+		ReadWriteCloser: newEchoPTY(),
+		beforeRead: func() {
+			if !ready.Load() {
+				readBeforeReady.Store(true)
+			}
+		},
+	}
+	base := &scriptTerminalStream{
+		ctx: context.Background(),
+		inputs: []*agentv1.TerminalInput{
+			{SessionId: "sess-ready", Data: []byte("ping")},
+			{SessionId: "sess-ready", Close: true},
+		},
+	}
+	stream := &readyMarkStream{
+		scriptTerminalStream: base,
+		mark: func(out *agentv1.TerminalOutput) {
+			if len(out.GetData()) == 0 && !out.GetClosed() {
+				ready.Store(true)
+			}
+		},
+	}
+	svc := &agentService{
+		Service: &task.Service{},
+		policy:  Policy{Terminal: true},
+		openPTY: func() (io.ReadWriteCloser, error) {
+			return pty, nil
+		},
+	}
+	require.NoError(t, svc.OpenTerminal(stream))
+	require.False(t, readBeforeReady.Load(), "PTY was read before the empty ready output")
+	outs := base.outputs()
+	require.NotEmpty(t, outs)
+	require.Empty(t, outs[0].GetData())
+	require.False(t, outs[0].GetClosed())
+}
+
+// readHookPTY wraps a stand-in and runs beforeRead on every Read.
+type readHookPTY struct {
+	io.ReadWriteCloser
+	beforeRead func()
+}
+
+func (p *readHookPTY) Read(b []byte) (int, error) {
+	if p.beforeRead != nil {
+		p.beforeRead()
+	}
+	return p.ReadWriteCloser.Read(b)
+}
+
+// readyMarkStream observes each output before the script records it.
+type readyMarkStream struct {
+	*scriptTerminalStream
+	mark func(*agentv1.TerminalOutput)
+}
+
+func (s *readyMarkStream) Send(out *agentv1.TerminalOutput) error {
+	if s.mark != nil {
+		s.mark(out)
+	}
+	return s.scriptTerminalStream.Send(out)
 }
 
 // echoPTY is a pipe stand-in: bytes written to it are read back unchanged.

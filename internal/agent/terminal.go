@@ -66,6 +66,12 @@ func serveTerminal(policy Policy, open func() (io.ReadWriteCloser, error), strea
 	if err != nil {
 		return err
 	}
+	// The bidi RPC returns a stream before this handler finishes. One
+	// empty output tells the control plane the PTY is actually open.
+	if serr := stream.Send(&agentv1.TerminalOutput{}); serr != nil {
+		_ = pty.Close()
+		return serr
+	}
 
 	ctx := stream.Context()
 	if ctx == nil {

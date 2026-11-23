@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"google.golang.org/grpc/status"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/audit"
@@ -103,6 +104,18 @@ func terminalHandler(st *store.Store, sessions task.SessionLookup, dataDir strin
 			writeError(w, http.StatusServiceUnavailable, "failed to open terminal")
 			return
 		}
+		// OpenTerminal returns before the agent handler finishes. The
+		// first Recv is the empty ready output, or the policy refusal.
+		if _, rerr := stream.Recv(); rerr != nil {
+			if status.Convert(rerr).Message() == "终端已关闭" {
+				writeError(w, http.StatusForbidden, "终端已关闭")
+				writeTerminalAudit(r, st, "terminal.open", sessionID, nodeID, login.Username, "failure")
+				return
+			}
+			slog.Warn("api: terminal ready", "node_id", nodeID, "error", rerr)
+			writeError(w, http.StatusServiceUnavailable, "failed to open terminal")
+			return
+		}
 
 		rec := terminal.NewRecorder(dataDir)
 		if err := rec.Open(sessionID, nodeID, login.Username); err != nil {
@@ -123,9 +136,14 @@ func terminalHandler(st *store.Store, sessions task.SessionLookup, dataDir strin
 			return
 		}
 		writeTerminalAudit(r, st, "terminal.open", sessionID, nodeID, login.Username, "success")
+		var closeFailed atomic.Bool
 		defer func() {
 			_ = st.CloseTerminalSession(context.Background(), sessionID, time.Now())
-			writeTerminalAudit(r, st, "terminal.close", sessionID, nodeID, login.Username, "success")
+			result := "success"
+			if closeFailed.Load() {
+				result = "failure"
+			}
+			writeTerminalAudit(r, st, "terminal.close", sessionID, nodeID, login.Username, result)
 		}()
 
 		ws, err := websocket.Accept(w, r, nil)
@@ -161,11 +179,12 @@ func terminalHandler(st *store.Store, sessions task.SessionLookup, dataDir strin
 			for {
 				out, rerr := stream.Recv()
 				if rerr != nil {
-					if !errors.Is(rerr, io.EOF) {
-						select {
-						case errCh <- rerr:
-						default:
-						}
+					// A browser hang-up cancels ctx first and stays a
+					// successful close. An agent error while the request
+					// is still live ends the socket and is a failure.
+					if !errors.Is(rerr, io.EOF) && ctx.Err() == nil {
+						closeFailed.Store(true)
+						cancel()
 					}
 					return
 				}
