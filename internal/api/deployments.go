@@ -32,6 +32,7 @@ import (
 
 	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/deployment"
+	"github.com/suaniao-tech/opsx/internal/env"
 	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
@@ -47,14 +48,15 @@ const defaultDeploymentRollout = `{"batch":1,"max_failures":0}`
 // every target must exist at create time. The JSON sections are stored
 // verbatim and rendered back as parsed objects in responses.
 type createDeploymentRequest struct {
-	Name      string          `json:"name"`
-	PackageID string          `json:"package_id"`
-	Runtime   string          `json:"runtime"`
-	Targets   json.RawMessage `json:"targets"`
-	Values    json.RawMessage `json:"values"`
-	Bind      json.RawMessage `json:"bind"`
-	Rollout   json.RawMessage `json:"rollout"`
-	Replicas  int             `json:"replicas"`
+	Name        string          `json:"name"`
+	PackageID   string          `json:"package_id"`
+	Runtime     string          `json:"runtime"`
+	Targets     json.RawMessage `json:"targets"`
+	Values      json.RawMessage `json:"values"`
+	Bind        json.RawMessage `json:"bind"`
+	Rollout     json.RawMessage `json:"rollout"`
+	Replicas    int             `json:"replicas"`
+	Environment string          `json:"environment"`
 }
 
 // upgradeDeploymentRequest is the body of POST
@@ -80,18 +82,19 @@ type deploymentNodeView struct {
 // Targets/Values/Bind/Rollout are the stored JSON sections rendered as
 // parsed objects; Nodes carries the per-node rollout state.
 type deploymentView struct {
-	ID        string               `json:"id"`
-	Name      string               `json:"name"`
-	PackageID string               `json:"package_id"`
-	Runtime   string               `json:"runtime"`
-	Targets   json.RawMessage      `json:"targets"`
-	Values    json.RawMessage      `json:"values"`
-	Bind      json.RawMessage      `json:"bind"`
-	Rollout   json.RawMessage      `json:"rollout"`
-	Replicas  int                  `json:"replicas"`
-	CreatedAt time.Time            `json:"created_at"`
-	UpdatedAt time.Time            `json:"updated_at"`
-	Nodes     []deploymentNodeView `json:"nodes"`
+	ID          string               `json:"id"`
+	Name        string               `json:"name"`
+	PackageID   string               `json:"package_id"`
+	Runtime     string               `json:"runtime"`
+	Targets     json.RawMessage      `json:"targets"`
+	Values      json.RawMessage      `json:"values"`
+	Bind        json.RawMessage      `json:"bind"`
+	Rollout     json.RawMessage      `json:"rollout"`
+	Replicas    int                  `json:"replicas"`
+	Environment string               `json:"environment"`
+	CreatedAt   time.Time            `json:"created_at"`
+	UpdatedAt   time.Time            `json:"updated_at"`
+	Nodes       []deploymentNodeView `json:"nodes"`
 }
 
 // newDeploymentView converts a stored deployment and its node states to
@@ -111,18 +114,19 @@ func newDeploymentView(rec store.DeploymentRecord, nodes []store.DeploymentNode)
 		})
 	}
 	return deploymentView{
-		ID:        rec.ID,
-		Name:      rec.Name,
-		PackageID: rec.PackageID,
-		Runtime:   rec.Runtime,
-		Targets:   deploymentSection(rec.Targets, "{}"),
-		Values:    deploymentSection(rec.Values, "{}"),
-		Bind:      deploymentSection(rec.Bind, "{}"),
-		Rollout:   deploymentSection(rec.Rollout, defaultDeploymentRollout),
-		Replicas:  rec.Replicas,
-		CreatedAt: rec.CreatedAt,
-		UpdatedAt: rec.UpdatedAt,
-		Nodes:     nodeViews,
+		ID:          rec.ID,
+		Name:        rec.Name,
+		PackageID:   rec.PackageID,
+		Runtime:     rec.Runtime,
+		Targets:     deploymentSection(rec.Targets, "{}"),
+		Values:      deploymentSection(rec.Values, "{}"),
+		Bind:        deploymentSection(rec.Bind, "{}"),
+		Rollout:     deploymentSection(rec.Rollout, defaultDeploymentRollout),
+		Replicas:    rec.Replicas,
+		Environment: rec.Environment,
+		CreatedAt:   rec.CreatedAt,
+		UpdatedAt:   rec.UpdatedAt,
+		Nodes:       nodeViews,
 	}
 }
 
@@ -240,7 +244,7 @@ func sortedBindKeys(bind map[string]string) []string {
 //
 // The AuditLog middleware already records deployment.create for this
 // route; the handler must not write an audit entry itself.
-func createDeploymentHandler(svc *deployment.Service, ext *external.Service) http.HandlerFunc {
+func createDeploymentHandler(svc *deployment.Service, ext *external.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
@@ -318,23 +322,40 @@ func createDeploymentHandler(svc *deployment.Service, ext *external.Service) htt
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		envName := strings.TrimSpace(req.Environment)
+		if envName == "" {
+			envName = "default"
+		}
+		user, ok := loadActionUser(w, r, st)
+		if !ok {
+			return
+		}
+		if !authz.ScopeAllows(user.Role, user.Scope, authz.Resource{Env: envName}) {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
 		now := time.Now()
 		rec := store.DeploymentRecord{
-			ID:        u.String(),
-			Name:      req.Name,
-			PackageID: req.PackageID,
-			Runtime:   req.Runtime,
-			Targets:   string(targets),
-			Values:    string(bytes.TrimSpace(req.Values)),
-			Bind:      bindRaw,
-			Rollout:   string(bytes.TrimSpace(req.Rollout)),
-			Replicas:  req.Replicas,
-			CreatedAt: now,
-			UpdatedAt: now,
+			ID:          u.String(),
+			Name:        req.Name,
+			PackageID:   req.PackageID,
+			Runtime:     req.Runtime,
+			Targets:     string(targets),
+			Values:      string(bytes.TrimSpace(req.Values)),
+			Bind:        bindRaw,
+			Rollout:     string(bytes.TrimSpace(req.Rollout)),
+			Replicas:    req.Replicas,
+			Environment: envName,
+			CreatedAt:   now,
+			UpdatedAt:   now,
 		}
 		if err := svc.Create(r.Context(), rec); err != nil {
 			if errors.Is(err, store.ErrDeploymentExists) {
 				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
+			if errors.Is(err, store.ErrEnvironmentNotFound) {
+				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
 			slog.Error("api: create deployment", "name", req.Name, "error", err)
@@ -367,10 +388,7 @@ func listDeploymentsHandler(svc *deployment.Service, st *store.Store) http.Handl
 			return
 		}
 		views := make([]deploymentView, 0, len(records))
-		for _, rec := range records {
-			if !authz.ScopeAllows(user.Role, user.Scope, authz.Resource{DeploymentID: rec.ID}) {
-				continue
-			}
+		for _, rec := range env.VisibleDeployments(user.Role, user.Scope, records) {
 			nodes, err := svc.Nodes(r.Context(), rec.ID)
 			if err != nil {
 				slog.Error("api: list deployment nodes", "deployment_id", rec.ID, "error", err)

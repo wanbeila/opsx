@@ -94,7 +94,8 @@ func TestDeploymentCRUD(t *testing.T) {
 	require.NoError(t, s.CreateDeployment(ctx, d))
 	got, err := s.GetDeployment(ctx, d.ID)
 	require.NoError(t, err)
-	require.Equal(t, d, got, "all deployment fields must round-trip")
+	d.Environment = "default"
+	require.Equal(t, d, got, "all deployment fields must round-trip; an empty environment is default")
 
 	d2 := DeploymentRecord{
 		ID:        "dep-2",

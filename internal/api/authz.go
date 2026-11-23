@@ -28,8 +28,22 @@ import (
 
 // requireAction lets the request through when the session's user may
 // perform action. No session, or a session whose account is gone, is 401.
-// A role that lacks the action is 403.
+// A role that lacks the action is 403. Routes that are not tagged with an
+// environment still reject a binding that names environments, because
+// those resources have no environment to match.
 func requireAction(st *store.Store, action string, next http.Handler) http.Handler {
+	return requireActionEnv(st, action, false, next)
+}
+
+// requireDeploymentAction is requireAction for deployment routes. A
+// binding that names environments is filtered per deployment instead of
+// rejected before the handler runs. A binding with no environment still
+// sees every environment.
+func requireDeploymentAction(st *store.Store, action string, next http.Handler) http.Handler {
+	return requireActionEnv(st, action, true, next)
+}
+
+func requireActionEnv(st *store.Store, action string, deploymentRoute bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, ok := loadActionUser(w, r, st)
 		if !ok {
@@ -39,9 +53,7 @@ func requireAction(st *store.Store, action string, next http.Handler) http.Handl
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		// No resource in this product has an environment column yet.
-		// A non-empty env scope therefore matches nothing.
-		if !authz.ScopeAllows(user.Role, user.Scope, authz.Resource{}) {
+		if !deploymentRoute && !authz.ScopeAllows(user.Role, user.Scope, authz.Resource{}) {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -98,7 +110,7 @@ func requireNodeScope(st *store.Store, next http.Handler) http.Handler {
 }
 
 // requireDeploymentScope returns 404 when the deployment id in the URL
-// is outside the session user's deployment scope.
+// is outside the session user's deployment or environment scope.
 func requireDeploymentScope(st *store.Store, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, ok := loadActionUser(w, r, st)
@@ -106,7 +118,17 @@ func requireDeploymentScope(st *store.Store, next http.Handler) http.Handler {
 			return
 		}
 		id := chi.URLParam(r, "id")
-		if !authz.ScopeAllows(user.Role, user.Scope, authz.Resource{DeploymentID: id}) {
+		rec, err := st.GetDeployment(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "deployment not found")
+			return
+		}
+		if err != nil {
+			slog.Error("api: scope deployment", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if !authz.ScopeAllows(user.Role, user.Scope, authz.Resource{DeploymentID: rec.ID, Env: rec.Environment}) {
 			writeError(w, http.StatusNotFound, "deployment not found")
 			return
 		}
