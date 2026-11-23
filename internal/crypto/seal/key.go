@@ -15,6 +15,7 @@
 package seal
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -46,9 +47,11 @@ const envMasterKey = "OPSX_MASTER_KEY"
 func LoadOrCreateKey(path string, allowCreate bool) (Key, error) {
 	var zero Key
 
-	// 1. Try environment variable first.
-	if v := os.Getenv(envMasterKey); v != "" {
-		decoded, err := base64.StdEncoding.DecodeString(v)
+	// 1. Environment variable, then the key file. Callers that pick
+	// EnvSource or FileSource explicitly do not use this order.
+	raw, err := EnvSource(envMasterKey).Unwrap(context.Background())
+	if err == nil {
+		decoded, err := base64.StdEncoding.DecodeString(string(raw))
 		if err != nil {
 			return zero, fmt.Errorf("seal: decode env %s: %w", envMasterKey, err)
 		}
@@ -59,9 +62,12 @@ func LoadOrCreateKey(path string, allowCreate bool) (Key, error) {
 		copy(k[:], decoded)
 		return k, nil
 	}
+	if !errors.Is(err, errEnvEmpty) {
+		return zero, err
+	}
 
 	// 2. Try reading from file.
-	data, err := os.ReadFile(path)
+	data, err := FileSource(path).Unwrap(context.Background())
 	if err == nil {
 		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
 		if err != nil {
