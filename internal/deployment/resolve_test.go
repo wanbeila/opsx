@@ -525,7 +525,7 @@ func TestRetiredExternalYieldsToDeploymentName(t *testing.T) {
 		Replicas: 1, CreatedAt: now, UpdatedAt: now,
 	}))
 
-	_, _, err := svc.resolveDepTarget(ctx, pkgformat.RequireSpec{Provides: "postgres", Version: ">=16"}, "customer-pg")
+	_, _, err := svc.resolveDepTarget(ctx, store.DeploymentRecord{}, pkgformat.RequireSpec{Provides: "postgres", Version: ">=16"}, "customer-pg")
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "10.0.0.8")
 	require.Contains(t, err.Error(), "no running node")

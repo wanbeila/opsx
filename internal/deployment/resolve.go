@@ -202,7 +202,7 @@ func (s *Service) resolveDeps(ctx context.Context, dep store.DeploymentRecord, p
 			}
 			return nil, fmt.Errorf("deployment %s: required dependency %q is not bound", dep.Name, name)
 		}
-		outputs, depSecrets, err := s.resolveDepTarget(ctx, req, target)
+		outputs, depSecrets, err := s.resolveDepTarget(ctx, dep, req, target)
 		if err != nil {
 			return nil, fmt.Errorf("deployment %s: dependency %q (target %q): %w", dep.Name, name, target, err)
 		}
@@ -218,7 +218,7 @@ func (s *Service) resolveDeps(ctx context.Context, dep store.DeploymentRecord, p
 // the target's output map and any secret plaintexts (external secretRef
 // outputs). A deployment target must have exactly one running node; multiple
 // running nodes are rejected (multi-instance addressing is deferred to P3).
-func (s *Service) resolveDepTarget(ctx context.Context, req pkgformat.RequireSpec, target string) (map[string]any, []string, error) {
+func (s *Service) resolveDepTarget(ctx context.Context, dep store.DeploymentRecord, req pkgformat.RequireSpec, target string) (map[string]any, []string, error) {
 	if s.ext != nil {
 		es, err := s.ext.Get(ctx, target)
 		if err == nil && !es.Retired {
@@ -241,7 +241,7 @@ func (s *Service) resolveDepTarget(ctx context.Context, req pkgformat.RequireSpe
 
 	provider, err := s.deploymentByName(ctx, target)
 	if err != nil {
-		found, ferr := s.clusterMasterDeployment(ctx, target)
+		found, ferr := s.clusterMasterDeployment(ctx, dep.ID, target)
 		if ferr != nil {
 			return nil, nil, err
 		}
@@ -409,12 +409,20 @@ func (s *Service) loadClusterMembers(ctx context.Context, depID string) (map[str
 	return grouped, nil
 }
 
-// clusterMasterDeployment resolves a product component name to the deployment
-// that currently holds the master role.
-func (s *Service) clusterMasterDeployment(ctx context.Context, component string) (store.DeploymentRecord, error) {
-	var id string
+// clusterMasterDeployment resolves a component name to the master deployment
+// of the same product as dependentID. A component name shared by another
+// product is not a match.
+func (s *Service) clusterMasterDeployment(ctx context.Context, dependentID, component string) (store.DeploymentRecord, error) {
+	var product string
 	err := s.store.DB().QueryRowContext(ctx,
-		`SELECT deployment_id FROM cluster_members WHERE component = ? AND role = 'master'`, component).Scan(&id)
+		`SELECT product_name FROM product_components WHERE deployment_id = ?`, dependentID).Scan(&product)
+	if err != nil {
+		return store.DeploymentRecord{}, err
+	}
+	var id string
+	err = s.store.DB().QueryRowContext(ctx,
+		`SELECT deployment_id FROM cluster_members WHERE product_name = ? AND component = ? AND role = 'master'`,
+		product, component).Scan(&id)
 	if err != nil {
 		return store.DeploymentRecord{}, err
 	}

@@ -102,6 +102,51 @@ func TestDependentHostChangesOnlyAfterPromote(t *testing.T) {
 	require.NotContains(t, restart, "host=")
 }
 
+func TestDependentUsesOwnProductMaster(t *testing.T) {
+	st := openStore(t)
+	arts := newArts(t, st)
+	pg := putStubPackage(t, st, arts, "postgres", "17.5.0", stubOpts{})
+	appendPackageYAML(t, st, pg, `
+outputs:
+  host: "{{ (index .Members.master 0).Node.ip }}"
+cluster:
+  engine: postgres
+  failover: manual
+  roles:
+    master: { count: 1 }
+    replica: { count: 1 }
+`)
+	app := putStubPackage(t, st, arts, "app", "1.0.0", stubOpts{})
+	appendPackageYAML(t, st, app, `
+requires:
+  db:
+    provides: postgres
+    version: ">=15"
+`)
+	setPackageTemplate(t, st, app, "templates/app.conf.tmpl", "host={{ .Deps.db.host }}\n")
+	putBundle(t, st, "beta", "1.0.0", productPostgresBundle("beta", "1.0.0", false))
+	putBundle(t, st, "alpha", "1.0.0", productPostgresBundle("alpha", "1.0.0", true))
+	sessions := fakeSessions{}
+	for _, id := range []string{"C", "D"} {
+		createNode(t, st, id)
+		sessions[id] = &fakeAgent{}
+	}
+	saveFactsIP(t, st, "C", "10.9.0.1")
+	saveFactsIP(t, st, "D", "10.9.0.2")
+	svc := newTestService(t, st, sessions)
+	_, err := svc.Install(context.Background(), "beta", "1.0.0", InstallOptions{Topology: "pair"})
+	require.NoError(t, err)
+	for _, id := range []string{"A", "B"} {
+		createNode(t, st, id)
+		sessions[id] = &fakeAgent{}
+	}
+	saveFactsIP(t, st, "A", "10.1.0.1")
+	saveFactsIP(t, st, "B", "10.1.0.2")
+	_, err = svc.Install(context.Background(), "alpha", "1.0.0", InstallOptions{Topology: "pair"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"host=10.1.0.1\n"}, appConfWrites(t, st, "alpha-app"))
+}
+
 func TestPromoteRewritesDependents(t *testing.T) {
 	svc, st, replicaID := setupPromote(t)
 	err := svc.PromotePostgres(context.Background(), replicaID, 1<<20)
@@ -348,6 +393,31 @@ func memberRole(t *testing.T, st *store.Store, depID string) string {
 		`SELECT role FROM cluster_members WHERE deployment_id = ?`, depID,
 	).Scan(&role))
 	return role
+}
+
+func productPostgresBundle(name, version string, withApp bool) string {
+	components := "  postgres: { package: postgres, version: 17.5.0 }\n"
+	stages := "  - name: middleware\n    components: [postgres]\n"
+	place := "      postgres: { cluster: { master: 1, replica: 1 }, spread: true }\n"
+	bindings := ""
+	if withApp {
+		components += "  app: { package: app, version: 1.0.0 }\n"
+		stages += "  - name: app\n    components: [app]\n"
+		place += "      app: { count: 1 }\n"
+		bindings = "bindings:\n  app:\n    db: postgres\n"
+	}
+	return `apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Bundle
+metadata:
+  name: ` + name + `
+  version: ` + version + `
+components:
+` + components + bindings + `stages:
+` + stages + `topologies:
+  pair:
+    nodes: 2
+    place:
+` + place
 }
 
 const promoteBundle = `apiVersion: opsx.suaniao.tech/v1alpha1
