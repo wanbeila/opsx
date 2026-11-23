@@ -81,6 +81,10 @@ func createEnvironmentHandler(st *store.Store) http.HandlerFunc {
 			return
 		}
 		if err := st.CreateEnvironment(r.Context(), env); err != nil {
+			if errors.Is(err, store.ErrEnvironmentExists) {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
 			slog.Error("api: create environment", "name", env.Name, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return

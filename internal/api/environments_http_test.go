@@ -84,3 +84,29 @@ func TestEnvironmentWindowOverridesClosedSite(t *testing.T) {
 	require.NotContains(t, w.Body.String(), "变更窗口外")
 	require.NotEqual(t, http.StatusForbidden, w.Code, w.Body.String())
 }
+
+// TestCreateEnvironmentDuplicateIsConflict checks that posting an
+// environment name that already exists, including the seeded default,
+// is a conflict and does not insert a second row.
+func TestCreateEnvironmentDuplicateIsConflict(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	sess := newSession(t, st)
+
+	again := postTask(t, h, sess, "/api/v1/environments", map[string]any{"name": "default"})
+	require.Equal(t, http.StatusConflict, again.Code, again.Body.String())
+
+	created := postTask(t, h, sess, "/api/v1/environments", map[string]any{"name": "staging"})
+	require.Equal(t, http.StatusCreated, created.Code, created.Body.String())
+
+	dup := postTask(t, h, sess, "/api/v1/environments", map[string]any{"name": "staging"})
+	require.Equal(t, http.StatusConflict, dup.Code, dup.Body.String())
+
+	envs, err := st.ListEnvironments(context.Background())
+	require.NoError(t, err)
+	counts := map[string]int{}
+	for _, e := range envs {
+		counts[e.Name]++
+	}
+	require.Equal(t, map[string]int{"default": 1, "staging": 1}, counts)
+}

@@ -26,6 +26,10 @@ import (
 // environment that has not been created.
 var ErrEnvironmentNotFound = errors.New("环境不存在")
 
+// ErrEnvironmentExists is returned when creating an environment whose
+// name is already stored, including the seeded default.
+var ErrEnvironmentExists = errors.New("环境已存在")
+
 // Environment is one deployment environment on this control plane.
 // PromoteFrom empty means promotion is not required. WindowJSON and
 // FreezeJSON empty means the site change window and freeze still apply.
@@ -44,10 +48,20 @@ func (s *Store) CreateEnvironment(ctx context.Context, e Environment) error {
 	if e.Name == "" {
 		return fmt.Errorf("store: create environment: name is required")
 	}
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM environments WHERE name = ?`, e.Name).Scan(&n); err != nil {
+		return fmt.Errorf("store: create environment %q: %w", e.Name, err)
+	}
+	if n > 0 {
+		return ErrEnvironmentExists
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO environments (`+environmentColumns+`) VALUES (?, ?, ?, ?)`,
 		e.Name, e.PromoteFrom, e.WindowJSON, e.FreezeJSON)
 	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return ErrEnvironmentExists
+		}
 		return fmt.Errorf("store: create environment %q: %w", e.Name, err)
 	}
 	return nil
