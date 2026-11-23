@@ -202,6 +202,9 @@ var auditActions = map[string]string{
 var handlerOwnedAuditRoutes = map[string]bool{
 	"POST /api/v1/products/{name}/confirm-backup": true,
 	"POST /api/v1/commands":                       true,
+	// file.distribute records path and sha256 only; the request body
+	// also carries the file bytes, which must not be audited.
+	"POST /api/v1/files": true,
 }
 
 // handlerOwnsAudit reports whether the matched route's handler writes
