@@ -68,6 +68,26 @@ func (s *Store) GetEnvironment(ctx context.Context, name string) (Environment, e
 	return e, nil
 }
 
+// UpdateEnvironment replaces promote-from, window and freeze for an
+// existing environment. The name is the key and is not renamed.
+func (s *Store) UpdateEnvironment(ctx context.Context, e Environment) error {
+	e.Name = strings.TrimSpace(e.Name)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE environments SET promote_from = ?, window_json = ?, freeze_json = ? WHERE name = ?`,
+		e.PromoteFrom, e.WindowJSON, e.FreezeJSON, e.Name)
+	if err != nil {
+		return fmt.Errorf("store: update environment %q: %w", e.Name, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: update environment %q: %w", e.Name, err)
+	}
+	if n == 0 {
+		return ErrEnvironmentNotFound
+	}
+	return nil
+}
+
 // ListEnvironments returns every environment ordered by name.
 func (s *Store) ListEnvironments(ctx context.Context) ([]Environment, error) {
 	rows, err := s.db.QueryContext(ctx,

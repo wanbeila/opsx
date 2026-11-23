@@ -600,6 +600,25 @@ export function putSettings(settings: SettingsMap) {
   return client.put<{ settings: SettingsMap; defaults: SettingsMap }>('/settings', { settings })
 }
 
+export interface EnvironmentView {
+  name: string
+  promote_from: string
+  window_json: string
+  freeze_json: string
+}
+
+export function getEnvironments() {
+  return client.get<{ environments: EnvironmentView[] }>('/environments')
+}
+
+export function createEnvironment(body: EnvironmentView) {
+  return client.post<EnvironmentView>('/environments', body)
+}
+
+export function putEnvironment(name: string, body: Omit<EnvironmentView, 'name'>) {
+  return client.put<EnvironmentView>(`/environments/${encodeURIComponent(name)}`, body)
+}
+
 // ---- Config groups (internal/api/configgroups.go, M3-P2 Task 10 contract) ----
 
 export interface ConfigGroupView {

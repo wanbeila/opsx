@@ -83,6 +83,7 @@ func (s *Service) PendingBackups(ctx context.Context, productName string) ([]Bac
 // deploying and is upgraded with its stage; the audit trail is written by
 // the API layer, the service only logs the confirmation.
 func (s *Service) ConfirmBackup(ctx context.Context, productName, component, backupID, operator string) error {
+	ctx = s.bindProductEnvironment(ctx, productName)
 	if err := s.enforceChange(ctx); err != nil {
 		return err
 	}

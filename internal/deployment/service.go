@@ -47,6 +47,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/change"
 	"github.com/suaniao-tech/opsx/internal/config"
 	"github.com/suaniao-tech/opsx/internal/deploy"
 	"github.com/suaniao-tech/opsx/internal/external"
@@ -118,6 +119,18 @@ func (s *Service) enforceChange(ctx context.Context) error {
 		return nil
 	}
 	return s.changeGate(ctx)
+}
+
+// bindEnvironment attaches the deployment's environment so the change
+// gate can prefer that environment's window and freeze. A missing
+// deployment leaves ctx unchanged; the gate still runs, and the caller
+// reports the missing record afterward.
+func (s *Service) bindEnvironment(ctx context.Context, depID string) context.Context {
+	rec, err := s.store.GetDeployment(ctx, depID)
+	if err != nil || strings.TrimSpace(rec.Environment) == "" {
+		return ctx
+	}
+	return change.WithEnvironment(ctx, rec.Environment)
 }
 
 // CheckChange runs the change-window and freeze gate. A nil gate allows
@@ -265,6 +278,7 @@ func (s *Service) Nodes(ctx context.Context, depID string) ([]store.DeploymentNo
 // remaining batches are skipped and those nodes stay pending. A non-nil error
 // summarizes any failed nodes; a cancelled context aborts the rollout.
 func (s *Service) Deploy(ctx context.Context, depID string) error {
+	ctx = s.bindEnvironment(ctx, depID)
 	if err := s.enforceChange(ctx); err != nil {
 		return err
 	}
@@ -636,6 +650,7 @@ func (s *Service) deployNode(ctx context.Context, rec store.DeploymentRecord, dp
 // left untouched keep their old state. A non-nil error summarizes nodes
 // that did not reach the new version (rolled_back included).
 func (s *Service) Upgrade(ctx context.Context, depID, newPackageID string) error {
+	ctx = s.bindEnvironment(ctx, depID)
 	if err := s.enforceChange(ctx); err != nil {
 		return err
 	}
@@ -924,6 +939,7 @@ func (s *Service) runRollbackTask(ctx context.Context, rec store.DeploymentRecor
 // compose file identity. This is correct while upgrades stay within one
 // package name; cross-package rollback boundaries are deferred to P3.
 func (s *Service) Rollback(ctx context.Context, depID string) error {
+	ctx = s.bindEnvironment(ctx, depID)
 	if err := s.enforceChange(ctx); err != nil {
 		return err
 	}

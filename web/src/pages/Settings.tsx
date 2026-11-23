@@ -15,7 +15,16 @@ import {
   Switch,
   message,
 } from 'antd'
-import { apiErrorMessage, getSettings, putSettings, type SettingsMap } from '../api/client'
+import {
+  apiErrorMessage,
+  createEnvironment,
+  getEnvironments,
+  getSettings,
+  putEnvironment,
+  putSettings,
+  type EnvironmentView,
+  type SettingsMap,
+} from '../api/client'
 
 // The backend stores every setting as a string (internal/api/settings.go).
 // Duration options stay strings in the form (Go-style durations such as
@@ -108,6 +117,58 @@ function toFormValues(settings: SettingsMap, defaults: SettingsMap): SettingsFor
   }
 }
 
+interface EnvironmentDraft {
+  name: string
+  promote_from: string
+  own_window: boolean
+  window_enabled: boolean
+  window_days: number[]
+  window_start: string
+  window_end: string
+  own_freeze: boolean
+  frozen: boolean
+  freeze_reason: string
+}
+
+function draftFrom(env: EnvironmentView): EnvironmentDraft {
+  const window = parseJSON<WindowJSON>(env.window_json, {
+    enabled: false,
+    days: [0, 1, 2, 3, 4, 5, 6],
+    start: '22:00',
+    end: '06:00',
+  })
+  const freeze = parseJSON<FreezeJSON>(env.freeze_json, { frozen: false, reason: '' })
+  return {
+    name: env.name,
+    promote_from: env.promote_from ?? '',
+    own_window: Boolean(env.window_json),
+    window_enabled: Boolean(window.enabled),
+    window_days: Array.isArray(window.days) ? window.days : [0, 1, 2, 3, 4, 5, 6],
+    window_start: window.start || '22:00',
+    window_end: window.end || '06:00',
+    own_freeze: Boolean(env.freeze_json),
+    frozen: Boolean(freeze.frozen),
+    freeze_reason: freeze.reason ?? '',
+  }
+}
+
+function draftPayload(env: EnvironmentDraft) {
+  return {
+    promote_from: env.promote_from.trim(),
+    window_json: env.own_window
+      ? JSON.stringify({
+          enabled: env.window_enabled,
+          days: env.window_days ?? [],
+          start: env.window_start.trim(),
+          end: env.window_end.trim(),
+        })
+      : '',
+    freeze_json: env.own_freeze
+      ? JSON.stringify({ frozen: env.frozen, reason: env.freeze_reason.trim() })
+      : '',
+  }
+}
+
 function changeFields(windowRaw: string, freezeRaw: string, intervalRaw: string) {
   const window = parseJSON<WindowJSON>(windowRaw, {
     enabled: false,
@@ -149,6 +210,8 @@ export default function Settings() {
   const [defaults, setDefaults] = useState<SettingsMap>({})
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [environments, setEnvironments] = useState<EnvironmentDraft[]>([])
+  const [newEnvName, setNewEnvName] = useState('')
 
   const heartbeatInterval = Form.useWatch('heartbeat_interval', form)
   const heartbeatMisses = Form.useWatch('heartbeat_misses', form)
@@ -160,6 +223,8 @@ export default function Settings() {
       const nextDefaults = res.data.defaults ?? {}
       setDefaults(nextDefaults)
       form.setFieldsValue(toFormValues(res.data.settings ?? {}, nextDefaults))
+      const envRes = await getEnvironments()
+      setEnvironments((envRes.data.environments ?? []).map(draftFrom))
     } catch (err) {
       messageApi.error(apiErrorMessage(err, '加载系统设置失败'))
     } finally {
@@ -177,6 +242,13 @@ export default function Settings() {
       values = await form.validateFields()
     } catch {
       return // validation errors are rendered inline by the Form
+    }
+    for (const env of environments) {
+      if (!env.own_window) continue
+      if (!CLOCK_PATTERN.test(env.window_start.trim()) || !CLOCK_PATTERN.test(env.window_end.trim())) {
+        messageApi.error(`${env.name} 的窗口时间需为 HH:MM`)
+        return
+      }
     }
     setSaving(true)
     try {
@@ -207,9 +279,38 @@ export default function Settings() {
       const nextDefaults = res.data.defaults ?? {}
       setDefaults(nextDefaults)
       form.setFieldsValue(toFormValues(res.data.settings ?? {}, nextDefaults))
+      for (const env of environments) {
+        await putEnvironment(env.name, draftPayload(env))
+      }
+      const envRes = await getEnvironments()
+      setEnvironments((envRes.data.environments ?? []).map(draftFrom))
       messageApi.success('设置已保存')
     } catch (err) {
       messageApi.error(apiErrorMessage(err, '保存设置失败'))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const patchEnvironment = (name: string, patch: Partial<EnvironmentDraft>) => {
+    setEnvironments((prev) => prev.map((env) => (env.name === name ? { ...env, ...patch } : env)))
+  }
+
+  const handleAddEnvironment = async () => {
+    const name = newEnvName.trim()
+    if (!name) {
+      messageApi.error('请输入环境名')
+      return
+    }
+    setSaving(true)
+    try {
+      await createEnvironment({ name, promote_from: '', window_json: '', freeze_json: '' })
+      setNewEnvName('')
+      const envRes = await getEnvironments()
+      setEnvironments((envRes.data.environments ?? []).map(draftFrom))
+      messageApi.success('环境已添加')
+    } catch (err) {
+      messageApi.error(apiErrorMessage(err, '添加环境失败'))
     } finally {
       setSaving(false)
     }
@@ -390,6 +491,100 @@ export default function Settings() {
                 >
                   <InputNumber min={30} step={30} precision={0} style={{ width: '100%' }} />
                 </Form.Item>
+              </Card>
+            </Col>
+
+            <Col xs={24}>
+              <Card title="环境与晋级">
+                <Space.Compact style={{ width: '100%', maxWidth: 420, marginBottom: 8 }}>
+                  <Input
+                    value={newEnvName}
+                    placeholder="新环境名，例如 test"
+                    onChange={(e) => setNewEnvName(e.target.value)}
+                    onPressEnter={() => void handleAddEnvironment()}
+                  />
+                  <Button onClick={() => void handleAddEnvironment()} disabled={loading || saving}>
+                    添加
+                  </Button>
+                </Space.Compact>
+                {environments.map((env) => (
+                  <div key={env.name} style={{ borderTop: '1px solid #f0f0f0', marginTop: 16, paddingTop: 16 }}>
+                    <div style={{ fontWeight: 600, marginBottom: 12 }}>{env.name}</div>
+                    <Form.Item
+                      label="晋级来源"
+                      extra="留空表示不强制。填写后，安装或升级到这个环境之前，同一产品版本必须先在来源环境成功部署。"
+                    >
+                      <Input
+                        value={env.promote_from}
+                        placeholder="例如 test"
+                        onChange={(e) => patchEnvironment(env.name, { promote_from: e.target.value })}
+                      />
+                    </Form.Item>
+                    <Form.Item
+                      label="使用环境自己的变更窗口"
+                      extra="关闭时沿用上方站点变更窗口。开启后，只认这里的时间段。"
+                    >
+                      <Switch
+                        checked={env.own_window}
+                        onChange={(checked) => patchEnvironment(env.name, { own_window: checked })}
+                      />
+                    </Form.Item>
+                    {env.own_window && (
+                      <>
+                        <Form.Item label="启用该窗口" extra="关闭时该环境全天允许变更。">
+                          <Switch
+                            checked={env.window_enabled}
+                            onChange={(checked) => patchEnvironment(env.name, { window_enabled: checked })}
+                          />
+                        </Form.Item>
+                        <Form.Item label="允许变更的星期">
+                          <Checkbox.Group
+                            options={WEEKDAYS}
+                            value={env.window_days}
+                            onChange={(days) => patchEnvironment(env.name, { window_days: days as number[] })}
+                          />
+                        </Form.Item>
+                        <Form.Item label="窗口开始">
+                          <Input
+                            value={env.window_start}
+                            placeholder="22:00"
+                            onChange={(e) => patchEnvironment(env.name, { window_start: e.target.value })}
+                          />
+                        </Form.Item>
+                        <Form.Item label="窗口结束（不含该分钟）">
+                          <Input
+                            value={env.window_end}
+                            placeholder="06:00"
+                            onChange={(e) => patchEnvironment(env.name, { window_end: e.target.value })}
+                          />
+                        </Form.Item>
+                      </>
+                    )}
+                    <Form.Item label="使用环境自己的冻结" extra="关闭时沿用站点冻结。开启后，以这里的开关为准。">
+                      <Switch
+                        checked={env.own_freeze}
+                        onChange={(checked) => patchEnvironment(env.name, { own_freeze: checked })}
+                      />
+                    </Form.Item>
+                    {env.own_freeze && (
+                      <>
+                        <Form.Item label="冻结该环境" extra="冻结后该环境的变更被拒绝，override 也不能放行。">
+                          <Switch
+                            checked={env.frozen}
+                            onChange={(checked) => patchEnvironment(env.name, { frozen: checked })}
+                          />
+                        </Form.Item>
+                        <Form.Item label="冻结原因">
+                          <Input
+                            value={env.freeze_reason}
+                            placeholder="例如：版本发布冻结"
+                            onChange={(e) => patchEnvironment(env.name, { freeze_reason: e.target.value })}
+                          />
+                        </Form.Item>
+                      </>
+                    )}
+                  </div>
+                ))}
               </Card>
             </Col>
 

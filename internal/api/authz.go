@@ -120,7 +120,14 @@ func requireDeploymentScope(st *store.Store, next http.Handler) http.Handler {
 		id := chi.URLParam(r, "id")
 		rec, err := st.GetDeployment(r.Context(), id)
 		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "deployment not found")
+			// The row is gone. Callers who may name this id still reach the
+			// handler, which reports 501, 404, or an approval conflict.
+			// A binding that excludes the id is told it does not exist.
+			if !authz.ScopeAllows(user.Role, user.Scope, authz.Resource{DeploymentID: id}) {
+				writeError(w, http.StatusNotFound, "deployment not found")
+				return
+			}
+			next.ServeHTTP(w, r)
 			return
 		}
 		if err != nil {

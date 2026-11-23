@@ -120,6 +120,40 @@ func TestGateNilNoop(t *testing.T) {
 	require.NotContains(t, err.Error(), "冻结")
 }
 
+func TestEnvironmentWindowOverridesSite(t *testing.T) {
+	st := openStore(t)
+	ctx := context.Background()
+	noon := clock(12, 0)
+	require.NoError(t, st.PutSetting(ctx, "change_window",
+		`{"enabled":true,"days":[0,1,2,3,4,5,6],"start":"00:00","end":"23:59"}`))
+	require.NoError(t, st.CreateEnvironment(ctx, store.Environment{
+		Name:       "prod",
+		WindowJSON: `{"enabled":true,"days":[0,1,2,3,4,5,6],"start":"00:00","end":"01:00"}`,
+	}))
+	require.NoError(t, st.CreateEnvironment(ctx, store.Environment{Name: "open"}))
+
+	err := change.CheckOverride(change.WithEnvironment(ctx, "prod"), st, noon)
+	require.EqualError(t, err, "变更窗口外，需 override")
+	require.NoError(t, change.CheckOverride(change.WithEnvironment(ctx, "open"), st, noon))
+
+	require.NoError(t, st.CreateEnvironment(ctx, store.Environment{
+		Name:       "frozen",
+		FreezeJSON: `{"frozen":true,"reason":"环境冻结"}`,
+	}))
+	err = change.CheckOverride(change.WithEnvironment(ctx, "frozen"), st, noon)
+	require.EqualError(t, err, "环境冻结")
+
+	require.NoError(t, st.PutSetting(ctx, "change_freeze", `{"frozen":true,"reason":"站点冻结"}`))
+	err = change.CheckOverride(change.WithEnvironment(ctx, "open"), st, noon)
+	require.EqualError(t, err, "站点冻结")
+
+	require.NoError(t, st.CreateEnvironment(ctx, store.Environment{
+		Name:       "thawed",
+		FreezeJSON: `{"frozen":false}`,
+	}))
+	require.NoError(t, change.CheckOverride(change.WithEnvironment(ctx, "thawed"), st, noon))
+}
+
 func putNightWindow(t *testing.T, st *store.Store) {
 	t.Helper()
 	require.NoError(t, st.PutSetting(context.Background(), "change_window",

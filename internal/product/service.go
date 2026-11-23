@@ -36,6 +36,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/suaniao-tech/opsx/internal/change"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/env"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
@@ -81,6 +82,20 @@ func (s *Service) enforceChange(ctx context.Context) error {
 // the change.
 func (s *Service) CheckChange(ctx context.Context) error {
 	return s.enforceChange(ctx)
+}
+
+// bindProductEnvironment attaches the installed product's environment so
+// the change gate can prefer that environment's window and freeze. A
+// missing product leaves ctx unchanged.
+func (s *Service) bindProductEnvironment(ctx context.Context, productName string) context.Context {
+	if _, err := s.store.GetInstalledProduct(ctx, productName); err != nil {
+		return ctx
+	}
+	name, err := s.environmentOf(ctx, productName)
+	if err != nil || strings.TrimSpace(name) == "" {
+		return ctx
+	}
+	return change.WithEnvironment(ctx, name)
 }
 
 // environmentOf returns the environment of the product's deployments.
@@ -136,6 +151,7 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 	if err := env.CheckPromotion(ctx, s.store, envName, bundleName, version); err != nil {
 		return nil, err
 	}
+	ctx = change.WithEnvironment(ctx, envName)
 	if err := s.enforceChange(ctx); err != nil {
 		return nil, err
 	}
