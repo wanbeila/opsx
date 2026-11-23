@@ -366,21 +366,23 @@ func runPackageAgent(t *testing.T, e *taskEnv, workDir, cacheDir string) {
 	agentCtx, agentCancel := context.WithCancel(context.Background())
 	agentLog := &syncBuffer{}
 	agentDone := make(chan error, 1)
+	opts := agent.Options{
+		Config: e.cfg,
+		Policy: agent.Policy{
+			Mode:    agent.ModeManage,
+			Paths:   agent.Paths{Writable: []string{workDir}},
+			Systemd: agent.Systemd{UnitPrefix: "opsx-"},
+		},
+		Timing:                wire.Timing{Interval: 100 * time.Millisecond},
+		MetricsInterval:       time.Hour,
+		WALDir:                filepath.Join(e.agentDir, "wal"),
+		ArtifactCacheDir:      cacheDir,
+		ArtifactCacheMaxBytes: 64 << 20,
+		Logger:                slog.New(slog.NewTextHandler(agentLog, nil)),
+	}
+	opts = startLocalExec(t, agentCtx, opts)
 	go func() {
-		agentDone <- agent.Run(agentCtx, agent.Options{
-			Config: e.cfg,
-			Policy: agent.Policy{
-				Mode:    agent.ModeManage,
-				Paths:   agent.Paths{Writable: []string{workDir}},
-				Systemd: agent.Systemd{UnitPrefix: "opsx-"},
-			},
-			Timing:                wire.Timing{Interval: 100 * time.Millisecond},
-			MetricsInterval:       time.Hour,
-			WALDir:                filepath.Join(e.agentDir, "wal"),
-			ArtifactCacheDir:      cacheDir,
-			ArtifactCacheMaxBytes: 64 << 20,
-			Logger:                slog.New(slog.NewTextHandler(agentLog, nil)),
-		})
+		agentDone <- agent.Run(agentCtx, opts)
 	}()
 	t.Cleanup(func() {
 		agentCancel()

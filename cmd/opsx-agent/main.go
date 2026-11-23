@@ -22,7 +22,9 @@ import (
 )
 
 func main() {
-	if err := cli.NewAgentCommand().Execute(); err != nil {
+	cmd := cli.NewAgentCommand()
+	cmd.AddCommand(newExecCommand())
+	if err := cmd.Execute(); err != nil {
 		os.Exit(1)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -41,6 +42,7 @@ import (
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/agent/artifact"
+	"github.com/suaniao-tech/opsx/internal/agent/execd"
 	"github.com/suaniao-tech/opsx/internal/agent/facts"
 	"github.com/suaniao-tech/opsx/internal/agent/metrics"
 	"github.com/suaniao-tech/opsx/internal/agent/probe"
@@ -98,6 +100,13 @@ type Options struct {
 	// entries first.
 	ArtifactCacheDir      string
 	ArtifactCacheMaxBytes int64
+
+	// ExecSocket is the execution process socket. Empty uses
+	// execd.DefaultSocket. ExecDial, when set, replaces the dial
+	// (tests inject a net.Pipe listener). The network process never
+	// runs a module locally when the dial fails.
+	ExecSocket string
+	ExecDial   func(context.Context) (net.Conn, error)
 }
 
 // withDefaults fills zero-valued options.
@@ -196,26 +205,12 @@ func Run(ctx context.Context, o Options) error {
 	// 3. Task engine: the registry enforces the local policy and the
 	// executor persists task state under StateDir. Both are shared
 	// across reconnects so running tasks stay cancellable and
-	// idempotency records survive session changes.
+	// idempotency records survive session changes. Steps are dispatched
+	// to the execution process; this process does not call Execute.
 	p := o.Policy
-	reg := task.NewRegistry(p.Mode, p.Modules.Allow, p.Paths.Writable, p.Systemd.UnitPrefix)
-	reg.Register(task.NewFileWrite())
-	reg.Register(task.NewFileDistribute(p.Paths.Writable))
-	reg.Register(task.NewBackupRun())
-	reg.Register(task.NewFileExtract())
-	reg.Register(task.NewExecCommand())
-	reg.Register(task.NewCommandExec(p.AdhocCommand.Enabled, p.AdhocCommand.ReadonlyAllowlist))
-	reg.Register(task.NewSystemd("start"))
-	reg.Register(task.NewSystemd("stop"))
-	reg.Register(task.NewSystemd("restart"))
-	reg.Register(task.NewSystemdInstall())
-	reg.Register(task.NewHealthWait())
-	artifactCache := artifact.NewCache(o.ArtifactCacheDir, o.ArtifactCacheMaxBytes)
-	fetcher := NewFetcher(o.Config.Servers, o.Config.PKIDir, artifactCache)
-	if len(o.Config.Relays) > 0 {
-		if err := fetcher.UseRelay(o.Config.Relays[0]); err != nil {
-			return err
-		}
+	reg, fetcher, artifactCache, err := buildTaskRegistry(o)
+	if err != nil {
+		return err
 	}
 	r.fetcher = fetcher
 	if r.role == pki.RoleRelay {
@@ -233,34 +228,14 @@ func Run(ctx context.Context, o Options) error {
 			}
 		}()
 	}
-	reg.Register(task.NewArtifactFetch(fetcher))
-	// Baseline modules (M2-P3): the node-level system baseline steps
-	// used by the built-in server-baseline package. Like the other
-	// modules they are gated by mode=manage and Modules.Allow.
-	reg.Register(task.NewHostnameSet())
-	reg.Register(task.NewUserCreate())
-	reg.Register(task.NewSysctlSet())
-	reg.Register(task.NewUlimitSet())
-	reg.Register(task.NewTimeSync())
-	reg.Register(task.NewSwapOff())
-	reg.Register(task.NewFirewallOpen())
-	reg.Register(task.NewSelinuxCheck())
-	reg.Register(task.NewDiskIdentify())
-	// Deployment modules (M3-P1): offline image import, atomic current
-	// symlink switch and compose lifecycle for the deployment runtimes.
-	reg.Register(task.NewDockerLoad())
-	reg.Register(task.NewReleaseSwitch())
-	reg.Register(task.NewComposeUp())
-	reg.Register(task.NewComposeDown())
-	// Drift detection (M3-P4): read-only expected-hash comparison of
-	// managed config files. Like the write modules it is gated by
-	// mode=manage, Modules.Allow and the writable path prefixes.
-	reg.Register(task.NewDriftCheck())
 	maxConcurrent := p.MaxConcurrentTasks
 	if maxConcurrent <= 0 {
 		maxConcurrent = 2
 	}
 	r.exec = task.NewExecutor(reg, o.Config.StateDir, maxConcurrent, r.log)
+	// Tasks received on the network are written to the execution
+	// process. Module.Execute is not called in this process.
+	r.exec.SetStepRunner(r.dispatchStep)
 
 	// 4. Metrics pipeline: the host collector and the offline WAL are
 	// shared across reconnects. The node ID is the certificate's
@@ -342,6 +317,36 @@ type runner struct {
 	collector metrics.Collector
 	wal       *metrics.WAL
 	exec      *task.Executor
+}
+
+// dialExec opens the execution process. A missing listener is reported
+// by dispatchStep as 执行进程不可用; this process does not run the step.
+func (r *runner) dialExec(ctx context.Context) (net.Conn, error) {
+	if r.opts.ExecDial != nil {
+		return r.opts.ExecDial(ctx)
+	}
+	socket := r.opts.ExecSocket
+	if socket == "" {
+		socket = execd.DefaultSocket
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, "unix", socket)
+}
+
+// dispatchStep is the network process step body. It writes the step to
+// the execution socket and waits for the result. It does not call the
+// module registered in this process.
+func (r *runner) dispatchStep(ctx context.Context, taskID string, step *agentv1.Step, emit func(string)) (json.RawMessage, error) {
+	conn, err := r.dialExec(ctx)
+	if err != nil {
+		return nil, execd.ErrExecUnavailable
+	}
+	defer conn.Close()
+	spec := &agentv1.TaskSpec{TaskId: taskID, Steps: []*agentv1.Step{step}}
+	if err := execd.Dispatch(ctx, conn, spec); err != nil {
+		return nil, err
+	}
+	return execd.ReadStepResult(ctx, conn, emit)
 }
 
 // loadPKI reads ca.crt, node.crt and node.key from the PKI dir and builds

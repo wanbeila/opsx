@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
@@ -68,6 +69,12 @@ type CachedTask struct {
 	StepResults map[string]json.RawMessage `json:"step_results,omitempty"`
 }
 
+// StepRunner executes one step without calling Module.Execute. The
+// network process installs a runner that only writes the step to the
+// execution socket. A nil runner keeps the in-process module call used
+// by the execution process and by unit tests.
+type StepRunner func(ctx context.Context, taskID string, step *agentv1.Step, emit func(line string)) (json.RawMessage, error)
+
 // Executor runs task specs step by step with local policy checks,
 // per-step timeouts, cancellation, idempotent replay and durable event
 // persistence. It is safe for concurrent use.
@@ -80,7 +87,13 @@ type Executor struct {
 	// mu guards active and all cached-task file writes.
 	mu     sync.Mutex
 	active map[string]*activeTask
+
+	// stepRunner, when set, replaces Module.Execute. Stored atomically
+	// so SetStepRunner can race with Run.
+	stepRunner atomic.Value // stepRunnerBox
 }
+
+type stepRunnerBox struct{ fn StepRunner }
 
 // activeTask is the in-flight state of one Run call.
 type activeTask struct {
@@ -107,6 +120,23 @@ func NewExecutor(reg *Registry, stateDir string, maxConcurrent int, logger *slog
 		logger:        logger,
 		active:        make(map[string]*activeTask),
 	}
+}
+
+// SetStepRunner installs the step body used instead of Module.Execute.
+// The network process sets a runner that dispatches to the execution
+// socket and does not run the module in this process. Passing nil
+// restores in-process execution.
+func (e *Executor) SetStepRunner(runner StepRunner) {
+	e.stepRunner.Store(stepRunnerBox{fn: runner})
+}
+
+func (e *Executor) currentRunner() StepRunner {
+	v := e.stepRunner.Load()
+	if v == nil {
+		return nil
+	}
+	box, _ := v.(stepRunnerBox)
+	return box.fn
 }
 
 // Run executes spec's steps in order, emitting events through emit
@@ -247,8 +277,7 @@ func (e *Executor) runStep(ctx context.Context, at *activeTask, step *agentv1.St
 			timeout = time.Duration(step.TimeoutSeconds) * time.Second
 		}
 		stepCtx, cancel := context.WithTimeout(ctx, timeout)
-		var result json.RawMessage
-		result, err = mod.Execute(stepCtx, step.Args, func(line string) {
+		logFn := func(line string) {
 			ev := &agentv1.TaskEvent{StepId: step.Id, Type: EventLog, Message: line}
 			if lerr := e.record(at, ev, emit); lerr != nil {
 				// Log lines are best effort; a later structural event
@@ -256,7 +285,15 @@ func (e *Executor) runStep(ctx context.Context, at *activeTask, step *agentv1.St
 				e.logger.Error("task: persist log event failed",
 					"task_id", taskID, "step_id", step.Id, "error", lerr)
 			}
-		})
+		}
+		var result json.RawMessage
+		if runner := e.currentRunner(); runner != nil {
+			// Network process: the step is written to the execution
+			// socket. Module.Execute stays in the execution process.
+			result, err = runner(stepCtx, taskID, step, logFn)
+		} else {
+			result, err = mod.Execute(stepCtx, step.Args, logFn)
+		}
 		cancel()
 		if err == nil {
 			e.mu.Lock()
