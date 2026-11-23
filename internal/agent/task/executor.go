@@ -237,7 +237,7 @@ func (e *Executor) runSteps(ctx context.Context, at *activeTask, emit func(*agen
 // runStep policy-checks and executes one step, recording its outcome.
 func (e *Executor) runStep(ctx context.Context, at *activeTask, step *agentv1.Step, emit func(*agentv1.TaskEvent)) error {
 	taskID := at.cached.Spec.TaskId
-	mod, err := e.reg.Get(step.Module)
+	mod, err := e.reg.Must(step.Module)
 	if err == nil {
 		err = e.reg.CheckPolicy(step.Module, step.Args)
 	}
