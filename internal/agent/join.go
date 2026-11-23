@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
+	"github.com/suaniao-tech/opsx/internal/crypto/suite"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/fsutil"
 	"github.com/suaniao-tech/opsx/internal/identity"
@@ -109,12 +110,14 @@ func Join(ctx context.Context, o JoinOptions) (JoinResult, error) {
 	// 3. All further requests trust only the pinned CA, TLS 1.3 only.
 	roots := x509.NewCertPool()
 	roots.AddCert(caCert)
+	tlsCfg, err := openStdConfig(tls.Certificate{})
+	if err != nil {
+		return JoinResult{}, err
+	}
+	tlsCfg.RootCAs = roots
 	client := &http.Client{
-		Timeout: joinHTTPTimeout,
-		Transport: joinTransport(&tls.Config{
-			RootCAs:    roots,
-			MinVersion: tls.VersionTLS13,
-		}, o.Via),
+		Timeout:   joinHTTPTimeout,
+		Transport: joinTransport(tlsCfg, o.Via),
 	}
 
 	// 4. Generate the node key and CSR locally; the key never leaves this
@@ -216,12 +219,14 @@ func Join(ctx context.Context, o JoinOptions) (JoinResult, error) {
 // immediately pins the certificate by fingerprint, which is what
 // establishes trust. TLS 1.3 is still required.
 func fetchCA(ctx context.Context, server, via string) ([]byte, error) {
+	tlsCfg, err := openStdConfig(tls.Certificate{})
+	if err != nil {
+		return nil, err
+	}
+	tlsCfg.InsecureSkipVerify = true // one-time CA fetch; pinned right after
 	client := &http.Client{
-		Timeout: joinHTTPTimeout,
-		Transport: joinTransport(&tls.Config{
-			InsecureSkipVerify: true, // one-time CA fetch; pinned right after
-			MinVersion:         tls.VersionTLS13,
-		}, via),
+		Timeout:   joinHTTPTimeout,
+		Transport: joinTransport(tlsCfg, via),
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server+caPath, nil)
 	if err != nil {
@@ -240,6 +245,17 @@ func fetchCA(ctx context.Context, server, via string) ([]byte, error) {
 		return nil, fmt.Errorf("agent: fetch CA: server returned %s: %s", resp.Status, bytes.TrimSpace(body))
 	}
 	return body, nil
+}
+
+// openStdConfig returns a TLS 1.3 config from the standard suite.
+// A zero certificate leaves the server certificate unset so client
+// callers can set trust anchors and client certificates themselves.
+func openStdConfig(cert tls.Certificate) (*tls.Config, error) {
+	cs, err := suite.Open("std")
+	if err != nil {
+		return nil, err
+	}
+	return cs.ServerTLS(cert)
 }
 
 // joinTransport dials via when it is set and otherwise dials the URL host.

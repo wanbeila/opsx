@@ -378,13 +378,15 @@ func (r *runner) loadPKI() error {
 	r.cert = &tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: key, Leaf: cert}
 	r.roots = x509.NewCertPool()
 	r.roots.AddCert(caCert)
-	r.tlsCfg = &tls.Config{
-		RootCAs:    r.roots,
-		MinVersion: tls.VersionTLS13,
-		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			return r.currentCert(), nil
-		},
+	tlsCfg, err := openStdConfig(tls.Certificate{})
+	if err != nil {
+		return err
 	}
+	tlsCfg.RootCAs = r.roots
+	tlsCfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		return r.currentCert(), nil
+	}
+	r.tlsCfg = tlsCfg
 	return nil
 }
 

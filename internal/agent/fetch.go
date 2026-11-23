@@ -353,16 +353,16 @@ func (f *Fetcher) httpClient() (*http.Client, error) {
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(caCert)
+	tlsCfg, err := openStdConfig(tls.Certificate{})
+	if err != nil {
+		return nil, err
+	}
+	tlsCfg.RootCAs = roots
+	tlsCfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		return loadFetchCert(f.pkiDir)
+	}
 	f.client = &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				RootCAs:    roots,
-				MinVersion: tls.VersionTLS13,
-				GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-					return loadFetchCert(f.pkiDir)
-				},
-			},
-		},
+		Transport: &http.Transport{TLSClientConfig: tlsCfg},
 	}
 	return f.client, nil
 }

@@ -45,6 +45,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/config"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
+	"github.com/suaniao-tech/opsx/internal/crypto/suite"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/drift"
 	"github.com/suaniao-tech/opsx/internal/enroll"
@@ -305,12 +306,17 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	}
 	clientCAs := x509.NewCertPool()
 	clientCAs.AddCert(ca.Cert)
-	s.tlsCfg = &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		ClientAuth:   tls.VerifyClientCertIfGiven,
-		ClientCAs:    clientCAs,
-		Certificates: []tls.Certificate{pair},
+	cryptoSuite, err := suite.Open("std")
+	if err != nil {
+		return fail(err)
 	}
+	tlsCfg, err := cryptoSuite.ServerTLS(pair)
+	if err != nil {
+		return fail(err)
+	}
+	tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
+	tlsCfg.ClientCAs = clientCAs
+	s.tlsCfg = tlsCfg
 
 	enrollSvc := &enroll.Service{Store: st, CA: ca, CertTTL: o.CertTTL}
 	enrollHandler := enrollSvc.Handler()
