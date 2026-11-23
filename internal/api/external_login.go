@@ -15,7 +15,9 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -162,11 +164,67 @@ func (a *authAPI) acceptExternalUser(w http.ResponseWriter, r *http.Request, use
 	http.Redirect(w, r, "/nodes", http.StatusFound)
 }
 
+func (a *authAPI) ldapLogin(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxLoginBodyBytes))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.Username == "" || req.Password == "" {
+		writeError(w, http.StatusBadRequest, "username and password required")
+		return
+	}
+	ctx := r.Context()
+	params := `{"provider":"ldap"}`
+	count, last, err := a.st.GetLoginFailures(ctx, req.Username)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if count > 0 && time.Since(last) >= loginFailureWindow {
+		if err := a.st.ClearLoginFailures(ctx, req.Username); err != nil {
+			slog.Error("api: clear expired login failures", "username", req.Username, "error", err)
+		}
+		count = 0
+	}
+	if count >= maxLoginFailures {
+		a.auditAuth(r, "user.login", req.Username, params, "failure")
+		writeError(w, http.StatusTooManyRequests, "too many login attempts, try again later")
+		return
+	}
+	id, err := auth.LoginLDAP(ctx, a.externalDB(), req.Username, req.Password)
+	switch {
+	case errors.Is(err, auth.ErrLDAPDisabled):
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	case err != nil:
+		slog.Error("api: ldap login", "username", req.Username, "error", err)
+		a.auditAuth(r, "user.login", req.Username, params, "failure")
+		if errors.Is(err, auth.ErrExternalIdentityUnknown) || errors.Is(err, auth.ErrLDAPTLS) {
+			writeError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		writeError(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+	a.completeExternalLogin(w, r, id, params, false)
+}
+
 func publicExternalError(err error) string {
 	switch {
 	case errors.Is(err, auth.ErrExternalIdentityUnknown),
 		errors.Is(err, auth.ErrOIDCDisabled),
-		errors.Is(err, auth.ErrOIDCState):
+		errors.Is(err, auth.ErrOIDCState),
+		errors.Is(err, auth.ErrLDAPDisabled),
+		errors.Is(err, auth.ErrLDAPTLS):
 		return err.Error()
 	default:
 		return "外部登录失败"

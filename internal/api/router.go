@@ -204,6 +204,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/auth/external", authHandlers.externalMethods)
 		r.Get("/auth/oidc/start", authHandlers.oidcStart)
 		r.Get("/auth/oidc/callback", authHandlers.oidcCallback)
+		r.Post("/auth/ldap", authHandlers.ldapLogin)
 		r.Get("/auth/me", authHandlers.me)
 		r.Get("/auth/totp", authHandlers.totpStatus)
 		r.Post("/auth/totp/begin", authHandlers.totpBegin)
