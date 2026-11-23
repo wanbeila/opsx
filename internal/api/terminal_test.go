@@ -35,6 +35,8 @@ import (
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/auth"
+	"github.com/suaniao-tech/opsx/internal/authz"
+	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 // terminalAgentClient counts OpenTerminal calls. The other RPCs are not
@@ -130,6 +132,7 @@ func (c *echoTerminalClient) RecvMsg(any) error            { return io.EOF }
 func TestTerminalRequiresApproval(t *testing.T) {
 	st := openTestStore(t)
 	sess := newSession(t, st)
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "east"))
 	client := &terminalAgentClient{}
 	h := NewRouter(st, RouterOptions{
 		CSRFEnabled: true,
@@ -150,6 +153,7 @@ func TestTerminalRequiresApproval(t *testing.T) {
 func TestRecordingStaysOutOfAuditParams(t *testing.T) {
 	st := openTestStore(t)
 	sess := newSession(t, st)
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "east"))
 	dataDir := t.TempDir()
 	now := time.Now()
 	require.NoError(t, st.CreateApproval(context.Background(), "ap-1", "terminal.open", "node-1", "admin", now))
@@ -197,6 +201,60 @@ func TestRecordingStaysOutOfAuditParams(t *testing.T) {
 		require.NotContains(t, e.Params, "SECRET-KEYSTROKE")
 	}
 	require.True(t, recordingHas(t, dataDir, "SECRET-KEYSTROKE"))
+}
+
+// TestTerminalOfflineDoesNotConsumeApproval keeps the approval when the
+// node has no live session. A 503 must not spend a second person's approval.
+func TestTerminalOfflineDoesNotConsumeApproval(t *testing.T) {
+	st := openTestStore(t)
+	sess := newSession(t, st)
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "east"))
+	now := time.Now()
+	require.NoError(t, st.CreateApproval(context.Background(), "ap-off", "terminal.open", "node-1", "admin", now))
+	require.NoError(t, st.ApproveApproval(context.Background(), "ap-off", "approver", now))
+	client := &terminalAgentClient{}
+	h := NewRouter(st, RouterOptions{
+		CSRFEnabled: true,
+		Sessions:    logsSessions{},
+		DataDir:     t.TempDir(),
+	})
+
+	req := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/terminal/ws?node_id=node-1&approval_id=ap-off", nil), sess)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	require.Zero(t, client.Opens())
+	rec, err := st.GetApproval(context.Background(), "ap-off")
+	require.NoError(t, err)
+	require.Equal(t, "approved", rec.Status)
+}
+
+// TestTerminalOutOfScopeDoesNotOpen hides a node outside the caller's
+// group. The agent is not called and the approval stays unused.
+func TestTerminalOutOfScopeDoesNotOpen(t *testing.T) {
+	st := openTestStore(t)
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "west"))
+	sess := sessionFor(t, st, "ops1", "ops", authz.Scope{Groups: []string{"east"}})
+	now := time.Now()
+	require.NoError(t, st.CreateApproval(context.Background(), "ap-scope", "terminal.open", "node-1", "ops1", now))
+	require.NoError(t, st.ApproveApproval(context.Background(), "ap-scope", "approver", now))
+	client := &terminalAgentClient{}
+	h := NewRouter(st, RouterOptions{
+		CSRFEnabled: true,
+		Sessions:    logsSessions{"node-1": client},
+		DataDir:     t.TempDir(),
+	})
+
+	req := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/terminal/ws?node_id=node-1&approval_id=ap-scope", nil), sess)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Zero(t, client.Opens())
+	rec, err := st.GetApproval(context.Background(), "ap-scope")
+	require.NoError(t, err)
+	require.Equal(t, "approved", rec.Status)
 }
 
 func recordingHas(t *testing.T, root, marker string) bool {

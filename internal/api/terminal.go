@@ -60,12 +60,27 @@ func terminalHandler(st *store.Store, sessions task.SessionLookup, dataDir strin
 			writeError(w, http.StatusBadRequest, "node_id is required")
 			return
 		}
-		if !consumeTerminalOpen(w, r, st, nodeID) {
+		// Scope and liveness are checked before the approval is spent.
+		// A missing or out-of-scope node is 404, same as the node API.
+		node, err := st.GetNode(r.Context(), nodeID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		if err != nil {
+			slog.Error("api: terminal node", "node_id", nodeID, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if !hideOutOfScope(w, r, st, node.Group) {
 			return
 		}
 		agentSess, ok := sessions.Session(nodeID)
 		if !ok {
 			writeError(w, http.StatusServiceUnavailable, "node is offline")
+			return
+		}
+		if !consumeTerminalOpen(w, r, st, nodeID) {
 			return
 		}
 		login := SessionFromContext(r.Context())
