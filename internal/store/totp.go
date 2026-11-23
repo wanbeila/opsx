@@ -120,6 +120,22 @@ func (s *Store) SetTotpLastStep(ctx context.Context, username string, step int64
 	return checkUpdated(res, err, "set totp last step", username)
 }
 
+// LoginChallengeUsername reads the username of an unused, unexpired
+// challenge without consuming it. A missing challenge is ErrNotFound.
+func (s *Store) LoginChallengeUsername(ctx context.Context, id string, now time.Time) (string, error) {
+	var username string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT username FROM login_challenges
+		 WHERE id = ? AND used = 0 AND expires_at > ?`, id, now.UnixMilli()).Scan(&username)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("store: read login challenge %q: %w", id, err)
+	}
+	return username, nil
+}
+
 // CreateLoginChallenge inserts a single-use login challenge.
 func (s *Store) CreateLoginChallenge(ctx context.Context, id, username string, expires time.Time) error {
 	_, err := s.db.ExecContext(ctx,

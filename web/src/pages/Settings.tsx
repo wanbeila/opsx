@@ -40,6 +40,12 @@ interface SettingsForm {
   change_freeze: boolean
   change_freeze_reason: string
   drift_interval: number
+  oidc_issuer: string
+  oidc_client_id: string
+  oidc_client_secret: string
+  oidc_redirect_url: string
+  ldap_url: string
+  ldap_bind_dn: string
 }
 
 const WEEKDAYS = [
@@ -105,6 +111,12 @@ function toFormValues(settings: SettingsMap, defaults: SettingsMap): SettingsFor
     audit_syslog: pick('audit_syslog'),
     session_idle_timeout: pick('session_idle_timeout'),
     ...changeFields(pick('change_window'), pick('change_freeze'), pick('drift_interval')),
+    oidc_issuer: pick('oidc_issuer'),
+    oidc_client_id: pick('oidc_client_id'),
+    oidc_client_secret: '',
+    oidc_redirect_url: pick('oidc_redirect_url'),
+    ldap_url: pick('ldap_url'),
+    ldap_bind_dn: pick('ldap_bind_dn'),
   }
 }
 
@@ -149,6 +161,7 @@ export default function Settings() {
   const [defaults, setDefaults] = useState<SettingsMap>({})
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [secretSet, setSecretSet] = useState(false)
 
   const heartbeatInterval = Form.useWatch('heartbeat_interval', form)
   const heartbeatMisses = Form.useWatch('heartbeat_misses', form)
@@ -158,8 +171,10 @@ export default function Settings() {
     try {
       const res = await getSettings()
       const nextDefaults = res.data.defaults ?? {}
+      const nextSettings = res.data.settings ?? {}
       setDefaults(nextDefaults)
-      form.setFieldsValue(toFormValues(res.data.settings ?? {}, nextDefaults))
+      setSecretSet(nextSettings.oidc_client_secret_set === 'true')
+      form.setFieldsValue(toFormValues(nextSettings, nextDefaults))
     } catch (err) {
       messageApi.error(apiErrorMessage(err, '加载系统设置失败'))
     } finally {
@@ -192,6 +207,12 @@ export default function Settings() {
         audit_anchor_file: values.audit_anchor_file.trim(),
         audit_syslog: values.audit_syslog.trim(),
         session_idle_timeout: values.session_idle_timeout.trim(),
+        oidc_issuer: values.oidc_issuer.trim(),
+        oidc_client_id: values.oidc_client_id.trim(),
+        oidc_client_secret: values.oidc_client_secret.trim(),
+        oidc_redirect_url: values.oidc_redirect_url.trim(),
+        ldap_url: values.ldap_url.trim(),
+        ldap_bind_dn: values.ldap_bind_dn.trim(),
         change_window: JSON.stringify({
           enabled: values.change_window_enabled,
           days: values.change_window_days ?? [],
@@ -205,8 +226,10 @@ export default function Settings() {
         drift_interval: String(values.drift_interval),
       })
       const nextDefaults = res.data.defaults ?? {}
+      const nextSettings = res.data.settings ?? {}
       setDefaults(nextDefaults)
-      form.setFieldsValue(toFormValues(res.data.settings ?? {}, nextDefaults))
+      setSecretSet(nextSettings.oidc_client_secret_set === 'true')
+      form.setFieldsValue(toFormValues(nextSettings, nextDefaults))
       messageApi.success('设置已保存')
     } catch (err) {
       messageApi.error(apiErrorMessage(err, '保存设置失败'))
@@ -389,6 +412,46 @@ export default function Settings() {
                   style={{ marginBottom: 0 }}
                 >
                   <InputNumber min={30} step={30} precision={0} style={{ width: '100%' }} />
+                </Form.Item>
+              </Card>
+            </Col>
+
+            <Col xs={24}>
+              <Card title="外部登录">
+                <Form.Item
+                  label="OIDC 发行者"
+                  name="oidc_issuer"
+                  extra="留空则不启用 OIDC，本地密码登录保持不变。"
+                >
+                  <Input placeholder="https://idp.example.com" />
+                </Form.Item>
+                <Form.Item label="OIDC 客户端 ID" name="oidc_client_id">
+                  <Input />
+                </Form.Item>
+                <Form.Item
+                  label="OIDC 客户端密钥"
+                  name="oidc_client_secret"
+                  extra={secretSet ? '已保存。留空则不修改，接口不返回明文。' : '保存后接口不再返回明文。'}
+                >
+                  <Input.Password autoComplete="new-password" placeholder={secretSet ? '已保存' : ''} />
+                </Form.Item>
+                <Form.Item label="OIDC 回调地址" name="oidc_redirect_url">
+                  <Input placeholder="https://opsx.example/api/v1/auth/oidc/callback" />
+                </Form.Item>
+                <Form.Item
+                  label="LDAP 地址"
+                  name="ldap_url"
+                  extra="留空则不启用 LDAP。ldap:// 会在绑定前升级到 TLS。"
+                >
+                  <Input placeholder="ldaps://ldap.example.com" />
+                </Form.Item>
+                <Form.Item
+                  label="LDAP 绑定 DN"
+                  name="ldap_bind_dn"
+                  extra="可选。%s 替换为用户名。留空则用用户名作为 DN。"
+                  style={{ marginBottom: 0 }}
+                >
+                  <Input placeholder="uid=%s,ou=people,dc=example,dc=com" />
                 </Form.Item>
               </Card>
             </Col>

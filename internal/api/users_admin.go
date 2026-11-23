@@ -34,6 +34,7 @@ type userAccountView struct {
 	Role        string      `json:"role"`
 	Scope       authz.Scope `json:"scope"`
 	TotpEnabled bool        `json:"totp_enabled"`
+	Email       string      `json:"email"`
 }
 
 func listUsersHandler(st *store.Store) http.HandlerFunc {
@@ -57,6 +58,7 @@ func listUsersHandler(st *store.Store) http.HandlerFunc {
 				Role:        u.Role,
 				Scope:       u.Scope,
 				TotpEnabled: rec.Enabled,
+				Email:       u.Email,
 			})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"users": views})
@@ -68,6 +70,7 @@ type createUserRequest struct {
 	Password string      `json:"password"`
 	Role     string      `json:"role"`
 	Scope    authz.Scope `json:"scope"`
+	Email    string      `json:"email"`
 }
 
 func createUserHandler(st *store.Store) http.HandlerFunc {
@@ -93,6 +96,11 @@ func createUserHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		email, err := normalizeUserEmail(req.Email)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		hash, err := auth.HashPassword(req.Password)
 		if err != nil {
 			slog.Error("api: hash user password", "error", err)
@@ -105,6 +113,7 @@ func createUserHandler(st *store.Store) http.HandlerFunc {
 			Role:         req.Role,
 			CreatedAt:    time.Now(),
 			Scope:        req.Scope,
+			Email:        email,
 		})
 		if err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
@@ -125,6 +134,7 @@ func createUserHandler(st *store.Store) http.HandlerFunc {
 			Username: created.Username,
 			Role:     created.Role,
 			Scope:    created.Scope,
+			Email:    created.Email,
 		})
 	}
 }
@@ -132,6 +142,7 @@ func createUserHandler(st *store.Store) http.HandlerFunc {
 type patchUserRequest struct {
 	Role  *string      `json:"role"`
 	Scope *authz.Scope `json:"scope"`
+	Email *string      `json:"email"`
 }
 
 func patchUserHandler(st *store.Store) http.HandlerFunc {
@@ -175,6 +186,22 @@ func patchUserHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		if req.Email != nil {
+			email, err := normalizeUserEmail(*req.Email)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if err := st.SetUserEmail(r.Context(), username, email); err != nil {
+				if strings.Contains(err.Error(), "UNIQUE") {
+					writeError(w, http.StatusConflict, "email exists")
+					return
+				}
+				slog.Error("api: set user email", "error", err)
+				writeError(w, http.StatusInternalServerError, "internal error")
+				return
+			}
+		}
 		updated, err := st.GetUser(r.Context(), username)
 		if err != nil {
 			slog.Error("api: read updated user", "error", err)
@@ -185,6 +212,7 @@ func patchUserHandler(st *store.Store) http.HandlerFunc {
 			Username: updated.Username,
 			Role:     updated.Role,
 			Scope:    updated.Scope,
+			Email:    updated.Email,
 		})
 	}
 }
@@ -204,6 +232,17 @@ func keepsAManager(w http.ResponseWriter, r *http.Request, st *store.Store, user
 	}
 	writeError(w, http.StatusBadRequest, "last user manager")
 	return false
+}
+
+func normalizeUserEmail(raw string) (string, error) {
+	email := strings.TrimSpace(raw)
+	if email == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(email, " \t") || !strings.Contains(email, "@") {
+		return "", errors.New("invalid email")
+	}
+	return email, nil
 }
 
 func managerCountAllows(users []store.User, username, nextRole string) bool {

@@ -41,6 +41,14 @@ export function loginTotp(challenge: string, code: string) {
   return client.post<LoginResponse>('/auth/login/totp', { challenge, code })
 }
 
+export function externalLoginMethods() {
+  return client.get<{ oidc: boolean; ldap: boolean }>('/auth/external')
+}
+
+export function loginLDAP(username: string, password: string) {
+  return client.post<LoginResponse>('/auth/ldap', { username, password })
+}
+
 // ---- First-run initialization (internal/api/init.go) ----
 
 export interface InitResponse {
@@ -1122,6 +1130,7 @@ export interface AccountUser {
   role: string
   scope: UserScope
   totp_enabled?: boolean
+  email?: string
 }
 
 export interface CurrentUser {
@@ -1167,11 +1176,17 @@ export function listUsers() {
   return client.get<{ users: AccountUser[] }>('/users')
 }
 
-export function createUser(body: { username: string; password: string; role: string; scope: UserScope }) {
+export function createUser(body: {
+  username: string
+  password: string
+  role: string
+  scope: UserScope
+  email?: string
+}) {
   return client.post<AccountUser>('/users', body)
 }
 
-export function updateUser(username: string, body: { role: string; scope: UserScope }) {
+export function updateUser(username: string, body: { role: string; scope: UserScope; email?: string }) {
   return client.patch<AccountUser>(`/users/${encodeURIComponent(username)}`, body)
 }
 
