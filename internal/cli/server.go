@@ -40,6 +40,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/suaniao-tech/opsx/internal/agent"
 	"github.com/suaniao-tech/opsx/internal/approval"
 	"github.com/suaniao-tech/opsx/internal/backup"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
@@ -512,6 +513,10 @@ func newServerRunCommand() *cobra.Command {
 				SeriesLimitPerTarget:  seriesLimitTarget,
 				SeriesLimitPerNode:    seriesLimitPerNode,
 				AllowUnsignedPackages: allowUnsignedPackages,
+				AgentStage: func(ctx context.Context, currentPath, nextPath string, sigOK bool, now time.Time) error {
+					_, err := agent.Stage(ctx, currentPath, nextPath, sigOK, now)
+					return err
+				},
 			})
 			if err != nil {
 				return err

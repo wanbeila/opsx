@@ -128,6 +128,7 @@ var auditActions = map[string]string{
 	"POST /api/v1/tokens":                                          "token.create",
 	"DELETE /api/v1/tokens/{id}":                                   "token.delete",
 	"DELETE /api/v1/nodes/{id}":                                    "node.delete",
+	"POST /api/v1/agents/upgrade":                                  "agent.upgrade",
 	"POST /api/v1/tasks":                                           "task.create",
 	"POST /api/v1/tasks/{id}/cancel":                               "task.cancel",
 	"POST /api/v1/baseline/apply":                                  "baseline.apply",
