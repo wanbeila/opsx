@@ -27,6 +27,7 @@ import {
   Settings,
   Bell,
   BookOpen,
+  FileKey,
 } from 'lucide-react'
 
 const { Sider, Header, Content } = Layout
@@ -59,6 +60,7 @@ const menuItems = [
   { key: '/approvals', label: '审批', icon: <ClipboardCheck size={16} /> },
   { key: '/backup', label: '备份', icon: <DatabaseBackup size={16} /> },
   { key: '/instance-backups', label: '实例备份', icon: <DatabaseBackup size={16} /> },
+  { key: '/license', label: '产品授权', icon: <FileKey size={16} /> },
   { key: '/settings', label: '设置', icon: <Settings size={16} /> },
 ]
 
@@ -88,6 +90,7 @@ const pageTitles: Record<string, string> = {
   '/approvals': '审批',
   '/backup': '备份恢复',
   '/instance-backups': '实例备份',
+  '/license': '产品授权',
   '/settings': '系统设置',
 }
 

@@ -16,6 +16,9 @@ package alert
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
@@ -24,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/license"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
 )
@@ -217,4 +221,27 @@ func TestSuppressedResolveDoesNotNotify(t *testing.T) {
 	require.NoError(t, ev.RunOnce(context.Background(), time.Now()))
 	require.Equal(t, 0, n.n)
 	require.Empty(t, firing(t, st, "agent_offline"))
+}
+
+func TestRunOnceRaisesExpiredLicense(t *testing.T) {
+	st := openAlertStore(t)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	now := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
+	raw, err := json.Marshal(map[string]any{
+		"license_id": "LIC-EXP",
+		"type":       "standard",
+		"not_before": now.Add(-48 * time.Hour).Format(time.RFC3339),
+		"not_after":  now.Add(-24 * time.Hour).Format(time.RFC3339),
+		"grace_days": 15,
+	})
+	require.NoError(t, err)
+	cp := &license.ControlPlane{Store: st}
+	require.NoError(t, license.Import(context.Background(), cp, raw, ed25519.Sign(priv, raw), pub))
+
+	ev := NewEvaluator(st, nil, nil, nil)
+	require.NoError(t, ev.RunOnce(context.Background(), now))
+	rows := firing(t, st, "license_expiry")
+	require.NotEmpty(t, rows)
+	require.Contains(t, rows[0].Annotations, "到期")
 }

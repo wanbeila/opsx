@@ -1316,4 +1316,22 @@ export function terminalSocketURL(nodeID: string, approvalID: string) {
   return `${proto}//${window.location.host}/api/v1/terminal/ws?${q.toString()}`
 }
 
+export interface LicenseView {
+  license_id: string
+  type: string
+  customer: string
+  not_after: string
+  grace_days: number
+}
+
+export interface LicenseReminder {
+  summary: string
+  window: string
+  license_id: string
+}
+
+export function getLicense() {
+  return client.get<{ current: LicenseView | null; reminders: LicenseReminder[] }>('/license')
+}
+
 export default client

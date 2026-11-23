@@ -13,6 +13,7 @@ import ExternalServices from './pages/ExternalServices'
 import GatewayRoutes from './pages/GatewayRoutes'
 import Init from './pages/Init'
 import Instances from './pages/Instances'
+import License from './pages/License'
 import Login from './pages/Login'
 import Logs from './pages/Logs'
 import Terminal from './pages/Terminal'
@@ -63,6 +64,7 @@ export default function App() {
         <Route path="/approvals" element={<Approvals />} />
         <Route path="/backup" element={<Backup />} />
         <Route path="/instance-backups" element={<InstanceBackups />} />
+        <Route path="/license" element={<License />} />
         <Route path="/settings" element={<Settings />} />
       </Route>
       <Route path="*" element={<Navigate to="/nodes" replace />} />

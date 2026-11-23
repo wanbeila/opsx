@@ -32,6 +32,7 @@ import (
 	"github.com/prometheus/prometheus/promql"
 
 	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/license"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
 )
@@ -62,7 +63,8 @@ func NewEvaluator(st *store.Store, db *tsdb.DB, notifier AlertSender, logger *sl
 }
 
 // BuiltinRules are the spec 07 section 4.1 rules. backup_failed and
-// license_expiry stay disabled until those records exist.
+// license_expiry are seeded disabled. license_expiry is turned on by
+// RunOnce once a license file is stored.
 func BuiltinRules() []store.Rule {
 	return []store.Rule{
 		{ID: "agent_offline", Name: "agent 离线", Kind: "offline", Enabled: true, Builtin: true},
@@ -84,6 +86,9 @@ func (e *Evaluator) RunOnce(ctx context.Context, now time.Time) error {
 	if err := e.store.SeedBuiltinRules(ctx, BuiltinRules()); err != nil {
 		return err
 	}
+	if err := e.evaluateLicense(ctx, now); err != nil {
+		return err
+	}
 	rules, err := e.store.ListAlertRules(ctx)
 	if err != nil {
 		return err
@@ -97,6 +102,24 @@ func (e *Evaluator) RunOnce(ctx context.Context, now time.Time) error {
 		}
 	}
 	return nil
+}
+
+// evaluateLicense raises or resolves the license reminder when a license
+// file is stored. The builtin rule stays disabled until then, matching
+// the seed. The generic loop still skips kind license so this is the
+// only place that writes that alert.
+func (e *Evaluator) evaluateLicense(ctx context.Context, now time.Time) error {
+	var n int
+	if err := e.store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM licenses`).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
+	if err := e.store.SetAlertRuleEnabled(ctx, "license_expiry", true); err != nil {
+		return err
+	}
+	return license.Evaluate(ctx, &license.ControlPlane{Store: e.store}, now)
 }
 
 // NoteSeriesDrop opens one firing alert per node and target. Repeating

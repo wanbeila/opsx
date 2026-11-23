@@ -246,6 +246,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/api-tokens", requireAction(st, "user.manage", listAPITokensHandler(st)).ServeHTTP)
 		r.Delete("/api-tokens/{id}", requireAction(st, "user.manage", deleteAPITokenHandler(st)).ServeHTTP)
 
+		r.Get("/license", requireAction(st, "node.read", getLicenseHandler(st)).ServeHTTP)
 		r.Get("/alerts", requireAction(st, "node.read", listAlertsHandler(st)).ServeHTTP)
 		r.Get("/maintenance", requireAction(st, "node.read", listMaintenanceHandler(st)).ServeHTTP)
 		r.Post("/alert-channels", requireAction(st, "alert.write", createAlertChannelHandler(st)).ServeHTTP)
