@@ -17,6 +17,7 @@ package backup
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -42,7 +43,7 @@ import (
 func setupDataDir(t *testing.T) (string, *store.Store) {
 	t.Helper()
 	dataDir := t.TempDir()
-	st, err := store.Open(filepath.Join(dataDir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dataDir, "opsx.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	_, err = st.DB().Exec(`CREATE TABLE backup_probe (id INTEGER PRIMARY KEY, v TEXT)`)

@@ -31,7 +31,7 @@ import (
 // cleanup.
 func openTestStore(t *testing.T) *store.Store {
 	t.Helper()
-	s, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	s, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { s.Close() })
 	return s

@@ -168,7 +168,7 @@ func TestPreflightClockBlocksDeploy(t *testing.T) {
 
 	t.Run("threshold configurable", func(t *testing.T) {
 		client := &probeAgentClient{probeFn: probeWithSkew(3 * time.Second)}
-		st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+		st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"), "")
 		require.NoError(t, err)
 		t.Cleanup(func() { st.Close() })
 		svc := NewService(st, fakeSessions{"n1": {client: client}},

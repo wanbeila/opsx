@@ -75,7 +75,7 @@ func TestRunUploadsToS3(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	st, err := store.Open(filepath.Join(t.TempDir(), "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "opsx.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	svc := New(st, Options{

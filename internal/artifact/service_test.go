@@ -40,7 +40,7 @@ const abcSHA = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 func newTestService(t *testing.T) (*Service, string) {
 	t.Helper()
 	base := t.TempDir()
-	st, err := store.Open(filepath.Join(base, "test.db"))
+	st, err := store.Open(context.Background(), filepath.Join(base, "test.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	dir := filepath.Join(base, "artifacts")

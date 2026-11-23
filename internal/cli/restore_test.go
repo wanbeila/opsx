@@ -29,7 +29,7 @@ import (
 
 func TestRestoreWithoutApprovalKeepsData(t *testing.T) {
 	src := t.TempDir()
-	srcDB, err := store.Open(filepath.Join(src, "opsx.db"))
+	srcDB, err := store.Open(context.Background(), filepath.Join(src, "opsx.db"), "")
 	require.NoError(t, err)
 	require.NoError(t, srcDB.PutSetting(context.Background(), "marker", "from-backup"))
 	require.NoError(t, srcDB.Close())
@@ -37,7 +37,7 @@ func TestRestoreWithoutApprovalKeepsData(t *testing.T) {
 	require.NoError(t, err)
 
 	dest := t.TempDir()
-	destDB, err := store.Open(filepath.Join(dest, "opsx.db"))
+	destDB, err := store.Open(context.Background(), filepath.Join(dest, "opsx.db"), "")
 	require.NoError(t, err)
 	require.NoError(t, destDB.PutSetting(context.Background(), "marker", "original"))
 	require.NoError(t, os.WriteFile(filepath.Join(dest, "marker.txt"), []byte("keep"), 0o644))
@@ -49,7 +49,7 @@ func TestRestoreWithoutApprovalKeepsData(t *testing.T) {
 	kept, err := os.ReadFile(filepath.Join(dest, "marker.txt"))
 	require.NoError(t, err)
 	require.Equal(t, "keep", string(kept))
-	check, err := store.Open(filepath.Join(dest, "opsx.db"))
+	check, err := store.Open(context.Background(), filepath.Join(dest, "opsx.db"), "")
 	require.NoError(t, err)
 	marker, err := check.GetSetting(context.Background(), "marker")
 	require.NoError(t, err)
@@ -62,7 +62,7 @@ func TestRestoreWithoutApprovalKeepsData(t *testing.T) {
 
 	_, err = runPkgCLI(t, dest, "restore", "--backup-file", backupFile, "--approval", "appr-1")
 	require.NoError(t, err)
-	restored, err := store.Open(filepath.Join(dest, "opsx.db"))
+	restored, err := store.Open(context.Background(), filepath.Join(dest, "opsx.db"), "")
 	require.NoError(t, err)
 	defer restored.Close()
 	marker, err = restored.GetSetting(context.Background(), "marker")
@@ -72,7 +72,7 @@ func TestRestoreWithoutApprovalKeepsData(t *testing.T) {
 
 func TestRestoreMissingDatabaseDoesNotNeedApproval(t *testing.T) {
 	src := t.TempDir()
-	srcDB, err := store.Open(filepath.Join(src, "opsx.db"))
+	srcDB, err := store.Open(context.Background(), filepath.Join(src, "opsx.db"), "")
 	require.NoError(t, err)
 	require.NoError(t, srcDB.PutSetting(context.Background(), "marker", "from-backup"))
 	require.NoError(t, srcDB.Close())
@@ -82,7 +82,7 @@ func TestRestoreMissingDatabaseDoesNotNeedApproval(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "gone")
 	_, err = runPkgCLI(t, dest, "restore", "--backup-file", backupFile)
 	require.NoError(t, err)
-	restored, err := store.Open(filepath.Join(dest, "opsx.db"))
+	restored, err := store.Open(context.Background(), filepath.Join(dest, "opsx.db"), "")
 	require.NoError(t, err)
 	defer restored.Close()
 	marker, err := restored.GetSetting(context.Background(), "marker")

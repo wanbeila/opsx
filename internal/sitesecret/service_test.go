@@ -40,7 +40,7 @@ import (
 func newTestService(t *testing.T) (*Service, *store.Store, seal.Key) {
 	t.Helper()
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "test.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dir, "test.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	key, err := seal.LoadOrCreateKey(filepath.Join(dir, "master.key"), true)
@@ -194,7 +194,7 @@ func (s *Service) mustGet(t *testing.T, ctx context.Context, scope Scope) any {
 
 func TestSiteSecretNoMasterKey(t *testing.T) {
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "test.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dir, "test.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 

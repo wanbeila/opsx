@@ -28,7 +28,7 @@ import (
 
 func TestSeparationDisableCommand(t *testing.T) {
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dir, "opsx.db"), "")
 	require.NoError(t, err)
 	require.NoError(t, st.PutSetting(context.Background(), store.SeparationSetting, "on"))
 	require.NoError(t, st.Close())
@@ -37,7 +37,7 @@ func TestSeparationDisableCommand(t *testing.T) {
 	cmd.SetArgs([]string{"separation", "disable", "--data-dir", dir})
 	require.NoError(t, cmd.Execute())
 
-	st, err = store.Open(filepath.Join(dir, "opsx.db"))
+	st, err = store.Open(context.Background(), filepath.Join(dir, "opsx.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	got, err := st.GetSetting(context.Background(), store.SeparationSetting)

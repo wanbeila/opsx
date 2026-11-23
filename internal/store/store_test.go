@@ -35,7 +35,7 @@ import (
 // cleanup.
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	s, err := Open(context.Background(), filepath.Join(t.TempDir(), "test.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { s.Close() })
 	return s
@@ -67,14 +67,14 @@ func testNode(id string) Node {
 func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
 
-	s1, err := Open(path)
+	s1, err := Open(context.Background(), path, "")
 	require.NoError(t, err)
 	var v1 int
 	require.NoError(t, s1.db.QueryRow(`SELECT MAX(version) FROM schema_version`).Scan(&v1))
 	require.GreaterOrEqual(t, v1, 5, "all migrations through 0005 must be applied")
 	require.NoError(t, s1.Close())
 
-	s2, err := Open(path)
+	s2, err := Open(context.Background(), path, "")
 	require.NoError(t, err)
 	defer s2.Close()
 	var v2 int

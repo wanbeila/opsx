@@ -63,7 +63,7 @@ type testEnv struct {
 func newTestEnv(t *testing.T, allowUnsigned bool) *testEnv {
 	t.Helper()
 	base := t.TempDir()
-	st, err := store.Open(filepath.Join(base, "test.db"))
+	st, err := store.Open(context.Background(), filepath.Join(base, "test.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	arts := artifact.NewService(filepath.Join(base, "artifacts"), st)

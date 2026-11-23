@@ -80,7 +80,7 @@ func newRunFixture(t *testing.T, mutate func(*server.Options)) *runFixture {
 
 	// A second handle on the same WAL database for token creation and
 	// assertions; the server keeps its own connection.
-	st, err := store.Open(filepath.Join(dir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dir, "opsx.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 

@@ -54,7 +54,7 @@ func Drill(ctx context.Context, opts DrillOptions) error {
 	if err := os.WriteFile(marker, []byte("isolated\n"), 0o644); err != nil {
 		return err
 	}
-	st, err := store.Open(filepath.Join(opts.DataDir, "opsx.db"))
+	st, err := store.Open(ctx, filepath.Join(opts.DataDir, "opsx.db"), "")
 	if err != nil {
 		if aErr := writeDrillAudit(ctx, opts, "failure"); aErr != nil {
 			return aErr
@@ -79,11 +79,13 @@ func validateDrill(opts DrillOptions) error {
 	if filepath.Clean(opts.DataDir) == filepath.Clean(opts.LiveDataDir) {
 		return errors.New("drill data dir is the live data dir")
 	}
-	if _, err := os.Stat(filepath.Join(opts.LiveDataDir, "opsx.db")); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return errors.New("drill audit database is missing")
+	if os.Getenv("OPSX_META_DSN") == "" {
+		if _, err := os.Stat(filepath.Join(opts.LiveDataDir, "opsx.db")); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return errors.New("drill audit database is missing")
+			}
+			return err
 		}
-		return err
 	}
 	entries, err := os.ReadDir(opts.DataDir)
 	if err != nil {
@@ -99,7 +101,7 @@ func validateDrill(opts DrillOptions) error {
 }
 
 func writeDrillAudit(ctx context.Context, opts DrillOptions, result string) error {
-	st, err := store.Open(filepath.Join(opts.LiveDataDir, "opsx.db"))
+	st, err := store.Open(ctx, filepath.Join(opts.LiveDataDir, "opsx.db"), os.Getenv("OPSX_META_DSN"))
 	if err != nil {
 		return err
 	}

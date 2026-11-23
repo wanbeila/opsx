@@ -209,7 +209,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		return nil, fmt.Errorf("server: create master key dir: %w", err)
 	}
 
-	st, err := store.Open(filepath.Join(o.DataDir, "opsx.db"))
+	st, err := store.Open(ctx, filepath.Join(o.DataDir, "opsx.db"), os.Getenv("OPSX_META_DSN"))
 	if err != nil {
 		return nil, err
 	}

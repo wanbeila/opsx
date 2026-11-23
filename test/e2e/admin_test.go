@@ -386,7 +386,7 @@ func TestFullAdminWorkflow(t *testing.T) {
 
 	// The persisted audit hash chain is intact, and the logout was
 	// recorded as the final operation.
-	st, err := store.Open(filepath.Join(serverDir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(serverDir, "opsx.db"), "")
 	require.NoError(t, err)
 	defer st.Close()
 	require.NoError(t, audit.VerifyChain(context.Background(), st), "audit hash chain must verify")

@@ -41,7 +41,7 @@ func TestDrillRestoresAside(t *testing.T) {
 		LiveDataDir: live,
 	}))
 
-	restored, err := store.Open(filepath.Join(isolated, "opsx.db"))
+	restored, err := store.Open(context.Background(), filepath.Join(isolated, "opsx.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { restored.Close() })
 	marker, err := restored.GetSetting(ctx, "marker")

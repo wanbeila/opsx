@@ -43,7 +43,7 @@ import (
 // 127.0.0.1 and TLS 1.3 is the minimum version.
 func newEnrollServer(t *testing.T) (*httptest.Server, *enroll.Service, *store.Store, *pki.CA) {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	ca, err := pki.NewCA(time.Now())
@@ -264,7 +264,7 @@ func TestJoinRejectsWrongPin(t *testing.T) {
 }
 
 func TestJoinRejectsServerCertFromOtherCA(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	realCA, err := pki.NewCA(time.Now())

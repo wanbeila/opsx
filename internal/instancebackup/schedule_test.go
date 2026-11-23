@@ -146,7 +146,7 @@ func testService(t *testing.T, pkg *pkgformat.Package, write func(n int, dest st
 
 func testServiceDeclared(t *testing.T, pkg *pkgformat.Package, write func(n int, dest string) (string, error)) (*Service, string) {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "opsx.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	dir := t.TempDir()

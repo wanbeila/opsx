@@ -172,7 +172,7 @@ func (f fakeSessions) Session(nodeID string) (AgentSession, bool) {
 // newTestService opens a fresh store and a service with a discard logger.
 func newTestService(t *testing.T, sessions SessionLookup) (*Service, *store.Store) {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	return NewService(st, sessions, slog.New(slog.NewTextHandler(io.Discard, nil))), st

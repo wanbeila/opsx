@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package store implements the control-plane SQLite storage layer for opsx.
-// It uses the pure-Go modernc.org/sqlite driver (no CGO required).
+// Package store implements the control-plane metadata storage for opsx.
+// An empty DSN keeps the pure-Go SQLite file (no CGO). A postgres:// or
+// postgresql:// DSN uses PostgreSQL instead.
 package store
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"errors"
@@ -28,6 +30,10 @@ import (
 
 	_ "modernc.org/sqlite"
 )
+
+// errNotPostgres is returned when a DSN is set but is not a PostgreSQL URL.
+// The connection is not opened.
+var errNotPostgres = errors.New("元数据存储只接受 PostgreSQL")
 
 //go:embed migrations/*.sql
 var migrationFS embed.FS
@@ -49,9 +55,23 @@ type Store struct {
 	db *sql.DB
 }
 
-// Open opens (or creates) the SQLite database at path and applies all
+// Open opens metadata storage and applies pending migrations.
+// An empty dsn opens the SQLite file at sqlitePath, same as the historical
+// single-argument open. A postgres:// or postgresql:// dsn uses PostgreSQL
+// and ignores sqlitePath. Any other dsn is rejected without connecting.
+func Open(ctx context.Context, sqlitePath, dsn string) (*Store, error) {
+	if dsn == "" {
+		return openSQLite(sqlitePath)
+	}
+	if !strings.HasPrefix(dsn, "postgres://") && !strings.HasPrefix(dsn, "postgresql://") {
+		return nil, errNotPostgres
+	}
+	return openPostgres(ctx, dsn)
+}
+
+// openSQLite opens (or creates) the SQLite database at path and applies all
 // pending migrations in order.
-func Open(path string) (*Store, error) {
+func openSQLite(path string) (*Store, error) {
 	dsn := path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(off)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -61,6 +81,25 @@ func Open(path string) (*Store, error) {
 	// read-modify-write sequences safe without extra locking.
 	db.SetMaxOpenConns(1)
 	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: ping: %w", err)
+	}
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// openPostgres opens a PostgreSQL database. Placeholder and a few SQLite
+// spellings are rewritten by the driver selected here.
+func openPostgres(ctx context.Context, dsn string) (*Store, error) {
+	db, err := sql.Open(pgDialectDriverName, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: open: %w", err)
+	}
+	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("store: ping: %w", err)
 	}

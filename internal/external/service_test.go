@@ -34,7 +34,7 @@ import (
 func newTestService(t *testing.T) (*Service, *store.Store, *sitesecret.Service) {
 	t.Helper()
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "test.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dir, "test.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	key, err := seal.LoadOrCreateKey(filepath.Join(dir, "master.key"), true)
