@@ -15,12 +15,17 @@
 package agent
 
 import (
+	"context"
+	"io"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/agent/task"
 )
 
 // TestTerminalMessageFields checks that a terminal stream message survives
@@ -56,3 +61,135 @@ func TestTerminalMessageFields(t *testing.T) {
 	require.Equal(t, int64(1_700_000_000_000), gotOut.GetTimestampMs())
 	require.True(t, gotOut.GetClosed())
 }
+
+// TestTerminalDisabledOpensNothing refuses a terminal when the local
+// policy has terminal off (including a missing field, which decodes as
+// false). The stand-in PTY constructor must not run, and the refusal is
+// the policy-denial reason.
+func TestTerminalDisabledOpensNothing(t *testing.T) {
+	policies := []Policy{{Terminal: false}, {}}
+	for _, policy := range policies {
+		var opened int
+		var denials []*agentv1.PolicyDenial
+		svc := &agentService{
+			Service: &task.Service{},
+			policy:  policy,
+			openPTY: func() (io.ReadWriteCloser, error) {
+				opened++
+				return nil, io.ErrClosedPipe
+			},
+			deny: func(d *agentv1.PolicyDenial) {
+				denials = append(denials, d)
+			},
+		}
+		err := svc.OpenTerminal(&scriptTerminalStream{
+			ctx: context.Background(),
+			inputs: []*agentv1.TerminalInput{{
+				SessionId: "sess-disabled",
+				Data:      []byte("id"),
+			}},
+		})
+		require.ErrorContains(t, err, "终端已关闭")
+		require.Zero(t, opened)
+		require.NotEmpty(t, denials)
+		require.Equal(t, "终端已关闭", denials[0].GetReason())
+	}
+}
+
+// TestTerminalEchoesWhenEnabled writes bytes into an enabled terminal and
+// reads those same bytes back from the injected pipe stand-in.
+func TestTerminalEchoesWhenEnabled(t *testing.T) {
+	pty := newEchoPTY()
+	var opened int
+	stream := &scriptTerminalStream{
+		ctx: context.Background(),
+		inputs: []*agentv1.TerminalInput{
+			{SessionId: "sess-echo", Data: []byte("ping")},
+			{SessionId: "sess-echo", Close: true},
+		},
+	}
+	svc := &agentService{
+		Service: &task.Service{},
+		policy:  Policy{Terminal: true},
+		openPTY: func() (io.ReadWriteCloser, error) {
+			opened++
+			return pty, nil
+		},
+	}
+	err := svc.OpenTerminal(stream)
+	require.NoError(t, err)
+	require.Equal(t, 1, opened)
+
+	var got []byte
+	for _, out := range stream.outputs() {
+		got = append(got, out.GetData()...)
+	}
+	require.Equal(t, []byte("ping"), got)
+}
+
+// echoPTY is a pipe stand-in: bytes written to it are read back unchanged.
+// It is not a Windows console.
+type echoPTY struct {
+	r *io.PipeReader
+	w *io.PipeWriter
+}
+
+func newEchoPTY() *echoPTY {
+	r, w := io.Pipe()
+	return &echoPTY{r: r, w: w}
+}
+
+func (p *echoPTY) Read(b []byte) (int, error)  { return p.r.Read(b) }
+func (p *echoPTY) Write(b []byte) (int, error) { return p.w.Write(b) }
+func (p *echoPTY) Close() error {
+	errW := p.w.Close()
+	errR := p.r.Close()
+	if errW != nil {
+		return errW
+	}
+	return errR
+}
+
+// scriptTerminalStream is a bidi stream with a fixed input list.
+type scriptTerminalStream struct {
+	ctx    context.Context
+	inputs []*agentv1.TerminalInput
+	mu     sync.Mutex
+	i      int
+	sent   []*agentv1.TerminalOutput
+}
+
+func (s *scriptTerminalStream) Context() context.Context { return s.ctx }
+
+func (s *scriptTerminalStream) Recv() (*agentv1.TerminalInput, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.i >= len(s.inputs) {
+		return nil, io.EOF
+	}
+	in := s.inputs[s.i]
+	s.i++
+	return in, nil
+}
+
+func (s *scriptTerminalStream) Send(out *agentv1.TerminalOutput) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cloned, _ := proto.Clone(out).(*agentv1.TerminalOutput)
+	s.sent = append(s.sent, cloned)
+	return nil
+}
+
+func (s *scriptTerminalStream) outputs() []*agentv1.TerminalOutput {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*agentv1.TerminalOutput, len(s.sent))
+	copy(out, s.sent)
+	return out
+}
+
+func (s *scriptTerminalStream) SetHeader(metadata.MD) error  { return nil }
+func (s *scriptTerminalStream) SendHeader(metadata.MD) error { return nil }
+func (s *scriptTerminalStream) SetTrailer(metadata.MD)       {}
+func (s *scriptTerminalStream) SendMsg(any) error            { return nil }
+func (s *scriptTerminalStream) RecvMsg(any) error            { return io.EOF }

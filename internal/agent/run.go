@@ -23,6 +23,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand"
 	"net"
@@ -579,14 +580,15 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 	// GetFacts keeps the facts collector and Probe runs preflight
 	// probes. Policy denials are reported over this session's control
 	// client.
-	taskSvc := task.NewService(r.exec, func(d *agentv1.PolicyDenial) {
+	reportDenial := func(d *agentv1.PolicyDenial) {
 		rpcCtx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
 		defer cancel()
 		if _, err := control.ReportPolicyDenial(rpcCtx, d); err != nil {
 			r.log.Warn("agent: report policy denial failed",
-				"task_id", d.GetTaskId(), "step_id", d.GetStepId(), "err", err)
+				"task_id", d.GetTaskId(), "step_id", d.GetStepId(), "module", d.GetModule(), "err", err)
 		}
-	}, r.log)
+	}
+	taskSvc := task.NewService(r.exec, reportDenial, r.log)
 	agentSrv := grpc.NewServer(
 		grpc.MaxRecvMsgSize(wire.MaxMessageBytes),
 		grpc.MaxSendMsgSize(wire.MaxMessageBytes),
@@ -604,6 +606,8 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 		Service: taskSvc, collector: r.opts.Facts, scraper: scraper,
 		configPath:  r.opts.ConfigPath,
 		applyRelays: r.setRelays,
+		policy:      r.opts.Policy,
+		deny:        reportDenial,
 	})
 	go func() { _ = agentSrv.Serve(sess) }()
 	defer agentSrv.Stop()
@@ -826,14 +830,21 @@ func (r *runner) renewIfDue(ctx context.Context, control agentv1.ControlServiceC
 
 // agentService implements the control-plane-facing AgentService.
 // RunTask and CancelTask are delegated to the task engine, GetFacts
-// keeps the facts collector, Probe runs the preflight probes and
-// TailLogs streams host logs; every other RPC stays Unimplemented.
+// keeps the facts collector, Probe runs the preflight probes,
+// TailLogs streams host logs and OpenTerminal attaches a PTY when
+// local policy allows it.
 type agentService struct {
 	*task.Service
 	collector   facts.Collector
 	scraper     *metrics.Scraper
 	configPath  string
 	applyRelays func([]string)
+	policy      Policy
+	// openPTY allocates the session PTY. Nil uses the system PTY.
+	// Tests inject a pipe stand-in.
+	openPTY func() (io.ReadWriteCloser, error)
+	// deny reports a policy refusal to the control plane.
+	deny func(*agentv1.PolicyDenial)
 }
 
 // SetRelays writes the relay addresses into agent.yaml and the running
