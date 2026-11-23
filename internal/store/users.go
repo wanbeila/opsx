@@ -35,6 +35,9 @@ type User struct {
 	CreatedAt    time.Time
 	LastLoginAt  *time.Time
 	Scope        authz.Scope
+	// ExpiresAt is set only for a vendor assistance account. Nil means
+	// the account does not expire.
+	ExpiresAt *time.Time
 }
 
 // CreateUser inserts a new user. It fails when the username already
@@ -44,10 +47,14 @@ func (s *Store) CreateUser(ctx context.Context, u User) error {
 	if err != nil {
 		return err
 	}
+	var expiresAt any
+	if u.ExpiresAt != nil {
+		expiresAt = u.ExpiresAt.UnixMilli()
+	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO users (username, password_hash, role, created_at, last_login_at, scope)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		u.Username, u.PasswordHash, u.Role, u.CreatedAt.UnixMilli(), nullMS(u.LastLoginAt), scope)
+		`INSERT INTO users (username, password_hash, role, created_at, last_login_at, scope, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		u.Username, u.PasswordHash, u.Role, u.CreatedAt.UnixMilli(), nullMS(u.LastLoginAt), scope, expiresAt)
 	if err != nil {
 		return fmt.Errorf("store: create user %q: %w", u.Username, err)
 	}
@@ -177,6 +184,31 @@ func emptyIfNil(items []string) []string {
 		return []string{}
 	}
 	return items
+}
+
+// UserExpiresAt returns the vendor expiry for username. A nil time means
+// the account is not a vendor account. A missing user is ErrNotFound.
+func (s *Store) UserExpiresAt(ctx context.Context, username string) (*time.Time, error) {
+	var ms sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT expires_at FROM users WHERE username = ?`, username).Scan(&ms)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: user expires %q: %w", username, err)
+	}
+	if !ms.Valid {
+		return nil, nil
+	}
+	at := time.UnixMilli(ms.Int64)
+	return &at, nil
+}
+
+// UpdateUserPassword replaces the encoded password hash for username.
+func (s *Store) UpdateUserPassword(ctx context.Context, username string, hash []byte) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE users SET password_hash = ? WHERE username = ?`, hash, username)
+	return checkUpdated(res, err, "update user password", username)
 }
 
 // UpdateUserLastLogin records a successful login time for username. It

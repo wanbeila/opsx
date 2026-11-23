@@ -226,6 +226,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 
 		r.Get("/users", requireAction(st, "user.manage", listUsersHandler(st)).ServeHTTP)
 		r.Post("/users", requireAction(st, "user.manage", createUserHandler(st)).ServeHTTP)
+		r.Post("/vendor-accounts", requireAction(st, "user.manage", createVendorAccountHandler(st)).ServeHTTP)
 		r.Patch("/users/{username}", requireAction(st, "user.manage", patchUserHandler(st)).ServeHTTP)
 		r.Post("/users/{username}/totp/reset", requireAction(st, "user.manage", http.HandlerFunc(authHandlers.totpReset)).ServeHTTP)
 

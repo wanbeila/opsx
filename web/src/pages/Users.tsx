@@ -3,6 +3,7 @@ import { Button, Form, Input, Modal, Result, Select, Space, Table, message } fro
 import {
   apiErrorMessage,
   createUser,
+  createVendorAccount,
   currentUser,
   listUsers,
   resetUserTotp,
@@ -29,6 +30,11 @@ function canManageRole(role: string): boolean {
   return role === 'admin' || role === 'secadmin'
 }
 
+function roleLabel(value: string): string {
+  if (value === 'vendor') return '厂商'
+  return ROLE_LABEL[value] ?? value
+}
+
 function scopeText(scope: UserScope): string {
   const groups = scope.groups ?? []
   if (groups.length === 0) return '全部'
@@ -48,6 +54,7 @@ export default function Users() {
   const [loading, setLoading] = useState(false)
   const [editing, setEditing] = useState<AccountUser | null>(null)
   const [createForm] = Form.useForm()
+  const [vendorForm] = Form.useForm()
   const [editForm] = Form.useForm()
 
   const refresh = async () => {
@@ -129,6 +136,49 @@ export default function Users() {
           </Button>
         </Form>
       </Space>
+      <div style={{ marginBottom: 16 }}>
+        <div style={{ marginBottom: 8 }}>厂商协助</div>
+        <Form
+          form={vendorForm}
+          layout="inline"
+          onFinish={async (values: { username: string; password: string; expires_at: string; approval_id: string }) => {
+            const expires = new Date(values.expires_at)
+            if (Number.isNaN(expires.getTime())) {
+              message.error('请输入到期时间')
+              return
+            }
+            try {
+              await createVendorAccount({
+                username: values.username,
+                password: values.password,
+                expires_at: expires.toISOString(),
+                approval_id: values.approval_id,
+              })
+              message.success('已开通厂商协助账号')
+              vendorForm.resetFields()
+              refresh()
+            } catch (err) {
+              message.error(apiErrorMessage(err, '开通厂商协助失败'))
+            }
+          }}
+        >
+          <Form.Item name="username" rules={[{ required: true, message: '请输入用户名' }]}>
+            <Input placeholder="用户名" />
+          </Form.Item>
+          <Form.Item name="password" rules={[{ required: true, message: '请输入密码' }]}>
+            <Input.Password placeholder="密码" />
+          </Form.Item>
+          <Form.Item name="expires_at" rules={[{ required: true, message: '请输入到期时间' }]}>
+            <Input type="datetime-local" />
+          </Form.Item>
+          <Form.Item name="approval_id" rules={[{ required: true, message: '请输入批准号' }]}>
+            <Input placeholder="批准号" />
+          </Form.Item>
+          <Button type="primary" htmlType="submit">
+            开通厂商协助
+          </Button>
+        </Form>
+      </div>
       <Table
         rowKey="username"
         size="small"
@@ -141,7 +191,7 @@ export default function Users() {
           {
             title: '角色',
             dataIndex: 'role',
-            render: (value: string) => ROLE_LABEL[value] ?? value,
+            render: (value: string) => roleLabel(value),
           },
           {
             title: '范围',

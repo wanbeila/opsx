@@ -124,6 +124,16 @@ func GetSession(ctx context.Context, st *store.Store, id string) (*Session, erro
 	if !sess.ExpiresAt.After(time.Now()) {
 		return nil, ErrSessionInvalid
 	}
+	vendorExpires, err := st.UserExpiresAt(ctx, sess.Username)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	if vendorExpires != nil && !vendorExpires.After(time.Now()) {
+		if delErr := st.DeleteLoginSession(ctx, sess.ID); delErr != nil && !errors.Is(delErr, store.ErrNotFound) {
+			return nil, delErr
+		}
+		return nil, ErrSessionInvalid
+	}
 	return sessionFromStore(sess), nil
 }
 

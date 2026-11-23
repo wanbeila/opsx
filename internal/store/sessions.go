@@ -78,6 +78,16 @@ func (s *Store) TouchLoginSession(ctx context.Context, id string, at time.Time) 
 	return checkUpdated(res, err, "touch login session", id)
 }
 
+// DeleteLoginSessionsForUser removes every login session for username.
+// An account with no sessions is not an error.
+func (s *Store) DeleteLoginSessionsForUser(ctx context.Context, username string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE username = ?`, username)
+	if err != nil {
+		return fmt.Errorf("store: delete login sessions for %q: %w", username, err)
+	}
+	return nil
+}
+
 // DeleteLoginSession removes a login session. It returns ErrNotFound when
 // the session does not exist.
 func (s *Store) DeleteLoginSession(ctx context.Context, id string) error {

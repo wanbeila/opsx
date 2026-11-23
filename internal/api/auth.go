@@ -122,6 +122,20 @@ func (a *authAPI) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, err := auth.LoginVendor(ctx, a.st, req.Username); err != nil {
+		if errors.Is(err, auth.ErrVendorExpired) {
+			a.auditAuth(r, "user.login", req.Username, params, "failure")
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		if errors.Is(err, auth.ErrVendorNeedsTOTP) {
+			a.finishLogin(w, r, req.Username, params, true)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+
 	rec, err := a.st.GetTotp(ctx, req.Username)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error")

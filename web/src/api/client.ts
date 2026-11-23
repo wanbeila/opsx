@@ -1200,6 +1200,15 @@ export function createUser(body: { username: string; password: string; role: str
   return client.post<AccountUser>('/users', body)
 }
 
+export function createVendorAccount(body: {
+  username: string
+  password: string
+  expires_at: string
+  approval_id: string
+}) {
+  return client.post<AccountUser>('/vendor-accounts', body)
+}
+
 export function updateUser(username: string, body: { role: string; scope: UserScope }) {
   return client.patch<AccountUser>(`/users/${encodeURIComponent(username)}`, body)
 }

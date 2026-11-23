@@ -166,6 +166,7 @@ var auditActions = map[string]string{
 	"POST /api/v1/adoptions/{name}/advance":                        "adoption.advance",
 	"POST /api/v1/adoptions/{name}/abort":                          "adoption.abort",
 	"POST /api/v1/users":                                           "user.create",
+	"POST /api/v1/vendor-accounts":                                 "vendor.assist",
 	"PATCH /api/v1/users/{username}":                               "user.update",
 	"POST /api/v1/auth/totp/begin":                                 "user.totp_begin",
 	"POST /api/v1/auth/totp/confirm":                               "user.totp_confirm",

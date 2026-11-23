@@ -128,6 +128,15 @@ func (a *authAPI) loginTotp(w http.ResponseWriter, r *http.Request) {
 	if err := a.st.UpdateUserLastLogin(ctx, username, time.Now()); err != nil {
 		slog.Error("api: update last login", "username", username, "error", err)
 	}
+	if _, err := auth.LoginVendor(ctx, a.st, username); err != nil {
+		if errors.Is(err, auth.ErrVendorExpired) || errors.Is(err, auth.ErrVendorNeedsTOTP) {
+			a.auditAuth(r, "user.login", username, maskSecrets(body), "failure")
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
 	csrfToken, err := a.issueSession(w, r, username, false)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error")
