@@ -16,8 +16,11 @@ package product
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -316,6 +319,140 @@ func (s *Service) clusterDeploymentIDs(ctx context.Context, product string) ([]s
 		return nil, err
 	}
 	return ids, nil
+}
+
+func roleRank(role string) int {
+	switch role {
+	case "replica":
+		return 0
+	case "sentinel":
+		return 1
+	case "master":
+		return 2
+	default:
+		return 1
+	}
+}
+
+// upgradeOrder returns members replica-first, then sentinel, then master.
+// Roles outside that set stay between replica and sentinel. Order within a
+// role is preserved.
+func upgradeOrder(members []Member) []Member {
+	out := append([]Member(nil), members...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return roleRank(out[i].Role) < roleRank(out[j].Role)
+	})
+	return out
+}
+
+type storedMember struct {
+	Member
+	DeploymentID string
+	InitBuiltin  string
+	Ready        bool
+}
+
+func (s *Service) listStoredMembers(ctx context.Context, product, component string) ([]storedMember, error) {
+	rows, err := s.store.DB().QueryContext(ctx,
+		`SELECT deployment_id, role, node_id, member_index, init_builtin, ready
+		 FROM cluster_members WHERE product_name = ? AND component = ?`,
+		product, component)
+	if err != nil {
+		return nil, fmt.Errorf("product: list cluster members %s/%s: %w", product, component, err)
+	}
+	defer rows.Close()
+	var out []storedMember
+	for rows.Next() {
+		var m storedMember
+		var ready int
+		if err := rows.Scan(&m.DeploymentID, &m.Role, &m.NodeID, &m.Index, &m.InitBuiltin, &ready); err != nil {
+			return nil, err
+		}
+		m.Ready = ready != 0
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *Service) upgradeMembers(ctx context.Context, product, component string, members []storedMember, packageID string) error {
+	plain := make([]Member, len(members))
+	byKey := make(map[string]storedMember, len(members))
+	for i, m := range members {
+		plain[i] = m.Member
+		byKey[memberKey(m.Member)] = m
+	}
+	for _, m := range upgradeOrder(plain) {
+		stored := byKey[memberKey(m)]
+		if err := s.deps.Upgrade(ctx, stored.DeploymentID, packageID); err != nil {
+			return err
+		}
+	}
+	if _, err := s.dispatchClusterInit(ctx, product, component); err != nil {
+		return err
+	}
+	return nil
+}
+
+func memberKey(m Member) string {
+	return m.Role + "\x00" + m.NodeID + "\x00" + strconv.Itoa(m.Index)
+}
+
+// dispatchClusterInit sends the package init builtin once, and only after
+// every member is ready. A second call dispatches nothing.
+func (s *Service) dispatchClusterInit(ctx context.Context, product, component string) (int, error) {
+	members, err := s.listStoredMembers(ctx, product, component)
+	if err != nil || len(members) == 0 {
+		return 0, err
+	}
+	builtin := ""
+	nodeID := members[0].NodeID
+	for _, m := range members {
+		if !m.Ready {
+			return 0, nil
+		}
+		if m.InitBuiltin != "" {
+			builtin = m.InitBuiltin
+		}
+		if m.Role == "master" {
+			nodeID = m.NodeID
+		}
+	}
+	if builtin == "" {
+		return 0, nil
+	}
+	instance := "cluster-init-" + component
+	tasks, err := s.store.ListTasks(ctx, "", "")
+	if err != nil {
+		return 0, err
+	}
+	for _, task := range tasks {
+		if task.Instance == instance && strings.Contains(string(task.Spec), builtin) {
+			return 0, nil
+		}
+	}
+	spec, err := json.Marshal([]*agentv1.Step{{
+		Id:     "init",
+		Module: builtin,
+		Args:   []byte(`{}`),
+	}})
+	if err != nil {
+		return 0, err
+	}
+	u, err := uuid.NewV7()
+	if err != nil {
+		return 0, err
+	}
+	now := time.Now()
+	if err := s.store.CreateTask(ctx, store.Task{
+		ID: u.String(), NodeID: nodeID, Instance: instance,
+		Status: store.TaskStatusPending, Spec: spec, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		return 0, err
+	}
+	return 1, nil
 }
 
 func (s *Service) markMemberReady(ctx context.Context, depID string) error {

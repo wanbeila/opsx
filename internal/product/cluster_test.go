@@ -16,10 +16,13 @@ package product
 
 import (
 	"context"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
@@ -260,6 +263,166 @@ func appendPackageYAML(t *testing.T, st *store.Store, id, extra string) {
 	require.NoError(t, err)
 	rec.Manifest = append(rec.Manifest, []byte("\n"+extra)...)
 	require.NoError(t, st.PutPackage(context.Background(), rec))
+}
+
+func TestUpgradeFollowsThenMaster(t *testing.T) {
+	members := []Member{
+		{Role: "master", NodeID: "A", Index: 0},
+		{Role: "replica", NodeID: "B", Index: 0},
+		{Role: "sentinel", NodeID: "C", Index: 0},
+	}
+	var roles []string
+	for _, m := range upgradeOrder(members) {
+		roles = append(roles, m.Role)
+	}
+	require.Equal(t, []string{"replica", "sentinel", "master"}, roles)
+
+	st := openStore(t)
+	arts := newArts(t, st)
+	for _, version := range []string{"7.2.0", "7.2.1"} {
+		id := putStubPackage(t, st, arts, "redis", version, stubOpts{})
+		appendPackageYAML(t, st, id, `
+cluster:
+  engine: redis
+  roles:
+    master: { count: 1 }
+    replica: { count: 1 }
+    sentinel: { count: 1 }
+`)
+	}
+	putBundle(t, st, "agora", "2.3.0", redisRoleBundle("2.3.0", "7.2.0"))
+	putBundle(t, st, "agora", "2.4.0", redisRoleBundle("2.4.0", "7.2.1"))
+	gate := &upgradeGate{fakeAgent: &fakeAgent{}, st: st}
+	sessions := fakeSessions{"A": gate, "B": gate, "C": gate}
+	for _, id := range []string{"A", "B", "C"} {
+		createNode(t, st, id)
+		saveFacts(t, st, id)
+	}
+	svc := newTestService(t, st, sessions)
+	ctx := context.Background()
+	_, err := svc.Install(ctx, "agora", "2.3.0", InstallOptions{Topology: "medium"})
+	require.NoError(t, err)
+	require.NoError(t, svc.Upgrade(ctx, "agora", "2.4.0"))
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	require.Empty(t, gate.violations)
+	require.Equal(t, []string{"replica", "sentinel", "master"}, gate.upgradeRoles)
+}
+
+func TestInitWaitsForReady(t *testing.T) {
+	st := openStore(t)
+	svc := newTestService(t, st, fakeSessions{})
+	ctx := context.Background()
+	for i, role := range []string{"master", "replica", "sentinel"} {
+		ready := 1
+		if i == 2 {
+			ready = 0
+		}
+		_, err := st.DB().Exec(
+			`INSERT INTO cluster_members
+			 (deployment_id, product_name, component, role, node_id, member_index, init_builtin, ready)
+			 VALUES (?, 'agora', 'redis', ?, ?, ?, 'redis.sentinel_init', ?)`,
+			"dep-"+role, role, "N"+role, i, ready)
+		require.NoError(t, err)
+	}
+	n, err := svc.dispatchClusterInit(ctx, "agora", "redis")
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+	require.Equal(t, 0, countBuiltin(t, st, "redis.sentinel_init"))
+
+	_, err = st.DB().Exec(`UPDATE cluster_members SET ready = 1 WHERE product_name = 'agora'`)
+	require.NoError(t, err)
+	n, err = svc.dispatchClusterInit(ctx, "agora", "redis")
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.Equal(t, 1, countBuiltin(t, st, "redis.sentinel_init"))
+	n, err = svc.dispatchClusterInit(ctx, "agora", "redis")
+	require.NoError(t, err)
+	require.Equal(t, 0, n)
+	require.Equal(t, 1, countBuiltin(t, st, "redis.sentinel_init"))
+}
+
+func redisRoleBundle(bundleVersion, pkgVersion string) string {
+	return `apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Bundle
+metadata:
+  name: agora
+  version: ` + bundleVersion + `
+components:
+  redis: { package: redis, version: ` + pkgVersion + ` }
+stages:
+  - name: middleware
+    components: [redis]
+upgrade:
+  from: [">=2.1.0"]
+topologies:
+  medium:
+    nodes: 3
+    place:
+      redis: { cluster: { master: 1, replica: 1, sentinel: 1 }, spread: true }
+`
+}
+
+type upgradeGate struct {
+	*fakeAgent
+	st           *store.Store
+	mu           sync.Mutex
+	upgradeRoles []string
+	violations   []string
+}
+
+func (g *upgradeGate) RunTask(ctx context.Context, in *agentv1.TaskSpec, opts ...grpc.CallOption) (grpc.ServerStreamingClient[agentv1.TaskEvent], error) {
+	if p, err := g.st.GetInstalledProduct(ctx, "agora"); err == nil && p.Status == store.ProductStatusUpgrading {
+		role := roleOfInstance(in.GetInstance())
+		tasks, err := g.st.ListTasks(ctx, "", "")
+		if err != nil {
+			g.mu.Lock()
+			g.violations = append(g.violations, err.Error())
+			g.mu.Unlock()
+		}
+		for _, task := range tasks {
+			if task.ID == in.GetTaskId() {
+				continue
+			}
+			other := roleOfInstance(task.Instance)
+			if roleRank(other) <= roleRank(role) {
+				continue
+			}
+			if task.Status == store.TaskStatusPending || task.Status == store.TaskStatusRunning {
+				g.mu.Lock()
+				g.violations = append(g.violations, other+" executable before "+role)
+				g.mu.Unlock()
+			}
+		}
+		g.mu.Lock()
+		g.upgradeRoles = append(g.upgradeRoles, role)
+		g.mu.Unlock()
+	}
+	return g.fakeAgent.RunTask(ctx, in, opts...)
+}
+
+func roleOfInstance(instance string) string {
+	switch {
+	case strings.Contains(instance, "-replica-"):
+		return "replica"
+	case strings.Contains(instance, "-sentinel-"):
+		return "sentinel"
+	default:
+		return "master"
+	}
+}
+
+func countBuiltin(t *testing.T, st *store.Store, builtin string) int {
+	t.Helper()
+	tasks, err := st.ListTasks(context.Background(), "", "")
+	require.NoError(t, err)
+	n := 0
+	for _, task := range tasks {
+		if strings.Contains(string(task.Spec), builtin) {
+			n++
+		}
+	}
+	return n
 }
 
 func saveFactsIP(t *testing.T, st *store.Store, nodeID, ip string) {

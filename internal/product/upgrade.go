@@ -341,7 +341,16 @@ func (s *Service) runUpgradeStages(ctx context.Context, run *upgradeRun, startId
 			if err := s.upsertComponentVersion(ctx, p.Name, comp, cs.DeploymentID, store.ProductComponentStatusDeploying, cs.CurrentVersion, cs.PreviousVersion); err != nil {
 				return err
 			}
-			if err := s.deps.Upgrade(ctx, cs.DeploymentID, run.pkgIDs[comp]); err != nil {
+			members, err := s.listStoredMembers(ctx, p.Name, comp)
+			if err != nil {
+				return err
+			}
+			if len(members) > 0 {
+				err = s.upgradeMembers(ctx, p.Name, comp, members, run.pkgIDs[comp])
+			} else {
+				err = s.deps.Upgrade(ctx, cs.DeploymentID, run.pkgIDs[comp])
+			}
+			if err != nil {
 				s.recordFailedUpgradeComponent(ctx, run, comp)
 				rbErrs := s.rollbackBoundary(ctx, run, i)
 				p.Status = store.ProductStatusFailed

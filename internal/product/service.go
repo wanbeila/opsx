@@ -335,6 +335,9 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 					}
 					return nil, fmt.Errorf("product: install %s: stage %s component %s: %w", productName, stage.Name, comp, err)
 				}
+				if _, err := s.dispatchClusterInit(ctx, productName, comp); err != nil {
+					return nil, err
+				}
 				if err := s.upsertComponent(ctx, productName, comp, depID, store.ProductComponentStatusRunning, bundle.Components[comp].Version); err != nil {
 					return nil, err
 				}
