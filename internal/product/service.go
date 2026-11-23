@@ -361,6 +361,11 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 		}
 	}
 
+	for comp := range clusterPlans {
+		if err := s.refreshDependents(ctx, productName, comp); err != nil {
+			return nil, err
+		}
+	}
 	prod.Status = store.ProductStatusRunning
 	prod.CurrentStage = ""
 	prod.Error = ""
