@@ -74,8 +74,8 @@ func buildTaskRegistry(o Options) (*task.Registry, *Fetcher, *artifact.Cache, er
 }
 
 // ServeExec listens on socket (default /run/opsx/exec.sock) with mode
-// 0600 and executes tasks for the network process. The listener is
-// chmodded before Serve rechecks the mode.
+// 0600 and executes tasks for the network process. The socket inode is
+// created 0600; chmod repeats that mode before Serve rechecks it.
 func ServeExec(ctx context.Context, o Options, socket, policyPath string) error {
 	o = o.withDefaults()
 	if socket == "" {
@@ -89,7 +89,7 @@ func ServeExec(ctx context.Context, o Options, socket, policyPath string) error 
 		return err
 	}
 	_ = os.Remove(socket)
-	ln, err := net.Listen("unix", socket)
+	ln, err := listenExecSocket(socket)
 	if err != nil {
 		return err
 	}
