@@ -19,7 +19,6 @@ const ROLE_LABEL: Record<string, string> = {
   release: '发布',
   readonly: '只读',
   auditor: '审计员',
-  vendor: '厂商',
   sysadmin: '系统管理员',
   secadmin: '安全管理员',
   auditadmin: '审计管理员',
@@ -29,6 +28,11 @@ const ROLE_OPTIONS = Object.entries(ROLE_LABEL).map(([value, label]) => ({ value
 
 function canManageRole(role: string): boolean {
   return role === 'admin' || role === 'secadmin'
+}
+
+function roleLabel(value: string): string {
+  if (value === 'vendor') return '厂商'
+  return ROLE_LABEL[value] ?? value
 }
 
 function scopeText(scope: UserScope): string {
@@ -187,7 +191,7 @@ export default function Users() {
           {
             title: '角色',
             dataIndex: 'role',
-            render: (value: string) => ROLE_LABEL[value] ?? value,
+            render: (value: string) => roleLabel(value),
           },
           {
             title: '范围',
