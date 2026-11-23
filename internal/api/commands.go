@@ -93,25 +93,31 @@ func createCommandHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		var consumedApproval bool
+		var approvalPayload string
 		if !allowlisted {
 			payload, err := commandApprovalPayload(req.NodeID, req.Argv)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, "invalid request body")
 				return
 			}
+			approvalPayload = payload
 			if !requireReadyApproval(w, r, st, "command.exec", payload) {
 				return
 			}
+			consumedApproval = commandApprovalConsumed(r, st, payload)
 		}
 		key, err := auth.GenerateSessionID()
 		if err != nil {
 			slog.Error("api: command idempotency key", "error", err)
+			restoreCommandApproval(r, st, approvalPayload, consumedApproval)
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
 		rawArgs, err := json.Marshal(commandExecArgs{Argv: req.Argv, Approved: !allowlisted})
 		if err != nil {
 			slog.Error("api: marshal command args", "error", err)
+			restoreCommandApproval(r, st, approvalPayload, consumedApproval)
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
@@ -121,11 +127,12 @@ func createCommandHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 			Module:         "command.exec",
 			Args:           rawArgs,
 		}})
-		if errors.Is(err, store.ErrTaskLocked) {
-			writeError(w, http.StatusConflict, err.Error())
-			return
-		}
 		if err != nil {
+			restoreCommandApproval(r, st, approvalPayload, consumedApproval)
+			if errors.Is(err, store.ErrTaskLocked) {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
 			slog.Error("api: create command task", "node_id", req.NodeID, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
@@ -157,6 +164,39 @@ func commandAllowlisted(r *http.Request, st *store.Store, nodeID, argv0 string) 
 		}
 	}
 	return false, nil
+}
+
+func commandApprovalConsumed(r *http.Request, st *store.Store, payload string) bool {
+	sess := SessionFromContext(r.Context())
+	if sess == nil {
+		return false
+	}
+	id := strings.TrimSpace(r.Header.Get("X-Approval-Id"))
+	if id == "" {
+		return false
+	}
+	rec, err := st.GetApproval(r.Context(), id)
+	if err != nil {
+		return false
+	}
+	return rec.Status == "consumed" && rec.Requester == sess.Username && rec.Operation == "command.exec" && rec.Payload == payload
+}
+
+func restoreCommandApproval(r *http.Request, st *store.Store, payload string, consumed bool) {
+	if !consumed {
+		return
+	}
+	sess := SessionFromContext(r.Context())
+	if sess == nil {
+		return
+	}
+	id := strings.TrimSpace(r.Header.Get("X-Approval-Id"))
+	if id == "" {
+		return
+	}
+	if err := st.RestoreConsumedApproval(r.Context(), id, sess.Username, "command.exec", payload); err != nil {
+		slog.Error("api: restore command approval", "id", id, "error", err)
+	}
 }
 
 func commandApprovalPayload(nodeID string, argv []string) (string, error) {

@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -114,6 +115,45 @@ func TestOtherCommandNeedsApproval(t *testing.T) {
 		}},
 	})
 	require.Equal(t, http.StatusBadRequest, bypass.Code, bypass.Body.String())
+	require.Len(t, listNodeTasks(t, st, "node-1"), 1)
+}
+
+func TestLockedCommandRestoresApproval(t *testing.T) {
+	st := openTestStore(t)
+	h := newTaskTestRouter(t, st)
+	sess := newSession(t, st)
+	ops := sessionFor(t, st, "ops", "ops", authz.Scope{})
+	createTestNode(t, st, testAPINode("node-1", store.StatusOffline, "prod"))
+
+	body := map[string]any{
+		"node_id": "node-1",
+		"argv":    []string{"ls"},
+	}
+	w := postTask(t, h, sess, "/api/v1/commands", body)
+	require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+	var pending struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &pending))
+
+	approve := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/approvals/"+pending.ID+"/approve", nil), ops)
+	withCSRF(approve, newCSRFToken(t))
+	aw := httptest.NewRecorder()
+	h.ServeHTTP(aw, approve)
+	require.Equal(t, http.StatusOK, aw.Code, aw.Body.String())
+
+	now := time.Now()
+	require.NoError(t, st.CreateTask(context.Background(), store.Task{
+		ID: "lock-adhoc", NodeID: "node-1", Instance: commandInstance,
+		Status: store.TaskStatusPending, Spec: []byte("[]"),
+		CreatedAt: now, UpdatedAt: now,
+	}))
+
+	again := postCommand(t, h, sess, body, pending.ID)
+	require.Equal(t, http.StatusConflict, again.Code, again.Body.String())
+	rec, err := st.GetApproval(context.Background(), pending.ID)
+	require.NoError(t, err)
+	require.Equal(t, "approved", rec.Status)
 	require.Len(t, listNodeTasks(t, st, "node-1"), 1)
 }
 
