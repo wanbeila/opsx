@@ -167,6 +167,10 @@ func createTaskHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 				writeError(w, http.StatusBadRequest, fmt.Sprintf("steps[%d].module is required", i))
 				return
 			}
+			if strings.TrimSpace(s.Module) == "command.exec" {
+				writeError(w, http.StatusBadRequest, "command.exec must use /api/v1/commands")
+				return
+			}
 			if s.TimeoutSeconds < 0 {
 				writeError(w, http.StatusBadRequest, fmt.Sprintf("steps[%d].timeout_seconds must not be negative", i))
 				return

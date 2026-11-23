@@ -75,12 +75,13 @@ func (x *HelloRequest) GetPolicy() *PolicySummary {
 }
 
 type PolicySummary struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Mode          string                 `protobuf:"bytes,1,opt,name=mode,proto3" json:"mode,omitempty"`
-	Terminal      bool                   `protobuf:"varint,2,opt,name=terminal,proto3" json:"terminal,omitempty"`
-	Scripts       bool                   `protobuf:"varint,3,opt,name=scripts,proto3" json:"scripts,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Mode              string                 `protobuf:"bytes,1,opt,name=mode,proto3" json:"mode,omitempty"`
+	Terminal          bool                   `protobuf:"varint,2,opt,name=terminal,proto3" json:"terminal,omitempty"`
+	Scripts           bool                   `protobuf:"varint,3,opt,name=scripts,proto3" json:"scripts,omitempty"`
+	ReadonlyAllowlist []string               `protobuf:"bytes,4,rep,name=readonly_allowlist,json=readonlyAllowlist,proto3" json:"readonly_allowlist,omitempty"` // 临时命令只读白名单，控制面只用来判断是否免审批
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *PolicySummary) Reset() {
@@ -132,6 +133,13 @@ func (x *PolicySummary) GetScripts() bool {
 		return x.Scripts
 	}
 	return false
+}
+
+func (x *PolicySummary) GetReadonlyAllowlist() []string {
+	if x != nil {
+		return x.ReadonlyAllowlist
+	}
+	return nil
 }
 
 type HelloResponse struct {
@@ -1967,11 +1975,12 @@ const file_opsx_agent_v1_agent_proto_rawDesc = "" +
 	"\x19opsx/agent/v1/agent.proto\x12\ropsx.agent.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"i\n" +
 	"\fHelloRequest\x12#\n" +
 	"\ragent_version\x18\x01 \x01(\tR\fagentVersion\x124\n" +
-	"\x06policy\x18\x02 \x01(\v2\x1c.opsx.agent.v1.PolicySummaryR\x06policy\"Y\n" +
+	"\x06policy\x18\x02 \x01(\v2\x1c.opsx.agent.v1.PolicySummaryR\x06policy\"\x88\x01\n" +
 	"\rPolicySummary\x12\x12\n" +
 	"\x04mode\x18\x01 \x01(\tR\x04mode\x12\x1a\n" +
 	"\bterminal\x18\x02 \x01(\bR\bterminal\x12\x18\n" +
-	"\ascripts\x18\x03 \x01(\bR\ascripts\"k\n" +
+	"\ascripts\x18\x03 \x01(\bR\ascripts\x12-\n" +
+	"\x12readonly_allowlist\x18\x04 \x03(\tR\x11readonlyAllowlist\"k\n" +
 	"\rHelloResponse\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12%\n" +
 	"\x0eserver_version\x18\x02 \x01(\tR\rserverVersion\x12\x1a\n" +

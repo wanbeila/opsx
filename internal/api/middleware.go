@@ -186,6 +186,7 @@ var auditActions = map[string]string{
 // middleware skips them to avoid double records.
 var handlerOwnedAuditRoutes = map[string]bool{
 	"POST /api/v1/products/{name}/confirm-backup": true,
+	"POST /api/v1/commands":                       true,
 }
 
 // handlerOwnsAudit reports whether the matched route's handler writes

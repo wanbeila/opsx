@@ -736,9 +736,10 @@ func (r *runner) hello(ctx context.Context, control agentv1.ControlServiceClient
 	resp, err := control.Hello(ctx, &agentv1.HelloRequest{
 		AgentVersion: r.opts.Version,
 		Policy: &agentv1.PolicySummary{
-			Mode:     r.opts.Policy.Mode,
-			Terminal: r.opts.Policy.Terminal,
-			Scripts:  r.opts.Policy.Scripts.Enabled,
+			Mode:              r.opts.Policy.Mode,
+			Terminal:          r.opts.Policy.Terminal,
+			Scripts:           r.opts.Policy.Scripts.Enabled,
+			ReadonlyAllowlist: r.opts.Policy.AdhocCommand.ReadonlyAllowlist,
 		},
 	})
 	if err != nil {
