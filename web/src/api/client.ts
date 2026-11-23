@@ -1245,4 +1245,22 @@ export function putApprovalPolicy(operations: string[]) {
   return client.put<{ operations: string[] }>('/approvals/policy', { operations })
 }
 
+// terminal.open is held by admin, ops, and sysadmin (internal/authz).
+export function canOpenTerminal(role: string) {
+  return role === 'admin' || role === 'ops' || role === 'sysadmin'
+}
+
+export function requestTerminalApproval(nodeID: string) {
+  return client.get<{ approval_required?: boolean; id?: string; status?: string; operation?: string }>(
+    '/terminal/ws',
+    { params: { node_id: nodeID } },
+  )
+}
+
+export function terminalSocketURL(nodeID: string, approvalID: string) {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const q = new URLSearchParams({ node_id: nodeID, approval_id: approvalID })
+  return `${proto}//${window.location.host}/api/v1/terminal/ws?${q.toString()}`
+}
+
 export default client

@@ -15,6 +15,7 @@ import Init from './pages/Init'
 import Instances from './pages/Instances'
 import Login from './pages/Login'
 import Logs from './pages/Logs'
+import Terminal from './pages/Terminal'
 import NodeDetail from './pages/NodeDetail'
 import Nodes from './pages/Nodes'
 import Catalog from './pages/Catalog'
@@ -43,6 +44,7 @@ export default function App() {
         <Route path="/alerts" element={<Alerts />} />
         <Route path="/tasks" element={<Tasks />} />
         <Route path="/logs" element={<Logs />} />
+        <Route path="/terminal" element={<Terminal />} />
         <Route path="/packages" element={<Packages />} />
         <Route path="/catalog" element={<Catalog />} />
         <Route path="/instances" element={<Instances />} />
