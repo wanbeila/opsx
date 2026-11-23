@@ -17,8 +17,11 @@ package seal
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -111,5 +114,96 @@ func TestSplitRejectsBadThreshold(t *testing.T) {
 		if parts != nil {
 			t.Fatalf("threshold %d shares %d: parts = %#v, want nil", tc.threshold, tc.shares, parts)
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestKMSEmptyDoesNotDial(t *testing.T) {
+	dials := 0
+	prev := kmsClient
+	t.Cleanup(func() { kmsClient = prev })
+	kmsClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		dials++
+		return nil, http.ErrServerClosed
+	})}
+
+	_, err := KMSSource("", "OPSX_KMS_TOKEN").Unwrap(context.Background())
+	if err == nil {
+		t.Fatal("empty endpoint succeeded")
+	}
+	if dials != 0 {
+		t.Fatalf("dial count = %d, want 0", dials)
+	}
+}
+
+func TestKMSTokenStaysOutOfErrors(t *testing.T) {
+	const token = "sekret-token"
+	t.Setenv("OPSX_KMS_TOKEN", token)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, token, http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	prev := kmsClient
+	kmsClient = srv.Client()
+	t.Cleanup(func() { kmsClient = prev })
+
+	_, err := KMSSource(srv.URL, "OPSX_KMS_TOKEN").Unwrap(context.Background())
+	if err == nil || err.Error() != "外部 KMS 解包失败" {
+		t.Fatalf("error = %v, want 外部 KMS 解包失败", err)
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("token leaked into error: %v", err)
+	}
+}
+
+func TestKMSUnwraps(t *testing.T) {
+	const token = "sekret-token"
+	t.Setenv("OPSX_KMS_TOKEN", token)
+	want := bytes.Repeat([]byte{0x3C}, 32)
+	var header string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header = r.Header.Get("Authorization")
+		_, _ = w.Write(want)
+	}))
+	t.Cleanup(srv.Close)
+	prev := kmsClient
+	kmsClient = srv.Client()
+	t.Cleanup(func() { kmsClient = prev })
+
+	got, err := KMSSource(srv.URL, "OPSX_KMS_TOKEN").Unwrap(context.Background())
+	if err != nil {
+		t.Fatalf("Unwrap: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("Unwrap = %x, want the 32-byte body", got)
+	}
+	if header != token {
+		t.Fatalf("Authorization = %q, want the environment token", header)
+	}
+}
+
+func TestKMSRejectsHTTP(t *testing.T) {
+	dials := 0
+	prev := kmsClient
+	t.Cleanup(func() { kmsClient = prev })
+	kmsClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		dials++
+		return nil, http.ErrServerClosed
+	})}
+
+	_, err := KMSSource("http://127.0.0.1:9/unwrap", "OPSX_KMS_TOKEN").Unwrap(context.Background())
+	if err == nil || err.Error() != "KMS 需要 HTTPS" {
+		t.Fatalf("error = %v, want KMS 需要 HTTPS", err)
+	}
+	if strings.Contains(err.Error(), "sekret-token") {
+		t.Fatalf("token leaked into error: %v", err)
+	}
+	if dials != 0 {
+		t.Fatalf("dial count = %d, want 0", dials)
 	}
 }
