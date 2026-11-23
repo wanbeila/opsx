@@ -88,6 +88,7 @@ func NewServerCommand() *cobra.Command {
 		newRestoreCommand(),
 		newKeyExportCommand(),
 		newKeyImportCommand(),
+		newKeyCommand(),
 		newTokenCommand(),
 		newInitTokenCommand(),
 		newNodeCommand(),
