@@ -287,7 +287,7 @@ func TestTokenCreateWithoutRunningServer(t *testing.T) {
 	require.Contains(t, joinCmd, "--ca-pin "+pin)
 
 	// The token was persisted with the requested group and TTL.
-	st, err := store.Open(filepath.Join(dir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dir, "opsx.db"), "")
 	require.NoError(t, err)
 	defer st.Close()
 	id, _, ok := strings.Cut(token, ".")

@@ -17,6 +17,7 @@ package backup
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -88,7 +89,7 @@ func TestRestoreRoundTrip(t *testing.T) {
 	assert.True(t, os.IsNotExist(err), "stale tsdb file must be removed")
 
 	// The restored database must contain the original data.
-	restored, err := store.Open(filepath.Join(dataDir, "opsx.db"))
+	restored, err := store.Open(context.Background(), filepath.Join(dataDir, "opsx.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { restored.Close() })
 	var n int

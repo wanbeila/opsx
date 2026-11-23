@@ -294,14 +294,17 @@ func newRestoreCommand() *cobra.Command {
 // directory's policy requires one. The store is closed before return so
 // backup.Restore can replace opsx.db. An empty policy skips the check.
 func consumeRestoreApproval(dataDir, approvalID, backupFile string) error {
+	dsn := os.Getenv("OPSX_META_DSN")
 	dbPath := filepath.Join(dataDir, "opsx.db")
-	if _, err := os.Stat(dbPath); err != nil {
-		if os.IsNotExist(err) {
-			return nil
+	if dsn == "" {
+		if _, err := os.Stat(dbPath); err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("无法读取现有数据库，恢复已停止: %w", err)
 		}
-		return fmt.Errorf("无法读取现有数据库，恢复已停止: %w", err)
 	}
-	st, err := store.Open(dbPath)
+	st, err := store.Open(context.Background(), dbPath, dsn)
 	if err != nil {
 		return fmt.Errorf("无法读取现有数据库，恢复已停止: %w", err)
 	}
@@ -847,14 +850,17 @@ func newVersionCommand(name string) *cobra.Command {
 // to create a fresh database: the directory must have been initialized by
 // a previous "opsx server" run.
 func openStore(dataDir string) (*store.Store, error) {
+	dsn := os.Getenv("OPSX_META_DSN")
 	dbPath := filepath.Join(dataDir, "opsx.db")
-	if _, err := os.Stat(dbPath); err != nil {
-		if os.IsNotExist(err) {
-			return nil, errors.New("数据目录尚未初始化，请先运行 opsx server")
+	if dsn == "" {
+		if _, err := os.Stat(dbPath); err != nil {
+			if os.IsNotExist(err) {
+				return nil, errors.New("数据目录尚未初始化，请先运行 opsx server")
+			}
+			return nil, err
 		}
-		return nil, err
 	}
-	return store.Open(dbPath)
+	return store.Open(context.Background(), dbPath, dsn)
 }
 
 // settingError translates a missing setting into an actionable message.

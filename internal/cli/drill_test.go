@@ -30,7 +30,7 @@ import (
 func TestRestoreDrillCommand(t *testing.T) {
 	ctx := context.Background()
 	live := t.TempDir()
-	st, err := store.Open(filepath.Join(live, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(live, "opsx.db"), "")
 	require.NoError(t, err)
 	require.NoError(t, st.PutSetting(ctx, "marker", "live"))
 	require.NoError(t, st.Close())
@@ -45,7 +45,7 @@ func TestRestoreDrillCommand(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "isolated\n", string(body))
 
-	st, err = store.Open(filepath.Join(live, "opsx.db"))
+	st, err = store.Open(context.Background(), filepath.Join(live, "opsx.db"), "")
 	require.NoError(t, err)
 	marker, err := st.GetSetting(ctx, "marker")
 	require.NoError(t, err)
@@ -57,7 +57,7 @@ func TestRestoreDrillCommand(t *testing.T) {
 	cmd = newRestoreCommand()
 	cmd.SetArgs([]string{"--drill", "--backup-file", backupFile, "--data-dir", isolated2, "--live-data-dir", live})
 	require.NoError(t, cmd.Execute())
-	st, err = store.Open(filepath.Join(live, "opsx.db"))
+	st, err = store.Open(context.Background(), filepath.Join(live, "opsx.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	rows, err := st.ListApprovals(ctx)

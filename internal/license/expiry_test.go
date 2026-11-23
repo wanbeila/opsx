@@ -41,7 +41,7 @@ type nopSessions struct{}
 func (nopSessions) Session(string) (task.AgentSession, bool) { return nil, false }
 
 func TestExpiryDoesNotBlockDeploy(t *testing.T) {
-	db, err := store.Open(filepath.Join(t.TempDir(), "license.db"))
+	db, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "license.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	st := &license.ControlPlane{Store: db}

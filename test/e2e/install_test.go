@@ -65,7 +65,7 @@ func TestBackupRestoreCLI(t *testing.T) {
 
 	// Write recognizable data through the store.
 	const settingName, settingValue = "e2e-marker", "backup-restore-roundtrip"
-	st, err := store.Open(filepath.Join(dataDir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dataDir, "opsx.db"), "")
 	require.NoError(t, err)
 	require.NoError(t, st.PutSetting(context.Background(), settingName, settingValue))
 	require.NoError(t, st.Close())
@@ -89,7 +89,7 @@ func TestBackupRestoreCLI(t *testing.T) {
 		"restore", "--backup-file", backupFile, "--data-dir", dataDir))
 
 	// The data is back.
-	st, err = store.Open(filepath.Join(dataDir, "opsx.db"))
+	st, err = store.Open(context.Background(), filepath.Join(dataDir, "opsx.db"), "")
 	require.NoError(t, err)
 	defer st.Close()
 	got, err := st.GetSetting(context.Background(), settingName)

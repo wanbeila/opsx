@@ -100,7 +100,7 @@ func deploymentIn(id, name, environment string) store.DeploymentRecord {
 
 func openStoreAt(t *testing.T, path string) *store.Store {
 	t.Helper()
-	st, err := store.Open(path)
+	st, err := store.Open(context.Background(), path, "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	return st

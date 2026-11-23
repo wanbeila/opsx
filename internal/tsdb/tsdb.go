@@ -21,6 +21,7 @@ package tsdb
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/prometheus/common/promslog"
@@ -49,6 +50,10 @@ const (
 type DB struct {
 	storage *promtsdb.DB
 	engine  *promql.Engine
+
+	// forwardMu guards pending remote_write bodies that failed to send.
+	forwardMu sync.Mutex
+	pending   [][]byte
 }
 
 // Open opens (or creates) the TSDB in dir. retention is how long persisted

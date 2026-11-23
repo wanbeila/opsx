@@ -15,6 +15,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"path/filepath"
 	"testing"
@@ -148,7 +149,7 @@ func TestMigrationsCreateLoginFailuresTable(t *testing.T) {
 func TestMigrationsIdempotent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
 
-	s1, err := Open(path)
+	s1, err := Open(context.Background(), path, "")
 	require.NoError(t, err)
 	var v1 int
 	require.NoError(t, s1.db.QueryRow(`SELECT MAX(version) FROM schema_version`).Scan(&v1))
@@ -156,7 +157,7 @@ func TestMigrationsIdempotent(t *testing.T) {
 	require.NoError(t, s1.Close())
 
 	// Opening the same path a second time must not error or re-apply.
-	s2, err := Open(path)
+	s2, err := Open(context.Background(), path, "")
 	require.NoError(t, err)
 	defer s2.Close()
 	var v2 int

@@ -447,7 +447,7 @@ func TestDeploymentPreview(t *testing.T) {
 
 	// Seed the node's current version so the cross-version and
 	// same-version preview branches can be exercised without a deploy.
-	st, err := store.Open(filepath.Join(serverDir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(serverDir, "opsx.db"), "")
 	require.NoError(t, err)
 	require.NoError(t, st.UpsertDeploymentNode(context.Background(), store.DeploymentNode{
 		DeploymentID:   dep.ID,

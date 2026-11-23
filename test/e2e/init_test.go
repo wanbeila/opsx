@@ -244,7 +244,7 @@ func TestInitCreatesAdminUser(t *testing.T) {
 	require.NoError(t, srv2.Close())
 
 	// The users table holds exactly the admin account.
-	st, err := store.Open(filepath.Join(dir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dir, "opsx.db"), "")
 	require.NoError(t, err)
 	defer st.Close()
 	n, err := st.CountUsers(context.Background())

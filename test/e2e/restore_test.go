@@ -143,7 +143,7 @@ func (f *restoreFakeAgentService) GetFacts(context.Context, *agentv1.FactsReques
 // survives into the disaster wipe (which matters on Windows).
 func restoreGetNode(t *testing.T, dataDir, nodeID string) store.Node {
 	t.Helper()
-	st, err := store.Open(filepath.Join(dataDir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dataDir, "opsx.db"), "")
 	require.NoError(t, err)
 	defer st.Close()
 	n, err := st.GetNode(context.Background(), nodeID)
@@ -155,7 +155,7 @@ func restoreGetNode(t *testing.T, dataDir, nodeID string) store.Node {
 func requireRestoreNodeStatus(t *testing.T, dataDir, nodeID, want string) {
 	t.Helper()
 	require.Eventually(t, func() bool {
-		st, err := store.Open(filepath.Join(dataDir, "opsx.db"))
+		st, err := store.Open(context.Background(), filepath.Join(dataDir, "opsx.db"), "")
 		if err != nil {
 			return false
 		}
@@ -203,7 +203,7 @@ func TestRestorePreservesCAAndNodes(t *testing.T) {
 	// 2. Create a one-time join token through enroll.Service over a
 	// concurrent store connection (SQLite WAL allows this while the
 	// control plane is running).
-	st, err := store.Open(filepath.Join(dataDir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dataDir, "opsx.db"), "")
 	require.NoError(t, err)
 	token, err := (&enroll.Service{Store: st}).CreateToken(context.Background(), "restore-group", 0)
 	require.NoError(t, err)
@@ -312,7 +312,7 @@ func TestRestorePreservesCAAndNodes(t *testing.T) {
 	require.Equal(t, store.StatusOnline, nAfter.Status)
 
 	// The facts reported before the disaster survived the restore.
-	st2, err := store.Open(filepath.Join(dataDir, "opsx.db"))
+	st2, err := store.Open(context.Background(), filepath.Join(dataDir, "opsx.db"), "")
 	require.NoError(t, err)
 	blob, err := st2.GetFacts(ctx, nodeID)
 	require.NoError(t, st2.Close())

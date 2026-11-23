@@ -57,7 +57,7 @@ func TestAppendTxRollsBackWithCaller(t *testing.T) {
 
 func openTestStore(t *testing.T) *store.Store {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "audit.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "audit.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	return st

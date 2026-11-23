@@ -47,7 +47,7 @@ import (
 func seedPkgDir(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dir, "opsx.db"), "")
 	require.NoError(t, err)
 	require.NoError(t, st.Close())
 	return dir
@@ -341,7 +341,7 @@ func TestPkgCLIImportBundle(t *testing.T) {
 	ctx := context.Background()
 
 	// Trust a publisher key directly in the store.
-	st, err := store.Open(filepath.Join(dir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dir, "opsx.db"), "")
 	require.NoError(t, err)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
@@ -411,7 +411,7 @@ func TestPkgCLIImportBundleProduct(t *testing.T) {
 	ctx := context.Background()
 
 	// Trust a publisher key directly in the store.
-	st, err := store.Open(filepath.Join(dir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dir, "opsx.db"), "")
 	require.NoError(t, err)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
@@ -462,7 +462,7 @@ topologies:
 	require.Contains(t, out, "test-product", "output must announce the registered product version")
 	require.Contains(t, out, "1.0.0")
 
-	st, err = store.Open(filepath.Join(dir, "opsx.db"))
+	st, err = store.Open(context.Background(), filepath.Join(dir, "opsx.db"), "")
 	require.NoError(t, err)
 	defer st.Close()
 	rec, err := st.GetProductBundle(ctx, "test-product", "1.0.0")

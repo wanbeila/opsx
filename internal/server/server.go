@@ -227,7 +227,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		return nil, fmt.Errorf("server: create master key dir: %w", err)
 	}
 
-	st, err := store.Open(filepath.Join(o.DataDir, "opsx.db"))
+	st, err := store.Open(ctx, filepath.Join(o.DataDir, "opsx.db"), os.Getenv("OPSX_META_DSN"))
 	if err != nil {
 		return nil, err
 	}
@@ -507,7 +507,7 @@ func (s *Server) Start() error {
 		ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelError),
 	}
 	tlsLn := tls.NewListener(ln, s.tlsCfg)
-	workers := 3
+	workers := 4
 	if s.opts.Standby {
 		workers++
 	}
@@ -523,6 +523,7 @@ func (s *Server) Start() error {
 	if s.opts.Standby {
 		go s.leaseLoop()
 	}
+	go s.metricsForwardLoop()
 	s.started = true
 	return nil
 }
@@ -590,6 +591,24 @@ func (s *Server) auditMaintainLoop() {
 		case <-ticker.C:
 			if err := audit.Maintain(s.ctx, s.store); err != nil && s.ctx.Err() == nil {
 				s.logger.Error("server: audit maintain", "err", err)
+			}
+		}
+	}
+}
+
+// metricsForwardLoop retries outward remote_write once a minute. Samples
+// already stored locally are not removed when a send fails.
+func (s *Server) metricsForwardLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			if err := s.writeMetrics(s.ctx, nil); err != nil && s.ctx.Err() == nil {
+				s.logger.Warn("server: metrics forward", "err", err)
 			}
 		}
 	}

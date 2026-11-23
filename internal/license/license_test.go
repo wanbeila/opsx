@@ -37,7 +37,7 @@ import (
 
 func openCP(t *testing.T) *ControlPlane {
 	t.Helper()
-	db, err := store.Open(filepath.Join(t.TempDir(), "license.db"))
+	db, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "license.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	return &ControlPlane{Store: db}

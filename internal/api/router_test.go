@@ -45,7 +45,7 @@ func TestMain(m *testing.M) {
 // registers cleanup.
 func openTestStore(t *testing.T) *store.Store {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "api.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "api.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	return st

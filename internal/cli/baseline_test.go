@@ -36,7 +36,7 @@ func TestBaselineCLIShow(t *testing.T) {
 	require.Contains(t, err.Error(), "未注册")
 
 	// Register the built-in package the way server startup does.
-	st, err := store.Open(filepath.Join(dir, "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(dir, "opsx.db"), "")
 	require.NoError(t, err)
 	require.NoError(t, builtin.Register(context.Background(), st))
 	require.NoError(t, st.Close())

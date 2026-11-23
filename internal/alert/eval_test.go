@@ -41,7 +41,7 @@ func (c *countNotifier) Notify(context.Context, store.Alert) error {
 
 func openAlertStore(t *testing.T) *store.Store {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "alert.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "alert.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
 	return st

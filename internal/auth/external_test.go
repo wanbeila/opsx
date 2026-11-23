@@ -45,7 +45,7 @@ import (
 
 func openAuthStore(t *testing.T) *store.Store {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "opsx.db"))
+	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "opsx.db"), "")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 	return st
