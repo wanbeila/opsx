@@ -186,6 +186,9 @@ var auditActions = map[string]string{
 // middleware skips them to avoid double records.
 var handlerOwnedAuditRoutes = map[string]bool{
 	"POST /api/v1/products/{name}/confirm-backup": true,
+	// file.distribute records path and sha256 only; the request body
+	// also carries the file bytes, which must not be audited.
+	"POST /api/v1/files": true,
 }
 
 // handlerOwnsAudit reports whether the matched route's handler writes
