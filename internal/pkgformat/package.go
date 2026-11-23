@@ -33,8 +33,9 @@ const (
 )
 
 // Package is the modeled subset of a package.yaml manifest. Unmodeled
-// fields (jobs, ...) are ignored on parse. Hooks is read only so a
-// non-empty map can require two-person approval; the scripts are not run.
+// fields are ignored on parse. Jobs is kept raw and interpreted by
+// ParseJobs. Hooks is read only so a non-empty map can require
+// two-person approval; the scripts are not run.
 type Package struct {
 	APIVersion string `yaml:"apiVersion"`
 	Kind       string `yaml:"kind"`
@@ -63,6 +64,7 @@ type Package struct {
 		Rollback string `yaml:"rollback"`
 	} `yaml:"upgrade"`
 	Hooks map[string]yaml.Node `yaml:"hooks"`
+	Jobs  yaml.Node            `yaml:"jobs"` // scheduled jobs; parsed by ParseJobs
 }
 
 // MetricTarget is one scrape target declared by a package. Port is kept
