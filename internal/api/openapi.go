@@ -421,6 +421,71 @@ const openAPISpec = `{
         }
       }
     },
+    "/api/v1/commands": {
+      "post": {
+        "tags": ["tasks"],
+        "summary": "执行临时命令",
+        "description": "在一台服务器上执行 argv。策略摘要白名单内的命令免审批，其余消耗 command.exec 批准。不通过 shell 执行。未配置任务服务时返回 501。",
+        "operationId": "createCommand",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["node_id", "argv"],
+                "properties": {
+                  "node_id": { "type": "string" },
+                  "argv": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "任务已创建",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TaskResponse" }
+              }
+            }
+          },
+          "202": {
+            "description": "需要 command.exec 批准",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "该节点已有进行中的临时命令",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置任务服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tasks": {
       "post": {
         "tags": ["tasks"],

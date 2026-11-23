@@ -203,6 +203,7 @@ func Run(ctx context.Context, o Options) error {
 	reg.Register(task.NewBackupRun())
 	reg.Register(task.NewFileExtract())
 	reg.Register(task.NewExecCommand())
+	reg.Register(task.NewCommandExec(p.AdhocCommand.Enabled, p.AdhocCommand.ReadonlyAllowlist))
 	reg.Register(task.NewSystemd("start"))
 	reg.Register(task.NewSystemd("stop"))
 	reg.Register(task.NewSystemd("restart"))
@@ -739,9 +740,10 @@ func (r *runner) hello(ctx context.Context, control agentv1.ControlServiceClient
 	resp, err := control.Hello(ctx, &agentv1.HelloRequest{
 		AgentVersion: r.opts.Version,
 		Policy: &agentv1.PolicySummary{
-			Mode:     r.opts.Policy.Mode,
-			Terminal: r.opts.Policy.Terminal,
-			Scripts:  r.opts.Policy.Scripts.Enabled,
+			Mode:              r.opts.Policy.Mode,
+			Terminal:          r.opts.Policy.Terminal,
+			Scripts:           r.opts.Policy.Scripts.Enabled,
+			ReadonlyAllowlist: r.opts.Policy.AdhocCommand.ReadonlyAllowlist,
 		},
 	})
 	if err != nil {

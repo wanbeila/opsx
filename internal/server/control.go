@@ -63,6 +63,16 @@ func (c *controlService) Hello(ctx context.Context, req *agentv1.HelloRequest) (
 	}); err != nil {
 		return nil, status.Errorf(codes.Internal, "record hello: %v", err)
 	}
+	if policy := req.GetPolicy(); policy != nil {
+		if err := c.srv.store.SaveNodePolicySummary(ctx, c.sess.NodeID, store.NodePolicySummary{
+			Mode:              policy.GetMode(),
+			Terminal:          policy.GetTerminal(),
+			Scripts:           policy.GetScripts(),
+			ReadonlyAllowlist: policy.GetReadonlyAllowlist(),
+		}); err != nil {
+			return nil, status.Errorf(codes.Internal, "record policy summary: %v", err)
+		}
+	}
 	nodeID := c.sess.NodeID
 	go func() {
 		pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)

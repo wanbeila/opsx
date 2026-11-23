@@ -41,6 +41,7 @@ message PolicySummary {
   string mode = 1;
   bool terminal = 2;
   bool scripts = 3;
+  repeated string readonly_allowlist = 4; // 临时命令只读白名单，控制面只用来判断是否免审批
 }
 
 message HelloResponse {

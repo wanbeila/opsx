@@ -140,6 +140,17 @@ func (s *Store) ConsumeApproval(ctx context.Context, id, requester, operation, p
 	return approvalWrite(res, err, "consume approval "+id)
 }
 
+// RestoreConsumedApproval moves a consumed row back to approved when the
+// side effect that consumed it did not happen. A row that is not consumed,
+// or does not match the requester, operation, and payload, is ErrNotFound.
+func (s *Store) RestoreConsumedApproval(ctx context.Context, id, requester, operation, payload string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE approvals SET status = 'approved'
+		 WHERE id = ? AND status = 'consumed' AND requester = ? AND operation = ? AND payload = ?`,
+		id, requester, operation, payload)
+	return approvalWrite(res, err, "restore approval "+id)
+}
+
 type approvalScanner interface {
 	Scan(dest ...any) error
 }

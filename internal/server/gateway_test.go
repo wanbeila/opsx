@@ -232,6 +232,32 @@ func TestHelloMarksOnline(t *testing.T) {
 	}, 2*time.Second, 20*time.Millisecond)
 }
 
+func TestAllowlistReportedOnHello(t *testing.T) {
+	srv := startTestServer(t, testOptions(t))
+	ta := testNode(t, srv)
+	ta.connect(t, srv)
+
+	_, err := ta.control.Hello(context.Background(), &agentv1.HelloRequest{AgentVersion: testAgentVersion})
+	require.NoError(t, err)
+	_, ok, err := srv.store.GetNodePolicySummary(context.Background(), ta.nodeID)
+	require.NoError(t, err)
+	require.False(t, ok, "a hello without a policy must not invent an allowlist")
+
+	_, err = ta.control.Hello(context.Background(), &agentv1.HelloRequest{
+		AgentVersion: testAgentVersion,
+		Policy: &agentv1.PolicySummary{
+			Mode:              "manage",
+			ReadonlyAllowlist: []string{"df", "free"},
+		},
+	})
+	require.NoError(t, err)
+	sum, ok, err := srv.store.GetNodePolicySummary(context.Background(), ta.nodeID)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []string{"df", "free"}, sum.ReadonlyAllowlist)
+	require.Equal(t, "manage", sum.Mode)
+}
+
 func TestAbruptDisconnectMarksOffline(t *testing.T) {
 	srv := startTestServer(t, testOptions(t))
 	ta := testNode(t, srv)
