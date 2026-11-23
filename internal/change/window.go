@@ -42,6 +42,20 @@ const (
 
 type overrideKey struct{}
 
+type environmentKey struct{}
+
+// WithEnvironment marks ctx so Check uses that environment's window and
+// freeze when those fields are set. An empty window or freeze falls back
+// to the site settings. An empty name leaves the site settings in effect.
+func WithEnvironment(ctx context.Context, name string) context.Context {
+	return context.WithValue(ctx, environmentKey{}, strings.TrimSpace(name))
+}
+
+func environmentFrom(ctx context.Context) string {
+	name, _ := ctx.Value(environmentKey{}).(string)
+	return strings.TrimSpace(name)
+}
+
 // Decision is the outcome of Check. NeedsOverride is set only for a
 // window miss; a freeze is a hard deny and an override does not clear it.
 type Decision struct {
@@ -73,10 +87,12 @@ func hasOverride(ctx context.Context) bool {
 	return v
 }
 
-// Check reads the site freeze and change window. A missing setting allows
-// the change. A malformed setting fails closed.
+// Check reads the freeze and change window. When ctx carries
+// WithEnvironment, a non-empty environment window or freeze replaces the
+// site setting; an empty one keeps the site result. A missing setting
+// allows the change. A malformed setting fails closed.
 func Check(ctx context.Context, st *store.Store, now time.Time) Decision {
-	freeze, err := loadFreeze(ctx, st)
+	freeze, window, err := loadEffective(ctx, st)
 	if err != nil {
 		return Decision{Reason: err.Error()}
 	}
@@ -87,10 +103,6 @@ func Check(ctx context.Context, st *store.Store, now time.Time) Decision {
 		}
 		return Decision{Reason: reason}
 	}
-	window, err := loadWindow(ctx, st)
-	if err != nil {
-		return Decision{Reason: err.Error()}
-	}
 	if window == nil || !window.Enabled {
 		return Decision{Allowed: true}
 	}
@@ -98,6 +110,47 @@ func Check(ctx context.Context, st *store.Store, now time.Time) Decision {
 		return Decision{Allowed: true}
 	}
 	return Decision{NeedsOverride: true, Reason: outsideWindow}
+}
+
+// loadEffective returns the freeze and window that apply to ctx. An
+// environment value replaces the site value only when it is non-empty.
+func loadEffective(ctx context.Context, st *store.Store) (freezeSetting, *windowSetting, error) {
+	var envFreeze, envWindow string
+	if name := environmentFrom(ctx); name != "" {
+		env, err := st.GetEnvironment(ctx, name)
+		if errors.Is(err, store.ErrEnvironmentNotFound) {
+			return freezeSetting{}, nil, errors.New("环境不存在")
+		}
+		if err != nil {
+			return freezeSetting{}, nil, err
+		}
+		envFreeze = strings.TrimSpace(env.FreezeJSON)
+		envWindow = strings.TrimSpace(env.WindowJSON)
+	}
+	var freeze freezeSetting
+	if envFreeze != "" {
+		if err := json.Unmarshal([]byte(envFreeze), &freeze); err != nil {
+			return freezeSetting{}, nil, fmt.Errorf("change_freeze: %w", err)
+		}
+	} else {
+		var err error
+		freeze, err = loadFreeze(ctx, st)
+		if err != nil {
+			return freezeSetting{}, nil, err
+		}
+	}
+	if envWindow != "" {
+		var window windowSetting
+		if err := json.Unmarshal([]byte(envWindow), &window); err != nil {
+			return freezeSetting{}, nil, fmt.Errorf("change_window: %w", err)
+		}
+		return freeze, &window, nil
+	}
+	window, err := loadWindow(ctx, st)
+	if err != nil {
+		return freezeSetting{}, nil, err
+	}
+	return freeze, window, nil
 }
 
 // CheckOverride is the gate used by deploy and product services. A freeze

@@ -113,6 +113,17 @@ func Allows(role, action string) bool {
 	return ok
 }
 
+// EnvironmentVisible reports whether a binding may see envName.
+// A binding with no environments sees every environment. A binding that
+// names environments does not see a resource whose environment is empty
+// or absent from the list.
+func EnvironmentVisible(scope Scope, envName string) bool {
+	if len(scope.Envs) == 0 {
+		return true
+	}
+	return listed(scope.Envs, envName)
+}
+
 // ScopeAllows reports whether role may touch res. admin ignores scope.
 // An empty list skips that dimension. A non-empty Envs list rejects a
 // resource whose Env is empty or not listed.
@@ -126,7 +137,7 @@ func ScopeAllows(role string, scope Scope, res Resource) bool {
 	if len(scope.Deployments) > 0 && res.DeploymentID != "" && !listed(scope.Deployments, res.DeploymentID) {
 		return false
 	}
-	if len(scope.Envs) > 0 && !listed(scope.Envs, res.Env) {
+	if !EnvironmentVisible(scope, res.Env) {
 		return false
 	}
 	return true

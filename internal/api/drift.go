@@ -134,6 +134,9 @@ func overwriteDriftHandler(svc *drift.Service, deps *deployment.Service, st *sto
 		if deps != nil {
 			gate = deps.CheckChange
 		}
+		if dep, err := st.GetDeployment(r.Context(), rec.DeploymentID); err == nil {
+			r = requestInEnvironment(r, dep.Environment)
+		}
 		ctx, ok := authorizeChange(w, r, st, gate, "deployment", rec.DeploymentID)
 		if !ok {
 			return

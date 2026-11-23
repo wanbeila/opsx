@@ -40,17 +40,18 @@ const (
 // sections of the Deployment manifest verbatim. Runtime is "systemd" or
 // "compose".
 type DeploymentRecord struct {
-	ID        string
-	Name      string
-	PackageID string
-	Runtime   string
-	Targets   string // JSON {"group":...,"nodes":[...]}
-	Values    string // JSON template values
-	Bind      string // JSON port bindings
-	Rollout   string // JSON {"batch":...,"max_failures":...}
-	Replicas  int
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID          string
+	Name        string
+	PackageID   string
+	Runtime     string
+	Targets     string // JSON {"group":...,"nodes":[...]}
+	Values      string // JSON template values
+	Bind        string // JSON port bindings
+	Rollout     string // JSON {"batch":...,"max_failures":...}
+	Replicas    int
+	Environment string // empty on write means default
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 // DeploymentNode is the rollout state of one node within a deployment.
@@ -72,7 +73,7 @@ type DeploymentNode struct {
 // deploymentColumns is the canonical column list used by deployment
 // queries; it must stay in sync with scanDeployment. "values" is quoted
 // because it is a SQLite reserved word.
-const deploymentColumns = `id, name, package_id, runtime, targets, "values", bind, rollout, replicas, created_at, updated_at`
+const deploymentColumns = `id, name, package_id, runtime, targets, "values", bind, rollout, replicas, created_at, updated_at, environment`
 
 // deploymentNodeColumns is the canonical column list used by deployment
 // node queries; it must stay in sync with scanDeploymentNode.
@@ -96,10 +97,14 @@ func (s *Store) CreateDeployment(ctx context.Context, d DeploymentRecord) error 
 	if exists > 0 {
 		return ErrDeploymentExists
 	}
+	envName, err := resolveEnvironment(ctx, tx, d.Environment)
+	if err != nil {
+		return err
+	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO deployments (`+deploymentColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, d.Name, d.PackageID, d.Runtime, d.Targets, d.Values, d.Bind, d.Rollout, d.Replicas, d.CreatedAt.UnixMilli(), d.UpdatedAt.UnixMilli()); err != nil {
+		`INSERT INTO deployments (`+deploymentColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, d.Name, d.PackageID, d.Runtime, d.Targets, d.Values, d.Bind, d.Rollout, d.Replicas, d.CreatedAt.UnixMilli(), d.UpdatedAt.UnixMilli(), envName); err != nil {
 		return fmt.Errorf("store: create deployment %q: %w", d.ID, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -282,7 +287,7 @@ func (s *Store) ListDeploymentNodesByStatus(ctx context.Context, status string) 
 func scanDeployment(row interface{ Scan(dest ...any) error }) (DeploymentRecord, error) {
 	var d DeploymentRecord
 	var createdAt, updatedAt int64
-	err := row.Scan(&d.ID, &d.Name, &d.PackageID, &d.Runtime, &d.Targets, &d.Values, &d.Bind, &d.Rollout, &d.Replicas, &createdAt, &updatedAt)
+	err := row.Scan(&d.ID, &d.Name, &d.PackageID, &d.Runtime, &d.Targets, &d.Values, &d.Bind, &d.Rollout, &d.Replicas, &createdAt, &updatedAt, &d.Environment)
 	if err != nil {
 		return DeploymentRecord{}, err
 	}

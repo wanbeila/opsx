@@ -30,6 +30,7 @@ import (
 
 	"github.com/suaniao-tech/opsx/internal/approval"
 	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/env"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/product"
 	"github.com/suaniao-tech/opsx/internal/store"
@@ -203,6 +204,7 @@ type installProductRequest struct {
 	Replacements map[string]string            `json:"replacements"`
 	Values       map[string]map[string]any    `json:"values"`
 	Bindings     map[string]map[string]string `json:"bindings"`
+	Environment  string                       `json:"environment"`
 }
 
 // upgradeProductRequest is the body of POST
@@ -318,10 +320,6 @@ func installProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 			writeError(w, http.StatusNotImplemented, "product service not configured")
 			return
 		}
-		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", "")
-		if !ok {
-			return
-		}
 		raw, err := io.ReadAll(r.Body)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
@@ -335,6 +333,15 @@ func installProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 		req.Bundle = strings.TrimSpace(req.Bundle)
 		req.Version = strings.TrimSpace(req.Version)
 		req.Topology = strings.TrimSpace(req.Topology)
+		envName := strings.TrimSpace(req.Environment)
+		if envName == "" {
+			envName = "default"
+		}
+		r = requestInEnvironment(r, envName)
+		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", "")
+		if !ok {
+			return
+		}
 		if req.Bundle == "" {
 			writeError(w, http.StatusBadRequest, "bundle is required")
 			return
@@ -347,7 +354,11 @@ func installProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 			writeError(w, http.StatusBadRequest, "topology is required")
 			return
 		}
-		if !gateProductScript(w, r, svc, st, req.Bundle, req.Version, raw) {
+		if err := env.CheckPromotion(r.Context(), st, envName, req.Bundle, req.Version); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !gateProductScript(w, r, svc, st, req.Bundle, req.Bundle, req.Version, raw) {
 			return
 		}
 		p, err := svc.Install(ctx, req.Bundle, req.Version, product.InstallOptions{
@@ -356,6 +367,7 @@ func installProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 			Replacements: req.Replacements,
 			Values:       req.Values,
 			Bindings:     req.Bindings,
+			Environment:  envName,
 		})
 		if err != nil {
 			switch {
@@ -473,18 +485,25 @@ func upgradeProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 			writeError(w, http.StatusConflict, fmt.Sprintf("product: cannot upgrade %q in status %q; only running or failed products may be upgraded", name, p.Status))
 			return
 		}
-		if _, err := st.GetProductBundle(r.Context(), name, req.Version); err != nil {
+		bundleName, err := svc.BundleName(r.Context(), name)
+		if err != nil {
+			slog.Error("api: bundle name for upgrade", "product", name, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if _, err := st.GetProductBundle(r.Context(), bundleName, req.Version); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
-				writeError(w, http.StatusNotFound, fmt.Sprintf("bundle %s/%s is not registered", name, req.Version))
+				writeError(w, http.StatusNotFound, fmt.Sprintf("bundle %s/%s is not registered", bundleName, req.Version))
 				return
 			}
 			slog.Error("api: get bundle for upgrade", "product", name, "version", req.Version, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		if !gateProductScript(w, r, svc, st, name, req.Version, raw) {
+		if !gateProductScript(w, r, svc, st, bundleName, name, req.Version, raw) {
 			return
 		}
+		r = r.WithContext(svc.ContextFor(r.Context(), name))
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
 		if !ok {
 			return
@@ -512,7 +531,11 @@ func upgradeProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 // gateProductScript requires an approval when any component package in
 // the bundle declares hooks. A bundle without hooks proceeds. Lookup
 // failures stop the handler before it installs or changes saved values.
-func gateProductScript(w http.ResponseWriter, r *http.Request, svc *product.Service, st *store.Store, bundleName, version string, body []byte) bool {
+// bundleName is the registered bundle. approvalSubject is the stored
+// product id for an upgrade (agora@test versus agora@prod) and the
+// bundle name for an install, so two environments do not share one
+// open script approval.
+func gateProductScript(w http.ResponseWriter, r *http.Request, svc *product.Service, st *store.Store, bundleName, approvalSubject, version string, body []byte) bool {
 	scripted, err := svc.AnyHooks(r.Context(), bundleName, version)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -526,7 +549,7 @@ func gateProductScript(w http.ResponseWriter, r *http.Request, svc *product.Serv
 	if !scripted {
 		return true
 	}
-	payload, err := approval.BindPayload("product", bundleName+"@"+version, body)
+	payload, err := approval.BindPayload("product", approvalSubject+"@"+version, body)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return false
@@ -615,6 +638,7 @@ func resumeProductHandler(svc *product.Service, st *store.Store) http.HandlerFun
 			writeError(w, http.StatusConflict, fmt.Sprintf("product: cannot resume %q in status %q; only failed products may be resumed", name, p.Status))
 			return
 		}
+		r = r.WithContext(svc.ContextFor(r.Context(), name))
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
 		if !ok {
 			return
@@ -716,6 +740,7 @@ func confirmProductBackupHandler(svc *product.Service, st *store.Store) http.Han
 			return
 		}
 		name := chi.URLParam(r, "name")
+		r = r.WithContext(svc.ContextFor(r.Context(), name))
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
 		if !ok {
 			return
@@ -878,7 +903,13 @@ func rollbackProductComponentHandler(svc *product.Service, st *store.Store) http
 			writeError(w, http.StatusConflict, fmt.Sprintf("product: component %q of %q has no previous version to roll back to", component, name))
 			return
 		}
-		blocked, err := rollbackBoundaryBlocked(r.Context(), st, p, comps, component)
+		bundleName, err := svc.BundleName(r.Context(), name)
+		if err != nil {
+			slog.Error("api: bundle name for rollback", "product", name, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		blocked, err := rollbackBoundaryBlocked(r.Context(), st, p, comps, component, bundleName)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "product bundle not found")
@@ -892,6 +923,7 @@ func rollbackProductComponentHandler(svc *product.Service, st *store.Store) http
 			writeError(w, http.StatusConflict, fmt.Sprintf("product: component %q of %q 越过回滚边界，只能修复后继续或恢复备份", component, name))
 			return
 		}
+		r = r.WithContext(svc.ContextFor(r.Context(), name))
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", name)
 		if !ok {
 			return
@@ -913,24 +945,24 @@ func rollbackProductComponentHandler(svc *product.Service, st *store.Store) http
 // governed by the in-flight target bundle (when recoverable from the
 // component state) stopped at CurrentStage. Past the boundary only
 // independent_rollback components may be rolled back (D-31).
-func rollbackBoundaryBlocked(ctx context.Context, st *store.Store, p *store.InstalledProduct, comps []store.ProductComponent, component string) (bool, error) {
+func rollbackBoundaryBlocked(ctx context.Context, st *store.Store, p *store.InstalledProduct, comps []store.ProductComponent, component, bundleName string) (bool, error) {
 	version := p.BundleVersion
 	if p.Status == store.ProductStatusFailed {
-		if target, ok := recoverUpgradeTarget(ctx, st, p, comps); ok {
+		if target, ok := recoverUpgradeTarget(ctx, st, p, comps, bundleName); ok {
 			version = target
 		}
 	}
-	rec, err := st.GetProductBundle(ctx, p.Name, version)
+	rec, err := st.GetProductBundle(ctx, bundleName, version)
 	if err != nil {
 		return false, err
 	}
 	bundle, err := pkgformat.ParseBundle([]byte(rec.Manifest))
 	if err != nil {
-		return false, fmt.Errorf("parse bundle %s/%s: %w", p.Name, version, err)
+		return false, fmt.Errorf("parse bundle %s/%s: %w", bundleName, version, err)
 	}
 	bc, ok := bundle.Components[component]
 	if !ok {
-		return false, fmt.Errorf("component %q is not part of bundle %s/%s", component, p.Name, version)
+		return false, fmt.Errorf("component %q is not part of bundle %s/%s", component, bundleName, version)
 	}
 	boundary := bundle.BoundaryStage()
 	if boundary == "" {
@@ -963,7 +995,7 @@ func rollbackBoundaryBlocked(ctx context.Context, st *store.Store, p *store.Inst
 // than the installed version) whose component versions match every
 // upgraded component's current version. It reports false when the target
 // is unrecoverable or ambiguous, leaving the current bundle to govern.
-func recoverUpgradeTarget(ctx context.Context, st *store.Store, p *store.InstalledProduct, comps []store.ProductComponent) (string, bool) {
+func recoverUpgradeTarget(ctx context.Context, st *store.Store, p *store.InstalledProduct, comps []store.ProductComponent, bundleName string) (string, bool) {
 	var signals []store.ProductComponent
 	for _, c := range comps {
 		if c.DeploymentID != "" && c.PreviousVersion != "" {
@@ -979,7 +1011,7 @@ func recoverUpgradeTarget(ctx context.Context, st *store.Store, p *store.Install
 	}
 	var candidates []string
 	for _, rec := range bundles {
-		if rec.Name != p.Name || rec.Version == p.BundleVersion {
+		if rec.Name != bundleName || rec.Version == p.BundleVersion {
 			continue
 		}
 		bundle, err := pkgformat.ParseBundle([]byte(rec.Manifest))

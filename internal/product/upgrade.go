@@ -42,6 +42,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/suaniao-tech/opsx/internal/env"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
@@ -57,11 +58,19 @@ import (
 // On success the product is running on newVersion; on a stage failure the
 // boundary rollback applies and the product is persisted failed.
 func (s *Service) Upgrade(ctx context.Context, productName, newVersion string) error {
+	ctx = s.bindProductEnvironment(ctx, productName)
 	if err := s.enforceChange(ctx); err != nil {
 		return err
 	}
 	p, err := s.store.GetInstalledProduct(ctx, productName)
 	if err != nil {
+		return err
+	}
+	envName, err := s.environmentOf(ctx, productName)
+	if err != nil {
+		return err
+	}
+	if err := env.CheckPromotion(ctx, s.store, envName, logicalProduct(envName, productName), newVersion); err != nil {
 		return err
 	}
 	if p.Status != store.ProductStatusRunning && p.Status != store.ProductStatusFailed {
@@ -85,6 +94,7 @@ func (s *Service) Upgrade(ctx context.Context, productName, newVersion string) e
 // without any upgraded component (install failure or fully rolled-back
 // upgrade) has no recoverable target: re-run Upgrade instead.
 func (s *Service) Resume(ctx context.Context, productName string) error {
+	ctx = s.bindProductEnvironment(ctx, productName)
 	if err := s.enforceChange(ctx); err != nil {
 		return err
 	}
@@ -190,13 +200,17 @@ type upgradeRun struct {
 // the route conflict check itself runs in the callers (Upgrade/Resume/
 // ConfirmBackup reject conflicts, Plan reports them).
 func (s *Service) prepareUpgrade(ctx context.Context, p *store.InstalledProduct, targetVersion string) (*upgradeRun, error) {
-	rec, err := s.store.GetProductBundle(ctx, p.Name, targetVersion)
+	bundleID, err := s.BundleName(ctx, p.Name)
 	if err != nil {
-		return nil, fmt.Errorf("product: get bundle %s/%s: %w", p.Name, targetVersion, err)
+		return nil, err
+	}
+	rec, err := s.store.GetProductBundle(ctx, bundleID, targetVersion)
+	if err != nil {
+		return nil, fmt.Errorf("product: get bundle %s/%s: %w", bundleID, targetVersion, err)
 	}
 	bundle, err := pkgformat.ParseBundle([]byte(rec.Manifest))
 	if err != nil {
-		return nil, fmt.Errorf("product: parse bundle %s/%s: %w", p.Name, targetVersion, err)
+		return nil, fmt.Errorf("product: parse bundle %s/%s: %w", bundleID, targetVersion, err)
 	}
 
 	// upgrade.from is an OR list: any one constraint satisfied by the
@@ -383,7 +397,14 @@ func (s *Service) runUpgradeStages(ctx context.Context, run *upgradeRun, startId
 	p.CurrentStage = ""
 	p.Error = ""
 	p.UpdatedAt = time.Now()
-	return s.store.UpdateInstalledProduct(ctx, *p)
+	if err := s.store.UpdateInstalledProduct(ctx, *p); err != nil {
+		return err
+	}
+	envName, err := s.environmentOf(ctx, p.Name)
+	if err != nil {
+		return err
+	}
+	return s.store.RecordEnvironmentRelease(ctx, envName, logicalProduct(envName, p.Name), run.target)
 }
 
 // recordFailedUpgradeComponent settles the failed component's state from
@@ -524,13 +545,17 @@ func (s *Service) resumeTargetVersion(ctx context.Context, p *store.InstalledPro
 	if len(signals) == 0 {
 		return "", fmt.Errorf("product: %q has no upgrade in progress (no upgraded components); re-run Upgrade to retry", p.Name)
 	}
+	bundleID, err := s.BundleName(ctx, p.Name)
+	if err != nil {
+		return "", err
+	}
 	bundles, err := s.store.ListProductBundles(ctx)
 	if err != nil {
 		return "", err
 	}
 	var candidates []string
 	for _, rec := range bundles {
-		if rec.Name != p.Name || rec.Version == p.BundleVersion {
+		if rec.Name != bundleID || rec.Version == p.BundleVersion {
 			continue
 		}
 		bundle, err := pkgformat.ParseBundle([]byte(rec.Manifest))
@@ -576,13 +601,17 @@ func (s *Service) rollbackBundle(ctx context.Context, p *store.InstalledProduct)
 			version = target
 		}
 	}
-	rec, err := s.store.GetProductBundle(ctx, p.Name, version)
+	bundleID, err := s.BundleName(ctx, p.Name)
 	if err != nil {
-		return nil, 0, fmt.Errorf("product: get bundle %s/%s: %w", p.Name, version, err)
+		return nil, 0, err
+	}
+	rec, err := s.store.GetProductBundle(ctx, bundleID, version)
+	if err != nil {
+		return nil, 0, fmt.Errorf("product: get bundle %s/%s: %w", bundleID, version, err)
 	}
 	bundle, err := pkgformat.ParseBundle([]byte(rec.Manifest))
 	if err != nil {
-		return nil, 0, fmt.Errorf("product: parse bundle %s/%s: %w", p.Name, version, err)
+		return nil, 0, fmt.Errorf("product: parse bundle %s/%s: %w", bundleID, version, err)
 	}
 	stageIdx := len(bundle.Stages) // running: every stage completed
 	if p.Status == store.ProductStatusFailed {

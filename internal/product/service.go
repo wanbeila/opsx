@@ -37,7 +37,9 @@ import (
 	"github.com/google/uuid"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/change"
 	"github.com/suaniao-tech/opsx/internal/deployment"
+	"github.com/suaniao-tech/opsx/internal/env"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
 	"github.com/suaniao-tech/opsx/internal/store"
@@ -97,18 +99,96 @@ func (s *Service) CheckChange(ctx context.Context) error {
 	return s.enforceChange(ctx)
 }
 
+// ContextFor tags ctx with the installed product's environment so the
+// HTTP change gate sees the same window and freeze as the service.
+func (s *Service) ContextFor(ctx context.Context, productName string) context.Context {
+	return s.bindProductEnvironment(ctx, productName)
+}
+
+// bindProductEnvironment attaches the installed product's environment so
+// the change gate can prefer that environment's window and freeze. A
+// missing product leaves ctx unchanged.
+func (s *Service) bindProductEnvironment(ctx context.Context, productName string) context.Context {
+	if _, err := s.store.GetInstalledProduct(ctx, productName); err != nil {
+		return ctx
+	}
+	name, err := s.environmentOf(ctx, productName)
+	if err != nil || strings.TrimSpace(name) == "" {
+		return ctx
+	}
+	return change.WithEnvironment(ctx, name)
+}
+
+// scopedName keys a product or deployment name by environment. The
+// default environment keeps the bare name so existing installs stay
+// addressable. Any other environment gets a suffix, so a successful
+// install there does not occupy the same name in another environment.
+func scopedName(env, name string) string {
+	env = strings.TrimSpace(env)
+	if env == "" || env == "default" {
+		return name
+	}
+	return name + "@" + env
+}
+
+// BundleName is the registered bundle name for a stored product id.
+// agora@test is stored so test and prod can both exist; the bundle row
+// stays agora.
+func (s *Service) BundleName(ctx context.Context, stored string) (string, error) {
+	envName, err := s.environmentOf(ctx, stored)
+	if err != nil {
+		return "", err
+	}
+	return logicalProduct(envName, stored), nil
+}
+
+// logicalProduct is the bundle product name recorded for promotion.
+// A stored name keyed by environment strips that suffix.
+func logicalProduct(env, stored string) string {
+	env = strings.TrimSpace(env)
+	suffix := "@" + env
+	if env != "" && env != "default" && strings.HasSuffix(stored, suffix) {
+		return strings.TrimSuffix(stored, suffix)
+	}
+	return stored
+}
+
+// environmentOf returns the environment of the product's deployments.
+// A product with no deployment yet is in the default environment.
+func (s *Service) environmentOf(ctx context.Context, productName string) (string, error) {
+	comps, err := s.store.ListProductComponents(ctx, productName)
+	if err != nil {
+		return "", err
+	}
+	for _, c := range comps {
+		if c.DeploymentID == "" {
+			continue
+		}
+		d, err := s.store.GetDeployment(ctx, c.DeploymentID)
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(d.Environment) != "" {
+			return d.Environment, nil
+		}
+	}
+	return "default", nil
+}
+
 // InstallOptions carries the operator's install choices. Topology selects a
 // scale template from the bundle. Placement overrides the template's
 // automatic node allocation per component. Replacements substitutes
 // replaceable_by_external components with registered external services.
 // Values supplies per-component parameter values; Bindings overrides the
-// bundle's default per-component bindings.
+// bundle's default per-component bindings. Environment selects the
+// deployment environment; empty means default.
 type InstallOptions struct {
 	Topology     string
 	Placement    map[string][]string
 	Replacements map[string]string
 	Values       map[string]map[string]any
 	Bindings     map[string]map[string]string
+	Environment  string
 }
 
 // Install expands bundleName/version into Deployments and rolls them out in
@@ -119,6 +199,14 @@ type InstallOptions struct {
 // is persisted as failed (already-deployed components kept) and a non-nil
 // error is returned. Validation failures leave no product behind.
 func (s *Service) Install(ctx context.Context, bundleName, version string, opts InstallOptions) (*store.InstalledProduct, error) {
+	envName := strings.TrimSpace(opts.Environment)
+	if envName == "" {
+		envName = "default"
+	}
+	if err := env.CheckPromotion(ctx, s.store, envName, bundleName, version); err != nil {
+		return nil, err
+	}
+	ctx = change.WithEnvironment(ctx, envName)
 	if err := s.enforceChange(ctx); err != nil {
 		return nil, err
 	}
@@ -254,8 +342,9 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 	// Step 6: persist the installing product, its Deployments and component
 	// state (replaced components are recorded running against the external).
 	now := time.Now()
+	storedName := scopedName(envName, productName)
 	prod := store.InstalledProduct{
-		Name:          productName,
+		Name:          storedName,
 		BundleVersion: version,
 		Topology:      opts.Topology,
 		Status:        store.ProductStatusInstalling,
@@ -295,28 +384,29 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 		depID := u.String()
 		dep := store.DeploymentRecord{
 			ID:        depID,
-			Name:      productName + "-" + comp,
+			Name:      scopedName(envName, productName+"-"+comp),
 			PackageID: pkgIDs[comp],
 			Runtime:   runtime,
 			Targets: toJSON(struct {
 				Nodes []string `json:"nodes"`
 			}{Nodes: placement[comp]}),
-			Values:    toJSON(opts.Values[comp]),
-			Bind:      toJSON(bindings[comp]),
-			Replicas:  len(placement[comp]),
-			CreatedAt: now,
-			UpdatedAt: now,
+			Values:      toJSON(opts.Values[comp]),
+			Bind:        toJSON(bindings[comp]),
+			Replicas:    len(placement[comp]),
+			Environment: envName,
+			CreatedAt:   now,
+			UpdatedAt:   now,
 		}
 		if err := s.deps.Create(ctx, dep); err != nil {
 			return nil, s.failInstall(ctx, &prod, comp, err)
 		}
 		depIDs[comp] = depID
-		if err := s.upsertComponent(ctx, productName, comp, depID, store.ProductComponentStatusPending, ""); err != nil {
+		if err := s.upsertComponent(ctx, storedName, comp, depID, store.ProductComponentStatusPending, ""); err != nil {
 			return nil, err
 		}
 	}
 	for _, comp := range sortedKeys(replaced) {
-		if err := s.upsertComponent(ctx, productName, comp, "", store.ProductComponentStatusRunning, extVersions[comp]); err != nil {
+		if err := s.upsertComponent(ctx, storedName, comp, "", store.ProductComponentStatusRunning, extVersions[comp]); err != nil {
 			return nil, err
 		}
 	}
@@ -334,7 +424,7 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 				continue
 			}
 			depID := depIDs[comp]
-			if err := s.upsertComponent(ctx, productName, comp, depID, store.ProductComponentStatusDeploying, ""); err != nil {
+			if err := s.upsertComponent(ctx, storedName, comp, depID, store.ProductComponentStatusDeploying, ""); err != nil {
 				return nil, err
 			}
 			if plan, ok := clusterPlans[comp]; ok {
@@ -359,7 +449,7 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 				continue
 			}
 			if err := s.deps.Deploy(ctx, depID); err != nil {
-				if upErr := s.upsertComponent(ctx, productName, comp, depID, store.ProductComponentStatusFailed, ""); upErr != nil {
+				if upErr := s.upsertComponent(ctx, storedName, comp, depID, store.ProductComponentStatusFailed, ""); upErr != nil {
 					s.log.Error("product: record failed component", "product", productName, "component", comp, "err", upErr)
 				}
 				prod.Status = store.ProductStatusFailed
@@ -370,7 +460,7 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 				}
 				return nil, fmt.Errorf("product: install %s: stage %s component %s: %w", productName, stage.Name, comp, err)
 			}
-			if err := s.upsertComponent(ctx, productName, comp, depID, store.ProductComponentStatusRunning, bundle.Components[comp].Version); err != nil {
+			if err := s.upsertComponent(ctx, storedName, comp, depID, store.ProductComponentStatusRunning, bundle.Components[comp].Version); err != nil {
 				return nil, err
 			}
 		}
@@ -388,7 +478,10 @@ func (s *Service) Install(ctx context.Context, bundleName, version string, opts 
 	if err := s.store.UpdateInstalledProduct(ctx, prod); err != nil {
 		return nil, err
 	}
-	final, err := s.store.GetInstalledProduct(ctx, productName)
+	if err := s.store.RecordEnvironmentRelease(ctx, envName, productName, version); err != nil {
+		return nil, err
+	}
+	final, err := s.store.GetInstalledProduct(ctx, storedName)
 	if err != nil {
 		return nil, err
 	}

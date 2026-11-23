@@ -245,8 +245,8 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Delete("/alert-silences/{id}", requireAction(st, "alert.write", deleteSilenceHandler(st)).ServeHTTP)
 		r.Post("/nodes/{id}/maintenance", requireAction(st, "node.write", requireNodeScope(st, setMaintenanceHandler(st, "node"))).ServeHTTP)
 		r.Delete("/nodes/{id}/maintenance", requireAction(st, "node.write", requireNodeScope(st, clearMaintenanceHandler(st, "node"))).ServeHTTP)
-		r.Post("/deployments/{id}/maintenance", requireAction(st, "deployment.apply", requireDeploymentScope(st, setMaintenanceHandler(st, "deployment"))).ServeHTTP)
-		r.Delete("/deployments/{id}/maintenance", requireAction(st, "deployment.apply", requireDeploymentScope(st, clearMaintenanceHandler(st, "deployment"))).ServeHTTP)
+		r.Post("/deployments/{id}/maintenance", requireDeploymentAction(st, "deployment.apply", requireDeploymentScope(st, setMaintenanceHandler(st, "deployment"))).ServeHTTP)
+		r.Delete("/deployments/{id}/maintenance", requireDeploymentAction(st, "deployment.apply", requireDeploymentScope(st, clearMaintenanceHandler(st, "deployment"))).ServeHTTP)
 
 		r.Get("/metrics/query", requireAction(st, "node.read", metricsQueryHandler(opts.TSDB)).ServeHTTP)
 		r.Get("/metrics/query_range", requireAction(st, "node.read", metricsQueryRangeHandler(opts.TSDB)).ServeHTTP)
@@ -272,16 +272,16 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		// Deployment instances bind one package to a set of targets;
 		// deploy/upgrade/rollback run asynchronously (202) and the UI
 		// polls the per-node state. Preview projects the plan read-only.
-		r.Post("/deployments", requireAction(st, "deployment.apply", createDeploymentHandler(opts.Deployments, opts.ExternalServices)).ServeHTTP)
-		r.Get("/deployments", requireAction(st, "deployment.read", listDeploymentsHandler(opts.Deployments, st)).ServeHTTP)
-		r.Get("/deployments/{id}", requireAction(st, "deployment.read", requireDeploymentScope(st, getDeploymentHandler(opts.Deployments))).ServeHTTP)
-		r.Delete("/deployments/{id}", requireAction(st, "deployment.delete", requireDeploymentScope(st, deleteDeploymentHandler(opts.Deployments, st))).ServeHTTP)
-		r.Post("/deployments/{id}/deploy", requireAction(st, "deployment.apply", requireDeploymentScope(st, deployDeploymentHandler(opts.Deployments, st))).ServeHTTP)
-		r.Post("/deployments/{id}/upgrade", requireAction(st, "deployment.apply", requireDeploymentScope(st, upgradeDeploymentHandler(opts.Deployments, opts.ExternalServices, st))).ServeHTTP)
-		r.Post("/deployments/{id}/rollback", requireAction(st, "deployment.apply", requireDeploymentScope(st, rollbackDeploymentHandler(opts.Deployments, st))).ServeHTTP)
-		r.Get("/deployments/{id}/preview", requireAction(st, "deployment.read", requireDeploymentScope(st, deploymentPreviewHandler(opts.Deployments))).ServeHTTP)
-		r.Get("/deployments/{id}/patches", requireAction(st, "deployment.read", requireDeploymentScope(st, listPatchesHandler(opts.Drift, opts.Deployments))).ServeHTTP)
-		r.Delete("/deployments/{id}/patches/*", requireAction(st, "deployment.apply", requireDeploymentScope(st, deletePatchHandler(opts.Drift))).ServeHTTP)
+		r.Post("/deployments", requireDeploymentAction(st, "deployment.apply", createDeploymentHandler(opts.Deployments, opts.ExternalServices, st)).ServeHTTP)
+		r.Get("/deployments", requireDeploymentAction(st, "deployment.read", listDeploymentsHandler(opts.Deployments, st)).ServeHTTP)
+		r.Get("/deployments/{id}", requireDeploymentAction(st, "deployment.read", requireDeploymentScope(st, getDeploymentHandler(opts.Deployments))).ServeHTTP)
+		r.Delete("/deployments/{id}", requireDeploymentAction(st, "deployment.delete", requireDeploymentScope(st, deleteDeploymentHandler(opts.Deployments, st))).ServeHTTP)
+		r.Post("/deployments/{id}/deploy", requireDeploymentAction(st, "deployment.apply", requireDeploymentScope(st, deployDeploymentHandler(opts.Deployments, st))).ServeHTTP)
+		r.Post("/deployments/{id}/upgrade", requireDeploymentAction(st, "deployment.apply", requireDeploymentScope(st, upgradeDeploymentHandler(opts.Deployments, opts.ExternalServices, st))).ServeHTTP)
+		r.Post("/deployments/{id}/rollback", requireDeploymentAction(st, "deployment.apply", requireDeploymentScope(st, rollbackDeploymentHandler(opts.Deployments, st))).ServeHTTP)
+		r.Get("/deployments/{id}/preview", requireDeploymentAction(st, "deployment.read", requireDeploymentScope(st, deploymentPreviewHandler(opts.Deployments))).ServeHTTP)
+		r.Get("/deployments/{id}/patches", requireDeploymentAction(st, "deployment.read", requireDeploymentScope(st, listPatchesHandler(opts.Drift, opts.Deployments))).ServeHTTP)
+		r.Delete("/deployments/{id}/patches/*", requireDeploymentAction(st, "deployment.apply", requireDeploymentScope(st, deletePatchHandler(opts.Drift))).ServeHTTP)
 		r.Post("/adoptions", requireAction(st, "deployment.apply", createAdoptionHandler(opts.Adoptions, st)).ServeHTTP)
 		r.Get("/adoptions", requireAction(st, "deployment.read", listAdoptionsHandler(opts.Adoptions, st)).ServeHTTP)
 		r.Get("/adoptions/{name}", requireAction(st, "deployment.read", getAdoptionHandler(opts.Adoptions, st)).ServeHTTP)
@@ -357,6 +357,9 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 
 		r.Get("/settings", requireAction(st, "node.read", getSettingsHandler(st)).ServeHTTP)
 		r.Put("/settings", requireAction(st, "user.manage", putSettingsHandler(st)).ServeHTTP)
+		r.Get("/environments", requireAction(st, "node.read", listEnvironmentsHandler(st)).ServeHTTP)
+		r.Post("/environments", requireAction(st, "user.manage", createEnvironmentHandler(st)).ServeHTTP)
+		r.Put("/environments/{name}", requireAction(st, "user.manage", updateEnvironmentHandler(st)).ServeHTTP)
 
 		r.Post("/approvals", createApprovalHandler(st).ServeHTTP)
 		r.Get("/approvals", listApprovalsHandler(st).ServeHTTP)

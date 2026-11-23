@@ -52,6 +52,7 @@ import {
   checkRouteConflicts,
   confirmBackup,
   deleteProduct,
+  getEnvironments,
   getPackage,
   getProduct,
   installProduct,
@@ -69,6 +70,7 @@ import {
   upgradeProduct,
   type BackupRequest,
   type BundleView,
+  type EnvironmentView,
   type ExternalServiceView,
   type GatewayRouteView,
   type NodeView,
@@ -949,6 +951,8 @@ export default function Products() {
   const [wInstalling, setWInstalling] = useState(false)
   const [wInstallDone, setWInstallDone] = useState(false)
   const [wInstallError, setWInstallError] = useState('')
+  const [wEnv, setWEnv] = useState('default')
+  const [environments, setEnvironments] = useState<EnvironmentView[]>([])
   const [wPreflight, setWPreflight] = useState<{
     loading: boolean
     ran: boolean
@@ -986,6 +990,9 @@ export default function Products() {
       .catch(() => undefined)
     listGatewayRoutes()
       .then((res) => setCustomRoutes(res.data.gateway_routes ?? res.data.routes ?? []))
+      .catch(() => undefined)
+    getEnvironments()
+      .then((res) => setEnvironments(res.data.environments ?? []))
       .catch(() => undefined)
   }, [refresh])
 
@@ -1363,6 +1370,7 @@ export default function Products() {
     setWInstalling(false)
     setWInstallDone(false)
     setWInstallError('')
+    setWEnv('default')
     setWPreflight({ loading: false, ran: false, conflicts: [], error: '' })
     setWizOpen(true)
   }
@@ -1566,6 +1574,7 @@ export default function Products() {
             placement,
             replacements,
             values,
+            environment: wEnv || 'default',
           },
           changeOverride,
           id,
@@ -2065,6 +2074,19 @@ export default function Products() {
           />
           <KV k="部署阶段" v={wInfo.stages.map((s) => s.name).join(' → ')} mono />
           <KV k="回滚边界" v={wInfo.boundaryStage ? `after_stage ${wInfo.boundaryStage}` : '未声明'} mono danger={Boolean(wInfo.boundaryStage)} />
+          <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginTop: 8 }}>
+            <span style={{ width: 88, color: '#6b7280', fontSize: 12 }}>目标环境</span>
+            <Select
+              size="small"
+              style={{ minWidth: 180 }}
+              value={wEnv}
+              onChange={setWEnv}
+              options={(environments.length > 0 ? environments.map((e) => e.name) : ['default']).map((name) => ({
+                value: name,
+                label: name,
+              }))}
+            />
+          </div>
         </Card>
         {wInstallDone ? (
           <Alert
