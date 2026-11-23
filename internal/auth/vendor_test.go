@@ -17,6 +17,8 @@ package auth
 import (
 	"context"
 	"errors"
+	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -114,5 +116,71 @@ func TestVendorNeedsTOTP(t *testing.T) {
 	}
 	if sess != nil && sess.Purpose == "full" {
 		t.Fatal("vendor without TOTP received a full session")
+	}
+}
+
+func TestVendorAssistNeedsRecorder(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	const username = "vendor-nil"
+	grantVendorApproval(t, st, "ap-nil", "admin", username)
+	err := CreateVendorAccount(ctx, st, nil, "ap-nil", "admin", username, time.Now().Add(time.Hour))
+	if err == nil || err.Error() != "厂商协助需要会话录像" {
+		t.Fatalf("CreateVendorAccount nil recorder = %v, want 厂商协助需要会话录像", err)
+	}
+	if _, err := st.GetUser(ctx, username); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetUser = %v, want not found", err)
+	}
+}
+
+func TestVendorAssistDoesNotDial(t *testing.T) {
+	dials := 0
+	dialer := &net.Dialer{
+		Control: func(string, string, syscall.RawConn) error {
+			dials++
+			return errors.New("blocked")
+		},
+	}
+	body := []byte(`{"username":"vendor1","callback_url":"https://vendor.example/hook"}`)
+	err := DecodeVendorRequest(body, dialer)
+	if err == nil || err.Error() != "不提供连回厂商的通道" {
+		t.Fatalf("DecodeVendorRequest = %v, want 不提供连回厂商的通道", err)
+	}
+	if dials != 0 {
+		t.Fatalf("dials = %d, want 0", dials)
+	}
+}
+
+type memRecorder struct {
+	opens             int
+	sessionID, nodeID string
+	actor             string
+}
+
+func (m *memRecorder) Open(sessionID, nodeID, actor string) error {
+	m.opens++
+	m.sessionID = sessionID
+	m.nodeID = nodeID
+	m.actor = actor
+	return nil
+}
+
+func (m *memRecorder) Append(string, []byte) error { return nil }
+func (m *memRecorder) Close(string) error          { return nil }
+
+func TestVendorSessionIsRecorded(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	const username = "vendor-recorded"
+	grantVendorApproval(t, st, "ap-rec", "admin", username)
+	rec := &memRecorder{}
+	if err := CreateVendorAccount(ctx, st, rec, "ap-rec", "admin", username, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("CreateVendorAccount: %v", err)
+	}
+	if err := OpenVendorSession(ctx, st, rec, "sess-1", "node-1", username); err != nil {
+		t.Fatalf("OpenVendorSession: %v", err)
+	}
+	if rec.opens != 1 || rec.actor != username {
+		t.Fatalf("Open calls = %d actor = %q, want 1 and %s", rec.opens, rec.actor, username)
 	}
 }

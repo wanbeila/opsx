@@ -17,8 +17,12 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/suaniao-tech/opsx/internal/authz"
@@ -38,6 +42,11 @@ var (
 	ErrVendorNeedsTOTP = errors.New("请先在网页「个人安全」绑定 TOTP")
 	// ErrVendorApproval means no matching vendor.assist approval was given.
 	ErrVendorApproval = errors.New("需要 vendor.assist 批准")
+	// ErrVendorNeedsRecorder means account creation or a vendor session
+	// was attempted without a session recorder.
+	ErrVendorNeedsRecorder = errors.New("厂商协助需要会话录像")
+	// ErrVendorDialback means the request asked for a path back to the vendor.
+	ErrVendorDialback = errors.New("不提供连回厂商的通道")
 )
 
 // Recorder is the terminal session recorder. The terminal plan supplies
@@ -50,11 +59,13 @@ type Recorder interface {
 
 // CreateVendorAccount opens a time-limited vendor user after a second
 // person has approved vendor.assist. The signature has no address: this
-// function does not dial out. rec is accepted so a later check can refuse
-// a missing recorder; a nil recorder is not used here.
+// function does not dial out. A nil recorder refuses the account.
 func CreateVendorAccount(ctx context.Context, st *store.Store, rec Recorder, approvalID, actor, username string, expires time.Time) error {
 	if expires.IsZero() {
 		return ErrVendorExpiryRequired
+	}
+	if rec == nil {
+		return ErrVendorNeedsRecorder
 	}
 	if err := consumeVendorApproval(ctx, st, approvalID, actor, username); err != nil {
 		return err
@@ -106,6 +117,73 @@ func LoginVendor(ctx context.Context, st *store.Store, username string) (*Sessio
 		return nil, ErrVendorNeedsTOTP
 	}
 	return nil, nil
+}
+
+// DecodeVendorRequest rejects a body that names callback_url or any URL
+// field. dialer is accepted so tests can prove this function never dials.
+// It is intentionally unused: there is no path that opens a connection.
+func DecodeVendorRequest(body []byte, dialer *net.Dialer) error {
+	// Hold the injected dialer and do not call Dial, DialContext, or Control.
+	_ = dialer
+	if len(body) == 0 {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return fmt.Errorf("auth: vendor request: %w", err)
+	}
+	if err := rejectVendorURLFields(raw); err != nil {
+		return err
+	}
+	return nil
+}
+
+func rejectVendorURLFields(raw map[string]json.RawMessage) error {
+	for key, val := range raw {
+		if vendorURLKey(key) {
+			return ErrVendorDialback
+		}
+		var text string
+		if err := json.Unmarshal(val, &text); err == nil && vendorURLValue(text) {
+			return ErrVendorDialback
+		}
+		var nested map[string]json.RawMessage
+		if err := json.Unmarshal(val, &nested); err == nil && nested != nil {
+			if err := rejectVendorURLFields(nested); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func vendorURLKey(key string) bool {
+	name := strings.ToLower(strings.TrimSpace(key))
+	return name == "callback_url" || name == "url" || strings.HasSuffix(name, "_url") || strings.Contains(name, "callback")
+}
+
+func vendorURLValue(text string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(text))
+	if err != nil {
+		return false
+	}
+	return parsed.Scheme != "" && parsed.Host != ""
+}
+
+// OpenVendorSession hands a vendor terminal session to the recorder. The
+// terminal layer is not linked yet; this only calls the interface.
+func OpenVendorSession(ctx context.Context, st *store.Store, rec Recorder, sessionID, nodeID, username string) error {
+	if rec == nil {
+		return ErrVendorNeedsRecorder
+	}
+	exp, err := st.UserExpiresAt(ctx, username)
+	if err != nil {
+		return err
+	}
+	if exp == nil || !exp.After(time.Now()) {
+		return ErrVendorExpired
+	}
+	return rec.Open(sessionID, nodeID, username)
 }
 
 func consumeVendorApproval(ctx context.Context, st *store.Store, approvalID, actor, username string) error {

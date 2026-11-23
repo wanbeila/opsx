@@ -52,6 +52,14 @@ func createVendorAccountHandler(st *store.Store) http.HandlerFunc {
 			return
 		}
 		var req vendorAccountRequest
+		if err := auth.DecodeVendorRequest(body, nil); err != nil {
+			if errors.Is(err, auth.ErrVendorDialback) {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
 		if err := json.Unmarshal(body, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
@@ -76,7 +84,7 @@ func createVendorAccountHandler(st *store.Store) http.HandlerFunc {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			if errors.Is(err, auth.ErrVendorApproval) {
+			if errors.Is(err, auth.ErrVendorApproval) || errors.Is(err, auth.ErrVendorNeedsRecorder) {
 				writeError(w, http.StatusConflict, err.Error())
 				return
 			}
