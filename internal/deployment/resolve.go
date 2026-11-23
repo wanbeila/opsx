@@ -16,6 +16,7 @@ package deployment
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -95,6 +96,11 @@ func (s *Service) resolveContext(ctx context.Context, dep store.DeploymentRecord
 	if err := s.resolveNeeds(ctx, dep, pkg, node.ID, rctx.Needs); err != nil {
 		return render.ValidateContext{}, nil, err
 	}
+	members, err := s.loadClusterMembers(ctx, dep.ID)
+	if err != nil {
+		return render.ValidateContext{}, nil, err
+	}
+	rctx.Members = members
 
 	return rctx, dedupStrings(secrets), nil
 }
@@ -235,7 +241,11 @@ func (s *Service) resolveDepTarget(ctx context.Context, req pkgformat.RequireSpe
 
 	provider, err := s.deploymentByName(ctx, target)
 	if err != nil {
-		return nil, nil, err
+		found, ferr := s.clusterMasterDeployment(ctx, target)
+		if ferr != nil {
+			return nil, nil, err
+		}
+		provider = found
 	}
 	running, err := s.runningNodes(ctx, provider.ID)
 	if err != nil {
@@ -342,7 +352,140 @@ func (s *Service) providerContext(ctx context.Context, provider store.Deployment
 	for k, v := range values {
 		pctx.Params[k] = v
 	}
+	members, err := s.loadClusterMembers(ctx, provider.ID)
+	if err != nil {
+		return render.ValidateContext{}, err
+	}
+	pctx.Members = members
 	return pctx, nil
+}
+
+// loadClusterMembers groups every member of depID's cluster by role.
+// A deployment that is not a cluster member yields an empty map.
+func (s *Service) loadClusterMembers(ctx context.Context, depID string) (map[string][]render.ClusterMember, error) {
+	var product, component string
+	err := s.store.DB().QueryRowContext(ctx,
+		`SELECT product_name, component FROM cluster_members WHERE deployment_id = ?`, depID).Scan(&product, &component)
+	if errors.Is(err, sql.ErrNoRows) {
+		return map[string][]render.ClusterMember{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("deployment: cluster membership of %s: %w", depID, err)
+	}
+	rows, err := s.store.DB().QueryContext(ctx,
+		`SELECT role, node_id, member_index FROM cluster_members WHERE product_name = ? AND component = ?`,
+		product, component)
+	if err != nil {
+		return nil, fmt.Errorf("deployment: list cluster members %s/%s: %w", product, component, err)
+	}
+	type memberRow struct {
+		role   string
+		nodeID string
+		index  int
+	}
+	var listed []memberRow
+	for rows.Next() {
+		var row memberRow
+		if err := rows.Scan(&row.role, &row.nodeID, &row.index); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		listed = append(listed, row)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	grouped := map[string][]render.ClusterMember{}
+	for _, row := range listed {
+		info, _ := s.resolveNodeInfo(ctx, row.nodeID, row.nodeID)
+		grouped[row.role] = append(grouped[row.role], render.ClusterMember{
+			Node:  map[string]string{"ip": info.IP, "hostname": info.Hostname},
+			Role:  row.role,
+			Index: row.index,
+		})
+	}
+	return grouped, nil
+}
+
+// clusterMasterDeployment resolves a product component name to the deployment
+// that currently holds the master role.
+func (s *Service) clusterMasterDeployment(ctx context.Context, component string) (store.DeploymentRecord, error) {
+	var id string
+	err := s.store.DB().QueryRowContext(ctx,
+		`SELECT deployment_id FROM cluster_members WHERE component = ? AND role = 'master'`, component).Scan(&id)
+	if err != nil {
+		return store.DeploymentRecord{}, err
+	}
+	return s.store.GetDeployment(ctx, id)
+}
+
+// RebuildDependentFiles re-renders one deployment's file.write steps from
+// the current context, including cluster members on the provider, and
+// refreshes expected_files to those bytes. The unit name is the package's
+// systemd unit without the .service suffix.
+func (s *Service) RebuildDependentFiles(ctx context.Context, depID string) ([]*agentv1.Step, string, string, error) {
+	rec, err := s.store.GetDeployment(ctx, depID)
+	if err != nil {
+		return nil, "", "", err
+	}
+	dp, err := s.loadPackage(ctx, rec.PackageID, rec.Runtime)
+	if err != nil {
+		return nil, "", "", err
+	}
+	group, nodeIDs, err := parseTargets(rec.Targets)
+	if err != nil {
+		return nil, "", "", err
+	}
+	targets, err := s.expandTargets(ctx, group, nodeIDs)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if len(targets) == 0 {
+		return nil, "", "", fmt.Errorf("deployment %s: no targets", rec.Name)
+	}
+	nodeID := targets[0]
+	node, err := s.store.GetNode(ctx, nodeID)
+	if err != nil {
+		return nil, "", "", err
+	}
+	rctx, _, err := s.resolveContext(ctx, rec, node, dp.pkg)
+	if err != nil {
+		return nil, "", "", err
+	}
+	opts := deploy.BuildOptions{Arch: rctx.Arch, Instance: rec.Name, Context: &rctx}
+	built, _, err := deploy.BuildSystemdSteps(dp.pkg, dp.lock, dp.templates, opts)
+	if err != nil {
+		return nil, "", "", err
+	}
+	writes := make([]*agentv1.Step, 0)
+	for _, step := range built {
+		if step.GetModule() == "file.write" {
+			writes = append(writes, step)
+		}
+	}
+	if err := recordExpectedFiles(ctx, s.store, rec.ID, nodeID, writes, deploy.NewLayout(dp.pkg, rec.Name)); err != nil {
+		return nil, "", "", err
+	}
+	return writes, systemdUnitName(dp.pkg), nodeID, nil
+}
+
+func systemdUnitName(pkg *pkgformat.Package) string {
+	name := "opsx-" + pkg.Metadata.Name
+	node, ok := pkg.Runtimes["systemd"]
+	if !ok {
+		return name
+	}
+	var rt struct {
+		Unit struct {
+			Name string `yaml:"name"`
+		} `yaml:"unit"`
+	}
+	if err := node.Decode(&rt); err != nil || rt.Unit.Name == "" {
+		return name
+	}
+	return rt.Unit.Name
 }
 
 // renderOutputs renders every package output template against pctx, returning

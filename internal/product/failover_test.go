@@ -16,6 +16,8 @@ package product
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -67,6 +69,39 @@ func TestPromoteLeavesMasterWhenTaskFails(t *testing.T) {
 	require.Equal(t, 1, promote)
 }
 
+func TestDependentHostChangesOnlyAfterPromote(t *testing.T) {
+	svc, st, replicaID, appID := setupDependentHost(t)
+	before := appConfHash(t, st, appID)
+	require.Equal(t, []string{"host=10.1.0.1\n"}, appConfWrites(t, st, "agora-app"))
+
+	var masterID string
+	for _, m := range listClusterMembers(t, st, "agora", "postgres") {
+		if m.role == "master" {
+			masterID = m.deploymentID
+		}
+	}
+	require.NotEmpty(t, masterID)
+	svc.SetTaskCreator(&scriptedTasks{st: st, status: store.TaskStatusFailed})
+	err := svc.PromotePostgres(context.Background(), replicaID, 1<<20)
+	require.Error(t, err)
+	require.Equal(t, "master", memberRole(t, st, masterID))
+	require.Equal(t, before, appConfHash(t, st, appID))
+	require.Equal(t, []string{"host=10.1.0.1\n"}, appConfWrites(t, st, ""))
+
+	svc.SetTaskCreator(&scriptedTasks{st: st, status: store.TaskStatusSucceeded})
+	require.NoError(t, svc.PromotePostgres(context.Background(), replicaID, 1<<20))
+	require.Equal(t, "master", memberRole(t, st, replicaID))
+	writes := appConfWrites(t, st, "")
+	require.GreaterOrEqual(t, len(writes), 2)
+	require.Equal(t, "host=10.1.0.2\n", writes[0])
+	require.Contains(t, writes, "host=10.1.0.1\n")
+	sum := sha256.Sum256([]byte("host=10.1.0.2\n"))
+	require.Equal(t, hex.EncodeToString(sum[:]), appConfHash(t, st, appID))
+	restart := restartUnit(t, st)
+	require.Contains(t, restart, "opsx-app.service")
+	require.NotContains(t, restart, "host=")
+}
+
 func TestPromoteRewritesDependents(t *testing.T) {
 	svc, st, replicaID := setupPromote(t)
 	err := svc.PromotePostgres(context.Background(), replicaID, 1<<20)
@@ -102,7 +137,8 @@ func TestPromoteRewritesDependents(t *testing.T) {
 			}
 		}
 	}
-	require.Contains(t, args, "10.1.0.2")
+	require.Contains(t, args, "opsx-app.service")
+	require.NotContains(t, args, "host=")
 }
 
 func setupPromote(t *testing.T) (*Service, *store.Store, string) {
@@ -142,6 +178,131 @@ hooks:
 	}
 	require.NotEmpty(t, replicaID)
 	return svc, st, replicaID
+}
+
+func setupDependentHost(t *testing.T) (*Service, *store.Store, string, string) {
+	t.Helper()
+	st := openStore(t)
+	arts := newArts(t, st)
+	pg := putStubPackage(t, st, arts, "postgres", "17.5.0", stubOpts{})
+	appendPackageYAML(t, st, pg, `
+outputs:
+  host: "{{ (index .Members.master 0).Node.ip }}"
+cluster:
+  engine: postgres
+  failover: manual
+  roles:
+    master: { count: 1 }
+    replica: { count: 1 }
+hooks:
+  promote: { builtin: postgres.promote }
+`)
+	app := putStubPackage(t, st, arts, "app", "1.0.0", stubOpts{})
+	appendPackageYAML(t, st, app, `
+requires:
+  db:
+    provides: postgres
+    version: ">=15"
+`)
+	setPackageTemplate(t, st, app, "templates/app.conf.tmpl", "host={{ .Deps.db.host }}\n")
+	putBundle(t, st, "agora", "2.3.0", promoteBundle)
+	sessions := fakeSessions{}
+	ips := map[string]string{"A": "10.1.0.1", "B": "10.1.0.2"}
+	for _, id := range []string{"A", "B"} {
+		createNode(t, st, id)
+		saveFactsIP(t, st, id, ips[id])
+		sessions[id] = &fakeAgent{}
+	}
+	svc := newTestService(t, st, sessions)
+	_, err := svc.Install(context.Background(), "agora", "2.3.0", InstallOptions{Topology: "pair"})
+	require.NoError(t, err)
+	var replicaID string
+	for _, m := range listClusterMembers(t, st, "agora", "postgres") {
+		if m.role == "replica" {
+			replicaID = m.deploymentID
+		}
+	}
+	require.NotEmpty(t, replicaID)
+	return svc, st, replicaID, deploymentByName(t, st, "agora-app").ID
+}
+
+func setPackageTemplate(t *testing.T, st *store.Store, id, key, content string) {
+	t.Helper()
+	rec, err := st.GetPackage(context.Background(), id)
+	require.NoError(t, err)
+	var templates map[string]string
+	require.NoError(t, json.Unmarshal(rec.Templates, &templates))
+	templates[key] = content
+	raw, err := json.Marshal(templates)
+	require.NoError(t, err)
+	rec.Templates = raw
+	require.NoError(t, st.PutPackage(context.Background(), rec))
+}
+
+func appConfWrites(t *testing.T, st *store.Store, instance string) []string {
+	t.Helper()
+	tasks, err := st.ListTasks(context.Background(), "", "")
+	require.NoError(t, err)
+	var out []string
+	for _, task := range tasks {
+		if instance != "" && task.Instance != instance {
+			continue
+		}
+		var steps []struct {
+			Module string `json:"module"`
+			Args   []byte `json:"args"`
+		}
+		require.NoError(t, json.Unmarshal(task.Spec, &steps))
+		for _, step := range steps {
+			if step.Module != "file.write" {
+				continue
+			}
+			var args struct {
+				Path    string `json:"path"`
+				Content string `json:"content"`
+			}
+			require.NoError(t, json.Unmarshal(step.Args, &args))
+			if strings.HasSuffix(args.Path, "app.conf") && strings.HasPrefix(args.Content, "host=") {
+				out = append(out, args.Content)
+			}
+		}
+	}
+	return out
+}
+
+func appConfHash(t *testing.T, st *store.Store, depID string) string {
+	t.Helper()
+	files, err := st.ListExpectedFiles(context.Background(), depID, "")
+	require.NoError(t, err)
+	for _, f := range files {
+		if strings.HasSuffix(f.Path, "app.conf") {
+			return f.SHA256
+		}
+	}
+	t.Fatalf("deployment %s has no expected app.conf", depID)
+	return ""
+}
+
+func restartUnit(t *testing.T, st *store.Store) string {
+	t.Helper()
+	tasks, err := st.ListTasks(context.Background(), "", "")
+	require.NoError(t, err)
+	for _, task := range tasks {
+		if !strings.Contains(string(task.Spec), "systemd.restart") {
+			continue
+		}
+		var steps []struct {
+			Module string `json:"module"`
+			Args   []byte `json:"args"`
+		}
+		require.NoError(t, json.Unmarshal(task.Spec, &steps))
+		for _, step := range steps {
+			if step.Module == "systemd.restart" {
+				return string(step.Args)
+			}
+		}
+	}
+	return ""
 }
 
 func dependentBody(t *testing.T, st *store.Store) string {

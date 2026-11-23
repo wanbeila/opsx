@@ -46,6 +46,14 @@ type SiteInfo struct {
 	Domain string
 }
 
+// ClusterMember is one member of a cluster role. Templates address it as
+// .Members.<role>[i]; Node is a map so .Node.ip is the member address.
+type ClusterMember struct {
+	Node  map[string]string
+	Role  string
+	Index int
+}
+
 // ValidateContext is the template context used to validate package
 // templates at import time: real param defaults plus deterministic
 // placeholder values for everything else.
@@ -54,6 +62,7 @@ type ValidateContext struct {
 	Config   map[string]any
 	Deps     map[string]any
 	Needs    map[string]any
+	Members  map[string][]ClusterMember
 	Node     NodeInfo
 	Instance InstanceInfo
 	Site     SiteInfo
@@ -68,10 +77,11 @@ type ValidateContext struct {
 // maps are placeholders.
 func NewValidateContext(p *pkgformat.Package, arch string) ValidateContext {
 	return ValidateContext{
-		Params: paramDefaults(&p.Params),
-		Config: map[string]any{},
-		Deps:   map[string]any{},
-		Needs:  map[string]any{},
+		Params:  paramDefaults(&p.Params),
+		Config:  map[string]any{},
+		Deps:    map[string]any{},
+		Needs:   map[string]any{},
+		Members: map[string][]ClusterMember{},
 		Node: NodeInfo{
 			IP:       "127.0.0.1",
 			Hostname: "opsx-validate",

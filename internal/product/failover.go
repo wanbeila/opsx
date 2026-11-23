@@ -220,31 +220,29 @@ func (s *Service) dependentDeployments(ctx context.Context, product, component s
 }
 
 func (s *Service) restartDependents(ctx context.Context, product, component string) error {
+	if s.tasks == nil {
+		return fmt.Errorf("product: task creator is not configured")
+	}
 	deps, err := s.dependentDeployments(ctx, product, component)
 	if err != nil {
 		return err
 	}
 	for _, dep := range deps {
-		var targets struct {
-			Nodes []string `json:"nodes"`
-		}
-		if err := json.Unmarshal([]byte(dep.Targets), &targets); err != nil {
-			return err
-		}
-		if len(targets.Nodes) == 0 {
-			return fmt.Errorf("product: dependent %s has no node", dep.Name)
-		}
-		var body string
-		if err := s.store.DB().QueryRowContext(ctx,
-			`SELECT body FROM cluster_rendered WHERE deployment_id = ?`, dep.ID).Scan(&body); err != nil {
-			return fmt.Errorf("product: rendered output of %s: %w", dep.Name, err)
-		}
-		raw, err := json.Marshal(map[string]string{"content": body})
+		writes, unit, nodeID, err := s.deps.RebuildDependentFiles(ctx, dep.ID)
 		if err != nil {
 			return err
 		}
-		if _, err := s.dispatchClusterTask(ctx, targets.Nodes[0], "restart-"+dep.ID, "systemd.restart", string(raw), false); err != nil {
+		raw, err := json.Marshal(map[string]string{"unit": unit + ".service"})
+		if err != nil {
 			return err
+		}
+		steps := append(writes, &agentv1.Step{
+			Id:     "systemd.restart",
+			Module: "systemd.restart",
+			Args:   raw,
+		})
+		if _, err := s.tasks.Create(ctx, nodeID, "restart-"+dep.ID, steps); err != nil {
+			return fmt.Errorf("product: dispatch dependent %s: %w", dep.Name, err)
 		}
 	}
 	return nil
