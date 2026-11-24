@@ -26,6 +26,7 @@ import (
 
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/authz"
+	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -37,6 +38,67 @@ func sixDigitCode(code string) bool {
 		if c < '0' || c > '9' {
 			return false
 		}
+	}
+	return true
+}
+
+// verifyStepUpTOTP requires a fresh 6-digit TOTP code from the session
+// user before a signing operation. It writes the error response and
+// returns false when the check fails. A false result from AdvanceTotpStep
+// means this step was already accepted.
+func verifyStepUpTOTP(w http.ResponseWriter, r *http.Request, st *store.Store, master seal.Key, code string) bool {
+	if master == (seal.Key{}) {
+		writeError(w, http.StatusInternalServerError, "master key unavailable")
+		return false
+	}
+	user, err := sessionUser(r, st)
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, auth.ErrSessionInvalid) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+	if err != nil {
+		slog.Error("api: step-up session user", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return false
+	}
+	if !sixDigitCode(code) {
+		writeError(w, http.StatusBadRequest, "code must be 6 digits")
+		return false
+	}
+	rec, err := st.GetTotp(r.Context(), user.Username)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return false
+	}
+	if err != nil {
+		slog.Error("api: step-up totp", "username", user.Username, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return false
+	}
+	if !rec.Enabled {
+		writeError(w, http.StatusForbidden, "请先在「个人安全」开启两步验证（TOTP）后再执行签名操作")
+		return false
+	}
+	raw, err := auth.OpenSecret(master, user.Username, rec.Secret, false)
+	if err != nil {
+		slog.Error("api: step-up open totp secret", "username", user.Username, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return false
+	}
+	step, ok := auth.Verify(raw, code, time.Now(), rec.LastStep)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "验证码无效或已使用，请等待下一个动态码")
+		return false
+	}
+	advanced, err := st.AdvanceTotpStep(r.Context(), user.Username, step)
+	if err != nil {
+		slog.Error("api: step-up advance totp", "username", user.Username, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return false
+	}
+	if !advanced {
+		writeError(w, http.StatusUnauthorized, "验证码无效或已使用，请等待下一个动态码")
+		return false
 	}
 	return true
 }

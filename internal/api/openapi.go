@@ -65,6 +65,7 @@ const openAPISpec = `{
     { "name": "site-secrets", "description": "站点密钥元数据与轮换（永不返回值）" },
     { "name": "artifacts", "description": "制品元数据（下载走 mTLS 端点）" },
     { "name": "trusted-keys", "description": "包签名受信公钥" },
+    { "name": "signing-keys", "description": "托管签名密钥（私钥经主密钥密封保存，接口不返回私钥）" },
     { "name": "metrics", "description": "PromQL 指标查询" },
     { "name": "audit", "description": "审计日志" },
     { "name": "init", "description": "首次启动初始化" },
@@ -809,6 +810,38 @@ const openAPISpec = `{
           "404": { "$ref": "#/components/responses/NotFound" },
           "500": { "$ref": "#/components/responses/InternalError" }
         }
+      },
+      "delete": {
+        "tags": ["packages"],
+        "summary": "删除安装包",
+        "description": "删除已导入的安装包。内置包（trust=builtin）返回 400。被部署实例、迁移计划或产品版本引用时返回 409，错误信息列出引用方。成功不删除制品字节。",
+        "operationId": "deletePackage",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "responses": {
+          "204": { "description": "安装包已删除" },
+          "400": {
+            "description": "内置包不可删除",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "包仍被部署、迁移计划或产品版本引用",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
       }
     },
     "/api/v1/packages/import": {
@@ -871,6 +904,71 @@ const openAPISpec = `{
               }
             }
           }
+        }
+      }
+    },
+    "/api/v1/packages/sign": {
+      "post": {
+        "tags": ["packages"],
+        "summary": "分离签名安装包",
+        "description": "使用已托管的签名密钥对上传的 .opsx 归档做 ed25519 分离签名。调用者必须已开启 TOTP，并在 totp_code 字段（或请求头 X-TOTP-Code）提供尚未使用过的 6 位动态码。归档不超过 256 MiB。成功时响应体就是签名文件 JSON（v/key_id/sig），Content-Type 为 application/json，Content-Disposition 为 attachment; filename=\"<归档主名>.sig\"。未登记的 key_id 返回 404。同一动态码不能重复使用。",
+        "operationId": "signPackage",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["archive", "key_id", "totp_code"],
+                "properties": {
+                  "archive": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": ".opsx 安装包归档（tar.gz），不超过 256 MiB"
+                  },
+                  "key_id": {
+                    "type": "string",
+                    "description": "托管签名密钥 ID"
+                  },
+                  "totp_code": {
+                    "type": "string",
+                    "description": "6 位 TOTP 动态码；也可通过请求头 X-TOTP-Code 提供"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "分离签名文件",
+            "headers": {
+              "Content-Disposition": {
+                "description": "attachment; filename=\"<归档主名>.sig\"",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PackageSignature" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": {
+            "description": "签名密钥不存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
         }
       }
     },
@@ -1314,6 +1412,65 @@ const openAPISpec = `{
           },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/bundles/import": {
+      "post": {
+        "tags": ["bundles"],
+        "summary": "导入离线产品包",
+        "description": "multipart 上传离线 bundle tar（字段 bundle）。文件流式写入临时文件，不超过 10 GiB，不把整包读入内存。服务端先校验 SHA256SUMS.sig 与逐文件摘要，再入库制品与已签名安装包；kind: Bundle 的 bundle.yaml 会登记为产品版本。空文件或格式错误返回 400，超过 10 GiB 返回 413。未配置包导入器时返回 501。",
+        "operationId": "importBundle",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["bundle"],
+                "properties": {
+                  "bundle": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "离线产品包 .tar，不超过 10 GiB"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "导入成功。bundle 在 tar 不含 kind: Bundle 清单时为 null。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BundleImportResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "413": {
+            "description": "上传超过 10 GiB",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置包导入器",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
         }
       }
     },
@@ -2511,6 +2668,110 @@ const openAPISpec = `{
             }
           }
         }
+      },
+      "post": {
+        "tags": ["artifacts"],
+        "summary": "上传制品",
+        "description": "multipart 上传制品字节（字段 file 必填，字段 name 可选）。文件流式落盘，不超过 10 GiB，不把整文件读入内存。name 优先于文件名；同一内容再次上传时保留第一次的名称，deduplicated 为 true。空文件返回 400，超过 10 GiB 返回 413。未配置制品服务时返回 501。",
+        "operationId": "uploadArtifact",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["file"],
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "制品字节，不超过 10 GiB"
+                  },
+                  "name": {
+                    "type": "string",
+                    "description": "制品显示名；省略时使用文件名"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "制品已保存",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ArtifactUploadResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "413": {
+            "description": "上传超过 10 GiB",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置制品服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/artifacts/{sha256}": {
+      "parameters": [
+        {
+          "name": "sha256",
+          "in": "path",
+          "required": true,
+          "description": "制品内容 SHA-256（64 位小写十六进制）。GET/HEAD 下载走 mTLS，不在本管理 API 内。",
+          "schema": { "type": "string" }
+        }
+      ],
+      "delete": {
+        "tags": ["artifacts"],
+        "summary": "删除制品",
+        "description": "删除制品元数据与内容文件。摘要格式不合法或制品不存在返回 404。仍被安装包 lock 引用时返回 409，错误信息列出包 ID。未配置制品服务时返回 501。",
+        "operationId": "deleteArtifact",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "responses": {
+          "204": { "description": "制品已删除" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "制品仍被安装包引用",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "未配置制品服务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/trusted-keys": {
@@ -2592,6 +2853,110 @@ const openAPISpec = `{
         ],
         "responses": {
           "204": { "description": "公钥已移除" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/signing-keys": {
+      "get": {
+        "tags": ["signing-keys"],
+        "summary": "托管签名密钥列表",
+        "description": "返回全部托管签名密钥的公钥与是否已加入受信表。私钥不会出现在响应中。",
+        "operationId": "listSigningKeys",
+        "responses": {
+          "200": {
+            "description": "签名密钥列表",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SigningKeyList" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      },
+      "post": {
+        "tags": ["signing-keys"],
+        "summary": "创建托管签名密钥",
+        "description": "生成新的 ed25519 密钥，或导入 PKCS#8 PEM 私钥（private_key_pem）。私钥用主密钥密封后保存，响应只含公钥。调用者必须已开启 TOTP，并提供尚未使用过的 6 位 totp_code。auto_trust 为 true 时把公钥写入受信表；该公钥已受信时忽略重复。同一密钥重复创建返回 409。",
+        "operationId": "createSigningKey",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateSigningKeyRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "密钥已创建",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SigningKeyResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": {
+            "description": "该签名密钥已存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/signing-keys/{key_id}": {
+      "parameters": [
+        {
+          "name": "key_id",
+          "in": "path",
+          "required": true,
+          "description": "签名密钥 ID（hex16）",
+          "schema": { "type": "string" }
+        }
+      ],
+      "delete": {
+        "tags": ["signing-keys"],
+        "summary": "删除托管签名密钥",
+        "description": "删除密封的私钥。受信表中的公钥保留，因此该密钥已经签过的包仍可验签。totp_code 放在 JSON 正文或请求头 X-TOTP-Code。未开启 TOTP 返回 403，动态码无效或已使用返回 401。",
+        "operationId": "deleteSigningKey",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/StepUpTOTPRequest" }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-TOTP-Code",
+            "in": "header",
+            "required": false,
+            "description": "6 位 TOTP 动态码。正文 totp_code 非空时以正文为准。",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": { "description": "签名密钥已删除，受信公钥仍保留" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "403": { "$ref": "#/components/responses/Forbidden" },
           "404": { "$ref": "#/components/responses/NotFound" },
@@ -4195,6 +4560,96 @@ const openAPISpec = `{
         "properties": {
           "name": { "type": "string", "description": "发布方名称" },
           "pubkey_pem": { "type": "string", "description": "PEM（PKIX \"PUBLIC KEY\"）编码的 ed25519 公钥" }
+        }
+      },
+      "PackageSignature": {
+        "type": "object",
+        "description": "分离签名文件",
+        "required": ["v", "key_id", "sig"],
+        "properties": {
+          "v": { "type": "integer", "description": "签名文件版本，当前为 1" },
+          "key_id": { "type": "string", "description": "签名公钥 ID" },
+          "sig": { "type": "string", "description": "对归档 SHA-256 的 ed25519 签名，标准 base64" }
+        }
+      },
+      "ArtifactUploadResponse": {
+        "type": "object",
+        "required": ["artifact", "deduplicated"],
+        "properties": {
+          "artifact": { "$ref": "#/components/schemas/ArtifactMeta" },
+          "deduplicated": {
+            "type": "boolean",
+            "description": "相同内容此前已存在时为 true"
+          }
+        }
+      },
+      "BundleImportResponse": {
+        "type": "object",
+        "required": ["bundle", "packages"],
+        "properties": {
+          "bundle": {
+            "nullable": true,
+            "description": "登记的产品版本；tar 不含 kind: Bundle 清单时为 null",
+            "type": "object",
+            "properties": {
+              "name": { "type": "string" },
+              "version": { "type": "string" }
+            }
+          },
+          "packages": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PackageSummary" }
+          }
+        }
+      },
+      "SigningKey": {
+        "type": "object",
+        "required": ["key_id", "name", "pubkey_pem", "trusted", "created_at"],
+        "properties": {
+          "key_id": { "type": "string", "description": "hex(sha256(公钥)[:8])" },
+          "name": { "type": "string" },
+          "pubkey_pem": { "type": "string", "description": "PEM（PKIX PUBLIC KEY）编码的 ed25519 公钥" },
+          "trusted": { "type": "boolean", "description": "公钥是否已在受信表中" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "SigningKeyList": {
+        "type": "object",
+        "required": ["keys"],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/SigningKey" }
+          }
+        }
+      },
+      "SigningKeyResponse": {
+        "type": "object",
+        "required": ["key"],
+        "properties": {
+          "key": { "$ref": "#/components/schemas/SigningKey" }
+        }
+      },
+      "CreateSigningKeyRequest": {
+        "type": "object",
+        "required": ["name", "totp_code"],
+        "properties": {
+          "name": { "type": "string", "description": "密钥名称" },
+          "totp_code": { "type": "string", "description": "6 位 TOTP 动态码" },
+          "private_key_pem": {
+            "type": "string",
+            "description": "可选。PKCS#8 PEM 私钥；省略时由服务端生成密钥对"
+          },
+          "auto_trust": {
+            "type": "boolean",
+            "description": "为 true 时把公钥加入受信表"
+          }
+        }
+      },
+      "StepUpTOTPRequest": {
+        "type": "object",
+        "properties": {
+          "totp_code": { "type": "string", "description": "6 位 TOTP 动态码" }
         }
       },
       "AddTrustedKeyResponse": {

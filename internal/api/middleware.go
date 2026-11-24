@@ -178,6 +178,9 @@ var auditActions = map[string]string{
 	"POST /api/v1/site-secrets/{key}/clear-previous":               "sitesecret.clear_previous",
 	"POST /api/v1/trusted-keys":                                    "trustedkey.add",
 	"DELETE /api/v1/trusted-keys/{key_id}":                         "trustedkey.remove",
+	"POST /api/v1/signing-keys":                                    "signingkey.create",
+	"DELETE /api/v1/signing-keys/{key_id}":                         "signingkey.delete",
+	"POST /api/v1/packages/sign":                                   "package.sign",
 	"POST /api/v1/backup":                                          "backup.create",
 	"PUT /api/v1/settings":                                         "settings.update",
 	"POST /api/v1/separation/enable":                               "separation.enable",
@@ -446,7 +449,7 @@ func maskValue(v any) {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, val := range t {
-			if strings.EqualFold(k, "code") {
+			if strings.EqualFold(k, "code") || strings.EqualFold(k, "totp_code") {
 				t[k] = "***"
 				continue
 			}

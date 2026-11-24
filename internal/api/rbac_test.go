@@ -385,6 +385,42 @@ func TestSeparationRequiresManager(t *testing.T) {
 	require.ErrorIs(t, err, store.ErrNotFound)
 }
 
+func TestPhase1PackageEndpointsRBAC(t *testing.T) {
+	st := openTestStore(t)
+	h := NewRouter(st, RouterOptions{})
+	reader := sessionFor(t, st, "reader", "readonly", authz.Scope{})
+	release := sessionFor(t, st, "release", "release", authz.Scope{})
+	sha := strings.Repeat("ab", 32)
+
+	mutating := []struct{ method, path string }{
+		{http.MethodDelete, "/api/v1/packages/pkg-1"},
+		{http.MethodPost, "/api/v1/packages/sign"},
+		{http.MethodPost, "/api/v1/artifacts"},
+		{http.MethodDelete, "/api/v1/artifacts/" + sha},
+		{http.MethodPost, "/api/v1/bundles/import"},
+		{http.MethodPost, "/api/v1/signing-keys"},
+		{http.MethodDelete, "/api/v1/signing-keys/key-1"},
+	}
+	for _, rt := range mutating {
+		req := withSession(httptest.NewRequest(rt.method, rt.path, nil), reader)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		require.Equal(t, http.StatusForbidden, w.Code, "readonly %s %s", rt.method, rt.path)
+	}
+
+	req := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/signing-keys", nil), reader)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, "readonly can list signing keys")
+
+	for _, rt := range mutating {
+		req := withSession(httptest.NewRequest(rt.method, rt.path, nil), release)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		require.NotEqual(t, http.StatusForbidden, w.Code, "release %s %s", rt.method, rt.path)
+	}
+}
+
 func TestOpsCannotManageUsers(t *testing.T) {
 	st := openTestStore(t)
 	h := NewRouter(st, RouterOptions{})

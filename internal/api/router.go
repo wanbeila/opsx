@@ -288,6 +288,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/packages/{id}", requireAction(st, "package.read", getPackageHandler(st)).ServeHTTP)
 		r.Delete("/packages/{id}", requireAction(st, "package.upload", deletePackageHandler(st)).ServeHTTP)
 		r.Post("/packages/import", requireAction(st, "package.upload", importPackageHandler(opts.Packages, st)).ServeHTTP)
+		r.Post("/packages/sign", requireAction(st, "package.upload", signPackageHandler(st, opts.MasterKey)).ServeHTTP)
 		// Batch deployment creates one preflighted task per node; the
 		// preview renders steps/files/preflight without side effects.
 		r.Post("/packages/deploy", requireAction(st, "deployment.apply", deployHandler(opts.Tasks, st)).ServeHTTP)
@@ -376,6 +377,9 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/trusted-keys", requireAction(st, "package.read", listTrustedKeysHandler(st)).ServeHTTP)
 		r.Post("/trusted-keys", requireAction(st, "package.upload", addTrustedKeyHandler(st)).ServeHTTP)
 		r.Delete("/trusted-keys/{key_id}", requireAction(st, "package.upload", removeTrustedKeyHandler(st)).ServeHTTP)
+		r.Get("/signing-keys", requireAction(st, "package.read", listSigningKeysHandler(st)).ServeHTTP)
+		r.Post("/signing-keys", requireAction(st, "package.upload", createSigningKeyHandler(st, opts.MasterKey)).ServeHTTP)
+		r.Delete("/signing-keys/{key_id}", requireAction(st, "package.upload", deleteSigningKeyHandler(st, opts.MasterKey)).ServeHTTP)
 
 		r.Post("/backup", requireAction(st, "user.manage", createBackupHandler(opts.DataDir)).ServeHTTP)
 		r.Get("/backups", requireAction(st, "user.manage", listBackupsHandler(opts.DataDir)).ServeHTTP)
