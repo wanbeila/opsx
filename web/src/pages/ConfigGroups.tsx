@@ -21,7 +21,7 @@ import type { TableProps } from 'antd'
 import { useNavigate } from 'react-router-dom'
 import { AlertCircle, Info, Plus, RefreshCw, Rocket, Search } from 'lucide-react'
 import {
-  apiErrorMessage,
+  notifyError,
   applyConfigGroup,
   createConfigGroup,
   deleteConfigGroup,
@@ -179,7 +179,7 @@ export default function ConfigGroups() {
       setDeployments(d.data.deployments ?? [])
       setLastRefresh(new Date())
     } catch (err) {
-      if (!quiet) message.error(apiErrorMessage(err, '加载配置组失败'))
+      if (!quiet) notifyError(message, err, '加载配置组失败')
     } finally {
       if (!quiet) setLoading(false)
     }
@@ -304,7 +304,7 @@ export default function ConfigGroups() {
       setCreateOpen(false)
       void refresh()
     } catch (err) {
-      message.error(apiErrorMessage(err, '创建配置组失败'))
+      notifyError(message, err, '创建配置组失败')
     } finally {
       setBusy(false)
     }
@@ -400,7 +400,7 @@ export default function ConfigGroups() {
         void refresh()
       }
     } catch (err) {
-      message.error(apiErrorMessage(err, applyAfter ? '应用到引用方失败' : '保存配置组失败'))
+      notifyError(message, err, applyAfter ? '应用到引用方失败' : '保存配置组失败')
     } finally {
       setBusy(false)
     }
@@ -412,7 +412,7 @@ export default function ConfigGroups() {
       message.success(`已提交应用任务，${refsOf(g.name).length} 个部署将重新渲染`)
       trackAsyncAction()
     } catch (err) {
-      message.error(apiErrorMessage(err, '应用配置组失败'))
+      notifyError(message, err, '应用配置组失败')
     }
   }
 
@@ -423,7 +423,7 @@ export default function ConfigGroups() {
       if (editName === g.name) setEditName(null)
       void refresh()
     } catch (err) {
-      message.error(apiErrorMessage(err, '删除配置组失败'))
+      notifyError(message, err, '删除配置组失败')
     }
   }
 

@@ -25,7 +25,7 @@ import {
 import type { TableProps } from 'antd'
 import { useNavigate } from 'react-router-dom'
 import {
-  apiErrorMessage,
+  notifyError,
   approvalPending,
   createDeployment,
   deleteDeployment,
@@ -526,7 +526,7 @@ export default function Instances() {
       setMaintenance(next)
       setLastRefresh(new Date())
     } catch (err) {
-      if (!quiet) message.error(apiErrorMessage(err, '加载实例列表失败'))
+      if (!quiet) notifyError(message, err, '加载实例列表失败')
     } finally {
       if (!quiet) setLoading(false)
     }
@@ -655,7 +655,7 @@ export default function Instances() {
       setDetail(res.data)
       setDetailOpen(true)
     } catch (err) {
-      message.error(apiErrorMessage(err, '加载实例详情失败'))
+      notifyError(message, err, '加载实例详情失败')
     }
   }
 
@@ -669,7 +669,7 @@ export default function Instances() {
       message.success('部署任务已提交，节点状态将自动刷新')
       trackAsyncAction()
     } catch (err) {
-      message.error(apiErrorMessage(err, '提交部署失败'))
+      notifyError(message, err, '提交部署失败')
     }
   }
 
@@ -679,7 +679,7 @@ export default function Instances() {
       message.success('回滚任务已提交，节点状态将自动刷新')
       trackAsyncAction()
     } catch (err) {
-      message.error(apiErrorMessage(err, '提交回滚失败'))
+      notifyError(message, err, '提交回滚失败')
     }
   }
 
@@ -697,7 +697,7 @@ export default function Instances() {
       }
       void refresh()
     } catch (err) {
-      message.error(apiErrorMessage(err, '删除实例失败'))
+      notifyError(message, err, '删除实例失败')
     }
   }
 
@@ -818,7 +818,7 @@ export default function Instances() {
       setCreateOpen(false)
       void refresh()
     } catch (err) {
-      message.error(apiErrorMessage(err, '创建实例失败'))
+      notifyError(message, err, '创建实例失败')
     } finally {
       setBusy(false)
     }
@@ -882,7 +882,7 @@ export default function Instances() {
       const res = await deploymentPreview(upgradeDep.id, uPkgId)
       setUPreview(res.data)
     } catch (err) {
-      message.error(apiErrorMessage(err, '预览失败'))
+      notifyError(message, err, '预览失败')
     } finally {
       setBusy(false)
     }
@@ -919,7 +919,7 @@ export default function Instances() {
       setUpgradeDep(null)
       trackAsyncAction()
     } catch (err) {
-      message.error(apiErrorMessage(err, '提交升级失败'))
+      notifyError(message, err, '提交升级失败')
     } finally {
       setBusy(false)
     }
@@ -933,7 +933,7 @@ export default function Instances() {
       const res = await deploymentPreview(dep.id, pkgId)
       setPData(res.data)
     } catch (err) {
-      message.error(apiErrorMessage(err, '预览失败'))
+      notifyError(message, err, '预览失败')
       setPData(null)
     } finally {
       setPLoading(false)
@@ -1052,7 +1052,7 @@ export default function Instances() {
                   }
                   void refresh(true)
                 }
-                void run().catch((err) => message.error(apiErrorMessage(err, '更新维护模式失败')))
+                void run().catch((err) => notifyError(message, err, '更新维护模式失败'))
               }}
             />
             <span style={{ fontSize: 12, color: '#6b7280' }}>

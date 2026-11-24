@@ -7,7 +7,7 @@ export default defineConfig({
   server: {
     proxy: {
       // Forward management API calls to the opsx control plane.
-      '/api': 'http://localhost:8080',
+      '/api': { target: 'http://localhost:8080', ws: true },
     },
   },
 })

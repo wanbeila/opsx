@@ -216,6 +216,48 @@ func TestRecordingStaysOutOfAuditParams(t *testing.T) {
 	require.True(t, recordingHas(t, dataDir, "SECRET-KEYSTROKE"))
 }
 
+// TestTerminalOpenWithoutApprovalWhenPolicyOmitsIt connects when the
+// stored approval policy does not list terminal.open. The session is
+// still opened, recorded, and audited.
+func TestTerminalOpenWithoutApprovalWhenPolicyOmitsIt(t *testing.T) {
+	st := openTestStore(t)
+	require.NoError(t, st.PutSetting(context.Background(), store.ApprovalOperationsSetting, "deployment.delete"))
+	sess := newSession(t, st)
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "east"))
+	dataDir := t.TempDir()
+	client := &terminalAgentClient{}
+	h := NewRouter(st, RouterOptions{
+		CSRFEnabled: true,
+		Sessions:    logsSessions{"node-1": client},
+		DataDir:     dataDir,
+	})
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	wsURL := strings.Replace(srv.URL, "http://", "ws://", 1) + "/api/v1/terminal/ws?node_id=node-1"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Cookie": []string{auth.SessionCookieName + "=" + sess.ID}},
+	})
+	require.NoError(t, err)
+	defer conn.Close(websocket.StatusNormalClosure, "bye")
+
+	require.Equal(t, 1, client.Opens())
+	require.NoError(t, conn.Write(ctx, websocket.MessageText, []byte("FREE-KEYSTROKE")))
+	_, got, err := conn.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []byte("FREE-KEYSTROKE"), got)
+	require.NoError(t, conn.Close(websocket.StatusNormalClosure, "bye"))
+
+	require.Eventually(t, func() bool {
+		return len(auditByAction(t, st, "terminal.open")) > 0 &&
+			len(auditByAction(t, st, "terminal.close")) > 0 &&
+			recordingHas(t, dataDir, "FREE-KEYSTROKE")
+	}, 3*time.Second, 20*time.Millisecond)
+	require.Equal(t, "success", auditByAction(t, st, "terminal.open")[0].Result)
+}
+
 // TestTerminalOfflineDoesNotConsumeApproval keeps the approval when the
 // node has no live session. A 503 must not spend a second person's approval.
 func TestTerminalOfflineDoesNotConsumeApproval(t *testing.T) {

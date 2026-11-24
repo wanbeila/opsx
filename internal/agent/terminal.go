@@ -25,6 +25,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/terminal"
 )
 
 // errTerminalClosed is the refusal returned when policy.yaml has
@@ -144,6 +145,16 @@ func serveTerminal(policy Policy, open func() (io.ReadWriteCloser, error), strea
 			return rerr
 		}
 		setSession(in.GetSessionId())
+		if cols, rows, ok := terminal.ParseResize(in.GetData()); ok {
+			if resizer, isResizer := pty.(interface {
+				Resize(cols, rows uint16) error
+			}); isResizer {
+				if werr := resizer.Resize(cols, rows); werr != nil {
+					return werr
+				}
+			}
+			continue
+		}
 		if len(in.GetData()) > 0 {
 			if _, werr := pty.Write(in.GetData()); werr != nil {
 				return werr

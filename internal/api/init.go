@@ -25,7 +25,6 @@ import (
 	"net/http"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/auth"
@@ -45,11 +44,6 @@ const initTokenHashSetting = "init_token_hash"
 
 // maxInitBodyBytes caps the init request body, mirroring login.
 const maxInitBodyBytes = 16 << 10 // 16 KiB
-
-// minAdminPasswordLen is the minimum administrator password length. The
-// password must also contain upper- and lower-case letters, a digit and
-// a special character (see validateAdminPassword).
-const minAdminPasswordLen = 12
 
 // initMu serializes initialization attempts within this process so two
 // concurrent requests cannot both pass the "users table empty" check.
@@ -111,7 +105,7 @@ func initHandler(st *store.Store) http.HandlerFunc {
 			return
 		}
 
-		if err := validateAdminPassword(req.Password); err != nil {
+		if err := validateAdminPassword(ctx, st, req.Password); err != nil {
 			auditInit(r, st, "anonymous", params, "failure")
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -163,32 +157,6 @@ func validInitToken(token, storedHash string) bool {
 	}
 	sum := sha256.Sum256([]byte(token))
 	return subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(storedHash)) == 1
-}
-
-// validateAdminPassword enforces the administrator password policy: at
-// least 12 characters including an upper-case letter, a lower-case
-// letter, a digit and a special character.
-func validateAdminPassword(password string) error {
-	if len([]rune(password)) < minAdminPasswordLen {
-		return errors.New("密码至少 12 位，且需包含大小写字母、数字和特殊字符")
-	}
-	var upper, lower, digit, special bool
-	for _, c := range password {
-		switch {
-		case unicode.IsUpper(c):
-			upper = true
-		case unicode.IsLower(c):
-			lower = true
-		case unicode.IsDigit(c):
-			digit = true
-		default:
-			special = true
-		}
-	}
-	if !upper || !lower || !digit || !special {
-		return errors.New("密码至少 12 位，且需包含大小写字母、数字和特殊字符")
-	}
-	return nil
 }
 
 // auditInit writes the system.init audit entry. The handler owns this

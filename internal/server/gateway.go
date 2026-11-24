@@ -136,25 +136,30 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	sess.cc = cc
 	sess.Agent = agentv1.NewAgentServiceClient(cc)
-	go func() { _ = grpcSrv.Serve(ysess) }()
 
-	// Publish the session and mark the node online. The mutex keeps this
-	// atomic against Close so no session is registered after shutdown.
+	// Publish the session and mark the node online before serving RPCs.
+	// The same lock covers session removal, so a replaced session cannot
+	// write offline over its successor.
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		sess.close()
 		return
 	}
+	s.statusMu.Lock()
 	if err := s.setNodeStatus(s.ctx, nodeID, store.StatusOnline, time.Now()); err != nil {
+		s.statusMu.Unlock()
 		s.mu.Unlock()
 		s.logger.Warn("server: mark online", "node", nodeID, "err", err)
 		sess.close()
 		return
 	}
 	old := s.sessions.replace(nodeID, sess)
+	s.statusMu.Unlock()
 	s.wg.Add(1)
 	s.mu.Unlock()
+
+	go func() { _ = grpcSrv.Serve(ysess) }()
 
 	// Close the replaced session only after the new one is registered, so
 	// its cleanup can never overwrite the successor's status.
@@ -168,15 +173,32 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	go s.tasks.Reconcile(s.ctx, nodeID)
 }
 
-// runSession monitors the session until the peer stops answering pings or
-// the server shuts down, then records the final node status — but only
-// while this session is still the node's current one.
+// runSession monitors the session until the peer closes it, stops
+// answering pings, or the server shuts down, then records the final node
+// status — but only while this session is still the node's current one.
 func (s *Server) runSession(sess *Session) {
 	defer s.wg.Done()
-	if err := wire.Monitor(s.ctx, sess.yamux, s.opts.Timing); err != nil && !errors.Is(err, context.Canceled) {
-		s.logger.Debug("server: session monitor ended", "node", sess.NodeID, "err", err)
+	monErr := make(chan error, 1)
+	go func() {
+		monErr <- wire.Monitor(s.ctx, sess.yamux, s.opts.Timing)
+	}()
+	select {
+	case err := <-monErr:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			s.logger.Debug("server: session monitor ended", "node", sess.NodeID, "err", err)
+		}
+	case <-sess.yamux.CloseChan():
+	case <-s.ctx.Done():
 	}
+	s.finishSession(sess)
+}
+
+// finishSession closes the session and, when it is still current, records
+// stopped after an orderly shutdown and offline otherwise.
+func (s *Server) finishSession(sess *Session) {
 	sess.close()
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
 	if !s.sessions.removeIf(sess.NodeID, sess) {
 		return
 	}
@@ -189,6 +211,89 @@ func (s *Server) runSession(sess *Session) {
 	if err := s.setNodeStatus(ctx, sess.NodeID, status, time.Now()); err != nil {
 		s.logger.Debug("server: final node status", "node", sess.NodeID, "status", status, "err", err)
 	}
+}
+
+// offlineAfter is how long an online node may go without a live session
+// before the sweep marks it offline. It matches the ping miss window.
+func (s *Server) offlineAfter() time.Duration {
+	d := s.opts.Timing.Interval * time.Duration(s.opts.Timing.Misses)
+	if d <= 0 {
+		return 45 * time.Second
+	}
+	return d
+}
+
+// offlineSweepLoop marks nodes offline when this process is the leader,
+// the row is still online, the session is gone, and last_seen is older
+// than the ping-miss window. A follower must not touch the shared
+// database: its empty session table is not evidence that the leader's
+// agents are down. last_seen is not refreshed, so a restart that finishes
+// inside the window does not look like a fresh heartbeat and does not
+// page on the brief reconnect gap.
+func (s *Server) offlineSweepLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(s.opts.Timing.Interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			s.sweepOrphanedOnline()
+		}
+	}
+}
+
+// sweepOrphanedOnline corrects online rows left behind by a crash.
+func (s *Server) sweepOrphanedOnline() {
+	if !s.leader.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	defer cancel()
+	nodes, err := s.store.ListNodes(ctx)
+	if err != nil {
+		if s.ctx.Err() == nil {
+			s.logger.Error("server: list nodes for offline sweep", "err", err)
+		}
+		return
+	}
+	now := time.Now()
+	limit := s.offlineAfter()
+	for _, n := range nodes {
+		if n.Status != store.StatusOnline {
+			continue
+		}
+		if n.LastSeen != nil && now.Sub(*n.LastSeen) <= limit {
+			continue
+		}
+		s.statusMu.Lock()
+		if _, live := s.sessions.get(n.ID); live {
+			s.statusMu.Unlock()
+			continue
+		}
+		cur, err := s.store.GetNode(ctx, n.ID)
+		stale := err == nil && cur.Status == store.StatusOnline && (cur.LastSeen == nil || now.Sub(*cur.LastSeen) > limit)
+		if !stale {
+			s.statusMu.Unlock()
+			continue
+		}
+		changed, err := s.store.SetNodeStatusIf(ctx, n.ID, store.StatusOnline, store.StatusOffline)
+		s.statusMu.Unlock()
+		if err != nil && s.ctx.Err() == nil {
+			s.logger.Debug("server: mark orphaned node offline", "node", n.ID, "err", err)
+			continue
+		}
+		if changed {
+			s.logger.Info("server: node offline, session gone", "node", n.ID)
+		}
+	}
+}
+
+// ownsSession reports whether sess is the node's current session.
+func (s *Server) ownsSession(sess *Session) bool {
+	current, ok := s.sessions.get(sess.NodeID)
+	return ok && current == sess
 }
 
 // denySweepLoop periodically closes live sessions of denylisted nodes.

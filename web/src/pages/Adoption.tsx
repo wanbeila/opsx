@@ -4,7 +4,7 @@ import { useSearchParams } from 'react-router-dom'
 import {
   abortAdoption,
   advanceAdoption,
-  apiErrorMessage,
+  notifyError,
   createAdoption,
   currentUser,
   listAdoptions,
@@ -44,7 +44,7 @@ export default function Adoption() {
       )
       setSteps(next)
     } catch (err) {
-      message.error(apiErrorMessage(err, '加载迁移计划失败'))
+      notifyError(message, err, '加载迁移计划失败')
     } finally {
       setLoading(false)
     }
@@ -56,7 +56,7 @@ export default function Adoption() {
       await action()
       await refresh()
     } catch (err) {
-      message.error(apiErrorMessage(err, fail))
+      notifyError(message, err, fail)
     } finally {
       setBusy('')
     }
@@ -109,7 +109,7 @@ export default function Adoption() {
             form.resetFields()
             await refresh()
           } catch (err) {
-            message.error(apiErrorMessage(err, '创建迁移失败'))
+            notifyError(message, err, '创建迁移失败')
           }
         }}
       >

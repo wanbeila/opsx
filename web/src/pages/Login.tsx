@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Alert, Button, Card, Form, Input, message } from 'antd'
 import axios from 'axios'
-import { externalLoginMethods, login, loginLDAP, loginTotp } from '../api/client'
+import { externalLoginMethods, login, loginLDAP, loginRedirectTarget, loginTotp } from '../api/client'
 
 interface LoginForm {
   username: string
@@ -67,7 +67,7 @@ export default function Login() {
         navigate('/security', { replace: true })
         return
       }
-      navigate('/nodes', { replace: true })
+      navigate(loginRedirectTarget(params.get('from')), { replace: true })
     } catch (err) {
       messageApi.error(loginErrorMessage(err))
     } finally {
@@ -79,7 +79,7 @@ export default function Login() {
     setSubmitting(true)
     try {
       await loginTotp(challenge, values.code.trim())
-      navigate('/nodes', { replace: true })
+      navigate(loginRedirectTarget(params.get('from')), { replace: true })
     } catch (err) {
       if (axios.isAxiosError(err) && err.response?.status === 401) {
         setChallenge('')

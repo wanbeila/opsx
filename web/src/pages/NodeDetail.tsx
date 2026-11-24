@@ -26,7 +26,9 @@ import ReactECharts from 'echarts-for-react'
 import type { EChartsOption } from 'echarts'
 import axios from 'axios'
 import {
-  apiErrorMessage,
+  canOpenTerminal,
+  currentUser,
+  notifyError,
   deleteNode,
   getNode,
   getNodeFacts,
@@ -70,6 +72,42 @@ function relativeTime(iso: string | null): string {
   const hours = Math.floor(minutes / 60)
   if (hours < 24) return `${hours} 小时前`
   return `${Math.floor(hours / 24)} 天前`
+}
+
+function sshHost(addr: string): string {
+  const raw = addr.trim()
+  if (!raw) return ''
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']')
+    return end > 1 ? raw.slice(1, end) : ''
+  }
+  const parts = raw.split(':')
+  if (parts.length === 2 && /^\d+$/.test(parts[1] ?? '')) return parts[0] ?? ''
+  return raw
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Fall through to the legacy path for non-secure pages.
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(area)
+    return ok
+  } catch {
+    return false
+  }
 }
 
 function formatBytes(n: number): string {
@@ -758,6 +796,13 @@ export default function NodeDetail() {
   const [loading, setLoading] = useState(true)
   const [loadFailed, setLoadFailed] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [role, setRole] = useState('')
+
+  useEffect(() => {
+    currentUser()
+      .then((res) => setRole(res.data.role ?? ''))
+      .catch(() => setRole(''))
+  }, [])
 
   const loadAll = useCallback(async () => {
     if (!id) return
@@ -769,7 +814,7 @@ export default function NodeDetail() {
       const res = await getNode(id)
       detail = res.data
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '加载节点详情失败'))
+      notifyError(messageApi, err, '加载节点详情失败')
       setLoadFailed(true)
       setLoading(false)
       return
@@ -802,14 +847,14 @@ export default function NodeDetail() {
       setFacts(null)
       setFactsMissing(true)
     } else {
-      messageApi.error(apiErrorMessage(factsRes.reason, '加载主机信息失败'))
+      notifyError(messageApi, factsRes.reason, '加载主机信息失败')
     }
 
     if (historyRes.status === 'fulfilled') {
       setHistory(historyRes.value.data.history ?? [])
     } else {
       setHistory([])
-      messageApi.error(apiErrorMessage(historyRes.reason, '加载变更历史失败'))
+      notifyError(messageApi, historyRes.reason, '加载变更历史失败')
     }
 
     const metricResults = [cpuRes, memRes, loadRes]
@@ -821,13 +866,23 @@ export default function NodeDetail() {
     if (loadRes.status === 'fulfilled') setLoadLatest(lastValue(matrixPoints(loadRes.value.data)))
     const firstErr = metricResults.find((r) => r.status === 'rejected' && !is501(r))
     if (firstErr && firstErr.status === 'rejected') {
-      messageApi.error(apiErrorMessage(firstErr.reason, '加载监控指标失败'))
+      notifyError(messageApi, firstErr.reason, '加载监控指标失败')
     }
   }, [id, messageApi])
 
   useEffect(() => {
     void loadAll()
   }, [loadAll])
+
+  useEffect(() => {
+    if (!id) return
+    const timer = window.setInterval(() => {
+      void getNode(id)
+        .then((res) => setNode(res.data))
+        .catch(() => {})
+    }, 5000)
+    return () => window.clearInterval(timer)
+  }, [id])
 
   const handleDelete = async () => {
     if (!id) return
@@ -837,7 +892,7 @@ export default function NodeDetail() {
       messageApi.success('节点已删除，证书已吊销')
       navigate('/nodes')
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '删除节点失败'))
+      notifyError(messageApi, err, '删除节点失败')
     } finally {
       setDeleting(false)
     }
@@ -881,8 +936,8 @@ export default function NodeDetail() {
           />
           <Space size={8} wrap>
             <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>{node.hostname}</h1>
-            <Tag color={node.status === 'online' ? 'success' : 'default'}>
-              {node.status === 'online' ? '在线' : '离线'}
+            <Tag color={node.status === 'online' ? 'success' : node.status === 'stopped' ? 'warning' : 'default'}>
+              {node.status === 'online' ? '在线' : node.status === 'stopped' ? '已停止' : '离线'}
             </Tag>
             {node.group && <Tag color="blue">{node.group}</Tag>}
             {node.outdated && <Tag color="warning">版本过旧</Tag>}
@@ -891,13 +946,34 @@ export default function NodeDetail() {
           <div style={{ marginTop: 4, fontSize: 12, color: '#6b7280', fontFamily: 'monospace' }}>
             {node.id} · {node.last_addr || '-'} · agent {node.agent_version || '-'}
           </div>
+          <div style={{ marginTop: 6, fontSize: 12, color: '#6b7280' }}>
+            Agent 失联或平台不可用时，用内网或堡垒机直连。平台不保存主机私钥。
+          </div>
         </div>
         <Space wrap>
           <Button onClick={() => void loadAll()} loading={loading}>
             刷新
           </Button>
-          <Button onClick={() => navigate('/logs')}>查看日志</Button>
+          <Button onClick={() => navigate(`/logs?node_id=${encodeURIComponent(node.id)}`)}>查看日志</Button>
+          {canOpenTerminal(role) && (
+            <Button onClick={() => navigate(`/terminal?node_id=${encodeURIComponent(node.id)}`)}>
+              打开终端
+            </Button>
+          )}
           <Button onClick={() => navigate('/baseline')}>应用基线</Button>
+          <Button
+            disabled={!sshHost(node.last_addr || '')}
+            onClick={() => {
+              const host = sshHost(node.last_addr || '')
+              if (!host) return
+              void copyText(`ssh root@${host}`).then((ok) => {
+                if (ok) messageApi.success('已复制 ssh root@' + host + '，用户名不是 root 时请自行替换')
+                else messageApi.error('复制失败，请手动复制')
+              })
+            }}
+          >
+            复制应急 SSH
+          </Button>
           <Popconfirm
             title="删除节点"
             description="删除后证书立即吊销，agent 停止上报，节点无法重新加入。确定删除？"

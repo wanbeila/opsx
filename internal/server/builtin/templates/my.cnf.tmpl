@@ -1,0 +1,8 @@
+[mysqld]
+port = {{ .Params.port }}
+bind-address = {{ .Params.bind }}
+datadir = {{ .Params.data_dir }}
+socket = {{ .Params.data_dir }}/mysql.sock
+secure-file-priv = {{ .Params.data_dir }}
+mysqlx = 0
+skip-name-resolve

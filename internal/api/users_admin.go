@@ -92,7 +92,7 @@ func createUserHandler(st *store.Store) http.HandlerFunc {
 		if rejectDailyRole(w, r, st, req.Role) {
 			return
 		}
-		if err := validateAdminPassword(req.Password); err != nil {
+		if err := validateAdminPassword(r.Context(), st, req.Password); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}

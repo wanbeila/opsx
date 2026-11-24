@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Button, Form, Input, Modal, Result, Select, Space, Table, message } from 'antd'
 import {
-  apiErrorMessage,
+  notifyError,
   createUser,
   createVendorAccount,
   currentUser,
@@ -63,7 +63,7 @@ export default function Users() {
       const res = await listUsers()
       setUsers(res.data.users ?? [])
     } catch (err) {
-      message.error(apiErrorMessage(err, '加载用户失败'))
+      notifyError(message, err, '加载用户失败')
     } finally {
       setLoading(false)
     }
@@ -116,7 +116,7 @@ export default function Users() {
               createForm.resetFields()
               refresh()
             } catch (err) {
-              message.error(apiErrorMessage(err, '创建用户失败'))
+              notifyError(message, err, '创建用户失败')
             }
           }}
         >
@@ -162,7 +162,7 @@ export default function Users() {
               vendorForm.resetFields()
               refresh()
             } catch (err) {
-              message.error(apiErrorMessage(err, '开通厂商协助失败'))
+              notifyError(message, err, '开通厂商协助失败')
             }
           }}
         >
@@ -237,7 +237,7 @@ export default function Users() {
                             message.success('已重置两步验证')
                             refresh()
                           } catch (err) {
-                            message.error(apiErrorMessage(err, '重置失败'))
+                            notifyError(message, err, '重置失败')
                           }
                         },
                       })
@@ -281,7 +281,7 @@ export default function Users() {
               setEditing(null)
               refresh()
             } catch (err) {
-              message.error(apiErrorMessage(err, '更新用户失败'))
+              notifyError(message, err, '更新用户失败')
             }
           }}
         >

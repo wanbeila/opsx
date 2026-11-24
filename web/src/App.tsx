@@ -15,6 +15,7 @@ import Init from './pages/Init'
 import Instances from './pages/Instances'
 import License from './pages/License'
 import Login from './pages/Login'
+import Overview from './pages/Overview'
 import Logs from './pages/Logs'
 import Terminal from './pages/Terminal'
 import NodeDetail from './pages/NodeDetail'
@@ -36,8 +37,9 @@ export default function App() {
     <Routes>
       <Route path="/init" element={<Init />} />
       <Route path="/login" element={<Login />} />
-      <Route path="/" element={<Navigate to="/nodes" replace />} />
+      <Route path="/" element={<Navigate to="/overview" replace />} />
       <Route element={<AppLayout />}>
+        <Route path="/overview" element={<Overview />} />
         <Route path="/nodes" element={<Nodes />} />
         <Route path="/nodes/:id" element={<NodeDetail />} />
         <Route path="/tokens" element={<Tokens />} />
@@ -67,7 +69,7 @@ export default function App() {
         <Route path="/license" element={<License />} />
         <Route path="/settings" element={<Settings />} />
       </Route>
-      <Route path="*" element={<Navigate to="/nodes" replace />} />
+      <Route path="*" element={<Navigate to="/overview" replace />} />
     </Routes>
   )
 }

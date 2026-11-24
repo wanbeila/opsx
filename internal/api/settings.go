@@ -62,6 +62,7 @@ var settingDefaults = map[string]string{
 	auth.SettingOIDCRedirectURL:  "",
 	auth.SettingLDAPURL:          "",
 	auth.SettingLDAPBindDN:       "",
+	settingPasswordPolicy:        defaultPasswordPolicyJSON,
 	SettingAllowUnsignedPackages: "false",
 }
 
@@ -169,6 +170,10 @@ func validateSetting(key, val string) error {
 		}
 	case "change_window", "change_freeze":
 		if err := change.ValidateStored(key, val); err != nil {
+			return err
+		}
+	case settingPasswordPolicy:
+		if _, err := parsePasswordPolicy(val); err != nil {
 			return err
 		}
 	case auth.SettingOIDCIssuer, auth.SettingOIDCRedirectURL:

@@ -673,7 +673,7 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 	}()
 	defer func() {
 		replayCancel()
-		replayWG.Wait()
+		waitGroupTimeout(&replayWG, time.Second)
 	}()
 
 	if err := r.reportFacts(ctx, control, true); err != nil {
@@ -706,7 +706,7 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 	}
 	defer func() {
 		pushCancel()
-		pushWG.Wait()
+		waitGroupTimeout(&pushWG, time.Second)
 	}()
 
 	monCtx, monCancel := context.WithCancel(ctx)
@@ -756,6 +756,22 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 				r.log.Warn("agent: certificate renewal failed", "err", err)
 			}
 		}
+	}
+}
+
+// waitGroupTimeout waits for wg or gives up after d. A stuck metrics
+// replay must not delay closing the control-plane session.
+func waitGroupTimeout(wg *sync.WaitGroup, d time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
 	}
 }
 

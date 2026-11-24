@@ -327,6 +327,23 @@ func TestUpdateNodeSessionKeepsAddrWhenEmpty(t *testing.T) {
 	require.Equal(t, "0.2.0", got.AgentVersion)
 	require.True(t, got.Outdated)
 
+	require.NoError(t, s.TouchNodeSeen(ctx, "n1", now.Add(2*time.Minute)))
+	got, err = s.GetNode(ctx, "n1")
+	require.NoError(t, err)
+	require.Equal(t, StatusOffline, got.Status, "touching last_seen must not change status")
+	require.Equal(t, now.Add(2*time.Minute).UnixMilli(), got.LastSeen.UnixMilli())
+
+	changed, err := s.SetNodeStatusIf(ctx, "n1", StatusOnline, StatusStopped)
+	require.NoError(t, err)
+	require.False(t, changed)
+	changed, err = s.SetNodeStatusIf(ctx, "n1", StatusOffline, StatusStopped)
+	require.NoError(t, err)
+	require.True(t, changed)
+	got, err = s.GetNode(ctx, "n1")
+	require.NoError(t, err)
+	require.Equal(t, StatusStopped, got.Status)
+	require.Equal(t, now.Add(2*time.Minute).UnixMilli(), got.LastSeen.UnixMilli())
+
 	require.ErrorIs(t, s.UpdateNodeSession(ctx, "missing", SessionUpdate{Status: StatusOnline, Seen: now}), ErrNotFound)
 }
 

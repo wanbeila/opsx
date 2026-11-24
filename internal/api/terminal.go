@@ -216,12 +216,25 @@ func terminalHandler(st *store.Store, sessions task.SessionLookup, dataDir strin
 		}()
 
 		for {
-			_, data, rerr := ws.Read(ctx)
+			kind, data, rerr := ws.Read(ctx)
 			if rerr != nil {
 				return
 			}
 			if len(data) == 0 {
 				continue
+			}
+			// Text frames carry window-size updates. Keystrokes stay on
+			// binary frames, and any other text is still forwarded so
+			// older clients that sent text keep working.
+			if kind == websocket.MessageText {
+				if cols, rows, ok := resizeFromBrowser(data); ok {
+					payload := terminal.EncodeResize(cols, rows)
+					if serr := stream.Send(&agentv1.TerminalInput{SessionId: sessionID, Data: payload}); serr != nil {
+						slog.Warn("api: send terminal resize", "error", serr)
+						return
+					}
+					continue
+				}
 			}
 			if aerr := appendBytes(data); aerr != nil {
 				slog.Warn("api: record terminal input", "error", aerr)
@@ -236,9 +249,10 @@ func terminalHandler(st *store.Store, sessions task.SessionLookup, dataDir strin
 }
 
 // consumeTerminalOpen consumes one approved terminal.open row bound to
-// nodeID. A missing id answers 202 and does not call the agent. The
-// approval-operations setting and the node's environment are ignored:
-// this plan does not guess which environment is production.
+// nodeID when that operation is in the approval policy. A missing id
+// answers 202 and does not call the agent. When the policy omits
+// terminal.open, the caller proceeds and the session is still audited.
+// The node's environment is not consulted.
 func consumeTerminalOpen(w http.ResponseWriter, r *http.Request, st *store.Store, nodeID string) bool {
 	sess := SessionFromContext(r.Context())
 	if sess == nil {
@@ -246,6 +260,17 @@ func consumeTerminalOpen(w http.ResponseWriter, r *http.Request, st *store.Store
 		return false
 	}
 	now := time.Now()
+	required, err := approvalRequired(r.Context(), st, "terminal.open")
+	if err != nil {
+		slog.Error("api: read terminal approval policy", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return false
+	}
+	// A policy that omits terminal.open lets an authorized role connect
+	// directly. The open and close are still audited and recorded.
+	if !required {
+		return true
+	}
 	id := strings.TrimSpace(r.URL.Query().Get("approval_id"))
 	if id == "" {
 		id = strings.TrimSpace(r.Header.Get("X-Approval-Id"))
@@ -281,6 +306,21 @@ func consumeTerminalOpen(w http.ResponseWriter, r *http.Request, st *store.Store
 		return false
 	}
 	return true
+}
+
+func resizeFromBrowser(data []byte) (uint16, uint16, bool) {
+	var msg struct {
+		Type string `json:"type"`
+		Cols int    `json:"cols"`
+		Rows int    `json:"rows"`
+	}
+	if err := json.Unmarshal(data, &msg); err != nil || msg.Type != "resize" {
+		return 0, 0, false
+	}
+	if msg.Cols < 1 || msg.Cols > 1000 || msg.Rows < 1 || msg.Rows > 1000 {
+		return 0, 0, false
+	}
+	return uint16(msg.Cols), uint16(msg.Rows), true
 }
 
 func writeTerminalAudit(r *http.Request, st *store.Store, action, sessionID, nodeID, actor, result string) {

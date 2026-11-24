@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Alert, Button, Collapse, Input, Modal, Radio, Select, Space, Table, Typography, message } from 'antd'
 import { useNavigate } from 'react-router-dom'
 import {
-  apiErrorMessage,
+  notifyError,
   approvalPending,
   deployPackage,
   retryWhenApproved,
@@ -77,7 +77,7 @@ export default function DeployPackageModal({
       const res = await deployPreview(packageID, nodeID, params)
       setPreview(res.data)
     } catch (err) {
-      message.error(apiErrorMessage(err, '预览失败'))
+      notifyError(message, err, '预览失败')
     } finally {
       setBusy(false)
     }
@@ -115,7 +115,7 @@ export default function DeployPackageModal({
       setResults(res.data.tasks ?? [])
       message.success('部署请求已提交')
     } catch (err) {
-      message.error(apiErrorMessage(err, '部署失败'))
+      notifyError(message, err, '部署失败')
     } finally {
       setBusy(false)
     }

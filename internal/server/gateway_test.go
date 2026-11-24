@@ -426,3 +426,93 @@ func TestServerCanCallAgent(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ta.hostname, facts.Hostname)
 }
+
+func TestHeartbeatAfterDisconnectDoesNotRevive(t *testing.T) {
+	srv := startTestServer(t, testOptions(t))
+	ta := testNode(t, srv)
+	ta.connect(t, srv)
+	_, err := ta.control.Hello(context.Background(), &agentv1.HelloRequest{AgentVersion: testAgentVersion})
+	require.NoError(t, err)
+
+	var live *Session
+	require.Eventually(t, func() bool {
+		var ok bool
+		live, ok = srv.Session(ta.nodeID)
+		return ok
+	}, 2*time.Second, 20*time.Millisecond)
+
+	require.NoError(t, ta.sess.Close())
+	requireNodeStatus(t, srv, ta.nodeID, store.StatusOffline)
+
+	_, err = (&controlService{srv: srv, sess: live}).Heartbeat(context.Background(), &agentv1.HeartbeatRequest{
+		AgentTime: timestamppb.Now(),
+	})
+	require.NoError(t, err)
+	n, err := srv.store.GetNode(context.Background(), ta.nodeID)
+	require.NoError(t, err)
+	require.Equal(t, store.StatusOffline, n.Status)
+}
+
+func TestOrphanedOnlineNodeGoesOffline(t *testing.T) {
+	srv := startTestServer(t, testOptions(t))
+	ctx := context.Background()
+	stale := time.Now().Add(-time.Minute)
+	fresh := time.Now()
+	require.NoError(t, srv.store.CreateNode(ctx, store.Node{
+		ID: "orphan", Hostname: "orphan", Role: pki.RoleAgent,
+		Status: store.StatusOnline, LastSeen: &stale, CreatedAt: time.Now(),
+		CertNotAfter: time.Now().Add(time.Hour),
+	}))
+	require.NoError(t, srv.store.CreateNode(ctx, store.Node{
+		ID: "fresh", Hostname: "fresh", Role: pki.RoleAgent,
+		Status: store.StatusOnline, LastSeen: &fresh, CreatedAt: time.Now(),
+		CertNotAfter: time.Now().Add(time.Hour),
+	}))
+	require.NoError(t, srv.store.CreateNode(ctx, store.Node{
+		ID: "stopped", Hostname: "stopped", Role: pki.RoleAgent,
+		Status: store.StatusStopped, LastSeen: &stale, CreatedAt: time.Now(),
+		CertNotAfter: time.Now().Add(time.Hour),
+	}))
+
+	requireNodeStatus(t, srv, "orphan", store.StatusOffline)
+	orphan, err := srv.store.GetNode(ctx, "orphan")
+	require.NoError(t, err)
+	require.NotNil(t, orphan.LastSeen)
+	require.Equal(t, stale.UnixMilli(), orphan.LastSeen.UnixMilli())
+
+	// Waiting for the orphan can take longer than the miss window, so
+	// refresh the live row and run one sweep directly.
+	require.NoError(t, srv.store.UpdateNodeSession(ctx, "fresh", store.SessionUpdate{
+		Status: store.StatusOnline,
+		Seen:   time.Now(),
+	}))
+	srv.sweepOrphanedOnline()
+	freshNode, err := srv.store.GetNode(ctx, "fresh")
+	require.NoError(t, err)
+	require.Equal(t, store.StatusOnline, freshNode.Status)
+	stopped, err := srv.store.GetNode(ctx, "stopped")
+	require.NoError(t, err)
+	require.Equal(t, store.StatusStopped, stopped.Status)
+}
+
+func TestFollowerDoesNotMarkOrphanOffline(t *testing.T) {
+	srv := startTestServer(t, testOptions(t))
+	srv.leader.Store(false)
+	ctx := context.Background()
+	stale := time.Now().Add(-time.Minute)
+	require.NoError(t, srv.store.CreateNode(ctx, store.Node{
+		ID: "orphan", Hostname: "orphan", Role: pki.RoleAgent,
+		Status: store.StatusOnline, LastSeen: &stale, CreatedAt: time.Now(),
+		CertNotAfter: time.Now().Add(time.Hour),
+	}))
+
+	time.Sleep(2 * srv.offlineAfter())
+	srv.sweepOrphanedOnline()
+	n, err := srv.store.GetNode(ctx, "orphan")
+	require.NoError(t, err)
+	require.Equal(t, store.StatusOnline, n.Status)
+
+	srv.leader.Store(true)
+	srv.sweepOrphanedOnline()
+	requireNodeStatus(t, srv, "orphan", store.StatusOffline)
+}

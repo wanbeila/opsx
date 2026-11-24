@@ -15,10 +15,13 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"syscall"
@@ -27,6 +30,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/suaniao-tech/opsx/internal/agent"
+	"github.com/suaniao-tech/opsx/internal/agent/execd"
 	"github.com/suaniao-tech/opsx/internal/identity"
 	"github.com/suaniao-tech/opsx/internal/install"
 	"github.com/suaniao-tech/opsx/internal/version"
@@ -51,6 +55,7 @@ func NewAgentCommand() *cobra.Command {
 		newAgentInstallCommand(),
 		newAgentUninstallCommand(),
 		newAgentJoinCommand(),
+		newAgentExecCommand(),
 		newAgentRunCommand(),
 		newVersionCommand("opsx-agent"),
 	)
@@ -132,12 +137,14 @@ func newAgentUninstallCommand() *cobra.Command {
 // warning returned by the server.
 func newAgentJoinCommand() *cobra.Command {
 	var (
-		serverURL  string
-		via        string
-		token      string
-		caPin      string
-		configPath string
-		pkiDir     string
+		serverURL      string
+		via            string
+		token          string
+		caPin          string
+		configPath     string
+		pkiDir         string
+		policyPath     string
+		enableTerminal bool
 	)
 	cmd := &cobra.Command{
 		Use:   "join",
@@ -165,6 +172,14 @@ func newAgentJoinCommand() *cobra.Command {
 			for _, w := range res.Warnings {
 				fmt.Fprintf(out, "警告: %s\n", w)
 			}
+			if enableTerminal {
+				if err := agent.EnableTerminalPolicy(policyPath); err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "已在 %s 打开 Web 终端（terminal: true）。请重启 opsx-agent 后生效。\n", policyPath)
+			} else {
+				fmt.Fprintf(out, "如需在平台里打开 Web 终端，请在本机 %s 设置 terminal: true 后重启 opsx-agent，或重新执行 join --enable-terminal。\n", policyPath)
+			}
 			return nil
 		},
 	}
@@ -174,10 +189,69 @@ func newAgentJoinCommand() *cobra.Command {
 	cmd.Flags().StringVar(&caPin, "ca-pin", "", "CA 证书指纹（sha256:...）")
 	cmd.Flags().StringVar(&configPath, "config", defaultAgentConfig, "配置文件写入路径")
 	cmd.Flags().StringVar(&pkiDir, "pki-dir", defaultAgentPKIDir, "PKI 材料目录")
+	cmd.Flags().StringVar(&policyPath, "policy", agent.DefaultPolicyFile, "本机策略文件路径")
+	cmd.Flags().BoolVar(&enableTerminal, "enable-terminal", false, "在本机策略中打开 Web 终端（terminal: true）")
 	_ = cmd.MarkFlagRequired("server")
 	_ = cmd.MarkFlagRequired("token")
 	_ = cmd.MarkFlagRequired("ca-pin")
 	return cmd
+}
+
+// newAgentExecCommand builds the hidden "opsx-agent exec" process. The
+// run command starts it. It listens on the local execution socket and
+// is the only process that runs task modules.
+func newAgentExecCommand() *cobra.Command {
+	var configPath string
+	cmd := &cobra.Command{
+		Use:    "exec",
+		Short:  "运行本机执行进程",
+		Hidden: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := agent.LoadConfig(configPath)
+			if err != nil {
+				return err
+			}
+			policy, err := agent.LoadPolicy(cfg.PolicyFile)
+			if err != nil {
+				return err
+			}
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return agent.ServeExec(ctx, agent.Options{
+				Config: cfg,
+				Policy: policy,
+				Logger: slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil)),
+			}, "", cfg.PolicyFile)
+		},
+	}
+	cmd.Flags().StringVar(&configPath, "config", defaultAgentConfig, "配置文件路径")
+	return cmd
+}
+
+// waitForExecSocket waits until the execution socket accepts a connection.
+func waitForExecSocket(ctx context.Context, socket string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var last error
+	for {
+		dialer := net.Dialer{Timeout: 200 * time.Millisecond}
+		conn, err := dialer.DialContext(ctx, "unix", socket)
+		if err == nil {
+			conn.Close()
+			return nil
+		}
+		last = err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("执行进程没有在 %s 就绪: %w", timeout, last)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 // newAgentRunCommand builds "opsx-agent run". SIGINT/SIGTERM (or
@@ -205,6 +279,24 @@ func newAgentRunCommand() *cobra.Command {
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+
+			// The network process only forwards steps. Start the local
+			// execution process before dialing, and stop it when run returns.
+			child := exec.Command(os.Args[0], "exec", "--config", configPath)
+			child.Stdout = cmd.OutOrStdout()
+			child.Stderr = cmd.ErrOrStderr()
+			if err := child.Start(); err != nil {
+				return fmt.Errorf("启动执行进程: %w", err)
+			}
+			defer func() {
+				if child.Process != nil {
+					_ = child.Process.Signal(syscall.SIGTERM)
+					_, _ = child.Process.Wait()
+				}
+			}()
+			if err := waitForExecSocket(ctx, execd.DefaultSocket, 5*time.Second); err != nil {
+				return err
+			}
 
 			logger := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil))
 			err = agent.Run(ctx, agent.Options{

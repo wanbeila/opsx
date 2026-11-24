@@ -4,7 +4,7 @@ import type { TableProps } from 'antd'
 import { useNavigate } from 'react-router-dom'
 import { EyeOff, Lock, RefreshCw, RotateCw, ShieldCheck, Unlock } from 'lucide-react'
 import {
-  apiErrorMessage,
+  notifyError,
   approvalPending,
   clearSiteSecretPrevious,
   listSiteSecrets,
@@ -42,7 +42,7 @@ export default function SiteSecrets() {
       const res = await listSiteSecrets()
       setSecrets(res.data.secrets ?? [])
     } catch (err) {
-      message.error(apiErrorMessage(err, '加载站点密钥元数据失败'))
+      notifyError(message, err, '加载站点密钥元数据失败')
     } finally {
       setLoading(false)
     }
@@ -69,7 +69,7 @@ export default function SiteSecrets() {
       message.success('已轮换：current 已更新，previous 保留。确认引用方更新后再清除 previous。')
       void refresh()
     } catch (err) {
-      message.error(apiErrorMessage(err, '轮换失败'))
+      notifyError(message, err, '轮换失败')
     } finally {
       setBusy(false)
     }
@@ -86,7 +86,7 @@ export default function SiteSecrets() {
       message.info('previous 已清除，旧密钥不可恢复。')
       void refresh()
     } catch (err) {
-      message.error(apiErrorMessage(err, '清除 previous 失败'))
+      notifyError(message, err, '清除 previous 失败')
     } finally {
       setBusy(false)
     }

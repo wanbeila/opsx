@@ -57,13 +57,12 @@ type controlService struct {
 func (c *controlService) Hello(ctx context.Context, req *agentv1.HelloRequest) (*agentv1.HelloResponse, error) {
 	agentVersion := req.GetAgentVersion()
 	outdated := wire.AgentOutdated(c.srv.opts.Version, agentVersion)
-	if err := c.srv.store.UpdateNodeSession(ctx, c.sess.NodeID, store.SessionUpdate{
-		Status:       store.StatusOnline,
-		Seen:         time.Now(),
-		AgentVersion: agentVersion,
-		Outdated:     outdated,
-	}); err != nil {
-		return nil, status.Errorf(codes.Internal, "record hello: %v", err)
+	// Hello records version and last_seen. Online status belongs to the
+	// session loop, which already wrote it when the connection was accepted.
+	if c.srv.ownsSession(c.sess) {
+		if err := c.srv.store.UpdateNodeAgent(ctx, c.sess.NodeID, agentVersion, outdated, time.Now()); err != nil {
+			return nil, status.Errorf(codes.Internal, "record hello: %v", err)
+		}
 	}
 	if policy := req.GetPolicy(); policy != nil {
 		if err := c.srv.store.SaveNodePolicySummary(ctx, c.sess.NodeID, store.NodePolicySummary{
@@ -118,7 +117,12 @@ func (c *controlService) Heartbeat(ctx context.Context, req *agentv1.HeartbeatRe
 	if req.GetShuttingDown() {
 		c.sess.markShuttingDown()
 	}
-	if err := c.srv.setNodeStatus(ctx, c.sess.NodeID, store.StatusOnline, now); err != nil {
+	// A heartbeat after the session has ended must not refresh last_seen
+	// or status. Status is written only when the session starts and ends.
+	if !c.srv.ownsSession(c.sess) {
+		return &agentv1.HeartbeatResponse{ServerTime: timestamppb.New(now)}, nil
+	}
+	if err := c.srv.store.TouchNodeSeen(ctx, c.sess.NodeID, now); err != nil {
 		return nil, status.Errorf(codes.Internal, "record heartbeat: %v", err)
 	}
 	if agentTime := req.GetAgentTime(); agentTime != nil {

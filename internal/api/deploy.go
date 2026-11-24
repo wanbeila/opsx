@@ -434,10 +434,7 @@ func loadDeployPackage(ctx context.Context, st *store.Store, id string) (*deploy
 // JSON map stored at import time.
 func packageTemplates(rec store.PackageRecord) (map[string]string, error) {
 	if rec.Trust == builtin.TrustBuiltin {
-		if rec.ID == builtin.DockerPackageID {
-			return builtin.DockerTemplates(), nil
-		}
-		return map[string]string{}, nil
+		return builtin.TemplatesFor(rec.ID), nil
 	}
 	templates := make(map[string]string)
 	if len(rec.Templates) > 0 {

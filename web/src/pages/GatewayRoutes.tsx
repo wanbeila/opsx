@@ -33,6 +33,7 @@ import {
 } from 'lucide-react'
 import {
   apiErrorMessage,
+  notifyError,
   checkRouteConflicts,
   deleteGatewayRoute,
   getDeployment,
@@ -147,7 +148,7 @@ export default function GatewayRoutes() {
       setCustomRoutes(res.data.gateway_routes ?? res.data.routes ?? [])
       setLastRefresh(new Date())
     } catch (err) {
-      message.error(apiErrorMessage(err, '加载网关路由失败'))
+      notifyError(message, err, '加载网关路由失败')
     }
     // Package-declared routes: aggregate the gateway block of every
     // installed product component's package (read-only summary).
@@ -406,7 +407,7 @@ export default function GatewayRoutes() {
       setRegOpen(false)
       void load()
     } catch (err) {
-      message.error(apiErrorMessage(err, '登记路由失败'))
+      notifyError(message, err, '登记路由失败')
     } finally {
       setRegBusy(false)
     }
@@ -445,7 +446,7 @@ export default function GatewayRoutes() {
       message.success(`路由 ${name} 已删除`)
       void load()
     } catch (err) {
-      message.error(apiErrorMessage(err, '删除路由失败'))
+      notifyError(message, err, '删除路由失败')
     }
   }
 

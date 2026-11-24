@@ -1,0 +1,5 @@
+artifacts:
+  redis-7.4.2-amd64.tgz:
+    sha256: 502da9a7f64d8ad6cad3d69074a4748e356c00a6ba04e7d3fb57a03ad331a644
+    size: 13281797
+    arch: amd64

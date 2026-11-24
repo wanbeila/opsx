@@ -81,6 +81,22 @@ max_concurrent_tasks: 2
 	}, p)
 }
 
+func TestEnableTerminalPolicyCreatesMonitorFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "opsx", "policy.yaml")
+	require.NoError(t, EnableTerminalPolicy(path))
+	p, err := LoadPolicy(path)
+	require.NoError(t, err)
+	require.Equal(t, ModeMonitor, p.Mode)
+	require.True(t, p.Terminal)
+
+	require.NoError(t, os.WriteFile(path, []byte("mode: manage\nterminal: false\n"), 0o600))
+	require.NoError(t, EnableTerminalPolicy(path))
+	p, err = LoadPolicy(path)
+	require.NoError(t, err)
+	require.Equal(t, ModeManage, p.Mode)
+	require.True(t, p.Terminal)
+}
+
 func TestLoadPolicyRejectsUnknownKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "policy.yaml")
 	require.NoError(t, os.WriteFile(path, []byte("mode: monitor\ntermnal: true\n"), 0o600))

@@ -1311,10 +1311,7 @@ func (s *Service) loadPackage(ctx context.Context, packageID, runtime string) (*
 // packages use the JSON map stored at import time.
 func packageTemplates(rec store.PackageRecord) (map[string]string, error) {
 	if rec.Trust == builtin.TrustBuiltin {
-		if rec.ID == builtin.DockerPackageID {
-			return builtin.DockerTemplates(), nil
-		}
-		return map[string]string{}, nil
+		return builtin.TemplatesFor(rec.ID), nil
 	}
 	templates := make(map[string]string)
 	if len(rec.Templates) > 0 {

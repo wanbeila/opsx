@@ -22,5 +22,7 @@ import "embed"
 
 // Dist holds the frontend build output (index.html plus hashed assets).
 //
-//go:embed dist/*
+// all:dist includes hashed files under dist/assets, not only the top level.
+//
+//go:embed all:dist
 var Dist embed.FS

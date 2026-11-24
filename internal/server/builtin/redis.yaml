@@ -1,0 +1,42 @@
+# 内置 Redis 包。二进制不进控制面程序，放在 redis-<version>-<arch>.tgz 里，
+# 由制品库下发。包内的 redis-start 负责补上数据目录并以前台方式启动。
+apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata: { name: redis, version: 7.4.2, revision: 1 }
+platforms: [linux/amd64]
+scope: node
+provides: [redis]
+
+params:
+  type: object
+  properties:
+    port:     { type: integer, default: 6379 }
+    bind:     { type: string, default: 127.0.0.1 }
+    data_dir: { type: string, default: /var/lib/opsx-redis }
+
+runtimes:
+  systemd:
+    artifacts:
+      - src: "redis-{{ .Version }}-{{ .Arch }}.tgz"
+        dest: .
+        extract: true
+    files:
+      - template: templates/redis.conf.tmpl
+        dest: shared/redis.conf
+    unit:
+      name: opsx-redis
+      exec: "{{ .Instance.Current }}/bin/redis-start {{ .Instance.Shared }}/redis.conf"
+      restart: on-failure
+
+preflight:
+  - port_free: 6379
+  - disk_free: { path: /var/lib, min: 512Mi }
+
+health:
+  readiness:
+    tcp: { addr: "127.0.0.1:{{ .Params.port }}" }
+    period: 3s
+    failures: 20
+
+upgrade:
+  rollback: switch

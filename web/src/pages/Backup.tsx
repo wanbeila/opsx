@@ -17,7 +17,7 @@ import {
   type TableProps,
 } from 'antd'
 import {
-  apiErrorMessage,
+  notifyError,
   backupDownloadURL,
   createBackup,
   keyEscrowStatus,
@@ -60,7 +60,7 @@ export default function Backup() {
     if (backupsRes.status === 'fulfilled') {
       setBackups(backupsRes.value.data.backups ?? [])
     } else {
-      messageApi.error(apiErrorMessage(backupsRes.reason, '加载备份列表失败'))
+      notifyError(messageApi, backupsRes.reason, '加载备份列表失败')
     }
     if (escrowRes.status === 'fulfilled') {
       setEscrow(escrowRes.value.data)
@@ -68,7 +68,7 @@ export default function Backup() {
     } else {
       setEscrow(null)
       setEscrowError(true)
-      messageApi.error(apiErrorMessage(escrowRes.reason, '加载密钥托管状态失败'))
+      notifyError(messageApi, escrowRes.reason, '加载密钥托管状态失败')
     }
     setLoading(false)
   }, [messageApi])
@@ -84,7 +84,7 @@ export default function Backup() {
       messageApi.success(`备份完成：${res.data.name}`)
       await refresh()
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '备份失败'))
+      notifyError(messageApi, err, '备份失败')
     } finally {
       setCreating(false)
     }

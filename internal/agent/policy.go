@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -122,4 +123,37 @@ func LoadPolicy(path string) (Policy, error) {
 			path, p.Mode, ModeMonitor, ModeManage)
 	}
 	return p, nil
+}
+
+// EnableTerminalPolicy sets terminal: true in the local policy file.
+// A missing file is created in monitor mode so task execution stays off.
+// The file mode is 0600 because a looser policy is rejected on Linux.
+func EnableTerminalPolicy(path string) error {
+	p := DefaultPolicy()
+	data, err := os.ReadFile(path)
+	if err == nil {
+		dec := yaml.NewDecoder(bytes.NewReader(data))
+		dec.KnownFields(true)
+		p = Policy{}
+		if err := dec.Decode(&p); err != nil {
+			return fmt.Errorf("agent: parse policy %s: %w", path, err)
+		}
+		if p.Mode != ModeMonitor && p.Mode != ModeManage {
+			p.Mode = ModeMonitor
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("agent: read policy: %w", err)
+	}
+	p.Terminal = true
+	blob, err := yaml.Marshal(&p)
+	if err != nil {
+		return fmt.Errorf("agent: encode policy: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("agent: create policy directory: %w", err)
+	}
+	if err := os.WriteFile(path, blob, 0o600); err != nil {
+		return fmt.Errorf("agent: write policy %s: %w", path, err)
+	}
+	return nil
 }

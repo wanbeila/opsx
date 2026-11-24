@@ -16,7 +16,7 @@ import {
 import type { TableProps } from 'antd'
 import axios from 'axios'
 import {
-  apiErrorMessage,
+  notifyError,
   createToken,
   deleteToken,
   listTokens,
@@ -108,7 +108,7 @@ export default function Tokens() {
       const res = await listTokens()
       setTokens(res.data.tokens)
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '加载令牌列表失败'))
+      notifyError(messageApi, err, '加载令牌列表失败')
     } finally {
       setLoading(false)
     }
@@ -156,7 +156,7 @@ export default function Tokens() {
       setResult(res.data)
       void load()
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '创建令牌失败'))
+      notifyError(messageApi, err, '创建令牌失败')
     } finally {
       setCreating(false)
     }
@@ -171,7 +171,7 @@ export default function Tokens() {
       if (axios.isAxiosError(err) && err.response?.status === 409) {
         messageApi.error('令牌已被使用，无法删除')
       } else {
-        messageApi.error(apiErrorMessage(err, '删除令牌失败'))
+        notifyError(messageApi, err, '删除令牌失败')
       }
     }
   }
@@ -316,6 +316,11 @@ export default function Tokens() {
               <Button size="small" onClick={() => void copy(joinCommand)}>
                 复制命令
               </Button>
+              <div style={{ marginTop: 12, fontSize: 12, color: '#6b7280', lineHeight: 1.6 }}>
+                如需在平台里打开 Web 终端，加入后在本机执行
+                <span style={{ fontFamily: "'Courier New', monospace" }}> opsx-agent join --enable-terminal</span>
+                ，或手动把 /etc/opsx/policy.yaml 的 terminal 设为 true 并重启 opsx-agent。
+              </div>
             </div>
           </div>
         ) : (

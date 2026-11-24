@@ -32,6 +32,7 @@ import {
 } from 'lucide-react'
 import {
   apiErrorMessage,
+  notifyError,
   checkExternalService,
   deleteExternalService,
   externalServiceSQLScript,
@@ -428,7 +429,7 @@ export default function ExternalServices() {
       // load to fill the health column (parallel, 5s budget each).
       for (const s of list) void runCheck(s.name)
     } catch (err) {
-      message.error(apiErrorMessage(err, '加载外部服务失败'))
+      notifyError(message, err, '加载外部服务失败')
     } finally {
       setLoading(false)
     }
@@ -547,7 +548,7 @@ export default function ExternalServices() {
           return
         }
       }
-      message.error(apiErrorMessage(err, '登记外部服务失败'))
+      notifyError(message, err, '登记外部服务失败')
       setRegPhase('form')
     }
   }
@@ -593,7 +594,7 @@ export default function ExternalServices() {
       const res = await externalServiceSQLScript(sqlName, consumers)
       setSqlScript(res.data.script ?? '')
     } catch (err) {
-      message.error(apiErrorMessage(err, '生成建库脚本失败'))
+      notifyError(message, err, '生成建库脚本失败')
       setSqlScript('')
     } finally {
       setSqlLoading(false)
@@ -640,7 +641,7 @@ export default function ExternalServices() {
       if (sqlName === svc.name) setSqlName(null)
       void load()
     } catch (err) {
-      message.error(apiErrorMessage(err, '删除外部服务失败'))
+      notifyError(message, err, '删除外部服务失败')
     }
   }
 

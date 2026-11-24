@@ -27,6 +27,7 @@ import (
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/agent/task"
+	"github.com/suaniao-tech/opsx/internal/terminal"
 )
 
 // TestTerminalMessageFields checks that a terminal stream message survives
@@ -126,6 +127,47 @@ func TestTerminalEchoesWhenEnabled(t *testing.T) {
 		got = append(got, out.GetData()...)
 	}
 	require.Equal(t, []byte("ping"), got)
+}
+
+// TestTerminalResizeDoesNotWriteToPTY applies a resize frame to the PTY
+// and leaves those bytes out of the shell input.
+func TestTerminalResizeDoesNotWriteToPTY(t *testing.T) {
+	pty := &recordingPTY{echoPTY: newEchoPTY()}
+	stream := &scriptTerminalStream{
+		ctx: context.Background(),
+		inputs: []*agentv1.TerminalInput{
+			{SessionId: "sess-size", Data: terminal.EncodeResize(120, 40)},
+			{SessionId: "sess-size", Data: []byte("x")},
+			{SessionId: "sess-size", Close: true},
+		},
+	}
+	svc := &agentService{
+		Service: &task.Service{},
+		policy:  Policy{Terminal: true},
+		openPTY: func() (io.ReadWriteCloser, error) { return pty, nil },
+	}
+	require.NoError(t, svc.OpenTerminal(stream))
+	require.Equal(t, uint16(120), pty.cols)
+	require.Equal(t, uint16(40), pty.rows)
+	require.Equal(t, []byte("x"), pty.written)
+}
+
+type recordingPTY struct {
+	*echoPTY
+	written []byte
+	cols    uint16
+	rows    uint16
+}
+
+func (p *recordingPTY) Write(b []byte) (int, error) {
+	p.written = append(p.written, b...)
+	return p.echoPTY.Write(b)
+}
+
+func (p *recordingPTY) Resize(cols, rows uint16) error {
+	p.cols = cols
+	p.rows = rows
+	return nil
 }
 
 // TestTerminalReadyBeforePTYRead requires one empty output after the PTY

@@ -177,6 +177,7 @@ type Server struct {
 	handler     http.Handler
 	logger      *slog.Logger
 	sessions    *registry
+	statusMu    sync.Mutex // serializes online/offline writes against the session registry
 	tasks       *task.Service
 	deployments *deployment.Service
 	artifacts   *artifact.Service
@@ -532,7 +533,7 @@ func (s *Server) Start() error {
 		ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelError),
 	}
 	tlsLn := tls.NewListener(ln, s.tlsCfg)
-	workers := 4
+	workers := 5
 	if s.opts.Standby {
 		workers++
 	}
@@ -544,6 +545,7 @@ func (s *Server) Start() error {
 		}
 	}()
 	go s.denySweepLoop()
+	go s.offlineSweepLoop()
 	go s.auditMaintainLoop()
 	if s.opts.Standby {
 		go s.leaseLoop()

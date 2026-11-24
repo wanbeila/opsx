@@ -1,0 +1,45 @@
+# 内置 MySQL 包。二进制和依赖库不进控制面程序，放在
+# mysql-<version>-<arch>.tgz 里，由制品库下发。包内的 mysql-start
+# 在第一次启动时做 --initialize-insecure（root 空密码，仅供验证）。
+# 启动脚本再补 root@127.0.0.1，否则开了 skip-name-resolve 后
+# 从绑定地址连不上。
+apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata: { name: mysql, version: 8.0.40, revision: 1 }
+platforms: [linux/amd64]
+scope: node
+provides: [mysql]
+
+params:
+  type: object
+  properties:
+    port:     { type: integer, default: 3306 }
+    bind:     { type: string, default: 127.0.0.1 }
+    data_dir: { type: string, default: /var/lib/opsx-mysql }
+
+runtimes:
+  systemd:
+    artifacts:
+      - src: "mysql-{{ .Version }}-{{ .Arch }}.tgz"
+        dest: .
+        extract: true
+    files:
+      - template: templates/my.cnf.tmpl
+        dest: shared/my.cnf
+    unit:
+      name: opsx-mysql
+      exec: "{{ .Instance.Current }}/bin/mysql-start {{ .Instance.Current }} {{ .Instance.Shared }}/my.cnf"
+      restart: on-failure
+
+preflight:
+  - port_free: 3306
+  - disk_free: { path: /var/lib, min: 1Gi }
+
+health:
+  readiness:
+    tcp: { addr: "127.0.0.1:{{ .Params.port }}" }
+    period: 3s
+    failures: 40
+
+upgrade:
+  rollback: switch

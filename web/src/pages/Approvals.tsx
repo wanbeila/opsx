@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Button, Card, Checkbox, Result, Space, Table, Typography, message } from 'antd'
 import axios from 'axios'
 import {
-  apiErrorMessage,
+  notifyError,
   approveApproval,
   currentUser,
   getApprovalPolicy,
@@ -96,7 +96,7 @@ export default function Approvals() {
       message.success(action === 'approve' ? '已批准' : '已拒绝')
       await load()
     } catch (err) {
-      message.error(apiErrorMessage(err, action === 'approve' ? '批准失败' : '拒绝失败'))
+      notifyError(message, err, action === 'approve' ? '批准失败' : '拒绝失败')
     } finally {
       setBusy(false)
     }
@@ -113,7 +113,7 @@ export default function Approvals() {
         message.error('有无法识别的操作，策略未保存')
         return
       }
-      message.error(apiErrorMessage(err, '保存策略失败'))
+      notifyError(message, err, '保存策略失败')
     } finally {
       setBusy(false)
     }

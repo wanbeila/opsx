@@ -67,7 +67,7 @@ func openSystemPTY() (io.ReadWriteCloser, error) {
 		Col: uint16(width),
 	})
 
-	cmd := exec.Command("/bin/sh")
+	cmd := shellCommand()
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
 	cmd.Stdin = slave
 	cmd.Stdout = slave
@@ -94,6 +94,23 @@ type systemPTY struct {
 
 func (p *systemPTY) Read(b []byte) (int, error)  { return p.master.Read(b) }
 func (p *systemPTY) Write(b []byte) (int, error) { return p.master.Write(b) }
+
+func (p *systemPTY) Resize(cols, rows uint16) error {
+	if cols == 0 || rows == 0 {
+		return nil
+	}
+	return unix.IoctlSetWinsize(int(p.master.Fd()), unix.TIOCSWINSZ, &unix.Winsize{
+		Row: rows,
+		Col: cols,
+	})
+}
+
+func shellCommand() *exec.Cmd {
+	if _, err := os.Stat("/bin/bash"); err == nil {
+		return exec.Command("/bin/bash", "-l")
+	}
+	return exec.Command("/bin/sh")
+}
 
 func (p *systemPTY) Close() error {
 	p.once.Do(func() {

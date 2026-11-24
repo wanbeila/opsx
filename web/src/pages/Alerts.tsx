@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Button, Card, Input, Popconfirm, Select, Space, Table, Tag, message } from 'antd'
 import type { TableProps } from 'antd'
 import {
-  apiErrorMessage,
+  notifyError,
   createAlertChannel,
   createSilence,
   deleteAlertChannel,
@@ -94,7 +94,7 @@ export default function Alerts() {
       setSilences(s.data.silences ?? [])
       setChannels(c.data.channels ?? [])
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '加载告警失败'))
+      notifyError(messageApi, err, '加载告警失败')
     } finally {
       setLoading(false)
     }
@@ -119,7 +119,7 @@ export default function Alerts() {
       messageApi.success('静默已创建')
       void load()
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '创建静默失败'))
+      notifyError(messageApi, err, '创建静默失败')
     }
   }
 
@@ -146,7 +146,7 @@ export default function Alerts() {
       setEditing(false)
       void load()
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '保存渠道失败'))
+      notifyError(messageApi, err, '保存渠道失败')
     }
   }
 

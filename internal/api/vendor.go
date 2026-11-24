@@ -75,7 +75,7 @@ func createVendorAccountHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, auth.ErrVendorExpiryRequired.Error())
 			return
 		}
-		if err := validateAdminPassword(req.Password); err != nil {
+		if err := validateAdminPassword(r.Context(), st, req.Password); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}

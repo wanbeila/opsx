@@ -21,7 +21,7 @@ import {
 } from 'antd'
 import type { TableProps } from 'antd'
 import {
-  apiErrorMessage,
+  notifyError,
   applyBaseline,
   getBaselineParams,
   getTask,
@@ -224,7 +224,7 @@ export default function Baseline() {
         const all = res.data.tasks ?? []
         setRecentTasks(all.filter((t) => t.instance === 'baseline').slice(0, 10))
       } catch (err) {
-        messageApi.error(apiErrorMessage(err, '加载基线任务列表失败'))
+        notifyError(messageApi, err, '加载基线任务列表失败')
       } finally {
         setRecentLoading(false)
       }
@@ -256,7 +256,7 @@ export default function Baseline() {
           dry_run: typeof d.dry_run === 'boolean' ? d.dry_run : false,
         })
       } catch (err) {
-        messageApi.error(apiErrorMessage(err, '加载基线参数失败'))
+        notifyError(messageApi, err, '加载基线参数失败')
       } finally {
         if (nodeRef.current === nid) setParamsLoading(false)
       }
@@ -268,7 +268,7 @@ export default function Baseline() {
     setNodesLoading(true)
     listNodes()
       .then((res) => setNodes(res.data.nodes ?? []))
-      .catch((err) => messageApi.error(apiErrorMessage(err, '加载节点列表失败')))
+      .catch((err) => notifyError(messageApi, err, '加载节点列表失败'))
       .finally(() => setNodesLoading(false))
     void loadRecent()
     return () => stopPolling()
@@ -291,7 +291,7 @@ export default function Baseline() {
     } catch (err) {
       if (gen !== pollGen.current) return
       setPolling(false)
-      messageApi.error(apiErrorMessage(err, '获取任务状态失败'))
+      notifyError(messageApi, err, '获取任务状态失败')
       return
     }
     pollTimer.current = window.setTimeout(() => {
@@ -375,7 +375,7 @@ export default function Baseline() {
       setPolling(true)
       void pollTask(taskID, nodeID, gen)
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '应用基线失败'))
+      notifyError(messageApi, err, '应用基线失败')
     } finally {
       setSubmitting(false)
     }

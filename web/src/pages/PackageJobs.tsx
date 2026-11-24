@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Button, Table, Typography, message } from 'antd'
-import { apiErrorMessage, listPackageJobs, type PackageJobView } from '../api/client'
+import { notifyError, listPackageJobs, type PackageJobView } from '../api/client'
 import { TABLE_SCROLL_Y } from '../layout'
 
 function formatTime(iso: string): string {
@@ -18,7 +18,7 @@ export default function PackageJobs() {
       const res = await listPackageJobs()
       setJobs(res.data.jobs ?? [])
     } catch (err) {
-      message.error(apiErrorMessage(err, '加载定时任务失败'))
+      notifyError(message, err, '加载定时任务失败')
     } finally {
       setLoading(false)
     }

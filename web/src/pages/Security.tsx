@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { Button, Card, Input, Result, Space, Switch, Typography, message } from 'antd'
 import axios from 'axios'
+import { toDataURL } from 'qrcode'
 import {
-  apiErrorMessage,
+  notifyError,
   currentUser,
   setTotpPolicy,
   totpBegin,
@@ -27,8 +28,32 @@ export default function Security() {
   const [required, setRequired] = useState(false)
   const [secret, setSecret] = useState('')
   const [uri, setUri] = useState('')
+  const [qr, setQr] = useState('')
+  const [qrFailed, setQrFailed] = useState(false)
+  const [manual, setManual] = useState(false)
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (uri === '') {
+      setQr('')
+      setQrFailed(false)
+      return
+    }
+    let cancelled = false
+    setQr('')
+    setQrFailed(false)
+    toDataURL(uri, { margin: 1, width: 196, errorCorrectionLevel: 'M' })
+      .then((url) => {
+        if (!cancelled) setQr(url)
+      })
+      .catch(() => {
+        if (!cancelled) setQrFailed(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [uri])
 
   useEffect(() => {
     currentUser()
@@ -56,9 +81,10 @@ export default function Security() {
       const res = await totpBegin()
       setSecret(res.data.secret)
       setUri(res.data.otpauth_uri)
+      setManual(false)
       setCode('')
     } catch (err) {
-      message.error(apiErrorMessage(err, '生成密钥失败'))
+      notifyError(message, err, '生成密钥失败')
     } finally {
       setBusy(false)
     }
@@ -76,9 +102,10 @@ export default function Security() {
       setEnabled(true)
       setSecret('')
       setUri('')
+      setManual(false)
       setCode('')
     } catch (err) {
-      message.error(apiErrorMessage(err, '绑定失败'))
+      notifyError(message, err, '绑定失败')
     } finally {
       setBusy(false)
     }
@@ -92,7 +119,7 @@ export default function Security() {
       setEnabled(false)
       setCode('')
     } catch (err) {
-      message.error(apiErrorMessage(err, '解绑失败'))
+      notifyError(message, err, '解绑失败')
     } finally {
       setBusy(false)
     }
@@ -108,7 +135,7 @@ export default function Security() {
         setRequired(false)
         return
       }
-      message.error(apiErrorMessage(err, '更新策略失败'))
+      notifyError(message, err, '更新策略失败')
     }
   }
 
@@ -152,18 +179,44 @@ export default function Security() {
           </Button>
         ) : (
           <Space direction="vertical" size={12} style={{ width: '100%' }}>
-            <div>
-              <Typography.Text type="secondary">密钥</Typography.Text>
-              <Typography.Paragraph copyable={{ text: secret }} style={{ marginBottom: 0 }}>
-                {groupSecret(secret)}
-              </Typography.Paragraph>
-            </div>
-            <div>
-              <Typography.Text type="secondary">otpauth URI</Typography.Text>
-              <Typography.Paragraph copyable style={{ marginBottom: 0, wordBreak: 'break-all' }}>
-                {uri}
-              </Typography.Paragraph>
-            </div>
+            <Typography.Text type="secondary">用验证器扫描二维码，再输入当前动态码完成绑定。</Typography.Text>
+            {qr !== '' ? (
+              <img
+                src={qr}
+                width={196}
+                height={196}
+                alt="两步验证绑定二维码"
+                style={{ display: 'block', background: '#fff', padding: 8, border: '1px solid #eef0f3' }}
+              />
+            ) : (
+              <div
+                style={{
+                  width: 196,
+                  height: 196,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  background: '#fff',
+                  border: '1px solid #eef0f3',
+                  color: '#6b7280',
+                }}
+              >
+                {qrFailed ? '二维码无法显示' : '正在生成二维码'}
+              </div>
+            )}
+            {qrFailed ? null : (
+              <Button type="link" style={{ padding: 0, height: 'auto' }} onClick={() => setManual((open) => !open)}>
+                {manual ? '收起密钥' : '无法扫码'}
+              </Button>
+            )}
+            {qrFailed || manual ? (
+              <div>
+                <Typography.Text type="secondary">密钥</Typography.Text>
+                <Typography.Paragraph copyable={{ text: secret }} style={{ marginBottom: 0 }}>
+                  {groupSecret(secret)}
+                </Typography.Paragraph>
+              </div>
+            ) : null}
             <Input
               value={code}
               inputMode="numeric"

@@ -1,0 +1,5 @@
+artifacts:
+  mysql-8.0.40-amd64.tgz:
+    sha256: 62b0a88f7dc77079f54edb5e10e1ad3da77969ee8e3986b86eba5f113b651690
+    size: 30435385
+    arch: amd64

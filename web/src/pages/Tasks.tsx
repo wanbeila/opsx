@@ -13,7 +13,7 @@ import {
   message,
 } from 'antd'
 import {
-  apiErrorMessage,
+  notifyError,
   cancelTask,
   getTask,
   listNodes,
@@ -66,7 +66,7 @@ export default function Tasks() {
       const res = await listTasks(nodeFilter, statusFilter)
       setTasks(res.data.tasks ?? [])
     } catch (err) {
-      message.error(apiErrorMessage(err, '加载任务列表失败'))
+      notifyError(message, err, '加载任务列表失败')
     } finally {
       setLoading(false)
     }
@@ -94,7 +94,7 @@ export default function Tasks() {
       setDetail(res.data)
       setDetailOpen(true)
     } catch (err) {
-      message.error(apiErrorMessage(err, '加载任务详情失败'))
+      notifyError(message, err, '加载任务详情失败')
     }
   }
 
@@ -104,7 +104,7 @@ export default function Tasks() {
       message.success('已提交取消请求')
       refresh()
     } catch (err) {
-      message.error(apiErrorMessage(err, '取消任务失败'))
+      notifyError(message, err, '取消任务失败')
     }
   }
 

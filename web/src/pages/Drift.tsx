@@ -22,7 +22,7 @@ import {
 import type { TableProps } from 'antd'
 import {
   acceptDrift,
-  apiErrorMessage,
+  notifyError,
   checkDriftNow,
   deletePatch,
   getDrift,
@@ -186,7 +186,7 @@ export function InstanceDriftPanel({ deploymentId }: { deploymentId: string }) {
       const res = await listDrift({ deployment_id: deploymentId, status: 'open' })
       setRows(res.data.drift ?? [])
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '加载漂移失败'))
+      notifyError(messageApi, err, '加载漂移失败')
     } finally {
       setLoading(false)
     }
@@ -201,7 +201,7 @@ export function InstanceDriftPanel({ deploymentId }: { deploymentId: string }) {
       const res = await getDrift(id)
       setCurrent(res.data)
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '加载差异失败'))
+      notifyError(messageApi, err, '加载差异失败')
     }
   }
 
@@ -214,7 +214,7 @@ export function InstanceDriftPanel({ deploymentId }: { deploymentId: string }) {
       setCurrent(null)
       await load()
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '接受失败'))
+      notifyError(messageApi, err, '接受失败')
     } finally {
       setBusy(false)
     }
@@ -231,7 +231,7 @@ export function InstanceDriftPanel({ deploymentId }: { deploymentId: string }) {
       setCurrent(null)
       await load()
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '覆盖失败'))
+      notifyError(messageApi, err, '覆盖失败')
     } finally {
       setBusy(false)
     }
@@ -357,7 +357,7 @@ export default function Drift() {
       )
       setPatches(groups.flat())
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '加载配置漂移失败'))
+      notifyError(messageApi, err, '加载配置漂移失败')
     } finally {
       setLoading(false)
     }
@@ -381,7 +381,7 @@ export default function Drift() {
       const res = await getDrift(id)
       setCurrent(res.data)
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '加载差异失败'))
+      notifyError(messageApi, err, '加载差异失败')
     }
   }
 
@@ -395,7 +395,7 @@ export default function Drift() {
       setCurrent(res.data)
       await load()
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '接受失败'))
+      notifyError(messageApi, err, '接受失败')
     } finally {
       setBusy(false)
     }
@@ -412,7 +412,7 @@ export default function Drift() {
       await load()
       if (!settled) messageApi.warning('覆盖仍在进行，可稍后刷新')
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '覆盖失败'))
+      notifyError(messageApi, err, '覆盖失败')
     } finally {
       setBusy(false)
     }
@@ -424,7 +424,7 @@ export default function Drift() {
       messageApi.success('补丁已删除，下次部署将恢复平台渲染')
       await load()
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '删除补丁失败'))
+      notifyError(messageApi, err, '删除补丁失败')
     }
   }
 
@@ -436,7 +436,7 @@ export default function Drift() {
       await sleep(1500)
       await load()
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '立即检测失败'))
+      notifyError(messageApi, err, '立即检测失败')
     } finally {
       setChecking(false)
     }

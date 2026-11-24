@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Button, Select, Space, Table, Tag, message } from 'antd'
-import { apiErrorMessage, listCatalog, type CatalogItem } from '../api/client'
+import { notifyError, listCatalog, type CatalogItem } from '../api/client'
 import { TABLE_SCROLL_Y } from '../layout'
 import DeployPackageModal from '../components/DeployPackageModal'
 
@@ -21,7 +21,7 @@ export default function Catalog() {
       const res = await listCatalog(next)
       setItems(res.data.catalog ?? [])
     } catch (err) {
-      message.error(apiErrorMessage(err, '加载目录失败'))
+      notifyError(message, err, '加载目录失败')
     } finally {
       setLoading(false)
     }

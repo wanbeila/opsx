@@ -120,6 +120,38 @@ type SessionUpdate struct {
 	Outdated     bool
 }
 
+// TouchNodeSeen refreshes last_seen and leaves status unchanged.
+func (s *Store) TouchNodeSeen(ctx context.Context, id string, seen time.Time) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE nodes SET last_seen = ? WHERE id = ?`, seen.UnixMilli(), id)
+	return checkUpdated(res, err, "touch node seen", id)
+}
+
+// UpdateNodeAgent records the agent version and refreshes last_seen.
+// An empty version keeps the stored one. Status is left unchanged.
+func (s *Store) UpdateNodeAgent(ctx context.Context, id, version string, outdated bool, seen time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE nodes SET agent_version = COALESCE(NULLIF(?, ''), agent_version),
+		 outdated = ?, last_seen = ? WHERE id = ?`,
+		version, boolToInt(outdated), seen.UnixMilli(), id)
+	return checkUpdated(res, err, "update node agent", id)
+}
+
+// SetNodeStatusIf sets status only while it is currently from.
+// last_seen is left unchanged. changed is false when the row is missing
+// or the status no longer matches.
+func (s *Store) SetNodeStatusIf(ctx context.Context, id, from, to string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE nodes SET status = ? WHERE id = ? AND status = ?`, to, id, from)
+	if err != nil {
+		return false, fmt.Errorf("store: set node status %q: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: set node status %q: %w", id, err)
+	}
+	return n > 0, nil
+}
+
 // UpdateNodeSession refreshes session fields. Empty Addr and AgentVersion
 // values keep the previously stored values.
 func (s *Store) UpdateNodeSession(ctx context.Context, id string, u SessionUpdate) error {

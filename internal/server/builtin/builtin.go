@@ -42,17 +42,41 @@ const BaselinePackageID = "server-baseline-1.0.0-1"
 // the package by this ID.
 const DockerPackageID = "docker-engine-29.9.3-1"
 
+// RedisPackageID is the package ID of the embedded Redis package.
+const RedisPackageID = "redis-7.4.2-1"
+
+// MySQLPackageID is the package ID of the embedded MySQL package.
+const MySQLPackageID = "mysql-8.0.40-1"
+
 //go:embed baseline.yaml
 var baselineYAML []byte
 
 //go:embed docker.yaml
 var dockerYAML []byte
 
+//go:embed redis.yaml
+var redisYAML []byte
+
+//go:embed mysql.yaml
+var mysqlYAML []byte
+
+//go:embed redis.lock.yaml
+var redisLockYAML []byte
+
+//go:embed mysql.lock.yaml
+var mysqlLockYAML []byte
+
 //go:embed templates/daemon.json.tmpl
 var daemonJSONTemplate []byte
 
 //go:embed templates/containerd.service.tmpl
 var containerdServiceTemplate []byte
+
+//go:embed templates/redis.conf.tmpl
+var redisConfTemplate []byte
+
+//go:embed templates/my.cnf.tmpl
+var myCnfTemplate []byte
 
 // baselineLockYAML is the empty artifact lock of the built-in baseline:
 // it ships no runtime artifacts (steps run through agent baseline modules).
@@ -71,21 +95,47 @@ var dockerTemplates = map[string]string{
 	"templates/containerd.service.tmpl": string(containerdServiceTemplate),
 }
 
+var redisTemplates = map[string]string{
+	"templates/redis.conf.tmpl": string(redisConfTemplate),
+}
+
+var mysqlTemplates = map[string]string{
+	"templates/my.cnf.tmpl": string(myCnfTemplate),
+}
+
 // DockerTemplates returns a copy of the docker-engine package's template
 // contents keyed by package-relative path (e.g. "templates/daemon.json.tmpl"),
 // for constructing deployment steps.
 func DockerTemplates() map[string]string {
-	out := make(map[string]string, len(dockerTemplates))
-	for k, v := range dockerTemplates {
+	return copyTemplates(dockerTemplates)
+}
+
+// TemplatesFor returns the embedded templates of a built-in package.
+// Packages without templates (the server baseline) return an empty map.
+func TemplatesFor(packageID string) map[string]string {
+	switch packageID {
+	case DockerPackageID:
+		return DockerTemplates()
+	case RedisPackageID:
+		return copyTemplates(redisTemplates)
+	case MySQLPackageID:
+		return copyTemplates(mysqlTemplates)
+	default:
+		return map[string]string{}
+	}
+}
+
+func copyTemplates(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
 		out[k] = v
 	}
 	return out
 }
 
-// Register parses, validates and stores the embedded built-in packages
-// (the server baseline and docker-engine). A package whose ID already
-// exists is skipped, so Register is idempotent and safe to call on every
-// control-plane startup after store migrations.
+// Register parses, validates and stores the embedded built-in packages.
+// A package whose ID already exists is skipped, so Register is idempotent
+// and safe to call on every control-plane startup after store migrations.
 func Register(ctx context.Context, st *store.Store) error {
 	pkgs := []struct {
 		manifest []byte
@@ -93,6 +143,8 @@ func Register(ctx context.Context, st *store.Store) error {
 	}{
 		{baselineYAML, baselineLockYAML},
 		{dockerYAML, dockerLockYAML},
+		{redisYAML, redisLockYAML},
+		{mysqlYAML, mysqlLockYAML},
 	}
 	for _, pkg := range pkgs {
 		if err := registerOne(ctx, st, pkg.manifest, pkg.lock); err != nil {

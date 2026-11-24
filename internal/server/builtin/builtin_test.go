@@ -107,13 +107,13 @@ func TestBuiltinRegisterIdempotent(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, pkgformat.Validate(p, nil))
 
-	// A second Register skips the existing records: still exactly the two
-	// built-in rows, and CreatedAt is untouched (a re-insert would refresh it).
+	// A second Register skips the existing records: still the built-in
+	// rows, and CreatedAt is untouched (a re-insert would refresh it).
 	time.Sleep(5 * time.Millisecond)
 	require.NoError(t, Register(ctx, st))
 	list, err := st.ListPackages(ctx)
 	require.NoError(t, err)
-	require.Len(t, list, 2)
+	require.Len(t, list, 4)
 	second, err := st.GetPackage(ctx, first.ID)
 	require.NoError(t, err)
 	require.Equal(t, first.CreatedAt, second.CreatedAt)
@@ -234,13 +234,13 @@ func TestDockerRegisterIdempotent(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, l.Artifacts)
 
-	// A second Register skips the existing record: still two built-in
+	// A second Register skips the existing record: still the built-in
 	// rows, and CreatedAt is untouched (a re-insert would refresh it).
 	time.Sleep(5 * time.Millisecond)
 	require.NoError(t, Register(ctx, st))
 	list, err := st.ListPackages(ctx)
 	require.NoError(t, err)
-	require.Len(t, list, 2)
+	require.Len(t, list, 4)
 	second, err := st.GetPackage(ctx, DockerPackageID)
 	require.NoError(t, err)
 	require.Equal(t, rec.CreatedAt, second.CreatedAt)
@@ -320,4 +320,35 @@ func TestDockerBuildSteps(t *testing.T) {
 	require.Less(t, switchIdx, firstInstall)
 	require.Equal(t, release, switchArgs["release"])
 	require.Equal(t, current, switchArgs["current"])
+}
+
+func TestRedisAndMySQLPackagesBuild(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, Register(ctx, st))
+
+	for _, id := range []string{RedisPackageID, MySQLPackageID} {
+		rec, err := st.GetPackage(ctx, id)
+		require.NoError(t, err)
+		p, err := pkgformat.ParsePackage(rec.Manifest)
+		require.NoError(t, err)
+		lock, err := pkgformat.ParseLock(rec.Lock)
+		require.NoError(t, err)
+		require.NoError(t, pkgformat.Validate(p, lock))
+		require.Len(t, lock.Artifacts, 1)
+
+		steps, files, err := deploy.BuildSystemdSteps(p, lock, TemplatesFor(id), deploy.BuildOptions{Arch: "amd64"})
+		require.NoError(t, err)
+		require.NotEmpty(t, files)
+
+		var modules []string
+		for _, s := range steps {
+			modules = append(modules, s.GetModule())
+		}
+		require.Contains(t, modules, "artifact.fetch")
+		require.Contains(t, modules, "file.extract")
+		require.Contains(t, modules, "file.write")
+		require.Contains(t, modules, "systemd.install")
+		require.Contains(t, modules, "health.wait")
+	}
 }

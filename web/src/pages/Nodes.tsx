@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Badge, Button, Popconfirm, Select, Space, Switch, Table, Tag, message } from 'antd'
+import { Badge, Button, Empty, Popconfirm, Select, Space, Switch, Table, Tag, message } from 'antd'
 import type { TableProps } from 'antd'
 import {
-  apiErrorMessage,
+  notifyError,
   clearNodeMaintenance,
   deleteNode,
   listMaintenance,
@@ -12,6 +12,20 @@ import {
   type NodeView,
 } from '../api/client'
 import { TABLE_SCROLL_Y } from '../layout'
+
+function nodePresence(status: string): { badge: 'success' | 'warning' | 'error'; text: string } {
+  switch (status) {
+    case 'online':
+      return { badge: 'success', text: '在线' }
+    case 'stopped':
+      return { badge: 'warning', text: '已停止' }
+    case 'offline':
+    case 'pending':
+      return { badge: 'error', text: '离线' }
+    default:
+      return { badge: 'error', text: '离线' }
+  }
+}
 
 // relativeTime renders last_seen the way the prototype does ("2 分钟前").
 function relativeTime(iso: string | null): string {
@@ -35,8 +49,8 @@ export default function Nodes() {
   const [groupFilter, setGroupFilter] = useState('all')
   const [maintenance, setMaintenance] = useState<Record<string, string>>({})
 
-  const load = useCallback(async () => {
-    setLoading(true)
+  const load = useCallback(async (quiet = false) => {
+    if (!quiet) setLoading(true)
     try {
       const res = await listNodes()
       setNodes(res.data.nodes)
@@ -47,14 +61,16 @@ export default function Nodes() {
       }
       setMaintenance(next)
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '加载服务器列表失败'))
+      if (!quiet) notifyError(messageApi, err, '加载服务器列表失败')
     } finally {
-      setLoading(false)
+      if (!quiet) setLoading(false)
     }
   }, [messageApi])
 
   useEffect(() => {
     void load()
+    const timer = window.setInterval(() => void load(true), 5000)
+    return () => window.clearInterval(timer)
   }, [load])
 
   const groups = useMemo(
@@ -78,7 +94,7 @@ export default function Nodes() {
       messageApi.success('服务器已删除')
       void load()
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '删除服务器失败'))
+      notifyError(messageApi, err, '删除服务器失败')
     }
   }
 
@@ -94,7 +110,7 @@ export default function Nodes() {
       }
       void load()
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '更新维护模式失败'))
+      notifyError(messageApi, err, '更新维护模式失败')
     }
   }
 
@@ -118,12 +134,10 @@ export default function Nodes() {
       title: '状态',
       dataIndex: 'status',
       width: 100,
-      render: (status: string) => (
-        <Badge
-          status={status === 'online' ? 'success' : 'error'}
-          text={status === 'online' ? '在线' : '离线'}
-        />
-      ),
+      render: (status: string) => {
+        const presence = nodePresence(status)
+        return <Badge status={presence.badge} text={presence.text} />
+      },
     },
     {
       title: '最近在线',
@@ -206,6 +220,7 @@ export default function Nodes() {
               { value: 'all', label: '全部状态' },
               { value: 'online', label: '在线' },
               { value: 'offline', label: '离线' },
+              { value: 'stopped', label: '已停止' },
             ]}
           />
           <Select
@@ -225,14 +240,22 @@ export default function Nodes() {
           </Button>
         </Space>
       </div>
-      <Table<NodeView>
-        rowKey="id"
-        columns={columns}
-        dataSource={filtered}
-        loading={loading}
-        pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 台` }}
-        scroll={{ x: 900, y: TABLE_SCROLL_Y }}
-      />
+      {!loading && nodes.length === 0 ? (
+        <Empty description="还没有服务器。先创建一个加入令牌，再到主机上安装 opsx-agent。">
+          <Button type="primary" onClick={() => navigate('/tokens')}>
+            创建加入令牌
+          </Button>
+        </Empty>
+      ) : (
+        <Table<NodeView>
+          rowKey="id"
+          columns={columns}
+          dataSource={filtered}
+          loading={loading}
+          pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 台` }}
+          scroll={{ x: 900, y: TABLE_SCROLL_Y }}
+        />
+      )}
     </div>
   )
 }
