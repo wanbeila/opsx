@@ -1,3 +1,5 @@
+//go:build e2e
+
 // Copyright 2026 The opsx Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,7 +16,7 @@
 
 // Package e2e exercises the opsx and opsx-agent command lines in process:
 // server start, token creation, agent join, online status, revocation and
-// graceful shutdown.
+// graceful shutdown. See doc.go for how to run this package.
 package e2e
 
 import (
