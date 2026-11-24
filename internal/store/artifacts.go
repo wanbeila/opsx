@@ -86,6 +86,14 @@ func (s *Store) ListArtifacts(ctx context.Context) ([]ArtifactMeta, error) {
 	return metas, nil
 }
 
+// DeleteArtifactMeta removes the metadata row for sha. It returns
+// ErrNotFound when no artifact with that hash has been recorded. The
+// content file on disk is left to the caller.
+func (s *Store) DeleteArtifactMeta(ctx context.Context, sha string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM artifacts WHERE sha256 = ?`, sha)
+	return checkUpdated(res, err, "delete artifact meta", sha)
+}
+
 // HasArtifact reports whether metadata for sha exists.
 func (s *Store) HasArtifact(ctx context.Context, sha string) (bool, error) {
 	var exists int

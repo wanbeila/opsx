@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"strings"
 	"testing"
 	"time"
 
@@ -202,4 +203,152 @@ func TestTrustedKeyCRUD(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, keys, 1)
 	require.Equal(t, "vendor-b", keys[0].Name)
+}
+
+func testPackage(id, name, version string, revision int, lock []byte) PackageRecord {
+	// packages.lock is NOT NULL. A nil slice would be inserted as NULL;
+	// an empty slice is a lock with no bytes, which referrer scans skip.
+	if lock == nil {
+		lock = []byte{}
+	}
+	return PackageRecord{
+		ID:        id,
+		Name:      name,
+		Version:   version,
+		Revision:  revision,
+		Manifest:  []byte("kind: Package\n"),
+		Lock:      lock,
+		Trust:     string(pkgsign.TrustUnsigned),
+		CreatedAt: time.UnixMilli(1_700_000_000_000),
+	}
+}
+
+// bundleYAML is a minimal valid Bundle whose one component requires
+// pkg@version. metadata name and version become the usage entry.
+func bundleYAML(bundleName, bundleVersion, pkg, version string) string {
+	return "apiVersion: opsx.suaniao.tech/v1alpha1\n" +
+		"kind: Bundle\n" +
+		"metadata:\n" +
+		"  name: " + bundleName + "\n" +
+		"  version: " + bundleVersion + "\n" +
+		"components:\n" +
+		"  main:\n" +
+		"    package: " + pkg + "\n" +
+		"    version: " + version + "\n" +
+		"stages:\n" +
+		"  - name: main\n" +
+		"    components: [main]\n"
+}
+
+func TestPackageUsageAndDelete(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	now := time.UnixMilli(1_700_000_000_000)
+
+	require.NoError(t, s.PutPackage(ctx, testPackage("app-1.0.0-1", "app", "1.0.0", 1, nil)))
+	require.NoError(t, s.CreateDeployment(ctx, DeploymentRecord{
+		ID:        "dep-app",
+		Name:      "app-web",
+		PackageID: "app-1.0.0-1",
+		Runtime:   "systemd",
+		Targets:   `{"nodes":["n1"]}`,
+		Values:    `{}`,
+		Bind:      `{}`,
+		Rollout:   `{"batch":1,"max_failures":0}`,
+		Replicas:  1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}))
+	require.NoError(t, s.CreateExternalService(ctx, ExternalServiceRecord{
+		Name: "customer-app", Provides: "app", Version: "1.0.0",
+		Outputs: "{}", Health: "{}", CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, s.CreateAdoption(ctx, AdoptionPlan{
+		ExternalName: "customer-app",
+		PackageID:    "app-1.0.0-1",
+		Runtime:      "systemd",
+		NodeIDs:      []string{"n1"},
+		State:        "draft",
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}))
+	require.NoError(t, s.PutProductBundle(ctx, ProductBundleRecord{
+		Name: "suite", Version: "1.0.0",
+		Manifest:  bundleYAML("suite", "1.0.0", "app", "1.0.0"),
+		CreatedAt: now,
+	}))
+	// A bundle that requires a different package must not be reported.
+	require.NoError(t, s.PutProductBundle(ctx, ProductBundleRecord{
+		Name: "other", Version: "9.0.0",
+		Manifest:  bundleYAML("other", "9.0.0", "postgres", "16.0.0"),
+		CreatedAt: now.Add(time.Second),
+	}))
+
+	usage, err := s.PackageUsage(ctx, "app-1.0.0-1")
+	require.NoError(t, err)
+	require.Equal(t, []string{"app-web"}, usage.Deployments)
+	require.Equal(t, []string{"customer-app"}, usage.Adoptions)
+	require.Equal(t, []string{"suite@1.0.0"}, usage.Bundles)
+	require.True(t, usage.InUse())
+	require.True(t, usage.InRuntimeUse())
+
+	// A second revision of the same name and version makes the bundle
+	// ambiguous: neither revision is the sole packages row.
+	require.NoError(t, s.PutPackage(ctx, testPackage("app-1.0.0-2", "app", "1.0.0", 2, nil)))
+	usage, err = s.PackageUsage(ctx, "app-1.0.0-1")
+	require.NoError(t, err)
+	require.Equal(t, []string{"app-web"}, usage.Deployments)
+	require.Equal(t, []string{"customer-app"}, usage.Adoptions)
+	require.Empty(t, usage.Bundles)
+	require.True(t, usage.InUse())
+	require.True(t, usage.InRuntimeUse())
+
+	require.NoError(t, s.DeletePackage(ctx, "app-1.0.0-2"))
+	_, err = s.GetPackage(ctx, "app-1.0.0-2")
+	require.ErrorIs(t, err, ErrNotFound)
+	usage, err = s.PackageUsage(ctx, "app-1.0.0-1")
+	require.NoError(t, err)
+	require.Equal(t, []string{"suite@1.0.0"}, usage.Bundles)
+
+	require.ErrorIs(t, s.DeletePackage(ctx, "missing-package"), ErrNotFound)
+
+	// Bundles alone are in use, but not runtime use.
+	require.NoError(t, s.PutPackage(ctx, testPackage("solo-3.0.0-1", "solo", "3.0.0", 1, nil)))
+	require.NoError(t, s.PutProductBundle(ctx, ProductBundleRecord{
+		Name: "extras", Version: "1.0.0",
+		Manifest:  bundleYAML("extras", "1.0.0", "solo", "3.0.0"),
+		CreatedAt: now.Add(2 * time.Second),
+	}))
+	usage, err = s.PackageUsage(ctx, "solo-3.0.0-1")
+	require.NoError(t, err)
+	require.Empty(t, usage.Deployments)
+	require.Empty(t, usage.Adoptions)
+	require.Equal(t, []string{"extras@1.0.0"}, usage.Bundles)
+	require.True(t, usage.InUse())
+	require.False(t, usage.InRuntimeUse())
+}
+
+func TestArtifactReferrers(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	const (
+		shaA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		shaB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	lockA := []byte("artifacts:\n  app.bin:\n    sha256: " + shaA + "\n    size: 4\n")
+	lockOther := []byte("artifacts:\n  other.bin:\n    sha256: " + strings.Repeat("c", 64) + "\n    size: 1\n")
+
+	// Insert out of ID order so the result must be sorted.
+	require.NoError(t, s.PutPackage(ctx, testPackage("zeta-1.0.0-1", "zeta", "1.0.0", 1, lockA)))
+	require.NoError(t, s.PutPackage(ctx, testPackage("alpha-1.0.0-1", "alpha", "1.0.0", 1, lockA)))
+	require.NoError(t, s.PutPackage(ctx, testPackage("other-1.0.0-1", "other", "1.0.0", 1, lockOther)))
+	require.NoError(t, s.PutPackage(ctx, testPackage("empty-1.0.0-1", "empty", "1.0.0", 1, nil)))
+
+	refs, err := s.ArtifactReferrers(ctx, shaA)
+	require.NoError(t, err)
+	require.Equal(t, []string{"alpha-1.0.0-1", "zeta-1.0.0-1"}, refs)
+
+	refs, err = s.ArtifactReferrers(ctx, shaB)
+	require.NoError(t, err)
+	require.Equal(t, []string{}, refs)
 }

@@ -20,8 +20,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
+	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/pkgsign"
 )
 
@@ -91,6 +93,146 @@ func (s *Store) GetPackage(ctx context.Context, id string) (PackageRecord, error
 		return PackageRecord{}, fmt.Errorf("store: get package %q: %w", id, err)
 	}
 	return p, nil
+}
+
+// DeletePackage removes the package with the given id. It returns
+// ErrNotFound when no package has that id. Reference checks are the
+// caller's responsibility.
+func (s *Store) DeletePackage(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM packages WHERE id = ?`, id)
+	return checkUpdated(res, err, "delete package", id)
+}
+
+// PackageUsage lists what still points at a package. Deployments and
+// Adoptions are runtime references (deployment name, adoption external
+// name). Bundles are "<name>@<version>" product bundles whose manifest
+// requires this package's (name, version), and only when this row is the
+// sole packages row for that pair. A missing package is ErrNotFound.
+type PackageUsage struct {
+	Deployments []string
+	Adoptions   []string
+	Bundles     []string
+}
+
+// InUse reports whether any deployment, adoption, or bundle references
+// the package.
+func (u PackageUsage) InUse() bool {
+	return len(u.Deployments) > 0 || len(u.Adoptions) > 0 || len(u.Bundles) > 0
+}
+
+// InRuntimeUse reports whether a deployment or adoption references the
+// package. A bundle reference alone is not runtime use.
+func (u PackageUsage) InRuntimeUse() bool {
+	return len(u.Deployments) > 0 || len(u.Adoptions) > 0
+}
+
+// PackageUsage returns the deployments, adoptions, and product bundles
+// that reference pkgID.
+func (s *Store) PackageUsage(ctx context.Context, pkgID string) (PackageUsage, error) {
+	p, err := s.GetPackage(ctx, pkgID)
+	if err != nil {
+		return PackageUsage{}, err
+	}
+	deps, err := s.queryStrings(ctx,
+		`SELECT name FROM deployments WHERE package_id = ? ORDER BY name`, pkgID)
+	if err != nil {
+		return PackageUsage{}, fmt.Errorf("store: package usage %q deployments: %w", pkgID, err)
+	}
+	adoptions, err := s.queryStrings(ctx,
+		`SELECT external_name FROM adoption_plans WHERE package_id = ? ORDER BY external_name`, pkgID)
+	if err != nil {
+		return PackageUsage{}, fmt.Errorf("store: package usage %q adoptions: %w", pkgID, err)
+	}
+	bundles, err := s.bundleReferrers(ctx, p.Name, p.Version)
+	if err != nil {
+		return PackageUsage{}, err
+	}
+	return PackageUsage{Deployments: deps, Adoptions: adoptions, Bundles: bundles}, nil
+}
+
+// bundleReferrers lists product bundles that require the package name and
+// version. When more than one packages row shares that pair, the bundle
+// does not name a single revision, so the result is empty.
+func (s *Store) bundleReferrers(ctx context.Context, name, version string) ([]string, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM packages WHERE name = ? AND version = ?`, name, version).Scan(&n); err != nil {
+		return nil, fmt.Errorf("store: package usage count %s@%s: %w", name, version, err)
+	}
+	if n > 1 {
+		return []string{}, nil
+	}
+	all, err := s.ListProductBundles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	refs := make([]string, 0)
+	for _, b := range all {
+		parsed, err := pkgformat.ParseBundle([]byte(b.Manifest))
+		if err != nil {
+			return nil, fmt.Errorf("store: package usage bundle %s@%s: %w", b.Name, b.Version, err)
+		}
+		for _, comp := range parsed.Components {
+			if comp.Package == name && comp.Version == version {
+				refs = append(refs, parsed.Metadata.Name+"@"+parsed.Metadata.Version)
+				break
+			}
+		}
+	}
+	sort.Strings(refs)
+	return refs, nil
+}
+
+// ArtifactReferrers returns the IDs of packages whose artifacts.lock
+// contains sha, sorted. An unreferenced sha yields an empty slice.
+// Empty locks are skipped; a lock that does not parse is an error.
+func (s *Store) ArtifactReferrers(ctx context.Context, sha string) ([]string, error) {
+	pkgs, err := s.ListPackages(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0)
+	for _, p := range pkgs {
+		if len(p.Lock) == 0 {
+			continue
+		}
+		lock, err := pkgformat.ParseLock(p.Lock)
+		if err != nil {
+			return nil, fmt.Errorf("store: artifact referrers %q: package %q: %w", sha, p.ID, err)
+		}
+		if lock == nil {
+			continue
+		}
+		for _, entry := range lock.Artifacts {
+			if entry.SHA256 == sha {
+				ids = append(ids, p.ID)
+				break
+			}
+		}
+	}
+	sort.Strings(ids)
+	return ids, nil
+}
+
+// queryStrings runs a query that returns one string column.
+func (s *Store) queryStrings(ctx context.Context, query string, args ...any) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0)
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListPackages returns all packages ordered by name, version, revision.

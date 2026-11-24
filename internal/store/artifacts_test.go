@@ -122,3 +122,26 @@ func TestListArtifactsEmpty(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, list)
 }
+
+func TestDeleteArtifactMeta(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	m := ArtifactMeta{
+		SHA256:    strings.Repeat("ab", 32),
+		Size:      3,
+		Name:      "abc.txt",
+		CreatedAt: time.UnixMilli(1_700_000_000_000),
+	}
+
+	require.ErrorIs(t, s.DeleteArtifactMeta(ctx, m.SHA256), ErrNotFound)
+
+	require.NoError(t, s.PutArtifactMeta(ctx, m))
+	require.NoError(t, s.DeleteArtifactMeta(ctx, m.SHA256))
+
+	_, err := s.GetArtifactMeta(ctx, m.SHA256)
+	require.ErrorIs(t, err, ErrNotFound)
+	has, err := s.HasArtifact(ctx, m.SHA256)
+	require.NoError(t, err)
+	require.False(t, has)
+	require.ErrorIs(t, s.DeleteArtifactMeta(ctx, m.SHA256), ErrNotFound)
+}

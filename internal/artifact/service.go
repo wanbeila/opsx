@@ -56,21 +56,30 @@ func NewService(dir string, st *store.Store) *Service {
 	return &Service{dir: dir, st: st}
 }
 
-// Put streams r into a temporary file while computing its SHA-256, then
-// atomically renames the file to <dir>/<sha256>. When the target already
-// exists (identical content uploaded before, possibly concurrently) the
-// temporary file is discarded instead. Metadata is recorded with INSERT
-// OR IGNORE semantics, so the first upload's name and timestamp win; the
-// stored record is returned. Empty content is rejected with ErrEmpty.
+// Put streams r into the content-addressed store. It is PutDedup with the
+// deduplicated flag discarded. Empty content is rejected with ErrEmpty.
 func (s *Service) Put(ctx context.Context, name string, r io.Reader) (ArtifactMeta, error) {
+	meta, _, err := s.PutDedup(ctx, name, r)
+	return meta, err
+}
+
+// PutDedup streams r into a temporary file while computing its SHA-256,
+// then atomically renames the file to <dir>/<sha256>. When the target
+// already exists (identical content uploaded before, possibly
+// concurrently) the temporary file is discarded instead. Metadata is
+// recorded with INSERT OR IGNORE semantics, so the first upload's name
+// and timestamp win; the stored record is returned. deduplicated is true
+// when metadata for that SHA-256 already existed before this call. Empty
+// content is rejected with ErrEmpty.
+func (s *Service) PutDedup(ctx context.Context, name string, r io.Reader) (ArtifactMeta, bool, error) {
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
-		return ArtifactMeta{}, fmt.Errorf("artifact: create dir: %w", err)
+		return ArtifactMeta{}, false, fmt.Errorf("artifact: create dir: %w", err)
 	}
 	// The temp file lives in the same directory so the rename below is
 	// atomic (same filesystem).
 	tmp, err := os.CreateTemp(s.dir, ".upload-*")
 	if err != nil {
-		return ArtifactMeta{}, fmt.Errorf("artifact: create temp file: %w", err)
+		return ArtifactMeta{}, false, fmt.Errorf("artifact: create temp file: %w", err)
 	}
 	tmpName := tmp.Name()
 	// Any failure path removes the temp file; after a successful rename
@@ -81,26 +90,53 @@ func (s *Service) Put(ctx context.Context, name string, r io.Reader) (ArtifactMe
 	size, err := copyWithContext(ctx, io.MultiWriter(tmp, h), r)
 	if err != nil {
 		tmp.Close()
-		return ArtifactMeta{}, fmt.Errorf("artifact: read content: %w", err)
+		return ArtifactMeta{}, false, fmt.Errorf("artifact: read content: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return ArtifactMeta{}, fmt.Errorf("artifact: close temp file: %w", err)
+		return ArtifactMeta{}, false, fmt.Errorf("artifact: close temp file: %w", err)
 	}
 	if size == 0 {
-		return ArtifactMeta{}, ErrEmpty
+		return ArtifactMeta{}, false, ErrEmpty
 	}
 
 	sha := hex.EncodeToString(h.Sum(nil))
 	if err := commitFile(tmpName, filepath.Join(s.dir, sha)); err != nil {
-		return ArtifactMeta{}, err
+		return ArtifactMeta{}, false, err
 	}
 
+	existed, err := s.st.HasArtifact(ctx, sha)
+	if err != nil {
+		return ArtifactMeta{}, false, err
+	}
 	meta := ArtifactMeta{SHA256: sha, Size: size, Name: name, CreatedAt: time.Now()}
 	if err := s.st.PutArtifactMeta(ctx, meta); err != nil {
-		return ArtifactMeta{}, err
+		return ArtifactMeta{}, false, err
 	}
 	// First upload wins: return the stored record, not the candidate.
-	return s.st.GetArtifactMeta(ctx, sha)
+	stored, err := s.st.GetArtifactMeta(ctx, sha)
+	if err != nil {
+		return ArtifactMeta{}, false, err
+	}
+	return stored, existed, nil
+}
+
+// Delete removes artifact metadata and the content file for sha. An
+// invalid or missing sha is ErrNotFound. A content file that is already
+// gone is not an error.
+func (s *Service) Delete(ctx context.Context, sha string) error {
+	if !validSHA256(sha) {
+		return ErrNotFound
+	}
+	if err := s.st.DeleteArtifactMeta(ctx, sha); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if err := os.Remove(filepath.Join(s.dir, sha)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("artifact: remove %s: %w", sha, err)
+	}
+	return nil
 }
 
 // Open opens the artifact file for sha and returns its metadata. The

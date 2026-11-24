@@ -250,3 +250,32 @@ func TestListEmpty(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, list)
 }
+
+func TestPutDedupAndDelete(t *testing.T) {
+	svc, dir := newTestService(t)
+	ctx := context.Background()
+
+	first, dedup, err := svc.PutDedup(ctx, "first.bin", strings.NewReader("abc"))
+	require.NoError(t, err)
+	require.False(t, dedup)
+	require.Equal(t, abcSHA, first.SHA256)
+	require.Equal(t, "first.bin", first.Name)
+	require.Equal(t, int64(3), first.Size)
+
+	second, dedup, err := svc.PutDedup(ctx, "second.bin", strings.NewReader("abc"))
+	require.NoError(t, err)
+	require.True(t, dedup, "identical content must report that the SHA-256 already existed")
+	require.Equal(t, first, second, "the original name and timestamp must be preserved")
+	require.Equal(t, []string{abcSHA}, dirEntries(t, dir))
+
+	require.NoError(t, svc.Delete(ctx, abcSHA))
+	_, err = os.Stat(filepath.Join(dir, abcSHA))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NotContains(t, dirEntries(t, dir), abcSHA)
+	f, _, err := svc.Open(abcSHA)
+	require.Nil(t, f)
+	require.ErrorIs(t, err, ErrNotFound)
+
+	require.ErrorIs(t, svc.Delete(ctx, "not-a-sha"), ErrNotFound)
+	require.ErrorIs(t, svc.Delete(ctx, strings.Repeat("ab", 32)), ErrNotFound)
+}
