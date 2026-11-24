@@ -177,104 +177,38 @@ function cString(bytes: Uint8Array): string {
   return new TextDecoder().decode(end >= 0 ? bytes.subarray(0, end) : bytes)
 }
 
-function tarName(header: Uint8Array): string {
-  const name = cString(header.subarray(0, 100))
-  const magic = cString(header.subarray(257, 263))
-  if (!magic.startsWith('ustar')) return name
-  const prefix = cString(header.subarray(345, 500))
-  return prefix ? `${prefix}/${name}` : name
-}
-
-function tarSize(header: Uint8Array): number | null {
-  const text = cString(header.subarray(124, 136)).trim()
-  if (!text || !/^[0-7]+$/.test(text)) return null
-  const size = Number.parseInt(text, 8)
-  return Number.isFinite(size) ? size : null
-}
-
-function readTarMember(tar: Uint8Array, want: string): Uint8Array | null {
-  let offset = 0
-  while (offset + 512 <= tar.length) {
-    const header = tar.subarray(offset, offset + 512)
-    if (header.every((byte) => byte === 0)) return null
-    const size = tarSize(header)
-    if (size == null) return null
-    const name = tarName(header).replace(/\\/g, '/').replace(/^\.\//, '')
-    const dataStart = offset + 512
-    const padded = Math.ceil(size / 512) * 512
-    if (name === want) {
-      if (dataStart + size > tar.length) return null
-      return tar.subarray(dataStart, dataStart + size)
-    }
-    if (dataStart + padded > tar.length) return null
-    offset = dataStart + padded
-  }
-  return null
-}
-
-function yamlScalar(raw: string): string {
-  const trimmed = raw.trim()
-  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
-    const quote = trimmed[0]
-    const end = trimmed.indexOf(quote ?? '', 1)
-    if (end > 0) return trimmed.slice(1, end)
-  }
-  const hash = trimmed.search(/\s#/)
-  return (hash >= 0 ? trimmed.slice(0, hash) : trimmed).trim()
+// safePlain is a single-line plain scalar whose text is the string
+// go.yaml.in/yaml/v3 stores for a string field. Quotes, anchors, aliases,
+// tags, and block scalars are refused: those forms are not decoded here,
+// and a guessed value can name a different package than ParsePackage.
+function safePlain(raw: string): string | null {
+  let value = raw.trim()
+  const hash = value.search(/[ \t]#/)
+  if (hash >= 0) value = value.slice(0, hash).trim()
+  if (!/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(value)) return null
+  return value
 }
 
 function packageIDFromFields(name: string, version: string, revision: string): string | null {
-  if (!name || !version || !revision) return null
+  if (!/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(name)) return null
+  if (!/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(version)) return null
+  // Canonical decimal only. Leading zeros are octal to ParseInt(..., 0),
+  // and floats are truncated when unmarshalled into an int.
+  if (!/^(?:0|[1-9][0-9]*)$/.test(revision)) return null
   const revisionNumber = Number(revision)
-  if (!Number.isInteger(revisionNumber) || revisionNumber < 0) return null
+  if (!Number.isSafeInteger(revisionNumber) || revisionNumber < 0) return null
   return `${name}-${version}-${revisionNumber}`
 }
 
-function splitFlowItems(inner: string): string[] {
-  const items: string[] = []
-  let current = ''
-  let quote: '"' | "'" | null = null
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i] ?? ''
-    if (quote) {
-      current += ch
-      if (ch === quote && inner[i - 1] !== '\\') quote = null
-      continue
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch
-      current += ch
-      continue
-    }
-    if (ch === ',') {
-      items.push(current)
-      current = ''
-      continue
-    }
-    current += ch
-  }
-  if (current.trim()) items.push(current)
-  return items
-}
-
-// flowMapping reads a single-line `{ name: ..., version: ..., revision: ... }`.
-// Builtin manifests keep the identity on the metadata line itself.
-function flowMapping(text: string): Record<string, string> | null {
+// flowIdentity reads `{ name: ..., version: ..., revision: ... }` when every
+// value is a safe plain scalar. Nested flow, quotes, and anchors are refused.
+function flowIdentity(text: string): Record<string, string> | null {
   const start = text.indexOf('{')
   if (start < 0) return null
   let depth = 0
-  let quote: '"' | "'" | null = null
   let end = -1
   for (let i = start; i < text.length; i++) {
     const ch = text[i]
-    if (quote) {
-      if (ch === quote && text[i - 1] !== '\\') quote = null
-      continue
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch
-      continue
-    }
     if (ch === '{') depth += 1
     if (ch === '}') {
       depth -= 1
@@ -284,59 +218,217 @@ function flowMapping(text: string): Record<string, string> | null {
       }
     }
   }
-  if (end < 0) return null
+  if (end < 0 || depth !== 0) return null
+  const inner = text.slice(start + 1, end)
+  if (inner.includes('{') || /[[\]&*!|>#"'`\\]/.test(inner)) return null
   const fields: Record<string, string> = {}
-  for (const part of splitFlowItems(text.slice(start + 1, end))) {
-    const match = /^([A-Za-z0-9_]+):\s*(.*)$/.exec(part.trim())
-    if (!match) continue
+  for (const part of inner.split(',')) {
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    const match = /^([A-Za-z0-9_]+):\s*(.*)$/.exec(trimmed)
+    if (!match) return null
     const key = match[1]
-    if (!key) continue
-    fields[key] = yamlScalar(match[2] ?? '')
+    const value = safePlain(match[2] ?? '')
+    if (!key || value == null) return null
+    if (key !== 'name' && key !== 'version' && key !== 'revision') continue
+    if (fields[key] != null) return null
+    fields[key] = value
   }
   return fields
 }
 
 function packageIDFromManifest(text: string): string | null {
+  if (text.includes('\0')) return null
   let inMeta = false
   let metaIndent = 0
+  let childIndent = -1
+  let started = false
   let name = ''
   let version = ''
   let revision = ''
+  const seen = { name: false, version: false, revision: false }
   for (const line of text.split(/\r?\n/)) {
+    if (line.includes('\t')) return null
     if (!line.trim() || line.trimStart().startsWith('#')) continue
     const indent = line.length - line.trimStart().length
     const trimmed = line.trim()
+    if (trimmed === '---' || trimmed === '...') {
+      if (!started) continue
+      break
+    }
+    if (trimmed.startsWith('%')) return null
+    started = true
     if (!inMeta) {
       if (trimmed === 'metadata:' || trimmed.startsWith('metadata:')) {
         const rest = trimmed.slice('metadata:'.length).trim()
         if (rest.startsWith('{')) {
-          const fields = flowMapping(rest)
+          const fields = flowIdentity(rest)
           if (!fields) return null
           return packageIDFromFields(fields.name ?? '', fields.version ?? '', fields.revision ?? '')
         }
-        inMeta = true
-        metaIndent = indent
+        if (rest.startsWith('#') || rest === '') {
+          inMeta = true
+          metaIndent = indent
+          continue
+        }
+        return null
       }
       continue
     }
     if (indent <= metaIndent) break
+    if (childIndent < 0) childIndent = indent
+    if (indent > childIndent) continue
+    if (indent < childIndent) return null
     const match = /^([A-Za-z0-9_]+):\s*(.*)$/.exec(trimmed)
-    if (!match) continue
+    if (!match) return null
     const key = match[1]
-    const value = yamlScalar(match[2] ?? '')
-    if (key === 'name') name = value
-    if (key === 'version') version = value
-    if (key === 'revision') revision = value
+    if (key === 'name' || key === 'version' || key === 'revision') {
+      if (seen[key]) return null
+      const value = safePlain(match[2] ?? '')
+      if (value == null) return null
+      seen[key] = true
+      switch (key) {
+        case 'name':
+          name = value
+          break
+        case 'version':
+          version = value
+          break
+        case 'revision':
+          revision = value
+          break
+        default: {
+          const unexpected: never = key
+          return unexpected
+        }
+      }
+    }
   }
   return packageIDFromFields(name, version, revision)
 }
 
 const PEEK_LIMIT = 2 * 1024 * 1024
+const TAR_BLOCK = 512
+
+function isZeroBlock(header: Uint8Array): boolean {
+  for (const byte of header) {
+    if (byte !== 0) return false
+  }
+  return true
+}
+
+function trimTarNumeric(field: Uint8Array): string {
+  let start = 0
+  let end = field.length
+  while (start < end && (field[start] === 0x20 || field[start] === 0)) start += 1
+  while (end > start && (field[end - 1] === 0x20 || field[end - 1] === 0)) end -= 1
+  return cString(field.subarray(start, end))
+}
+
+// headerChecksumOK matches archive/tar: the checksum field is treated as
+// spaces, and either the unsigned or the historic signed sum is accepted.
+function headerChecksumOK(header: Uint8Array): boolean {
+  let unsigned = 0
+  let signed = 0
+  for (let i = 0; i < TAR_BLOCK; i += 1) {
+    const raw = i >= 148 && i < 156 ? 0x20 : (header[i] ?? 0)
+    unsigned += raw
+    signed += raw < 128 ? raw : raw - 256
+  }
+  const digits = trimTarNumeric(header.subarray(148, 156))
+  if (!/^[0-7]+$/.test(digits)) return false
+  const value = Number.parseInt(digits, 8)
+  return value === unsigned || value === signed
+}
+
+// tarOctalSize reads the ustar size field. A base-256 size is refused
+// rather than guessed.
+function tarOctalSize(header: Uint8Array): number | null {
+  const field = header.subarray(124, 136)
+  if ((field[0] ?? 0) & 0x80) return null
+  const text = trimTarNumeric(field)
+  if (text === '') return 0
+  if (!/^[0-7]+$/.test(text)) return null
+  const size = Number.parseInt(text, 8)
+  if (!Number.isSafeInteger(size) || size < 0) return null
+  return size
+}
+
+// tarMemberName returns the ustar name. GNU headers store a different
+// prefix layout, so they are refused (null) instead of decoded.
+function tarMemberName(header: Uint8Array): string | null {
+  const name = cString(header.subarray(0, 100))
+  const magic = header.subarray(257, 263)
+  const ustar =
+    magic[0] === 0x75 && magic[1] === 0x73 && magic[2] === 0x74 && magic[3] === 0x61 && magic[4] === 0x72
+  if (!ustar) return name
+  if (magic[5] !== 0) return null
+  const prefix = cString(header.subarray(345, 500))
+  return prefix ? `${prefix}/${name}` : name
+}
+
+// cleanArchiveName matches pkgimport.cleanEntryName for names the importer
+// will keep. Anything it would reject is null.
+function cleanArchiveName(name: string): string | null {
+  if (name === '' || name.includes('\\') || name.startsWith('/')) return null
+  if (name.length >= 2 && name.charCodeAt(1) === 0x3a) return null
+  const parts: string[] = []
+  for (const elem of name.split('/')) {
+    if (elem === '..') return null
+    if (elem === '' || elem === '.') continue
+    parts.push(elem)
+  }
+  const cleaned = parts.join('/')
+  if (cleaned === '' || cleaned === '..' || cleaned.startsWith('../')) return null
+  return cleaned
+}
+
+// readPackageYAML returns the regular package.yaml member. Pax and GNU
+// long-name headers are hidden by archive/tar and can rename the next
+// member, so the peek stops instead of posting a different id. Other
+// non-regular headers are not the manifest; the importer rejects them.
+function readPackageYAML(tar: Uint8Array): Uint8Array | null {
+  let offset = 0
+  while (offset + TAR_BLOCK <= tar.length) {
+    const header = tar.subarray(offset, offset + TAR_BLOCK)
+    if (isZeroBlock(header)) return null
+    if (!headerChecksumOK(header)) return null
+    const size = tarOctalSize(header)
+    if (size == null) return null
+    const dataStart = offset + TAR_BLOCK
+    const padded = Math.ceil(size / TAR_BLOCK) * TAR_BLOCK
+    const typeflag = header[156] ?? 0
+    // 'x' pax, 'g' global pax, 'L' GNU long name, 'K' GNU long link.
+    if (typeflag === 0x78 || typeflag === 0x67 || typeflag === 0x4c || typeflag === 0x4b) return null
+    const rawName = tarMemberName(header)
+    if (rawName == null) return null
+    const directory = typeflag === 0x35 || (typeflag === 0x00 && rawName.endsWith('/'))
+    const regular = typeflag === 0x30 || (typeflag === 0x00 && !rawName.endsWith('/'))
+    if (!regular && !directory) return null
+    if (regular) {
+      const cleaned = cleanArchiveName(rawName)
+      if (cleaned == null) return null
+      if (cleaned === 'package.yaml') {
+        if (size > 1024 * 1024 || dataStart + size > tar.length) return null
+        return tar.subarray(dataStart, dataStart + size)
+      }
+    }
+    if (dataStart + padded > tar.length) return null
+    offset = dataStart + padded
+  }
+  return null
+}
 
 function idFromTar(tar: Uint8Array): string | null {
-  const yaml = readTarMember(tar, 'package.yaml')
-  if (!yaml || yaml.byteLength > 1024 * 1024) return null
-  return packageIDFromManifest(new TextDecoder().decode(yaml))
+  const yaml = readPackageYAML(tar)
+  if (!yaml) return null
+  let text: string
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(yaml)
+  } catch {
+    return null
+  }
+  return packageIDFromManifest(text)
 }
 
 async function inflateGzipPrefix(file: File): Promise<Uint8Array | null> {

@@ -323,6 +323,18 @@ func TestBuildArchiveDeterministicAndRoundTrip(t *testing.T) {
 	require.Equal(t, "demo-1.0.0-1", signedPkg.ID())
 }
 
+func TestBuildSignedZipRejectsUnsafeID(t *testing.T) {
+	archive := []byte("archive-bytes")
+	sig := []byte("sig-bytes")
+	for _, id := range []string{"", "../demo-1.0.0-1", "nested/demo-1.0.0-1", `nested\demo-1.0.0-1`, "demo..1.0.0-1"} {
+		_, err := pkgbuild.BuildSignedZip(id, archive, sig)
+		require.Error(t, err, "id %q", id)
+	}
+	packed, err := pkgbuild.BuildSignedZip("demo-1.0.0-1", archive, sig)
+	require.NoError(t, err)
+	require.NotEmpty(t, packed)
+}
+
 func TestBuildSignedZip(t *testing.T) {
 	id := "demo-1.0.0-1"
 	archive := []byte("archive-bytes")

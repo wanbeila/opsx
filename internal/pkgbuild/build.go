@@ -186,10 +186,25 @@ func BuildArchive(in Input) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// RejectUnsafeFileID reports an error when id is empty or cannot be used
+// as a single file name. Package ids are not paths: a name containing a
+// separator or ".." would write the archive outside the working directory
+// and would name a zip entry the same way.
+func RejectUnsafeFileID(id string) error {
+	if id == "" {
+		return errors.New("pkgbuild: package id is required")
+	}
+	if strings.Contains(id, "..") || strings.ContainsAny(id, `/\`) {
+		return fmt.Errorf("pkgbuild: package id %q cannot be used as a file name", id)
+	}
+	return nil
+}
+
 // BuildSignedZip packs archive and sig as <pkgID>.opsx and <pkgID>.opsx.sig.
+// pkgID must be a single file name; separators and ".." are rejected.
 func BuildSignedZip(pkgID string, archive, sig []byte) ([]byte, error) {
-	if pkgID == "" {
-		return nil, errors.New("pkgbuild: package id is required")
+	if err := RejectUnsafeFileID(pkgID); err != nil {
+		return nil, err
 	}
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)

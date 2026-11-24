@@ -325,12 +325,14 @@ function importBlockReason(args: {
   hasScripts: boolean
   totpEnrolled: boolean | null
   keyId: string
+  keyTrusted: boolean
   code: string
   status: PackageExistingStatus | null
 }): string | null {
   if (!args.ready) return args.loadError || '正在加载安装包内容'
   const signed = signingBlock(args.signing, args.totpEnrolled, args.keyId, args.code)
   if (signed) return signed
+  if (args.signing && !args.keyTrusted) return '签名密钥尚未受信，请先将其加入受信公钥后再导入'
   if (!args.signing) {
     if (args.allowUnsigned === false) return '当前站点不允许导入未签名安装包，请开启签名'
     if (args.hasScripts) return '包含 scripts/ 时不能未签名直接导入。请签名，或导出后在外部签名再导入'
@@ -1793,6 +1795,7 @@ export default function PackageBuilderModal({ open, cloneFromId, onClose, onImpo
     hasScripts: Object.keys(scripts).length > 0,
     totpEnrolled,
     keyId,
+    keyTrusted: keys.find((item) => item.key_id === keyId)?.trusted === true,
     code: totpCode,
     status: freshStatus,
   })

@@ -818,6 +818,9 @@ func newPkgBuildCommand() *cobra.Command {
 				if res.TargetID == "" {
 					return errors.New("包校验未得到包 ID")
 				}
+				if err := pkgbuild.RejectUnsafeFileID(res.TargetID); err != nil {
+					return fmt.Errorf("包 ID 不能作为输出文件名: %w", err)
+				}
 				dest = res.TargetID + ".opsx"
 			}
 			var sig []byte

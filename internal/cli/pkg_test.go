@@ -493,6 +493,49 @@ func cliReadTarGz(t *testing.T, archive []byte) map[string][]byte {
 	return out
 }
 
+func TestCLIPkgBuildRejectsUnsafePackageID(t *testing.T) {
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	cases := []struct {
+		name string
+		id   string
+		rel  string
+	}{
+		{name: "parent", id: "../outside", rel: filepath.Join("..", "outside-1.0.0-1.opsx")},
+		{name: "slash", id: "nested/pkg", rel: filepath.Join("nested", "pkg-1.0.0-1.opsx")},
+		{name: "dotdot", id: "a..b", rel: "a..b-1.0.0-1.opsx"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			escaped := filepath.Join(cwd, tc.rel)
+			sigPath := escaped + ".sig"
+			t.Cleanup(func() {
+				_ = os.Remove(escaped)
+				_ = os.Remove(sigPath)
+				if filepath.Base(filepath.Dir(escaped)) == "nested" {
+					_ = os.Remove(filepath.Dir(escaped))
+				}
+			})
+			_, statErr := os.Stat(escaped)
+			require.True(t, os.IsNotExist(statErr))
+
+			src := filepath.Join(t.TempDir(), "src")
+			require.NoError(t, os.MkdirAll(src, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(src, "package.yaml"), cliPkgManifest(tc.id, "1.0.0"), 0o644))
+			arts := filepath.Join(t.TempDir(), "arts")
+			require.NoError(t, os.MkdirAll(arts, 0o755))
+
+			_, err := runPkgCLI(t, t.TempDir(), "pkg", "build", src, "--artifacts-dir", arts)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "文件名")
+			_, statErr = os.Stat(escaped)
+			require.True(t, os.IsNotExist(statErr))
+			_, statErr = os.Stat(sigPath)
+			require.True(t, os.IsNotExist(statErr))
+		})
+	}
+}
+
 func TestCLIPkgKeygenBuildSignAndImportRoundTrip(t *testing.T) {
 	dir := seedPkgDir(t)
 	work := t.TempDir()

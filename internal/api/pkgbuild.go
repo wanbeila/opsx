@@ -19,6 +19,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -142,7 +143,7 @@ func buildPackageHandler(im *pkgimport.Importer, st *store.Store, master seal.Ke
 		}
 		var sig []byte
 		if req.Sign != nil {
-			sig, err = signBuiltArchive(w, r, st, master, strings.TrimSpace(req.Sign.KeyID), strings.TrimSpace(req.Sign.TOTPCode), archive)
+			sig, err = signBuiltArchive(w, r, st, master, strings.TrimSpace(req.Sign.KeyID), strings.TrimSpace(req.Sign.TOTPCode), archive, req.Mode == packageBuildModeImport)
 			if err != nil || sig == nil {
 				return
 			}
@@ -170,10 +171,12 @@ func buildPackageHandler(im *pkgimport.Importer, st *store.Store, master seal.Ke
 	}
 }
 
-// signBuiltArchive opens the managed key and signs archive. A false result
-// means the response was already written. GetSigningKey runs before TOTP
-// so a missing key does not consume the code.
-func signBuiltArchive(w http.ResponseWriter, r *http.Request, st *store.Store, master seal.Key, keyID, code string, archive []byte) ([]byte, error) {
+// signBuiltArchive opens the managed key and signs archive. A nil signature
+// with a nil error means the response was already written. GetSigningKey
+// runs before TOTP so a missing key does not consume the code. Import
+// checks trust before TOTP for the same reason: an untrusted key is
+// rejected by ImportPackage, and that rejection must not burn the code.
+func signBuiltArchive(w http.ResponseWriter, r *http.Request, st *store.Store, master seal.Key, keyID, code string, archive []byte, requireTrusted bool) ([]byte, error) {
 	rec, err := st.GetSigningKey(r.Context(), keyID)
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "signing key not found")
@@ -183,6 +186,18 @@ func signBuiltArchive(w http.ResponseWriter, r *http.Request, st *store.Store, m
 		slog.Error("api: get signing key", "key_id", keyID, "error", err)
 		writeError(w, http.StatusInternalServerError, "internal error")
 		return nil, nil
+	}
+	if requireTrusted {
+		trusted, trustErr := signingKeyTrusted(r.Context(), st, rec.KeyID)
+		if trustErr != nil {
+			slog.Error("api: check signing key trust", "key_id", rec.KeyID, "error", trustErr)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return nil, nil
+		}
+		if !trusted {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("%s: %s", pkgimport.ErrUntrustedKey.Error(), rec.KeyID))
+			return nil, nil
+		}
 	}
 	if !verifyStepUpTOTP(w, r, st, master, code) {
 		return nil, nil

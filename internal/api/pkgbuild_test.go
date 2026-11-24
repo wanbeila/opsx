@@ -294,7 +294,9 @@ func TestBuildPackageImportGuards(t *testing.T) {
 		h := NewRouter(st, RouterOptions{CSRFEnabled: true, Packages: im, MasterKey: key})
 		sess := newSession(t, st)
 		raw := confirmUserTotp(t, st, key, "admin")
-		codes := totpCodesAhead(t, raw, 2)
+		// One code: the untrusted rejection must leave it unused so the
+		// same code can sign the import after the key is trusted.
+		codes := totpCodesAhead(t, raw, 1)
 		pub, keyID := putTestSigningKey(t, st, key, "publisher")
 
 		body := packageBuildSource("hooked", "1.0.0", map[string]string{
@@ -309,7 +311,7 @@ func TestBuildPackageImportGuards(t *testing.T) {
 		require.ErrorIs(t, err, store.ErrNotFound)
 
 		require.NoError(t, st.AddTrustedKey(context.Background(), "publisher", pub))
-		body["sign"] = map[string]string{"key_id": keyID, "totp_code": codes[1]}
+		body["sign"] = map[string]string{"key_id": keyID, "totp_code": codes[0]}
 		w = postPkgJSON(t, h, sess, "/api/v1/packages/build", body)
 		require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
 		require.NotContains(t, w.Body.String(), "PRIVATE KEY")
@@ -335,7 +337,7 @@ func TestBuildPackageImportGuards(t *testing.T) {
 			if e.Action != "package.build" {
 				continue
 			}
-			require.NotContains(t, e.Params, codes[1])
+			require.NotContains(t, e.Params, codes[0])
 			if e.Result == "success" {
 				success++
 			}
