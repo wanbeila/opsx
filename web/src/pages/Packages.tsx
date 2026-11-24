@@ -60,7 +60,10 @@ import DeployPackageModal from '../components/DeployPackageModal'
 type PackagesTab = 'packages' | 'artifacts' | 'keys'
 type UnsignedPolicy = 'loading' | 'allowed' | 'denied' | 'unknown'
 type SigningSource = 'generate' | 'import'
-type ImportDecision = 'cancel' | 'import' | 'replace'
+type ImportDecision = 'cancel' | 'import' | 'replace' | 'unreadable'
+
+const UNREADABLE_PACKAGE_ID =
+  '无法读取安装包 ID，导入未发送。请确认归档是 gzip 或 tar，且 package.yaml 的 metadata 含有 name、version、revision。'
 
 const trustColors: Record<string, string> = {
   builtin: 'blue',
@@ -222,6 +225,79 @@ function yamlScalar(raw: string): string {
   return (hash >= 0 ? trimmed.slice(0, hash) : trimmed).trim()
 }
 
+function packageIDFromFields(name: string, version: string, revision: string): string | null {
+  if (!name || !version || !revision) return null
+  const revisionNumber = Number(revision)
+  if (!Number.isInteger(revisionNumber) || revisionNumber < 0) return null
+  return `${name}-${version}-${revisionNumber}`
+}
+
+function splitFlowItems(inner: string): string[] {
+  const items: string[] = []
+  let current = ''
+  let quote: '"' | "'" | null = null
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i] ?? ''
+    if (quote) {
+      current += ch
+      if (ch === quote && inner[i - 1] !== '\\') quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      current += ch
+      continue
+    }
+    if (ch === ',') {
+      items.push(current)
+      current = ''
+      continue
+    }
+    current += ch
+  }
+  if (current.trim()) items.push(current)
+  return items
+}
+
+// flowMapping reads a single-line `{ name: ..., version: ..., revision: ... }`.
+// Builtin manifests keep the identity on the metadata line itself.
+function flowMapping(text: string): Record<string, string> | null {
+  const start = text.indexOf('{')
+  if (start < 0) return null
+  let depth = 0
+  let quote: '"' | "'" | null = null
+  let end = -1
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]
+    if (quote) {
+      if (ch === quote && text[i - 1] !== '\\') quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (ch === '{') depth += 1
+    if (ch === '}') {
+      depth -= 1
+      if (depth === 0) {
+        end = i
+        break
+      }
+    }
+  }
+  if (end < 0) return null
+  const fields: Record<string, string> = {}
+  for (const part of splitFlowItems(text.slice(start + 1, end))) {
+    const match = /^([A-Za-z0-9_]+):\s*(.*)$/.exec(part.trim())
+    if (!match) continue
+    const key = match[1]
+    if (!key) continue
+    fields[key] = yamlScalar(match[2] ?? '')
+  }
+  return fields
+}
+
 function packageIDFromManifest(text: string): string | null {
   let inMeta = false
   let metaIndent = 0
@@ -234,6 +310,12 @@ function packageIDFromManifest(text: string): string | null {
     const trimmed = line.trim()
     if (!inMeta) {
       if (trimmed === 'metadata:' || trimmed.startsWith('metadata:')) {
+        const rest = trimmed.slice('metadata:'.length).trim()
+        if (rest.startsWith('{')) {
+          const fields = flowMapping(rest)
+          if (!fields) return null
+          return packageIDFromFields(fields.name ?? '', fields.version ?? '', fields.revision ?? '')
+        }
         inMeta = true
         metaIndent = indent
       }
@@ -248,20 +330,25 @@ function packageIDFromManifest(text: string): string | null {
     if (key === 'version') version = value
     if (key === 'revision') revision = value
   }
-  if (!name || !version || !revision) return null
-  const revisionNumber = Number(revision)
-  if (!Number.isInteger(revisionNumber) || revisionNumber < 0) return null
-  return `${name}-${version}-${revisionNumber}`
+  return packageIDFromFields(name, version, revision)
 }
 
-async function peekPackageID(file: File): Promise<string | null> {
+const PEEK_LIMIT = 2 * 1024 * 1024
+
+function idFromTar(tar: Uint8Array): string | null {
+  const yaml = readTarMember(tar, 'package.yaml')
+  if (!yaml || yaml.byteLength > 1024 * 1024) return null
+  return packageIDFromManifest(new TextDecoder().decode(yaml))
+}
+
+async function inflateGzipPrefix(file: File): Promise<Uint8Array | null> {
   if (typeof DecompressionStream === 'undefined') return null
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
   const chunks: Uint8Array[] = []
   let total = 0
   try {
     reader = file.stream().pipeThrough(new DecompressionStream('gzip')).getReader()
-    while (total < 2 * 1024 * 1024) {
+    while (total < PEEK_LIMIT) {
       const { done, value } = await reader.read()
       if (done) break
       if (!value) continue
@@ -269,13 +356,24 @@ async function peekPackageID(file: File): Promise<string | null> {
       total += value.byteLength
     }
   } catch {
-    // Keep any bytes already inflated; package.yaml may already be present.
+    if (chunks.length === 0) return null
   } finally {
     await reader?.cancel().catch(() => undefined)
   }
-  const yaml = readTarMember(concatBytes(chunks), 'package.yaml')
-  if (!yaml || yaml.byteLength > 1024 * 1024) return null
-  return packageIDFromManifest(new TextDecoder().decode(yaml))
+  if (chunks.length === 0) return null
+  return concatBytes(chunks)
+}
+
+async function peekPackageID(file: File): Promise<string | null> {
+  const head = new Uint8Array(await file.slice(0, 2).arrayBuffer())
+  const gzip = head.length >= 2 && head[0] === 0x1f && head[1] === 0x8b
+  if (gzip) {
+    const inflated = await inflateGzipPrefix(file)
+    if (!inflated) return null
+    return idFromTar(inflated)
+  }
+  const raw = new Uint8Array(await file.slice(0, PEEK_LIMIT).arrayBuffer())
+  return idFromTar(raw)
 }
 
 function confirmOverwrite(id: string): Promise<boolean> {
@@ -298,8 +396,15 @@ function confirmOverwrite(id: string): Promise<boolean> {
 }
 
 async function replaceDecision(archive: File, known: PackageView[]): Promise<ImportDecision> {
-  const id = await peekPackageID(archive)
-  if (!id) return 'import'
+  let id: string | null
+  try {
+    id = await peekPackageID(archive)
+  } catch {
+    id = null
+  }
+  // A same-id reimport of an unreferenced package is HTTP 200, not 409.
+  // Uploading without an id would overwrite that package with no prompt.
+  if (!id) return 'unreadable'
   const existing = known.find((pkg) => pkg.id === id)
   if (existing?.trust === 'builtin') return 'import'
   try {
@@ -679,6 +784,9 @@ export default function Packages() {
       const decision = await replaceDecision(archive, packages)
       switch (decision) {
         case 'cancel':
+          return
+        case 'unreadable':
+          setImportError(UNREADABLE_PACKAGE_ID)
           return
         case 'import':
         case 'replace':
