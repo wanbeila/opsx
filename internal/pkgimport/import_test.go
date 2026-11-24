@@ -41,7 +41,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
@@ -959,4 +961,121 @@ func TestImportBundleLegacyMetaCompat(t *testing.T) {
 	pkgs, err = env.im.ImportBundle(ctx, path)
 	require.NoError(t, err)
 	require.Len(t, pkgs, 1)
+}
+
+func TestDynamicAllowUnsigned(t *testing.T) {
+	env := newTestEnv(t, false)
+	ctx := context.Background()
+	var allow atomic.Bool
+	im := NewDynamicImporter(env.st, env.arts, func(context.Context) bool {
+		return allow.Load()
+	})
+
+	content := []byte("dynamic-unsigned-artifact")
+	putTestArtifact(t, env.arts, "app.bin", content)
+	plain := buildTestPackage(t, "dyn", "1.0.0", lockFor("app.bin", content), nil)
+	scripts := buildTestPackage(t, "dyn-scripts", "1.0.0", lockFor("app.bin", content),
+		map[string][]byte{"scripts/postinstall.sh": []byte("#!/bin/sh\necho hi\n")})
+
+	_, err := im.ImportPackage(ctx, plain, nil)
+	require.ErrorIs(t, err, ErrUnsignedRejected)
+	_, err = im.ImportPackage(ctx, scripts, nil)
+	require.Error(t, err)
+	_, err = env.st.GetPackage(ctx, "dyn-scripts-1.0.0-1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	allow.Store(true)
+	p, err := im.ImportPackage(ctx, plain, nil)
+	require.NoError(t, err)
+	require.Equal(t, "dyn-1.0.0-1", p.ID())
+	rec, err := env.st.GetPackage(ctx, p.ID())
+	require.NoError(t, err)
+	require.Equal(t, string(pkgsign.TrustUnsigned), rec.Trust)
+	_, err = im.ImportPackage(ctx, scripts, nil)
+	require.ErrorIs(t, err, ErrUnsignedScripts)
+	_, err = env.st.GetPackage(ctx, "dyn-scripts-1.0.0-1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	allow.Store(false)
+	_, err = im.ImportPackage(ctx, plain, nil)
+	require.ErrorIs(t, err, ErrUnsignedRejected)
+	_, err = im.ImportPackage(ctx, scripts, nil)
+	require.Error(t, err)
+	_, err = env.st.GetPackage(ctx, "dyn-scripts-1.0.0-1")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+func TestImportOverwriteProtection(t *testing.T) {
+	env := newTestEnv(t, true)
+	ctx := context.Background()
+	now := time.UnixMilli(1_700_000_000_000)
+	content := []byte("overwrite-protection-artifact")
+	putTestArtifact(t, env.arts, "app.bin", content)
+	entries := lockFor("app.bin", content)
+
+	builtinArchive := buildTestPackage(t, "builtin-app", "1.0.0", entries, nil)
+	require.NoError(t, env.st.PutPackage(ctx, store.PackageRecord{
+		ID:          "builtin-app-1.0.0-1",
+		Name:        "builtin-app",
+		Version:     "1.0.0",
+		Revision:    1,
+		Manifest:    minimalManifest("builtin-app", "1.0.0"),
+		Lock:        buildLock(t, entries),
+		Trust:       "builtin",
+		SignerKeyID: "builtin",
+		CreatedAt:   now,
+	}))
+	_, err := env.im.ImportPackage(ctx, builtinArchive, nil)
+	require.ErrorIs(t, err, ErrPackageProtected)
+	builtinRec, err := env.st.GetPackage(ctx, "builtin-app-1.0.0-1")
+	require.NoError(t, err)
+	require.Equal(t, "builtin", builtinRec.Trust)
+	require.Equal(t, now, builtinRec.CreatedAt)
+
+	deployed := buildTestPackage(t, "deployed-app", "1.0.0", entries, nil)
+	p, err := env.im.ImportPackage(ctx, deployed, nil)
+	require.NoError(t, err)
+	require.Equal(t, "deployed-app-1.0.0-1", p.ID())
+	require.NoError(t, env.st.CreateDeployment(ctx, store.DeploymentRecord{
+		ID:        "dep-deployed",
+		Name:      "app-web",
+		PackageID: p.ID(),
+		Runtime:   "systemd",
+		Targets:   `{"nodes":["n1"]}`,
+		Values:    `{}`,
+		Bind:      `{}`,
+		Rollout:   `{"batch":1,"max_failures":0}`,
+		Replicas:  1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}))
+	_, err = env.im.ImportPackage(ctx, deployed, nil)
+	require.ErrorIs(t, err, ErrPackageProtected)
+	require.ErrorContains(t, err, "app-web")
+	require.ErrorContains(t, err, "revision 2")
+
+	plain := buildTestPackage(t, "plain-app", "1.0.0", entries, nil)
+	_, err = env.im.ImportPackage(ctx, plain, nil)
+	require.NoError(t, err)
+	_, err = env.im.ImportPackage(ctx, plain, nil)
+	require.NoError(t, err)
+	plainRec, err := env.st.GetPackage(ctx, "plain-app-1.0.0-1")
+	require.NoError(t, err)
+	require.Equal(t, string(pkgsign.TrustUnsigned), plainRec.Trust)
+
+	_, priv := newTrustedKey(t, env.st, "publisher")
+	signedArchive := buildTestPackage(t, "signed-app", "1.0.0", entries, nil)
+	sig, err := pkgsign.Sign(signedArchive, priv)
+	require.NoError(t, err)
+	sp, err := env.im.ImportPackage(ctx, signedArchive, sig)
+	require.NoError(t, err)
+	require.Equal(t, "signed-app-1.0.0-1", sp.ID())
+	_, err = env.im.ImportPackage(ctx, signedArchive, sig)
+	require.NoError(t, err)
+	signedRec, err := env.st.GetPackage(ctx, sp.ID())
+	require.NoError(t, err)
+	require.Equal(t, string(pkgsign.TrustSigned), signedRec.Trust)
+	list, err := env.st.ListPackages(ctx)
+	require.NoError(t, err)
+	require.Len(t, list, 4)
 }

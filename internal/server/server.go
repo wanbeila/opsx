@@ -96,9 +96,10 @@ type Options struct {
 	// mounted regardless of this setting.
 	UIEnabled *bool
 
-	// AllowUnsignedPackages permits importing packages without a
-	// signature. It defaults to false (reject unsigned packages);
-	// unsigned packages carrying scripts/ are rejected regardless.
+	// AllowUnsignedPackages seeds the allow_unsigned_packages setting to
+	// "true" when that setting is not stored yet. The importer reads the
+	// setting on each import. Unsigned packages carrying scripts/ are
+	// rejected regardless. The zero value leaves an unset setting false.
 	AllowUnsignedPackages bool
 
 	// AgentStage replaces one agent binary when a person calls
@@ -257,13 +258,26 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	go s.runAlerts(ev)
 	s.tasks = task.NewService(st, taskSessionLookup{srv: s}, o.Logger, task.WithReconcileWindow(o.ReconcileWindow))
 	s.artifacts = artifact.NewService(filepath.Join(o.DataDir, "artifacts"), st)
-	s.importer = pkgimport.NewImporter(st, s.artifacts, o.AllowUnsignedPackages)
 	fail := func(err error) (*Server, error) {
 		s.cancel()
 		db.Close()
 		st.Close()
 		return nil, err
 	}
+	if o.AllowUnsignedPackages {
+		_, getErr := st.GetSetting(ctx, api.SettingAllowUnsignedPackages)
+		if errors.Is(getErr, store.ErrNotFound) {
+			if putErr := st.PutSetting(ctx, api.SettingAllowUnsignedPackages, "true"); putErr != nil {
+				return fail(putErr)
+			}
+		} else if getErr != nil {
+			return fail(getErr)
+		}
+	}
+	s.importer = pkgimport.NewDynamicImporter(st, s.artifacts, func(c context.Context) bool {
+		v, getErr := st.GetSetting(c, api.SettingAllowUnsignedPackages)
+		return getErr == nil && v == "true"
+	})
 
 	key, err := loadMasterKey(ctx, st, o.MasterKeyFile)
 	if err != nil {
@@ -725,7 +739,9 @@ func (s *Server) Artifacts() *artifact.Service {
 }
 
 // Importer returns the package/bundle importer. Whether unsigned
-// packages are accepted follows Options.AllowUnsignedPackages.
+// packages are accepted follows the allow_unsigned_packages setting.
+// Options.AllowUnsignedPackages seeds that setting to "true" when it
+// is not stored yet.
 func (s *Server) Importer() *pkgimport.Importer {
 	return s.importer
 }

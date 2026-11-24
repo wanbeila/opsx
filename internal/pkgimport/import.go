@@ -68,6 +68,9 @@ var (
 	// ErrUnsignedScripts reports an unsigned package carrying scripts/,
 	// which is rejected regardless of configuration.
 	ErrUnsignedScripts = errors.New("pkgimport: unsigned package contains scripts")
+	// ErrPackageProtected reports an import that would overwrite a builtin
+	// package or a package referenced by a deployment or adoption.
+	ErrPackageProtected = errors.New("pkgimport: package cannot be overwritten")
 	// ErrUntrustedKey reports a package signature whose key_id is not in
 	// the trusted keys table.
 	ErrUntrustedKey = errors.New("pkgimport: signature key not trusted")
@@ -79,17 +82,28 @@ var (
 
 // Importer imports packages and bundles into the control plane.
 type Importer struct {
-	st            *store.Store
-	arts          *artifact.Service
-	allowUnsigned bool
+	st              *store.Store
+	arts            *artifact.Service
+	allowUnsignedFn func(context.Context) bool
 }
 
 // NewImporter creates an importer backed by st (packages and trusted keys)
 // and arts (artifact bytes). When allowUnsigned is false, packages without a
 // signature file are rejected; unsigned packages with scripts are always
-// rejected.
+// rejected. The decision is fixed for the lifetime of the importer.
 func NewImporter(st *store.Store, arts *artifact.Service, allowUnsigned bool) *Importer {
-	return &Importer{st: st, arts: arts, allowUnsigned: allowUnsigned}
+	return NewDynamicImporter(st, arts, func(context.Context) bool { return allowUnsigned })
+}
+
+// NewDynamicImporter is NewImporter with a per-import allow-unsigned
+// decision. allowUnsigned is called for every unsigned package. A nil
+// function rejects unsigned packages. Unsigned packages with scripts are
+// always rejected.
+func NewDynamicImporter(st *store.Store, arts *artifact.Service, allowUnsigned func(context.Context) bool) *Importer {
+	if allowUnsigned == nil {
+		allowUnsigned = func(context.Context) bool { return false }
+	}
+	return &Importer{st: st, arts: arts, allowUnsignedFn: allowUnsigned}
 }
 
 // ImportPackage imports a single .opsx archive (tar.gz). sigFile is the
@@ -99,7 +113,9 @@ func NewImporter(st *store.Store, arts *artifact.Service, allowUnsigned bool) *I
 // artifact must already exist in the artifact store. On success the package
 // record (original manifest and lock bytes plus the templates/ contents as a
 // JSON map) is stored and the parsed package returned. Re-importing the same
-// package id replaces the previous record.
+// package id replaces the previous record, unless that record has trust
+// "builtin" or a deployment or adoption references it, in which case the
+// import returns ErrPackageProtected.
 func (im *Importer) ImportPackage(ctx context.Context, archive, sigFile []byte) (pkgformat.Package, error) {
 	p, rec, err := im.preparePackage(ctx, archive, sigFile)
 	if err != nil {
@@ -313,7 +329,7 @@ func (im *Importer) preparePackage(ctx context.Context, archive, sigFile []byte)
 		trust = pkgsign.TrustSigned
 		signerKeyID = keyID
 	} else {
-		if !im.allowUnsigned {
+		if !im.allowUnsignedFn(ctx) {
 			return pkgformat.Package{}, store.PackageRecord{},
 				fmt.Errorf("%w: provide a signature or enable allow_unsigned", ErrUnsignedRejected)
 		}
@@ -383,6 +399,25 @@ func (im *Importer) preparePackage(ctx context.Context, archive, sigFile []byte)
 		sort.Strings(shas)
 		return pkgformat.Package{}, store.PackageRecord{},
 			fmt.Errorf("pkgimport: package %s requires artifacts missing from the store: %s", p.ID(), strings.Join(shas, ", "))
+	}
+
+	existing, err := im.st.GetPackage(ctx, p.ID())
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return pkgformat.Package{}, store.PackageRecord{}, err
+	}
+	if err == nil {
+		nextRevision := p.Metadata.Revision + 1
+		if existing.Trust == "builtin" {
+			return pkgformat.Package{}, store.PackageRecord{}, fmt.Errorf("%w: package %s has trust builtin; import revision %d instead", ErrPackageProtected, p.ID(), nextRevision)
+		}
+		usage, err := im.st.PackageUsage(ctx, p.ID())
+		if err != nil {
+			return pkgformat.Package{}, store.PackageRecord{}, err
+		}
+		if usage.InRuntimeUse() {
+			refs := append(append([]string{}, usage.Deployments...), usage.Adoptions...)
+			return pkgformat.Package{}, store.PackageRecord{}, fmt.Errorf("%w: package %s is referenced by %s; import revision %d instead", ErrPackageProtected, p.ID(), strings.Join(refs, ", "), nextRevision)
+		}
 	}
 
 	rec := store.PackageRecord{

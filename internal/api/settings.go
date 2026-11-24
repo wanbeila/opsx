@@ -32,6 +32,11 @@ import (
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
+// SettingAllowUnsignedPackages permits importing packages that have no
+// signature file. The only accepted values are "true" and "false".
+// Unsigned packages that contain scripts/ are rejected either way.
+const SettingAllowUnsignedPackages = "allow_unsigned_packages"
+
 // settingDefaults are the configurable control-plane settings and their
 // default values. They are persisted in the settings table; server-level
 // options (TSDB, heartbeat, certificate) take effect on the next restart,
@@ -57,6 +62,7 @@ var settingDefaults = map[string]string{
 	auth.SettingOIDCRedirectURL:  "",
 	auth.SettingLDAPURL:          "",
 	auth.SettingLDAPBindDN:       "",
+	SettingAllowUnsignedPackages: "false",
 }
 
 // getSettingsHandler serves GET /api/v1/settings: the current effective
@@ -177,6 +183,10 @@ func validateSetting(key, val string) error {
 		return validateLDAPURL(val)
 	case auth.SettingOIDCClientID, auth.SettingOIDCClientSecret, auth.SettingLDAPBindDN:
 		return nil
+	case SettingAllowUnsignedPackages:
+		if val != "true" && val != "false" {
+			return fmt.Errorf("%s must be \"true\" or \"false\"", SettingAllowUnsignedPackages)
+		}
 	}
 	return nil
 }
