@@ -108,18 +108,31 @@ func NewValidateContext(p *pkgformat.Package, arch string) ValidateContext {
 // from p. Templates are checked in sorted name order; the first failure
 // is returned wrapped with the template name.
 func ValidateTemplates(p *pkgformat.Package, templates map[string]string) error {
+	_, err := RenderValidateTemplates(p, templates)
+	return err
+}
+
+// RenderValidateTemplates renders every template the same way as
+// ValidateTemplates: sorted name order, NewValidateContext(p, "amd64").
+// On success it returns the rendered text keyed by template name. On
+// failure it returns a nil map and an error wrapped as
+// render: template %q: %w. ValidateTemplates returns that same error.
+func RenderValidateTemplates(p *pkgformat.Package, templates map[string]string) (map[string]string, error) {
 	ctx := NewValidateContext(p, "amd64")
 	names := make([]string, 0, len(templates))
 	for name := range templates {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	out := make(map[string]string, len(names))
 	for _, name := range names {
-		if _, err := Render(templates[name], ctx); err != nil {
-			return fmt.Errorf("render: template %q: %w", name, err)
+		rendered, err := Render(templates[name], ctx)
+		if err != nil {
+			return nil, fmt.Errorf("render: template %q: %w", name, err)
 		}
+		out[name] = rendered
 	}
-	return nil
+	return out, nil
 }
 
 // paramDefaults extracts properties.*.default from a params JSON Schema

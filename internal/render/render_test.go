@@ -213,3 +213,59 @@ metadata: { name: bare, version: 0.1.0, revision: 1 }
 		}))
 	})
 }
+
+func TestRenderValidateTemplatesReturnsOutputs(t *testing.T) {
+	p, err := pkgformat.ParsePackage([]byte(validatePkgYAML))
+	require.NoError(t, err)
+
+	templates := map[string]string{
+		"templates/env.tmpl": `DATA_ROOT={{ .Params.data_root }}
+LOG_MAX_FILE={{ .Params.log_max_file }}
+MIRRORS={{ toJson .Params.mirrors }}
+VERSION={{ .Version }} ARCH={{ .Arch }}
+RELEASE={{ .Instance.Release }} SHARED={{ .Instance.Shared }} CURRENT={{ .Instance.Current }}
+NODE={{ hostport .Node.IP 9100 }}`,
+		"templates/required.tmpl": `{{ required "data_root must be set" .Params.data_root }}`,
+		"templates/default.tmpl":  `{{ default "fallback" .Params.data_root }}`,
+	}
+	got, err := RenderValidateTemplates(p, templates)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{
+		"templates/env.tmpl": `DATA_ROOT=/data/demo
+LOG_MAX_FILE=3
+MIRRORS=[]
+VERSION=1.2.3 ARCH=amd64
+RELEASE=/opt/opsx/apps/validate/releases/1.2.3-2 SHARED=/opt/opsx/apps/validate/shared CURRENT=/opt/opsx/apps/validate/current
+NODE=127.0.0.1:9100`,
+		"templates/required.tmpl": "/data/demo",
+		"templates/default.tmpl":  "/data/demo",
+	}, got)
+	require.NoError(t, ValidateTemplates(p, templates))
+
+	t.Run("missing default", func(t *testing.T) {
+		templates := map[string]string{
+			"templates/a-missing.tmpl": `{{ .Params.no_default }}`,
+			"templates/z-ok.tmpl":      `{{ .Params.data_root }}`,
+		}
+		got, err := RenderValidateTemplates(p, templates)
+		require.Nil(t, got)
+		require.Error(t, err)
+		require.ErrorContains(t, err, `render: template "templates/a-missing.tmpl"`)
+		require.NotContains(t, err.Error(), "templates/z-ok.tmpl")
+		vErr := ValidateTemplates(p, templates)
+		require.EqualError(t, vErr, err.Error())
+	})
+
+	t.Run("disallowed function", func(t *testing.T) {
+		templates := map[string]string{
+			"templates/env.tmpl": `{{ env "HOME" }}`,
+		}
+		got, err := RenderValidateTemplates(p, templates)
+		require.Nil(t, got)
+		require.Error(t, err)
+		require.ErrorContains(t, err, `render: template "templates/env.tmpl"`)
+		require.ErrorContains(t, err, "env")
+		vErr := ValidateTemplates(p, templates)
+		require.EqualError(t, vErr, err.Error())
+	})
+}
