@@ -394,6 +394,7 @@ func TestPhase1PackageEndpointsRBAC(t *testing.T) {
 
 	mutating := []struct{ method, path string }{
 		{http.MethodDelete, "/api/v1/packages/pkg-1"},
+		{http.MethodPost, "/api/v1/packages/build"},
 		{http.MethodPost, "/api/v1/packages/sign"},
 		{http.MethodPost, "/api/v1/artifacts"},
 		{http.MethodDelete, "/api/v1/artifacts/" + sha},
@@ -412,6 +413,11 @@ func TestPhase1PackageEndpointsRBAC(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code, "readonly can list signing keys")
+
+	req = withSession(httptest.NewRequest(http.MethodPost, "/api/v1/packages/validate", nil), reader)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code, "readonly can validate packages, body: %s", w.Body.String())
 
 	for _, rt := range mutating {
 		req := withSession(httptest.NewRequest(rt.method, rt.path, nil), release)

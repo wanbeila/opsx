@@ -104,8 +104,10 @@ type RouterOptions struct {
 	// clear-previous). When nil, they return 501 until the sitesecret
 	// service is wired in.
 	SiteSecrets *sitesecret.Service
-	// Packages backs POST /api/v1/packages/import. When nil, that
-	// endpoint returns 501 until the package importer is wired in.
+	// Packages backs POST /api/v1/packages/import and
+	// POST /api/v1/packages/build when mode is import. When nil, those
+	// import paths return 501 until the package importer is wired in.
+	// Download builds do not use it.
 	Packages *pkgimport.Importer
 	// Artifacts backs GET /api/v1/artifacts (metadata list). When nil,
 	// that endpoint returns 501 until the artifact service is wired in.
@@ -288,6 +290,8 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/packages/{id}", requireAction(st, "package.read", getPackageHandler(st)).ServeHTTP)
 		r.Delete("/packages/{id}", requireAction(st, "package.upload", deletePackageHandler(st)).ServeHTTP)
 		r.Post("/packages/import", requireAction(st, "package.upload", importPackageHandler(opts.Packages, st)).ServeHTTP)
+		r.Post("/packages/validate", requireAction(st, "package.read", validatePackageHandler(st)).ServeHTTP)
+		r.Post("/packages/build", requireAction(st, "package.upload", buildPackageHandler(opts.Packages, st, opts.MasterKey)).ServeHTTP)
 		r.Post("/packages/sign", requireAction(st, "package.upload", signPackageHandler(st, opts.MasterKey)).ServeHTTP)
 		// Batch deployment creates one preflighted task per node; the
 		// preview renders steps/files/preflight without side effects.

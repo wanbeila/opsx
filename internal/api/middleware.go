@@ -181,6 +181,7 @@ var auditActions = map[string]string{
 	"POST /api/v1/signing-keys":                                    "signingkey.create",
 	"DELETE /api/v1/signing-keys/{key_id}":                         "signingkey.delete",
 	"POST /api/v1/packages/sign":                                   "package.sign",
+	"POST /api/v1/packages/build":                                  "package.build",
 	"POST /api/v1/backup":                                          "backup.create",
 	"PUT /api/v1/settings":                                         "settings.update",
 	"POST /api/v1/separation/enable":                               "separation.enable",

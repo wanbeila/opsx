@@ -89,6 +89,8 @@ func TestOpenAPISpecCoversAllRoutes(t *testing.T) {
 		{http.MethodGet, "/api/v1/packages/{id}"},
 		{http.MethodDelete, "/api/v1/packages/{id}"},
 		{http.MethodPost, "/api/v1/packages/import"},
+		{http.MethodPost, "/api/v1/packages/validate"},
+		{http.MethodPost, "/api/v1/packages/build"},
 		{http.MethodPost, "/api/v1/packages/sign"},
 		{http.MethodGet, "/api/v1/artifacts"},
 		{http.MethodPost, "/api/v1/artifacts"},

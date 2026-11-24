@@ -972,6 +972,115 @@ const openAPISpec = `{
         }
       }
     },
+    "/api/v1/packages/validate": {
+      "post": {
+        "tags": ["packages"],
+        "summary": "校验安装包源并预览渲染结果",
+        "description": "校验 package.yaml、artifacts.lock、模板与 scripts/templates 路径，并返回渲染后的模板、缺失制品与目标包的占用情况。制品缺失不会让 valid 变为 false，仍返回 200。清单、锁、模板或路径错误（含路径穿越）返回 400，error 为错误文本。存储或上下文失败返回 500。需要 package.read。",
+        "operationId": "validatePackage",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PackageSource" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "预览成功。valid 为 true 时制品仍可能缺失。",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PackageValidation" }
+              }
+            }
+          },
+          "400": {
+            "description": "清单、锁、模板或路径校验失败",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/packages/build": {
+      "post": {
+        "tags": ["packages"],
+        "summary": "构建安装包，可选 TOTP 签名后下载或导入",
+        "description": "用与校验接口相同的源构建确定性 .opsx。mode 为 download 或 import。省略 sign 或 sign 为 null 时不签名。sign.key_id 为空、mode 非法或 JSON 非法返回 400，且不消耗 TOTP。校验失败返回 400，发生在 TOTP 之前。未签名 download 返回 application/gzip，Content-Disposition 为 <id>.opsx。未签名 import 调用导入器：含 scripts/ 的未签名包返回 400（即使允许未签名包），未配置导入器返回 501，覆盖正在使用的包返回 409。签名时先查托管密钥（不存在返回 404，不消耗 TOTP），再校验 totp_code，然后签名。签名 download 返回 application/zip，文件名为 <id>-signed.zip，内含 <id>.opsx 与 <id>.opsx.sig。签名 import 把归档和签名交给导入器；密钥未受信时返回 400，受信时 trust 为 signed，含 scripts/ 且禁止未签名包时也可以成功。正文超过 256 MiB 返回 400。动态码无效或重复使用返回 401。本接口不把公钥写入受信表。审计动作为 package.build。需要 package.upload。",
+        "operationId": "buildPackage",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PackageBuildRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "download 返回归档字节；import 返回已入库的包摘要",
+            "headers": {
+              "Content-Disposition": {
+                "description": "download 时为 attachment; filename=\"<id>.opsx\" 或 \"<id>-signed.zip\"，并带 filename*=UTF-8''",
+                "schema": { "type": "string" }
+              }
+            },
+            "content": {
+              "application/gzip": {
+                "schema": { "type": "string", "format": "binary", "description": "未签名 .opsx（gzip）" }
+              },
+              "application/zip": {
+                "schema": { "type": "string", "format": "binary", "description": "已签名 zip，含 .opsx 与 .opsx.sig" }
+              },
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PackageResponse" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": {
+            "description": "签名密钥不存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "409": {
+            "description": "目标包为内置包或正被部署/迁移计划引用，不能覆盖",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "mode=import 且未配置包导入器",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/packages/deploy": {
       "post": {
         "tags": ["packages"],
@@ -3853,6 +3962,87 @@ const openAPISpec = `{
         "required": ["package"],
         "properties": {
           "package": { "$ref": "#/components/schemas/PackageSummary" }
+        }
+      },
+      "PackageSource": {
+        "type": "object",
+        "required": ["manifest", "lock"],
+        "properties": {
+          "manifest": { "type": "string", "description": "package.yaml 原文" },
+          "lock": { "type": "string", "description": "artifacts.lock 原文" },
+          "templates": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "模板成员，键必须以 templates/ 开头"
+          },
+          "scripts": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "脚本成员，键必须以 scripts/ 开头"
+          }
+        }
+      },
+      "PackageBuildSign": {
+        "type": "object",
+        "required": ["key_id", "totp_code"],
+        "properties": {
+          "key_id": { "type": "string", "description": "托管签名密钥 ID。空字符串返回 400，且不消耗 TOTP" },
+          "totp_code": { "type": "string", "description": "6 位 TOTP 动态码。无效或已使用返回 401" }
+        }
+      },
+      "PackageBuildRequest": {
+        "type": "object",
+        "required": ["manifest", "lock", "mode"],
+        "properties": {
+          "manifest": { "type": "string", "description": "package.yaml 原文" },
+          "lock": { "type": "string", "description": "artifacts.lock 原文" },
+          "templates": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "模板成员，键必须以 templates/ 开头"
+          },
+          "scripts": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "脚本成员，键必须以 scripts/ 开头"
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["download", "import"],
+            "description": "download 返回字节；import 写入包库"
+          },
+          "sign": { "$ref": "#/components/schemas/PackageBuildSign", "description": "省略或 null 表示不签名" }
+        }
+      },
+      "PackageUsage": {
+        "type": "object",
+        "required": ["deployments", "adoptions", "bundles"],
+        "properties": {
+          "deployments": { "type": "array", "items": { "type": "string" } },
+          "adoptions": { "type": "array", "items": { "type": "string" } },
+          "bundles": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "PackageValidation": {
+        "type": "object",
+        "required": ["valid", "target_id", "errors", "missing_artifacts", "rendered_templates", "has_scripts", "existing_status", "used_by"],
+        "properties": {
+          "valid": { "type": "boolean", "description": "清单、锁、模板与路径均通过时为 true。缺失制品不改变该值" },
+          "target_id": { "type": "string", "description": "目标包 ID（name-version-revision）；清单无法解析时为空" },
+          "errors": { "type": "array", "items": { "type": "string" } },
+          "missing_artifacts": { "type": "array", "items": { "type": "string" }, "description": "锁中引用但库里没有的制品 SHA-256" },
+          "rendered_templates": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "渲染后的模板正文"
+          },
+          "has_scripts": { "type": "boolean" },
+          "existing_status": {
+            "type": "string",
+            "enum": ["none", "replaceable", "in_use", "builtin"],
+            "description": "目标包在库中的状态"
+          },
+          "used_by": { "$ref": "#/components/schemas/PackageUsage" }
         }
       },
       "PackageDetail": {
