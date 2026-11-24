@@ -200,7 +200,6 @@ function assignParams(doc: Document, properties: JsonObject): void {
   const current = doc.getIn(['params', 'properties'])
   if (current === undefined && Object.keys(properties).length === 0) return
   if (current !== undefined && same(plain(current), properties)) return
-  if (!doc.hasIn(['params', 'type'])) doc.setIn(['params', 'type'], 'object')
   doc.setIn(['params', 'properties'], properties)
 }
 
