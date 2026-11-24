@@ -257,7 +257,7 @@ func TestSignPackageDetachedAndVerifyImport(t *testing.T) {
 	h.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
 	require.Contains(t, w.Header().Get("Content-Type"), "application/json")
-	require.Equal(t, `attachment; filename="hooked.sig"`, w.Header().Get("Content-Disposition"))
+	require.Equal(t, `attachment; filename="hooked.sig"; filename*=UTF-8''hooked.sig`, w.Header().Get("Content-Disposition"))
 	sig := append([]byte(nil), w.Body.Bytes()...)
 	require.NoError(t, pkgsign.Verify(archive, sig, pub))
 
@@ -310,12 +310,53 @@ func TestSignPackageDetachedAndVerifyImport(t *testing.T) {
 	entries, err := audit.List(context.Background(), st, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), 0)
 	require.NoError(t, err)
 	actions := map[string]bool{}
+	var deleteTarget string
 	for _, e := range entries {
 		if e.Result == "success" {
 			actions[e.Action] = true
+			if e.Action == "signingkey.delete" {
+				deleteTarget = e.TargetID
+			}
 		}
 	}
 	require.True(t, actions["signingkey.create"], "signingkey.create audit entry missing")
 	require.True(t, actions["package.sign"], "package.sign audit entry missing")
 	require.True(t, actions["signingkey.delete"], "signingkey.delete audit entry missing")
+	require.Equal(t, created.Key.KeyID, deleteTarget)
+}
+
+func TestSignPackageKeepsNonASCIIDownloadName(t *testing.T) {
+	st := openTestStore(t)
+	key := testMasterKey(t)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, MasterKey: key})
+	sess := newSession(t, st)
+	raw := confirmUserTotp(t, st, key, "admin")
+	codes := totpCodesAhead(t, raw, 2)
+
+	w := postPkgJSON(t, h, sess, "/api/v1/signing-keys", map[string]any{
+		"name":       "publisher",
+		"totp_code":  codes[0],
+		"auto_trust": true,
+	})
+	require.Equal(t, http.StatusCreated, w.Code, "body: %s", w.Body.String())
+	var created struct {
+		Key struct {
+			KeyID     string `json:"key_id"`
+			PubKeyPEM string `json:"pubkey_pem"`
+		} `json:"key"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
+	pub, err := parseEd25519PubPEM([]byte(created.Key.PubKeyPEM))
+	require.NoError(t, err)
+
+	archive := []byte("not-a-real-archive")
+	req := signPkgRequest(t, sess, "发布包.opsx", archive, created.Key.KeyID, codes[1])
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	disp := w.Header().Get("Content-Disposition")
+	require.NotContains(t, disp, `\u`)
+	require.Contains(t, disp, `filename="package.sig"`)
+	require.Contains(t, disp, "filename*=UTF-8''%E5%8F%91%E5%B8%83%E5%8C%85.sig")
+	require.NoError(t, pkgsign.Verify(archive, w.Body.Bytes(), pub))
 }

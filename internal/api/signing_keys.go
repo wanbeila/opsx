@@ -291,7 +291,7 @@ func signPackageHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", sigDownloadName(filename)))
+		w.Header().Set("Content-Disposition", contentDispositionAttachment(sigDownloadName(filename)))
 		w.WriteHeader(http.StatusOK)
 		if _, err := w.Write(sig); err != nil {
 			slog.Error("api: write package signature", "key_id", rec.KeyID, "error", err)
@@ -402,4 +402,52 @@ func sigDownloadName(filename string) string {
 		base = "package"
 	}
 	return base + ".sig"
+}
+
+// contentDispositionAttachment names the detached signature. filename is
+// an ASCII quoted fallback (package.sig when the real name is not ASCII).
+// filename* carries the real UTF-8 name so a base such as 发布包 is not
+// escaped as \uXXXX.
+func contentDispositionAttachment(downloadName string) string {
+	fallback := downloadName
+	if !asciiDispositionName(downloadName) {
+		fallback = "package.sig"
+	}
+	return fmt.Sprintf("attachment; filename=%q; filename*=UTF-8''%s", fallback, rfc5987Encode(downloadName))
+}
+
+func asciiDispositionName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c < 0x20 || c > 0x7e || c == '"' || c == '\\' || c == ';' {
+			return false
+		}
+	}
+	return true
+}
+
+// rfc5987Encode percent-encodes UTF-8 bytes that are not RFC 5987 attr-chars.
+func rfc5987Encode(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if rfc5987AttrChar(c) {
+			b.WriteByte(c)
+			continue
+		}
+		fmt.Fprintf(&b, "%%%02X", c)
+	}
+	return b.String()
+}
+
+func rfc5987AttrChar(c byte) bool {
+	switch {
+	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		return true
+	default:
+		return strings.ContainsRune("!#$&+-.^_`|~", rune(c))
+	}
 }

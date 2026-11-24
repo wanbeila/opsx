@@ -911,7 +911,7 @@ const openAPISpec = `{
       "post": {
         "tags": ["packages"],
         "summary": "分离签名安装包",
-        "description": "使用已托管的签名密钥对上传的 .opsx 归档做 ed25519 分离签名。调用者必须已开启 TOTP，并在 totp_code 字段（或请求头 X-TOTP-Code）提供尚未使用过的 6 位动态码。归档不超过 256 MiB。成功时响应体就是签名文件 JSON（v/key_id/sig），Content-Type 为 application/json，Content-Disposition 为 attachment; filename=\"<归档主名>.sig\"。未登记的 key_id 返回 404。同一动态码不能重复使用。",
+        "description": "使用已托管的签名密钥对上传的 .opsx 归档做 ed25519 分离签名。调用者必须已开启 TOTP，并在 totp_code 字段（或请求头 X-TOTP-Code）提供尚未使用过的 6 位动态码。归档不超过 256 MiB。成功时响应体就是签名文件 JSON（v/key_id/sig），Content-Type 为 application/json。Content-Disposition 同时给出 ASCII filename 回退（非 ASCII 主名为 package.sig）和 filename*=UTF-8'' 百分号编码的真实主名（如 发布包.sig）。未登记的 key_id 返回 404。同一动态码不能重复使用。",
         "operationId": "signPackage",
         "security": [
           { "sessionCookie": [], "csrfToken": [] }
@@ -947,7 +947,7 @@ const openAPISpec = `{
             "description": "分离签名文件",
             "headers": {
               "Content-Disposition": {
-                "description": "attachment; filename=\"<归档主名>.sig\"",
+                "description": "attachment; filename=\"<ASCII 回退>.sig\"; filename*=UTF-8''<百分号编码的真实主名>.sig",
                 "schema": { "type": "string" }
               }
             },

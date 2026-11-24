@@ -371,10 +371,11 @@ func auditAction(r *http.Request) string {
 
 // auditTargetID picks the resource identifier from the matched route:
 // most routes use {id}, config groups and external services use {name},
-// site secrets use {key}, and artifact deletion uses {sha256}. Routes
-// without any of them (e.g. collection creates) record an empty target.
+// site secrets use {key}, signing and trusted keys use {key_id}, and
+// artifact deletion uses {sha256}. Routes without any of them (e.g.
+// collection creates) record an empty target.
 func auditTargetID(r *http.Request) string {
-	for _, param := range []string{"id", "name", "key", "username", "sha256"} {
+	for _, param := range []string{"id", "name", "key", "key_id", "username", "sha256"} {
 		if v := chi.URLParam(r, param); v != "" {
 			return v
 		}
