@@ -14,7 +14,7 @@ import {
 } from 'antd'
 import dayjs, { type Dayjs } from 'dayjs'
 import {
-  apiErrorMessage,
+  notifyError,
   listAuditLogs,
   verifyAuditChain,
   type AuditLogView,
@@ -32,7 +32,15 @@ const actionOptions = [
   { value: 'task.create', label: 'task.create · 创建任务' },
   { value: 'task.cancel', label: 'task.cancel · 取消任务' },
   { value: 'package.import', label: 'package.import · 导入安装包' },
+  { value: 'package.delete', label: 'package.delete · 删除安装包' },
+  { value: 'package.sign', label: 'package.sign · 签名安装包' },
+  { value: 'package.build', label: 'package.build · 制作安装包' },
   { value: 'package.deploy', label: 'package.deploy · 部署安装包' },
+  { value: 'artifact.upload', label: 'artifact.upload · 上传制品' },
+  { value: 'artifact.delete', label: 'artifact.delete · 删除制品' },
+  { value: 'bundle.import', label: 'bundle.import · 导入离线包' },
+  { value: 'signingkey.create', label: 'signingkey.create · 创建签名密钥' },
+  { value: 'signingkey.delete', label: 'signingkey.delete · 删除签名密钥' },
   { value: 'baseline.apply', label: 'baseline.apply · 应用基线' },
   { value: 'trustedkey.add', label: 'trustedkey.add · 添加信任密钥' },
   { value: 'trustedkey.remove', label: 'trustedkey.remove · 移除信任密钥' },
@@ -49,7 +57,15 @@ const actionColors: Record<string, string> = {
   'task.create': 'geekblue',
   'task.cancel': 'geekblue',
   'package.import': 'cyan',
+  'package.delete': 'red',
+  'package.sign': 'cyan',
+  'package.build': 'cyan',
   'package.deploy': 'blue',
+  'artifact.upload': 'geekblue',
+  'artifact.delete': 'red',
+  'bundle.import': 'cyan',
+  'signingkey.create': 'magenta',
+  'signingkey.delete': 'magenta',
   'baseline.apply': 'green',
   'trustedkey.add': 'magenta',
   'trustedkey.remove': 'magenta',
@@ -97,7 +113,7 @@ export default function Audit() {
       const res = await listAuditLogs(params)
       setLogs(res.data.logs ?? [])
     } catch (err) {
-      message.error(apiErrorMessage(err, '加载审计日志失败'))
+      notifyError(message, err, '加载审计日志失败')
     } finally {
       setLoading(false)
     }
@@ -117,7 +133,7 @@ export default function Audit() {
         message.error(res.data.error || '哈希链校验未通过')
       }
     } catch (err) {
-      message.error(apiErrorMessage(err, '哈希链校验失败'))
+      notifyError(message, err, '哈希链校验失败')
     } finally {
       setVerifying(false)
     }
@@ -272,7 +288,7 @@ export default function Audit() {
         <Select
           allowClear
           placeholder="全部动作"
-          style={{ width: 240 }}
+          style={{ width: 320 }}
           value={actionFilter}
           onChange={setActionFilter}
           options={actionOptions}

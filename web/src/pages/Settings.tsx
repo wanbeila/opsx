@@ -16,7 +16,7 @@ import {
   message,
 } from 'antd'
 import {
-  apiErrorMessage,
+  notifyError,
   createEnvironment,
   getEnvironments,
   getSettings,
@@ -55,6 +55,12 @@ interface SettingsForm {
   oidc_redirect_url: string
   ldap_url: string
   ldap_bind_dn: string
+  password_min_length: number
+  password_require_upper: boolean
+  password_require_lower: boolean
+  password_require_digit: boolean
+  password_require_special: boolean
+  allow_unsigned_packages: boolean
 }
 
 const WEEKDAYS = [
@@ -79,6 +85,14 @@ interface WindowJSON {
 interface FreezeJSON {
   frozen?: boolean
   reason?: string
+}
+
+interface PasswordPolicyJSON {
+  min_length?: number
+  upper?: boolean
+  lower?: boolean
+  digit?: boolean
+  special?: boolean
 }
 
 function parseJSON<T>(raw: string | undefined, fallback: T): T {
@@ -126,6 +140,26 @@ function toFormValues(settings: SettingsMap, defaults: SettingsMap): SettingsFor
     oidc_redirect_url: pick('oidc_redirect_url'),
     ldap_url: pick('ldap_url'),
     ldap_bind_dn: pick('ldap_bind_dn'),
+    ...passwordFields(pick('password_policy')),
+    allow_unsigned_packages: pick('allow_unsigned_packages') === 'true',
+  }
+}
+
+function passwordFields(raw: string) {
+  const policy = parseJSON<PasswordPolicyJSON>(raw, {
+    min_length: 12,
+    upper: true,
+    lower: true,
+    digit: true,
+    special: true,
+  })
+  const length = policy.min_length ?? 12
+  return {
+    password_min_length: length >= 8 && length <= 128 ? length : 12,
+    password_require_upper: policy.upper !== false,
+    password_require_lower: policy.lower !== false,
+    password_require_digit: policy.digit !== false,
+    password_require_special: policy.special !== false,
   }
 }
 
@@ -241,7 +275,7 @@ export default function Settings() {
       const envRes = await getEnvironments()
       setEnvironments((envRes.data.environments ?? []).map(draftFrom))
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '加载系统设置失败'))
+      notifyError(messageApi, err, '加载系统设置失败')
     } finally {
       setLoading(false)
     }
@@ -296,6 +330,14 @@ export default function Settings() {
           reason: values.change_freeze_reason.trim(),
         }),
         drift_interval: String(values.drift_interval),
+        password_policy: JSON.stringify({
+          min_length: values.password_min_length,
+          upper: values.password_require_upper,
+          lower: values.password_require_lower,
+          digit: values.password_require_digit,
+          special: values.password_require_special,
+        }),
+        allow_unsigned_packages: values.allow_unsigned_packages ? 'true' : 'false',
       })
       const nextDefaults = res.data.defaults ?? {}
       const nextSettings = res.data.settings ?? {}
@@ -309,7 +351,7 @@ export default function Settings() {
       setEnvironments((envRes.data.environments ?? []).map(draftFrom))
       messageApi.success('设置已保存')
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '保存设置失败'))
+      notifyError(messageApi, err, '保存设置失败')
     } finally {
       setSaving(false)
     }
@@ -333,7 +375,7 @@ export default function Settings() {
       setEnvironments((envRes.data.environments ?? []).map(draftFrom))
       messageApi.success('环境已添加')
     } catch (err) {
-      messageApi.error(apiErrorMessage(err, '添加环境失败'))
+      notifyError(messageApi, err, '添加环境失败')
     } finally {
       setSaving(false)
     }
@@ -462,6 +504,36 @@ export default function Settings() {
                   style={{ marginBottom: 0 }}
                 >
                   <Input placeholder="30d" />
+                </Form.Item>
+              </Card>
+            </Col>
+
+            <Col xs={24} lg={12}>
+              <Card title="密码复杂度">
+                <Form.Item
+                  label="最少长度"
+                  name="password_min_length"
+                  rules={[{ required: true, type: 'number', min: 8, max: 128, message: '长度需在 8 到 128 之间' }]}
+                  extra="保存后，新建用户和厂商账号按这里的规则校验。已经设好的密码不会被重新检查。"
+                >
+                  <InputNumber min={8} max={128} step={1} precision={0} style={{ width: '100%' }} />
+                </Form.Item>
+                <Form.Item label="必须包含大写字母" name="password_require_upper" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+                <Form.Item label="必须包含小写字母" name="password_require_lower" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+                <Form.Item label="必须包含数字" name="password_require_digit" valuePropName="checked">
+                  <Switch />
+                </Form.Item>
+                <Form.Item
+                  label="必须包含特殊字符"
+                  name="password_require_special"
+                  valuePropName="checked"
+                  style={{ marginBottom: 0 }}
+                >
+                  <Switch />
                 </Form.Item>
               </Card>
             </Col>
@@ -680,9 +752,17 @@ export default function Settings() {
                   name="session_idle_timeout"
                   rules={durationRules}
                   extra="管理会话空闲超过该时长后自动退出登录，如 30m"
-                  style={{ marginBottom: 0 }}
                 >
                   <Input placeholder="30m" />
+                </Form.Item>
+                <Form.Item
+                  label="允许未签名安装包"
+                  name="allow_unsigned_packages"
+                  valuePropName="checked"
+                  extra="包含 scripts/ 的未签名安装包会被无条件拒绝。开启后，其余未签名安装包可以导入。"
+                  style={{ marginBottom: 0 }}
+                >
+                  <Switch />
                 </Form.Item>
               </Card>
             </Col>

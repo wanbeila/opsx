@@ -1,4 +1,4 @@
-import axios from 'axios'
+import axios, { type AxiosError } from 'axios'
 
 // Names must match internal/auth/csrf.go on the control plane.
 const CSRF_COOKIE = '_csrf'
@@ -24,6 +24,61 @@ client.interceptors.request.use((config) => {
   }
   return config
 })
+
+let authRedirectStarted = false
+
+function isAuthRequest(url: string | undefined): boolean {
+  if (!url) return false
+  return (
+    url.includes('/auth/login') ||
+    url.includes('/auth/ldap') ||
+    url.includes('/auth/oidc') ||
+    url.includes('/init')
+  )
+}
+
+function markSilent(err: unknown) {
+  if (axios.isAxiosError(err)) {
+    ;(err as AxiosError & { opsxSilent?: boolean }).opsxSilent = true
+  }
+}
+
+export function isSilentAuthError(err: unknown): boolean {
+  return axios.isAxiosError(err) && Boolean((err as AxiosError & { opsxSilent?: boolean }).opsxSilent)
+}
+
+// redirectToLogin sends an expired session to the login page once.
+// The original path is kept so a successful login can return there.
+export function redirectToLogin() {
+  if (typeof window === 'undefined' || authRedirectStarted) return
+  const path = window.location.pathname
+  if (path === '/login' || path === '/init') return
+  authRedirectStarted = true
+  const from = window.location.pathname + window.location.search
+  window.location.assign(`/login?from=${encodeURIComponent(from)}`)
+}
+
+// loginRedirectTarget is the in-app path to open after a successful login.
+export function loginRedirectTarget(from: string | null): string {
+  if (!from || !from.startsWith('/') || from.startsWith('//') || from.startsWith('/login') || from.startsWith('/init')) {
+    return '/overview'
+  }
+  return from
+}
+
+client.interceptors.response.use(
+  (response) => response,
+  (err: unknown) => {
+    if (axios.isAxiosError(err) && err.response?.status === 401 && !isAuthRequest(err.config?.url)) {
+      const serverMsg = (err.response.data as { error?: string } | undefined)?.error
+      if (serverMsg === 'unauthorized') {
+        markSilent(err)
+        redirectToLogin()
+      }
+    }
+    return Promise.reject(err)
+  },
+)
 
 export interface LoginResponse {
   username?: string
@@ -63,12 +118,23 @@ export function initSystem(token: string, password: string) {
 
 // Maps backend error responses ({"error": msg}) to user-facing text.
 export function apiErrorMessage(err: unknown, fallback: string): string {
+  if (isSilentAuthError(err)) return ''
   if (axios.isAxiosError(err)) {
     const serverMsg = (err.response?.data as { error?: string } | undefined)?.error
+    if (serverMsg === 'unauthorized') return ''
     if (serverMsg) return serverMsg
     if (!err.response) return '无法连接服务器，请稍后重试'
   }
   return fallback
+}
+
+// notifyError surfaces an API failure unless the session just expired
+// and the page is already leaving for the login screen.
+export function notifyError(api: { error: (content: string) => void }, err: unknown, fallback: string) {
+  if (isSilentAuthError(err)) return
+  const text = apiErrorMessage(err, fallback)
+  if (!text) return
+  api.error(text)
 }
 
 // ---- Nodes (internal/api/nodes.go) ----
@@ -78,7 +144,7 @@ export interface NodeView {
   hostname: string
   role: string
   group: string
-  status: string // "online" | "offline"
+  status: string // "online" | "offline" | "stopped" | "pending"
   agent_version: string
   outdated: boolean
   last_addr: string
@@ -209,6 +275,7 @@ export interface PackageView {
   version: string
   revision: number
   trust: string // builtin|signed|unsigned
+  signer_key_id: string
   created_at: string
 }
 
@@ -268,16 +335,152 @@ export function deployPreview(packageID: string, nodeID: string, params?: Record
   })
 }
 
+// PackageUsage is the used_by object on GET /api/v1/packages/{id}.
+// Each list is always an array (empty when nothing references the package).
+export interface PackageUsage {
+  deployments: string[]
+  adoptions: string[]
+  bundles: string[]
+}
+
 // PackageDetail is served by GET /api/v1/packages/{id}: the summary plus
-// the original package.yaml (manifest) and artifacts.lock (lock) text.
+// the original package.yaml (manifest), artifacts.lock (lock) text, the
+// decoded templates map, and the deployments, adoptions, and bundles that
+// reference the package.
 export interface PackageDetail {
   package: PackageView
   manifest: string
   lock: string
+  templates: Record<string, string>
+  used_by: PackageUsage
 }
 
 export function getPackage(id: string) {
   return client.get<PackageDetail>(`/packages/${encodeURIComponent(id)}`)
+}
+
+// importPackage posts a .opsx archive and an optional detached signature.
+// Success is {package}. Re-importing the same id replaces it.
+export function importPackage(archive: File, sig?: File | null) {
+  const body = new FormData()
+  body.append('archive', archive)
+  if (sig) body.append('sig', sig)
+  return client.post<{ package: PackageView }>('/packages/import', body)
+}
+
+export function deletePackage(id: string) {
+  return client.delete(`/packages/${encodeURIComponent(id)}`)
+}
+
+// signPackage posts the .opsx archive plus key_id and totp_code.
+// The body is the detached signature bytes, with Content-Disposition set
+// by the server.
+export function signPackage(archive: File, keyId: string, totpCode: string) {
+  const body = new FormData()
+  body.append('archive', archive)
+  body.append('key_id', keyId)
+  body.append('totp_code', totpCode)
+  return client.post<Blob>('/packages/sign', body, { responseType: 'blob' })
+}
+
+export interface ArtifactView {
+  sha256: string
+  size: number
+  name: string
+  created_at: string
+}
+
+export function listArtifacts() {
+  return client.get<{ artifacts: ArtifactView[] }>('/artifacts')
+}
+
+export function uploadArtifact(file: File, name?: string, onProgress?: (pct: number) => void) {
+  const body = new FormData()
+  body.append('file', file)
+  if (name) body.append('name', name)
+  return client.post<{ artifact: ArtifactView; deduplicated: boolean }>('/artifacts', body, {
+    timeout: 0,
+    onUploadProgress: (e) => {
+      if (!onProgress || !e.total) return
+      onProgress(Math.min(100, Math.round((e.loaded * 100) / e.total)))
+    },
+  })
+}
+
+export function deleteArtifact(sha256: string) {
+  return client.delete(`/artifacts/${encodeURIComponent(sha256)}`)
+}
+
+// TrustedKeyView is one row of GET /api/v1/trusted-keys.
+// pubkey is standard-base64 of the raw ed25519 public key.
+export interface TrustedKeyView {
+  key_id: string
+  name: string
+  pubkey: string
+  created_at: string
+}
+
+export function listTrustedKeys() {
+  return client.get<{ keys: TrustedKeyView[] }>('/trusted-keys')
+}
+
+export function addTrustedKey(name: string, pubkeyPem: string) {
+  return client.post<{ key: { key_id: string; name: string } }>('/trusted-keys', {
+    name,
+    pubkey_pem: pubkeyPem,
+  })
+}
+
+export function removeTrustedKey(keyId: string) {
+  return client.delete(`/trusted-keys/${encodeURIComponent(keyId)}`)
+}
+
+// SigningKeyView is one row of GET /api/v1/signing-keys.
+// The sealed private key is never included.
+export interface SigningKeyView {
+  key_id: string
+  name: string
+  pubkey_pem: string
+  trusted: boolean
+  created_at: string
+}
+
+export function listSigningKeys() {
+  return client.get<{ keys: SigningKeyView[] }>('/signing-keys')
+}
+
+export function createSigningKey(req: {
+  name: string
+  totp_code: string
+  private_key_pem?: string
+  auto_trust?: boolean
+}) {
+  return client.post<{ key: SigningKeyView }>('/signing-keys', req)
+}
+
+export function deleteSigningKey(keyId: string, totpCode: string) {
+  return client.delete(`/signing-keys/${encodeURIComponent(keyId)}`, {
+    data: { totp_code: totpCode },
+  })
+}
+
+// BundleImportResult is POST /api/v1/bundles/import.
+// bundle is null when the tar has no kind: Bundle manifest.
+export interface BundleImportResult {
+  bundle: { name: string; version: string } | null
+  packages: PackageView[]
+}
+
+export function importBundle(file: File, onProgress?: (pct: number) => void) {
+  const body = new FormData()
+  body.append('bundle', file)
+  return client.post<BundleImportResult>('/bundles/import', body, {
+    timeout: 0,
+    onUploadProgress: (e) => {
+      if (!onProgress || !e.total) return
+      onProgress(Math.min(100, Math.round((e.loaded * 100) / e.total)))
+    },
+  })
 }
 
 // ---- Deployments (internal/api/deployments.go, M3-P1 Task 10 contract) ----
@@ -1171,6 +1374,10 @@ export interface CurrentUser {
 
 export function currentUser() {
   return client.get<CurrentUser>('/auth/me')
+}
+
+export function logout() {
+  return client.post('/auth/logout')
 }
 
 export function totpStatus() {

@@ -11,9 +11,11 @@ import {
   InputNumber,
   Modal,
   Popconfirm,
+  Progress,
   Select,
   Space,
   Spin,
+  Upload as FileUpload,
   Steps,
   Switch,
   Table,
@@ -48,6 +50,9 @@ import {
 } from 'lucide-react'
 import {
   apiErrorMessage,
+  importBundle,
+  isSilentAuthError,
+  notifyError,
   approvalPending,
   checkRouteConflicts,
   confirmBackup,
@@ -69,6 +74,7 @@ import {
   rollbackProductComponent,
   upgradeProduct,
   type BackupRequest,
+  type BundleImportResult,
   type BundleView,
   type EnvironmentView,
   type ExternalServiceView,
@@ -903,6 +909,144 @@ function defaultAlloc(
   return out
 }
 
+type BundleImportPhase =
+  | { kind: 'pick' }
+  | { kind: 'uploading'; pct: number }
+  | { kind: 'processing' }
+  | { kind: 'done'; result: BundleImportResult }
+  | { kind: 'error'; message: string }
+
+function BundleImportSummary({ result }: { result: BundleImportResult }) {
+  const registered = result.bundle ? `${result.bundle.name}@${result.bundle.version}` : ''
+  return (
+    <Space direction="vertical" style={{ width: '100%' }} size={12}>
+      {registered ? (
+        <Alert type="success" showIcon message={`已登记产品版本 ${registered}`} />
+      ) : (
+        <Alert type="info" showIcon message="该离线包没有产品清单，未登记产品版本" />
+      )}
+      <Typography.Text strong>已导入安装包（{result.packages.length}）</Typography.Text>
+      {result.packages.length === 0 ? (
+        <Typography.Text type="secondary">本次没有导入安装包</Typography.Text>
+      ) : (
+        <ul style={{ margin: 0, paddingLeft: 18 }}>
+          {result.packages.map((pkg) => (
+            <li key={pkg.id}>
+              <Typography.Text code>{pkg.id}</Typography.Text> {pkg.name} {pkg.version}-{pkg.revision} · {pkg.trust}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Space>
+  )
+}
+
+function BundleImportBody({
+  phase,
+  file,
+  onFile,
+}: {
+  phase: BundleImportPhase
+  file: File | null
+  onFile: (file: File | null) => void
+}): ReactNode {
+  switch (phase.kind) {
+    case 'pick':
+    case 'error':
+      return (
+        <Space direction="vertical" style={{ width: '100%' }} size={12}>
+          {phase.kind === 'error' ? <Alert type="error" showIcon message={phase.message} /> : null}
+          <FileUpload.Dragger
+            accept=".tar"
+            maxCount={1}
+            multiple={false}
+            fileList={file ? [{ uid: 'bundle', name: file.name, status: 'done' }] : []}
+            beforeUpload={(next) => {
+              if (!next.name.toLowerCase().endsWith('.tar')) {
+                message.error('请选择 .tar 离线包')
+                return FileUpload.LIST_IGNORE
+              }
+              onFile(next)
+              return false
+            }}
+            onRemove={() => {
+              onFile(null)
+              return true
+            }}
+          >
+            <p className="ant-upload-drag-icon">
+              <Upload size={28} />
+            </p>
+            <p className="ant-upload-text">点击或拖拽 .tar 离线包到此处</p>
+            <p className="ant-upload-hint">服务端会校验签名，再登记产品版本并导入其中的安装包</p>
+          </FileUpload.Dragger>
+        </Space>
+      )
+    case 'uploading':
+      return (
+        <Space direction="vertical" style={{ width: '100%' }} size={8}>
+          <Typography.Text>正在上传{file ? ` ${file.name}` : ''}</Typography.Text>
+          <Progress percent={phase.pct} />
+        </Space>
+      )
+    case 'processing':
+      return (
+        <div style={{ textAlign: 'center', padding: '28px 0' }}>
+          <Spin />
+          <div style={{ marginTop: 12 }}>服务端正在校验签名与入库，请勿关闭窗口</div>
+        </div>
+      )
+    case 'done':
+      return <BundleImportSummary result={phase.result} />
+    default: {
+      const unexpected: never = phase
+      return unexpected
+    }
+  }
+}
+
+function bundleImportFooter(
+  phase: BundleImportPhase,
+  file: File | null,
+  onClose: () => void,
+  onStart: () => void,
+  onRetry: () => void,
+): ReactNode {
+  switch (phase.kind) {
+    case 'pick':
+      return (
+        <Space>
+          <Button onClick={onClose}>取消</Button>
+          <Button type="primary" disabled={!file} onClick={onStart}>
+            开始导入
+          </Button>
+        </Space>
+      )
+    case 'uploading':
+    case 'processing':
+      return <Button disabled>请稍候</Button>
+    case 'done':
+      return (
+        <Button type="primary" onClick={onClose}>
+          完成
+        </Button>
+      )
+    case 'error':
+      return (
+        <Space>
+          <Button onClick={onClose}>关闭</Button>
+          <Button type="primary" disabled={!file} onClick={onRetry}>
+            重试
+          </Button>
+        </Space>
+      )
+    default: {
+      const unexpected: never = phase
+      return unexpected
+    }
+  }
+}
+
 export default function Products() {
   const navigate = useNavigate()
   const [products, setProducts] = useState<ProductView[]>([])
@@ -961,6 +1105,10 @@ export default function Products() {
   }>({ loading: false, ran: false, conflicts: [], error: '' })
   const wizBundleRef = useRef<string>()
 
+  const [bundleImportOpen, setBundleImportOpen] = useState(false)
+  const [bundleFile, setBundleFile] = useState<File | null>(null)
+  const [bundlePhase, setBundlePhase] = useState<BundleImportPhase>({ kind: 'pick' })
+
   const refresh = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true)
     try {
@@ -968,11 +1116,69 @@ export default function Products() {
       setProducts(res.data.products ?? [])
       setLastRefresh(new Date())
     } catch (err) {
-      if (!quiet) message.error(apiErrorMessage(err, '加载产品列表失败'))
+      if (!quiet) notifyError(message, err, '加载产品列表失败')
     } finally {
       if (!quiet) setLoading(false)
     }
   }, [])
+
+  const bundleImporting = useRef(false)
+  const bundleImportBusy = bundlePhase.kind === 'uploading' || bundlePhase.kind === 'processing'
+
+  const reloadAfterBundleImport = () => {
+    void refresh()
+    listBundles()
+      .then((res) => setBundles(res.data.bundles ?? []))
+      .catch(() => undefined)
+    listPackages()
+      .then((res) => setPackages(res.data.packages ?? []))
+      .catch(() => undefined)
+  }
+
+  const closeBundleImport = () => {
+    const imported = bundlePhase.kind === 'done'
+    setBundleImportOpen(false)
+    setBundleFile(null)
+    setBundlePhase({ kind: 'pick' })
+    if (imported) reloadAfterBundleImport()
+  }
+
+  const openBundleImport = () => {
+    if (bundleImportBusy) {
+      setBundleImportOpen(true)
+      return
+    }
+    if (bundlePhase.kind === 'done') reloadAfterBundleImport()
+    setBundleFile(null)
+    setBundlePhase({ kind: 'pick' })
+    setBundleImportOpen(true)
+  }
+
+  const startBundleImport = async () => {
+    if (!bundleFile || bundleImporting.current) return
+    bundleImporting.current = true
+    const file = bundleFile
+    setBundlePhase({ kind: 'uploading', pct: 0 })
+    try {
+      const res = await importBundle(file, (pct) => {
+        setBundlePhase((prev) => {
+          if (prev.kind !== 'uploading' && prev.kind !== 'processing') return prev
+          if (pct >= 100) return { kind: 'processing' }
+          if (prev.kind === 'processing') return prev
+          return { kind: 'uploading', pct }
+        })
+      })
+      setBundlePhase({ kind: 'done', result: res.data })
+    } catch (err) {
+      if (isSilentAuthError(err)) {
+        setBundlePhase({ kind: 'pick' })
+        return
+      }
+      setBundlePhase({ kind: 'error', message: apiErrorMessage(err, '导入离线包失败') })
+    } finally {
+      bundleImporting.current = false
+    }
+  }
 
   useEffect(() => {
     void refresh()
@@ -1142,7 +1348,7 @@ export default function Products() {
           .catch(() => undefined)
       }
     } catch (err) {
-      message.error(apiErrorMessage(err, '加载产品详情失败'))
+      notifyError(message, err, '加载产品详情失败')
     }
   }
 
@@ -1157,7 +1363,7 @@ export default function Products() {
         if (res) setDetail(res.data)
       }
     } catch (err) {
-      message.error(apiErrorMessage(err, '继续升级失败'))
+      notifyError(message, err, '继续升级失败')
     } finally {
       setBusy(false)
     }
@@ -1170,7 +1376,7 @@ export default function Products() {
       message.success(`已提交 ${component} 单独回滚，状态将自动刷新`)
       trackAsyncAction()
     } catch (err) {
-      message.error(apiErrorMessage(err, '提交回滚失败'))
+      notifyError(message, err, '提交回滚失败')
     } finally {
       setBusy(false)
     }
@@ -1193,7 +1399,7 @@ export default function Products() {
       const b = await pendingBackups(p.name).catch(() => null)
       setBackups(b?.data.backups ?? [])
     } catch (err) {
-      message.error(apiErrorMessage(err, '确认备份失败'))
+      notifyError(message, err, '确认备份失败')
     } finally {
       setBusy(false)
     }
@@ -1209,7 +1415,7 @@ export default function Products() {
       }
       void refresh()
     } catch (err) {
-      message.error(apiErrorMessage(err, '删除产品失败'))
+      notifyError(message, err, '删除产品失败')
     }
   }
 
@@ -1299,7 +1505,7 @@ export default function Products() {
       trackAsyncAction()
       void openDetail(name)
     } catch (err) {
-      message.error(apiErrorMessage(err, '提交升级失败'))
+      notifyError(message, err, '提交升级失败')
     } finally {
       setBusy(false)
     }
@@ -2571,6 +2777,9 @@ export default function Products() {
           </Checkbox>
         </Space>
         <Space>
+          <Button icon={<Upload size={14} />} onClick={openBundleImport}>
+            导入离线包
+          </Button>
           <Button icon={<Upload size={14} />} onClick={() => navigate('/packages')}>
             导入 Bundle
           </Button>
@@ -2953,6 +3162,29 @@ export default function Products() {
           </>
         )}
       </Drawer>
+
+      <Modal
+        title="导入离线包"
+        open={bundleImportOpen}
+        width={560}
+        destroyOnClose
+        maskClosable={false}
+        closable={!bundleImportBusy}
+        keyboard={!bundleImportBusy}
+        onCancel={() => {
+          if (bundleImportBusy) return
+          closeBundleImport()
+        }}
+        footer={bundleImportFooter(
+          bundlePhase,
+          bundleFile,
+          closeBundleImport,
+          () => void startBundleImport(),
+          () => void startBundleImport(),
+        )}
+      >
+        <BundleImportBody phase={bundlePhase} file={bundleFile} onFile={setBundleFile} />
+      </Modal>
     </div>
   )
 }
