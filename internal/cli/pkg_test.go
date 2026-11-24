@@ -30,6 +30,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -468,4 +469,275 @@ topologies:
 	rec, err := st.GetProductBundle(ctx, "test-product", "1.0.0")
 	require.NoError(t, err)
 	require.Equal(t, string(manifest), rec.Manifest, "bundle.yaml must be stored verbatim")
+}
+
+// cliReadTarGz returns the members of a .opsx (tar.gz) archive keyed by
+// header name.
+func cliReadTarGz(t *testing.T, archive []byte) map[string][]byte {
+	t.Helper()
+	gr, err := gzip.NewReader(bytes.NewReader(archive))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = gr.Close() })
+	tr := tar.NewReader(gr)
+	out := map[string][]byte{}
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		body, err := io.ReadAll(tr)
+		require.NoError(t, err)
+		out[hdr.Name] = body
+	}
+	return out
+}
+
+func TestCLIPkgKeygenBuildSignAndImportRoundTrip(t *testing.T) {
+	dir := seedPkgDir(t)
+	work := t.TempDir()
+	offline := t.TempDir()
+	t.Chdir(work)
+
+	privPath := filepath.Join(work, "publisher.key")
+	pubPath := filepath.Join(work, "publisher.pub")
+
+	// An existing private or public path blocks keygen before either file
+	// is written, unless --force is set.
+	require.NoError(t, os.WriteFile(privPath, []byte("old-priv"), 0o644))
+	_, err := runPkgCLI(t, offline, "pkg", "keygen", "--out-priv", privPath, "--out-pub", pubPath)
+	require.Error(t, err)
+	_, statErr := os.Stat(pubPath)
+	require.True(t, os.IsNotExist(statErr), "public key must not be created when the private path exists")
+	unchanged, err := os.ReadFile(privPath)
+	require.NoError(t, err)
+	require.Equal(t, []byte("old-priv"), unchanged)
+
+	require.NoError(t, os.Remove(privPath))
+	require.NoError(t, os.WriteFile(pubPath, []byte("old-pub"), 0o644))
+	_, err = runPkgCLI(t, offline, "pkg", "keygen", "--out-priv", privPath, "--out-pub", pubPath)
+	require.Error(t, err)
+	_, statErr = os.Stat(privPath)
+	require.True(t, os.IsNotExist(statErr), "private key must not be created when the public path exists")
+	unchanged, err = os.ReadFile(pubPath)
+	require.NoError(t, err)
+	require.Equal(t, []byte("old-pub"), unchanged)
+	require.NoError(t, os.Remove(pubPath))
+
+	out, err := runPkgCLI(t, offline, "pkg", "keygen", "--out-priv", privPath, "--out-pub", pubPath)
+	require.NoError(t, err)
+	privPEM, err := os.ReadFile(privPath)
+	require.NoError(t, err)
+	priv, err := pkgsign.ParsePrivatePEM(privPEM)
+	require.NoError(t, err)
+	pub := priv.Public().(ed25519.PublicKey)
+	require.Equal(t, pkgsign.KeyID(pub)+"\n", out)
+	wantPriv, err := pkgsign.EncodePrivatePEM(priv)
+	require.NoError(t, err)
+	require.Equal(t, wantPriv, privPEM)
+	pubPEM, err := os.ReadFile(pubPath)
+	require.NoError(t, err)
+	wantPub, err := pkgsign.EncodePublicPEM(pub)
+	require.NoError(t, err)
+	require.Equal(t, wantPub, pubPEM)
+	parsedPub, err := parseEd25519PubPEM(pubPEM)
+	require.NoError(t, err)
+	require.Equal(t, pkgsign.KeyID(pub), pkgsign.KeyID(parsedPub))
+
+	privInfo, err := os.Stat(privPath)
+	require.NoError(t, err)
+	pubInfo, err := os.Stat(pubPath)
+	require.NoError(t, err)
+	if runtime.GOOS != "windows" {
+		require.Equal(t, os.FileMode(0o600), privInfo.Mode().Perm())
+		require.Equal(t, os.FileMode(0o644), pubInfo.Mode().Perm())
+	}
+
+	// A second keygen without --force must leave both files untouched.
+	_, err = runPkgCLI(t, offline, "pkg", "keygen", "--out-priv", privPath, "--out-pub", pubPath)
+	require.Error(t, err)
+	againPriv, err := os.ReadFile(privPath)
+	require.NoError(t, err)
+	require.Equal(t, privPEM, againPriv)
+	againPub, err := os.ReadFile(pubPath)
+	require.NoError(t, err)
+	require.Equal(t, pubPEM, againPub)
+
+	keyID := pkgsign.KeyID(pub)
+	out, err = runPkgCLI(t, dir, "pkg", "trust", "add", "--name", "publisher", "--key", pubPath)
+	require.NoError(t, err)
+	require.Contains(t, out, keyID)
+
+	content := []byte("dummy-binary-for-lock")
+	sha := cliSumHex(content)
+	artDir := filepath.Join(work, "artifacts")
+	require.NoError(t, os.MkdirAll(filepath.Join(artDir, "bin"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(artDir, "empty-dir"), 0o755))
+	appPath := filepath.Join(artDir, "bin", "app")
+	require.NoError(t, os.WriteFile(appPath, content, 0o644))
+	symlinkOK := os.Symlink(appPath, filepath.Join(artDir, "alias")) == nil
+	if !symlinkOK {
+		t.Log("symlink was not created; lock symlink skip was not exercised")
+	}
+
+	out, err = runPkgCLI(t, dir, "artifact", "put", appPath)
+	require.NoError(t, err)
+	require.Contains(t, out, sha)
+
+	src := filepath.Join(work, "src")
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "templates"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "scripts"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "package.yaml"), cliPkgManifest("demo", "1.0.0"), 0o644))
+	tmplBody := []byte("LOG_LEVEL={{ .Params.log_level }}\n")
+	scriptBody := []byte("#!/bin/sh\necho post\n")
+	require.NoError(t, os.WriteFile(filepath.Join(src, "templates", "app.env.tmpl"), tmplBody, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "scripts", "post.sh"), scriptBody, 0o644))
+
+	// No artifacts.lock and no --artifacts-dir is a command failure, and
+	// the default archive path is not created.
+	_, err = runPkgCLI(t, offline, "pkg", "build", src)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "artifacts.lock")
+	defaultArchive := filepath.Join(work, "demo-1.0.0-1.opsx")
+	_, statErr = os.Stat(defaultArchive)
+	require.True(t, os.IsNotExist(statErr))
+
+	// A template that fails render is a content failure: the command fails
+	// and does not write the archive.
+	badSrc := filepath.Join(work, "bad-src")
+	require.NoError(t, os.MkdirAll(filepath.Join(badSrc, "templates"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(badSrc, "package.yaml"), cliPkgManifest("demo", "1.0.0"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(badSrc, "templates", "app.env.tmpl"), []byte("VALUE={{ .Params.missing }}\n"), 0o644))
+	badOut := filepath.Join(work, "bad.opsx")
+	_, err = runPkgCLI(t, offline, "pkg", "build", badSrc, "--artifacts-dir", artDir, "--out", badOut)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "render")
+	_, statErr = os.Stat(badOut)
+	require.True(t, os.IsNotExist(statErr))
+	_, statErr = os.Stat(defaultArchive)
+	require.True(t, os.IsNotExist(statErr))
+
+	// Default --out is <id>.opsx in the working directory. --key also
+	// writes <archive>.sig. An uninitialized data dir is enough: build
+	// does not open the store or import the package.
+	_, err = runPkgCLI(t, offline, "pkg", "build", src, "--artifacts-dir", artDir, "--key", privPath)
+	require.NoError(t, err)
+	archive, err := os.ReadFile(defaultArchive)
+	require.NoError(t, err)
+	sig, err := os.ReadFile(defaultArchive + ".sig")
+	require.NoError(t, err)
+	wantSig, err := pkgsign.Sign(archive, priv)
+	require.NoError(t, err)
+	require.Equal(t, wantSig, sig)
+
+	members := cliReadTarGz(t, archive)
+	require.Equal(t, tmplBody, members["templates/app.env.tmpl"])
+	require.Equal(t, scriptBody, members["scripts/post.sh"])
+	for name := range members {
+		require.NotContains(t, name, `\`)
+	}
+	lock, err := pkgformat.ParseLock(members["artifacts.lock"])
+	require.NoError(t, err)
+	require.Len(t, lock.Artifacts, 1)
+	entry, ok := lock.Artifacts["bin/app"]
+	require.True(t, ok, "lock keys: %v", lock.Artifacts)
+	require.Equal(t, sha, entry.SHA256)
+	require.EqualValues(t, len(content), entry.Size)
+	require.Equal(t, "amd64", entry.Arch)
+	if symlinkOK {
+		_, hasAlias := lock.Artifacts["alias"]
+		require.False(t, hasAlias, "symlinks must not be hashed into the lock")
+	}
+
+	out, err = runPkgCLI(t, dir, "pkg", "list", "--json")
+	require.NoError(t, err)
+	var before []cliPackageView
+	require.NoError(t, json.Unmarshal([]byte(out), &before), "output: %s", out)
+	require.Empty(t, before, "build must not import the package")
+
+	// --arch applies only to a generated lock. Sign that unsigned archive
+	// with the default --out (path plus .sig) and an explicit --out.
+	armPath := filepath.Join(work, "arm.opsx")
+	_, err = runPkgCLI(t, offline, "pkg", "build", src, "--artifacts-dir", artDir, "--arch", "arm64", "--out", armPath)
+	require.NoError(t, err)
+	_, statErr = os.Stat(armPath + ".sig")
+	require.True(t, os.IsNotExist(statErr), "build without --key must not write a signature")
+	armArchive, err := os.ReadFile(armPath)
+	require.NoError(t, err)
+	armLock, err := pkgformat.ParseLock(cliReadTarGz(t, armArchive)["artifacts.lock"])
+	require.NoError(t, err)
+	require.Equal(t, "arm64", armLock.Artifacts["bin/app"].Arch)
+	require.Equal(t, sha, armLock.Artifacts["bin/app"].SHA256)
+
+	_, err = runPkgCLI(t, offline, "pkg", "sign", armPath, "--key", privPath)
+	require.NoError(t, err)
+	armSig, err := os.ReadFile(armPath + ".sig")
+	require.NoError(t, err)
+	wantArmSig, err := pkgsign.Sign(armArchive, priv)
+	require.NoError(t, err)
+	require.Equal(t, wantArmSig, armSig)
+	require.NoError(t, pkgsign.Verify(armArchive, armSig, pub))
+
+	customSig := filepath.Join(work, "custom.sig")
+	_, err = runPkgCLI(t, offline, "pkg", "sign", armPath, "--key", privPath, "--out", customSig)
+	require.NoError(t, err)
+	custom, err := os.ReadFile(customSig)
+	require.NoError(t, err)
+	require.Equal(t, wantArmSig, custom)
+
+	out, err = runPkgCLI(t, dir, "pkg", "import", defaultArchive, "--sig", defaultArchive+".sig")
+	require.NoError(t, err)
+	require.Contains(t, out, "已导入包 demo-1.0.0-1（trust: signed）")
+
+	out, err = runPkgCLI(t, dir, "pkg", "list", "--json")
+	require.NoError(t, err)
+	var pkgs []cliPackageView
+	require.NoError(t, json.Unmarshal([]byte(out), &pkgs), "output: %s", out)
+	require.Len(t, pkgs, 1)
+	require.Equal(t, "demo-1.0.0-1", pkgs[0].ID)
+	require.Equal(t, "signed", pkgs[0].Trust)
+	require.Equal(t, keyID, pkgs[0].SignerKeyID)
+
+	// An existing artifacts.lock is packed verbatim and is not regenerated
+	// from --artifacts-dir, so --arch and extra files do not affect it.
+	lockFile := []byte(fmt.Sprintf("artifacts:\n  bin/app:\n    sha256: %s\n    size: %d\n    arch: s390x\n# keep-verbatim\n", sha, len(content)))
+	require.NoError(t, os.WriteFile(filepath.Join(src, "artifacts.lock"), lockFile, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(artDir, "decoy.bin"), []byte("decoy-bytes"), 0o644))
+	verbatimPath := filepath.Join(work, "verbatim.opsx")
+	_, err = runPkgCLI(t, offline, "pkg", "build", src, "--artifacts-dir", artDir, "--arch", "amd64", "--out", verbatimPath)
+	require.NoError(t, err)
+	verbatim := cliReadTarGz(t, mustReadFile(t, verbatimPath))
+	require.Equal(t, lockFile, verbatim["artifacts.lock"])
+
+	out, err = runPkgCLI(t, dir, "pkg", "list", "--json")
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal([]byte(out), &pkgs), "output: %s", out)
+	require.Len(t, pkgs, 1, "build must not import")
+
+	// --force replaces both key files and prints the new key id.
+	forced, err := runPkgCLI(t, offline, "pkg", "keygen", "--out-priv", privPath, "--out-pub", pubPath, "--force")
+	require.NoError(t, err)
+	forcedPEM, err := os.ReadFile(privPath)
+	require.NoError(t, err)
+	require.NotEqual(t, privPEM, forcedPEM)
+	forcedPriv, err := pkgsign.ParsePrivatePEM(forcedPEM)
+	require.NoError(t, err)
+	forcedPub := forcedPriv.Public().(ed25519.PublicKey)
+	require.Equal(t, pkgsign.KeyID(forcedPub)+"\n", forced)
+	require.NotEqual(t, keyID, pkgsign.KeyID(forcedPub))
+	if runtime.GOOS != "windows" {
+		forcedInfo, err := os.Stat(privPath)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), forcedInfo.Mode().Perm())
+		forcedPubInfo, err := os.Stat(pubPath)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o644), forcedPubInfo.Mode().Perm())
+	}
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return b
 }

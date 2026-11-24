@@ -16,11 +16,14 @@ package cli
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -29,21 +32,25 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/suaniao-tech/opsx/internal/artifact"
+	"github.com/suaniao-tech/opsx/internal/pkgbuild"
+	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
 	"github.com/suaniao-tech/opsx/internal/pkgsign"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
-// newPkgCommand builds the "opsx pkg" subcommand group: package import
-// and inspection plus trusted publisher key management. Like "node
-// list" the commands read and write the data directory directly, so
-// packages can be imported before (or without) a running control plane.
+// newPkgCommand builds the "opsx pkg" subcommand group: offline package
+// building and signing, package import and inspection, plus trusted
+// publisher key management. Import commands read and write the data
+// directory directly, so packages can be imported before (or without) a
+// running control plane. keygen, sign, and build do not open the store.
 func newPkgCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pkg",
-		Short: "管理安装包（导入、查询、部署、受信公钥）",
+		Short: "管理安装包（构建、签名、导入、查询、部署、受信公钥）",
 	}
 	cmd.AddCommand(
 		newPkgImportCommand(),
@@ -52,6 +59,9 @@ func newPkgCommand() *cobra.Command {
 		newPkgGetCommand(),
 		newPkgDeployCommand(),
 		newPkgTrustCommand(),
+		newPkgKeygenCommand(),
+		newPkgSignCommand(),
+		newPkgBuildCommand(),
 	)
 	return cmd
 }
@@ -654,4 +664,341 @@ func newPkgDeployCommand() *cobra.Command {
 	cmd.Flags().StringVar(&instance, "instance", "", "实例名（scope:instance 包必填）")
 	cmd.Flags().StringVar(&caFile, "ca-file", "", "站点 CA PEM 文件")
 	return cmd
+}
+
+// newPkgKeygenCommand builds "opsx pkg keygen": it writes a new ed25519
+// key pair as PKCS#8 and PKIX PEM files and prints the key id. --data-dir
+// is accepted so callers that pass it still parse; the command does not
+// open the store. --force is the only switch that overwrites an existing
+// key file, and it applies only to --out-priv and --out-pub.
+func newPkgKeygenCommand() *cobra.Command {
+	var (
+		outPriv string
+		outPub  string
+		force   bool
+	)
+	cmd := &cobra.Command{
+		Use:   "keygen",
+		Short: "生成包签名密钥对（ed25519）",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if !force {
+				if err := refuseExistingKeyFiles(outPriv, outPub); err != nil {
+					return err
+				}
+			}
+			pub, priv, err := pkgsign.GenerateKeyPair()
+			if err != nil {
+				return fmt.Errorf("生成密钥: %w", err)
+			}
+			privPEM, err := pkgsign.EncodePrivatePEM(priv)
+			if err != nil {
+				return err
+			}
+			pubPEM, err := pkgsign.EncodePublicPEM(pub)
+			if err != nil {
+				return err
+			}
+			if err := writeKeyFile(outPriv, privPEM, 0o600); err != nil {
+				return fmt.Errorf("写入私钥: %w", err)
+			}
+			if err := writeKeyFile(outPub, pubPEM, 0o644); err != nil {
+				return fmt.Errorf("写入公钥: %w", err)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "%s\n", pkgsign.KeyID(pub))
+			return nil
+		},
+	}
+	cmd.Flags().String("data-dir", defaultServerDataDir, "控制面数据目录（本命令不使用）")
+	cmd.Flags().StringVar(&outPriv, "out-priv", "", "私钥 PEM 输出路径")
+	cmd.Flags().StringVar(&outPub, "out-pub", "", "公钥 PEM 输出路径")
+	cmd.Flags().BoolVar(&force, "force", false, "覆盖已存在的 --out-priv 与 --out-pub")
+	_ = cmd.MarkFlagRequired("out-priv")
+	_ = cmd.MarkFlagRequired("out-pub")
+	return cmd
+}
+
+// newPkgSignCommand builds "opsx pkg sign <file.opsx>": it signs the
+// archive with a PKCS#8 private key. The default output path is the
+// archive path with ".sig" appended.
+func newPkgSignCommand() *cobra.Command {
+	var (
+		keyFile string
+		outPath string
+	)
+	cmd := &cobra.Command{
+		Use:   "sign <file.opsx>",
+		Short: "为安装包生成分离签名",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			archive, err := os.ReadFile(args[0])
+			if err != nil {
+				return fmt.Errorf("读取安装包: %w", err)
+			}
+			sig, err := signArchive(keyFile, archive)
+			if err != nil {
+				return err
+			}
+			if outPath == "" {
+				outPath = args[0] + ".sig"
+			}
+			if err := os.WriteFile(outPath, sig, 0o644); err != nil {
+				return fmt.Errorf("写入签名: %w", err)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "已签名 %s\n", outPath)
+			return nil
+		},
+	}
+	cmd.Flags().String("data-dir", defaultServerDataDir, "控制面数据目录（本命令不使用）")
+	cmd.Flags().StringVar(&keyFile, "key", "", "PKCS#8 PEM 编码的 ed25519 私钥")
+	cmd.Flags().StringVar(&outPath, "out", "", "签名输出路径（默认为安装包路径加 .sig）")
+	_ = cmd.MarkFlagRequired("key")
+	return cmd
+}
+
+// newPkgBuildCommand builds "opsx pkg build <dir>": it packs package.yaml,
+// templates/, scripts/, and an artifacts.lock into a .opsx archive. An
+// existing artifacts.lock is copied verbatim. Otherwise --artifacts-dir is
+// required and hashed into a new lock. A nil store is passed to
+// validation, so build neither imports the package nor opens the store.
+// When --key is set, the signature is written to the archive path plus
+// ".sig".
+func newPkgBuildCommand() *cobra.Command {
+	var (
+		artifactsDir string
+		arch         string
+		outPath      string
+		keyFile      string
+	)
+	cmd := &cobra.Command{
+		Use:   "build <dir>",
+		Short: "从包源目录构建 .opsx 安装包",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir := args[0]
+			manifest, err := os.ReadFile(filepath.Join(dir, "package.yaml"))
+			if err != nil {
+				return fmt.Errorf("读取 package.yaml: %w", err)
+			}
+			templates, err := collectPkgFiles(dir, "templates")
+			if err != nil {
+				return err
+			}
+			scripts, err := collectPkgFiles(dir, "scripts")
+			if err != nil {
+				return err
+			}
+			lockBytes, err := packageLockBytes(dir, artifactsDir, arch)
+			if err != nil {
+				return err
+			}
+			in := pkgbuild.Input{
+				Manifest:  string(manifest),
+				Lock:      string(lockBytes),
+				Templates: templates,
+				Scripts:   scripts,
+			}
+			res, err := pkgbuild.ValidateAndPreview(cmd.Context(), nil, in)
+			if err != nil {
+				return err
+			}
+			if !res.Valid {
+				detail := strings.Join(res.Errors, "; ")
+				if detail == "" {
+					return errors.New("包校验失败")
+				}
+				return fmt.Errorf("包校验失败: %s", detail)
+			}
+			archive, err := pkgbuild.BuildArchive(in)
+			if err != nil {
+				return err
+			}
+			dest := outPath
+			if dest == "" {
+				if res.TargetID == "" {
+					return errors.New("包校验未得到包 ID")
+				}
+				dest = res.TargetID + ".opsx"
+			}
+			var sig []byte
+			if keyFile != "" {
+				sig, err = signArchive(keyFile, archive)
+				if err != nil {
+					return err
+				}
+			}
+			if err := os.WriteFile(dest, archive, 0o644); err != nil {
+				return fmt.Errorf("写入安装包: %w", err)
+			}
+			if sig != nil {
+				if err := os.WriteFile(dest+".sig", sig, 0o644); err != nil {
+					return fmt.Errorf("写入签名: %w", err)
+				}
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "已构建 %s\n", dest)
+			return nil
+		},
+	}
+	cmd.Flags().String("data-dir", defaultServerDataDir, "控制面数据目录（本命令不使用）")
+	cmd.Flags().StringVar(&artifactsDir, "artifacts-dir", "", "制品目录；源目录没有 artifacts.lock 时必填")
+	cmd.Flags().StringVar(&arch, "arch", "amd64", "生成 artifacts.lock 时写入的架构")
+	cmd.Flags().StringVar(&outPath, "out", "", "输出路径（默认为当前目录下的 <id>.opsx）")
+	cmd.Flags().StringVar(&keyFile, "key", "", "PKCS#8 PEM 私钥；设置后同时写出 .sig")
+	return cmd
+}
+
+// refuseExistingKeyFiles reports an error when either key path already
+// exists. It does not create or truncate either file.
+func refuseExistingKeyFiles(paths ...string) error {
+	var existing []string
+	for _, p := range paths {
+		_, err := os.Lstat(p)
+		if err == nil {
+			existing = append(existing, p)
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("检查密钥文件 %s: %w", p, err)
+		}
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("密钥文件已存在: %s（使用 --force 覆盖）", strings.Join(existing, ", "))
+}
+
+// writeKeyFile writes data and then sets mode, so --force replaces the
+// bytes and the requested permission bits. WriteFile alone leaves the
+// mode of an existing file unchanged.
+func writeKeyFile(path string, data []byte, mode os.FileMode) error {
+	if err := os.WriteFile(path, data, mode); err != nil {
+		return err
+	}
+	return os.Chmod(path, mode)
+}
+
+// signArchive reads a PKCS#8 private key and returns the detached
+// signature bytes for archive.
+func signArchive(keyFile string, archive []byte) ([]byte, error) {
+	pemBytes, err := os.ReadFile(keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("读取私钥: %w", err)
+	}
+	priv, err := pkgsign.ParsePrivatePEM(pemBytes)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := pkgsign.Sign(archive, priv)
+	if err != nil {
+		return nil, err
+	}
+	return sig, nil
+}
+
+// packageLockBytes returns <dir>/artifacts.lock verbatim when that file
+// exists. Otherwise it hashes --artifacts-dir. A missing lock without
+// --artifacts-dir is an error.
+func packageLockBytes(pkgDir, artifactsDir, arch string) ([]byte, error) {
+	lockPath := filepath.Join(pkgDir, "artifacts.lock")
+	b, err := os.ReadFile(lockPath)
+	if err == nil {
+		return b, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("读取 artifacts.lock: %w", err)
+	}
+	if artifactsDir == "" {
+		return nil, errors.New("缺少 artifacts.lock，必须指定 --artifacts-dir")
+	}
+	return lockFromArtifactsDir(artifactsDir, arch)
+}
+
+// collectPkgFiles reads regular files under pkgDir/sub. Keys are
+// forward-slash paths relative to pkgDir, such as templates/app.env.tmpl.
+// A missing directory is an empty map.
+func collectPkgFiles(pkgDir, sub string) (map[string]string, error) {
+	base := filepath.Join(pkgDir, sub)
+	info, err := os.Stat(base)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]string{}, nil
+		}
+		return nil, fmt.Errorf("读取 %s: %w", sub, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s 不是目录", sub)
+	}
+	files := map[string]string{}
+	err = filepath.WalkDir(base, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(pkgDir, p)
+		if err != nil {
+			return err
+		}
+		body, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		files[filepath.ToSlash(rel)] = string(body)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("遍历 %s: %w", sub, err)
+	}
+	return files, nil
+}
+
+// lockFromArtifactsDir hashes every regular file under dir. Directories
+// and symlinks are skipped. Each key is the forward-slash path relative
+// to dir, and arch is stored on every generated entry.
+func lockFromArtifactsDir(dir, arch string) ([]byte, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, fmt.Errorf("读取制品目录: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, errors.New("--artifacts-dir 必须是目录")
+	}
+	entries := map[string]pkgformat.LockEntry{}
+	err = filepath.WalkDir(dir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		sum := sha256.New()
+		n, err := io.Copy(sum, f)
+		if err != nil {
+			return err
+		}
+		entries[filepath.ToSlash(rel)] = pkgformat.LockEntry{
+			SHA256: hex.EncodeToString(sum.Sum(nil)),
+			Size:   n,
+			Arch:   arch,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("遍历制品目录: %w", err)
+	}
+	out, err := yaml.Marshal(pkgformat.Lock{Artifacts: entries})
+	if err != nil {
+		return nil, fmt.Errorf("编码 artifacts.lock: %w", err)
+	}
+	return out, nil
 }
