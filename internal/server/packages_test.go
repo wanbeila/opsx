@@ -22,6 +22,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"sort"
 	"testing"
@@ -165,4 +166,159 @@ func TestImporterUnsignedPolicy(t *testing.T) {
 	})
 	_, err = relaxed.Importer().ImportPackage(ctx, scriptsArchive, nil)
 	require.ErrorIs(t, err, pkgimport.ErrUnsignedScripts)
+}
+
+// artifactMultipart builds a multipart body whose file part is filename.
+func artifactMultipart(t *testing.T, filename string, content []byte) (*bytes.Buffer, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile("file", filename)
+	require.NoError(t, err)
+	_, err = fw.Write(content)
+	require.NoError(t, err)
+	require.NoError(t, mw.Close())
+	return &buf, mw.FormDataContentType()
+}
+
+// withServerCSRF attaches a matching CSRF cookie and header. A non-nil
+// session also sets the session cookie. CSRF is attached even without a
+// session so the request reaches SessionAuth: the CSRF middleware runs
+// first and would otherwise answer 403 before the 401.
+func withServerCSRF(t *testing.T, req *http.Request, sess *auth.Session) {
+	t.Helper()
+	token, err := auth.GenerateCSRFToken()
+	require.NoError(t, err)
+	if sess != nil {
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: sess.ID})
+	}
+	req.AddCookie(&http.Cookie{Name: auth.CSRFCookieName, Value: token})
+	req.Header.Set(auth.CSRFHeaderName, token)
+}
+
+func TestArtifactsRouteSplitPreservesMTLSAndEnforcesAdminAuth(t *testing.T) {
+	srv := startTestServer(t, testOptions(t))
+	ctx := context.Background()
+
+	content := []byte("mtls artifact bytes")
+	meta, err := srv.Artifacts().Put(ctx, "agent.bin", bytes.NewReader(content))
+	require.NoError(t, err)
+	base := "https://" + srv.Addr()
+	downloadURL := base + "/api/v1/artifacts/" + meta.SHA256
+
+	agent := testNode(t, srv)
+	mtls := &http.Client{Transport: &http.Transport{TLSClientConfig: agent.tlsCfg}}
+	resp, err := mtls.Get(downloadURL)
+	require.NoError(t, err)
+	got, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "body: %s", got)
+	require.Equal(t, content, got)
+	require.Empty(t, resp.Request.Cookies(), "agent download must not depend on a session cookie")
+
+	require.NoError(t, srv.store.CreateUser(ctx, store.User{
+		Username: "admin", PasswordHash: []byte("test-hash"), Role: "admin", CreatedAt: time.Now(),
+	}))
+	require.NoError(t, srv.store.CreateUser(ctx, store.User{
+		Username: "reader", PasswordHash: []byte("test-hash"), Role: "readonly", CreatedAt: time.Now(),
+	}))
+	adminSess, err := auth.CreateSession(ctx, srv.store, "admin")
+	require.NoError(t, err)
+	readerSess, err := auth.CreateSession(ctx, srv.store, "reader")
+	require.NoError(t, err)
+	web := adminClient(t, srv)
+
+	// No session: the admin router rejects both mutations with 401 JSON,
+	// which is distinct from the mTLS downloader's plaintext 401.
+	for _, call := range []struct {
+		method, url string
+		body        []byte
+		ctype       string
+	}{
+		{http.MethodPost, base + "/api/v1/artifacts", []byte("unused"), "application/octet-stream"},
+		{http.MethodDelete, downloadURL, nil, ""},
+	} {
+		req, err := http.NewRequest(call.method, call.url, bytes.NewReader(call.body))
+		require.NoError(t, err)
+		if call.ctype != "" {
+			req.Header.Set("Content-Type", call.ctype)
+		}
+		withServerCSRF(t, req, nil)
+		resp, err = web.Do(req)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusUnauthorized, resp.StatusCode, "%s %s body: %s", call.method, call.url, body)
+		require.Contains(t, string(body), `"error":"unauthorized"`)
+		require.NotContains(t, string(body), "client certificate required")
+	}
+
+	uploadBody, uploadType := artifactMultipart(t, "admin.bin", []byte("uploaded by admin"))
+	readerPost, err := http.NewRequest(http.MethodPost, base+"/api/v1/artifacts", uploadBody)
+	require.NoError(t, err)
+	readerPost.Header.Set("Content-Type", uploadType)
+	withServerCSRF(t, readerPost, readerSess)
+	resp, err = web.Do(readerPost)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusForbidden, resp.StatusCode, "body: %s", body)
+	require.Contains(t, string(body), `"error":"forbidden"`)
+
+	readerDel, err := http.NewRequest(http.MethodDelete, downloadURL, nil)
+	require.NoError(t, err)
+	withServerCSRF(t, readerDel, readerSess)
+	resp, err = web.Do(readerDel)
+	require.NoError(t, err)
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusForbidden, resp.StatusCode, "body: %s", body)
+	require.Contains(t, string(body), `"error":"forbidden"`)
+
+	adminBody, adminType := artifactMultipart(t, "admin.bin", []byte("uploaded by admin"))
+	adminPost, err := http.NewRequest(http.MethodPost, base+"/api/v1/artifacts", adminBody)
+	require.NoError(t, err)
+	adminPost.Header.Set("Content-Type", adminType)
+	withServerCSRF(t, adminPost, adminSess)
+	resp, err = web.Do(adminPost)
+	require.NoError(t, err)
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "body: %s", body)
+	var uploaded struct {
+		Artifact struct {
+			SHA256 string `json:"sha256"`
+			Name   string `json:"name"`
+		} `json:"artifact"`
+		Deduplicated bool `json:"deduplicated"`
+	}
+	require.NoError(t, json.Unmarshal(body, &uploaded))
+	require.False(t, uploaded.Deduplicated)
+	require.Equal(t, "admin.bin", uploaded.Artifact.Name)
+	require.NotEmpty(t, uploaded.Artifact.SHA256)
+
+	adminDel, err := http.NewRequest(http.MethodDelete, base+"/api/v1/artifacts/"+uploaded.Artifact.SHA256, nil)
+	require.NoError(t, err)
+	withServerCSRF(t, adminDel, adminSess)
+	resp, err = web.Do(adminDel)
+	require.NoError(t, err)
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusNoContent, resp.StatusCode, "body: %s", body)
+
+	// The agent download of the pre-seeded artifact still works after the
+	// admin mutations, and still needs no session cookie.
+	resp, err = mtls.Get(downloadURL)
+	require.NoError(t, err)
+	got, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "body: %s", got)
+	require.Equal(t, content, got)
 }

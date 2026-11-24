@@ -147,6 +147,10 @@ var auditActions = map[string]string{
 	"POST /api/v1/tasks/{id}/cancel":                               "task.cancel",
 	"POST /api/v1/baseline/apply":                                  "baseline.apply",
 	"POST /api/v1/packages/import":                                 "package.import",
+	"DELETE /api/v1/packages/{id}":                                 "package.delete",
+	"POST /api/v1/artifacts":                                       "artifact.upload",
+	"DELETE /api/v1/artifacts/{sha256}":                            "artifact.delete",
+	"POST /api/v1/bundles/import":                                  "bundle.import",
 	"POST /api/v1/packages/deploy":                                 "package.deploy",
 	"POST /api/v1/deployments":                                     "deployment.create",
 	"DELETE /api/v1/deployments/{id}":                              "deployment.delete",
@@ -364,10 +368,10 @@ func auditAction(r *http.Request) string {
 
 // auditTargetID picks the resource identifier from the matched route:
 // most routes use {id}, config groups and external services use {name},
-// and site secrets use {key}. Routes without any of them (e.g. collection
-// creates) record an empty target.
+// site secrets use {key}, and artifact deletion uses {sha256}. Routes
+// without any of them (e.g. collection creates) record an empty target.
 func auditTargetID(r *http.Request) string {
-	for _, param := range []string{"id", "name", "key", "username"} {
+	for _, param := range []string{"id", "name", "key", "username", "sha256"} {
 		if v := chi.URLParam(r, param); v != "" {
 			return v
 		}

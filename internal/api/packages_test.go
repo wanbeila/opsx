@@ -33,6 +33,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -489,4 +490,439 @@ func TestArtifactsAPIList(t *testing.T) {
 	// the server-level test).
 	require.NotEqual(t, http.StatusMovedPermanently, w.Code)
 	require.False(t, strings.HasPrefix(w.Header().Get("Location"), "/api/v1/artifacts/"))
+}
+
+// deletePkg sends an authenticated, CSRF-protected DELETE.
+func deletePkg(t *testing.T, h http.Handler, sess *auth.Session, path string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := withSession(httptest.NewRequest(http.MethodDelete, path, nil), sess)
+	withCSRF(req, newCSRFToken(t))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+// multipartPkgRequest builds an authenticated, CSRF-protected multipart
+// request. parts are written in order; a nil body omits that part's bytes.
+func multipartPkgRequest(t *testing.T, sess *auth.Session, method, path string, parts []pkgFormPart) *http.Request {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for _, part := range parts {
+		if part.field == "name" && part.filename == "" {
+			require.NoError(t, mw.WriteField(part.field, string(part.body)))
+			continue
+		}
+		fw, err := mw.CreateFormFile(part.field, part.filename)
+		require.NoError(t, err)
+		_, err = fw.Write(part.body)
+		require.NoError(t, err)
+	}
+	require.NoError(t, mw.Close())
+	req := withSession(httptest.NewRequest(method, path, &buf), sess)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	withCSRF(req, newCSRFToken(t))
+	return req
+}
+
+// pkgFormPart is one multipart field for the package API tests.
+type pkgFormPart struct {
+	field    string
+	filename string
+	body     []byte
+}
+
+// bundleManifestYAML is a kind: Bundle product manifest whose single
+// component requires pkg@version.
+func bundleManifestYAML(bundleName, bundleVersion, pkg, version string) []byte {
+	return []byte(fmt.Sprintf(`apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Bundle
+metadata:
+  name: %s
+  version: %q
+components:
+  %s:
+    package: %s
+    version: %q
+stages:
+  - name: all
+    components: [%s]
+topologies:
+  single:
+    nodes: 1
+    place:
+      %s:
+        count: 1
+`, bundleName, bundleVersion, pkg, pkg, version, pkg, pkg))
+}
+
+// signedOfflineBundle builds a signed offline bundle tar containing one
+// package and its artifact. When tamper is set the artifact bytes no
+// longer match SHA256SUMS.
+func signedOfflineBundle(t *testing.T, st *store.Store, tamper bool) (tarBytes []byte, pkgID string) {
+	t.Helper()
+	ctx := context.Background()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	require.NoError(t, st.AddTrustedKey(ctx, "bundle-publisher", pub))
+
+	const name, version = "alpha", "1.0.0"
+	content := []byte("bundle artifact bytes")
+	sha := pkgSumHex(content)
+	lockBytes, err := yaml.Marshal(pkgformat.Lock{Artifacts: map[string]pkgformat.LockEntry{
+		"alpha.bin": {SHA256: sha, Size: int64(len(content)), Arch: "amd64"},
+	}})
+	require.NoError(t, err)
+	archive := buildPkgArchive(t, map[string][]byte{
+		"package.yaml":            pkgManifest(name, version),
+		"artifacts.lock":          lockBytes,
+		"templates/app.conf.tmpl": []byte("log_level={{ .Params.log_level }}\nversion={{ .Version }}\n"),
+	})
+	sig, err := pkgsign.Sign(archive, priv)
+	require.NoError(t, err)
+
+	artifactBody := append([]byte(nil), content...)
+	if tamper {
+		artifactBody[0] ^= 0xff
+	}
+	files := map[string][]byte{
+		"bundle.yaml":             bundleManifestYAML("demo-product", "2026.11", name, version),
+		"packages/alpha.opsx":     archive,
+		"packages/alpha.opsx.sig": sig,
+		"artifacts/" + sha:        content,
+	}
+	var sums strings.Builder
+	names := make([]string, 0, len(files))
+	for n := range files {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		fmt.Fprintf(&sums, "%s  %s\n", pkgSumHex(files[n]), n)
+	}
+	sumsSig, err := pkgsign.Sign([]byte(sums.String()), priv)
+	require.NoError(t, err)
+	files["SHA256SUMS"] = []byte(sums.String())
+	files["SHA256SUMS.sig"] = sumsSig
+	files["artifacts/"+sha] = artifactBody
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	tarNames := make([]string, 0, len(files))
+	for n := range files {
+		tarNames = append(tarNames, n)
+	}
+	sort.Strings(tarNames)
+	for _, n := range tarNames {
+		require.NoError(t, tw.WriteHeader(&tar.Header{
+			Name: n, Mode: 0o644, Size: int64(len(files[n])), Typeflag: tar.TypeReg,
+		}))
+		_, err := tw.Write(files[n])
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+	return buf.Bytes(), name + "-" + version + "-1"
+}
+
+func TestPackageDetailIncludesTemplatesAndUsage(t *testing.T) {
+	st, arts, im := newPkgTestEnv(t, false)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Packages: im, Artifacts: arts})
+	sess := newSession(t, st)
+	ctx := context.Background()
+
+	archive, sig, id := seedSignedPackage(t, st, arts, "demo", "1.0.0")
+	_, err := im.ImportPackage(ctx, archive, sig)
+	require.NoError(t, err)
+
+	now := time.Now()
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{
+		ID: "dep-demo", Name: "app-web", PackageID: id, Runtime: "systemd",
+		Targets: `{"nodes":["n1"]}`, Values: `{}`, Bind: `{}`,
+		Rollout: `{"batch":1,"max_failures":0}`, Replicas: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, st.CreateExternalService(ctx, store.ExternalServiceRecord{
+		Name: "customer-app", Provides: "demo", Version: "1.0.0",
+		Outputs: "{}", Health: "{}", CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, st.CreateAdoption(ctx, store.AdoptionPlan{
+		ExternalName: "customer-app", PackageID: id, Runtime: "systemd",
+		NodeIDs: []string{"n1"}, State: "draft", CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, st.PutProductBundle(ctx, store.ProductBundleRecord{
+		Name: "suite", Version: "1.0.0",
+		Manifest:  string(bundleManifestYAML("suite", "1.0.0", "demo", "1.0.0")),
+		CreatedAt: now,
+	}))
+
+	w := getPkg(t, h, sess, "/api/v1/packages/"+id)
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	var detail struct {
+		Package   packageSummaryView `json:"package"`
+		Manifest  string             `json:"manifest"`
+		Lock      string             `json:"lock"`
+		Templates map[string]string  `json:"templates"`
+		UsedBy    struct {
+			Deployments []string `json:"deployments"`
+			Adoptions   []string `json:"adoptions"`
+			Bundles     []string `json:"bundles"`
+		} `json:"used_by"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &detail))
+	require.Equal(t, id, detail.Package.ID)
+	require.Equal(t, map[string]string{
+		"templates/app.conf.tmpl": "log_level={{ .Params.log_level }}\nversion={{ .Version }}\n",
+	}, detail.Templates)
+	require.Equal(t, []string{"app-web"}, detail.UsedBy.Deployments)
+	require.Equal(t, []string{"customer-app"}, detail.UsedBy.Adoptions)
+	require.Equal(t, []string{"suite@1.0.0"}, detail.UsedBy.Bundles)
+
+	// A package stored with no templates still returns an empty map and
+	// empty usage lists, never JSON null.
+	require.NoError(t, st.PutPackage(ctx, store.PackageRecord{
+		ID: "bare-1.0.0-1", Name: "bare", Version: "1.0.0", Revision: 1,
+		Manifest: []byte("kind: Package\n"), Lock: []byte("artifacts: {}\n"),
+		Trust: "unsigned", CreatedAt: now,
+	}))
+	w = getPkg(t, h, sess, "/api/v1/packages/bare-1.0.0-1")
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	require.Contains(t, w.Body.String(), `"templates":{}`)
+	require.Contains(t, w.Body.String(), `"deployments":[]`)
+	require.Contains(t, w.Body.String(), `"adoptions":[]`)
+	require.Contains(t, w.Body.String(), `"bundles":[]`)
+}
+
+func TestDeletePackageAndOverwriteConflict(t *testing.T) {
+	st, arts, im := newPkgTestEnv(t, false)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Packages: im, Artifacts: arts})
+	sess := newSession(t, st)
+	ctx := context.Background()
+	now := time.Now()
+
+	require.NoError(t, st.PutPackage(ctx, store.PackageRecord{
+		ID: "builtin-pkg-1.0.0-1", Name: "builtin-pkg", Version: "1.0.0", Revision: 1,
+		Manifest: pkgManifest("builtin-pkg", "1.0.0"), Lock: []byte("artifacts: {}\n"),
+		Trust: "builtin", CreatedAt: now,
+	}))
+	w := deletePkg(t, h, sess, "/api/v1/packages/builtin-pkg-1.0.0-1")
+	require.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+	require.Contains(t, w.Body.String(), "builtin")
+	_, err := st.GetPackage(ctx, "builtin-pkg-1.0.0-1")
+	require.NoError(t, err)
+
+	archive, sig, id := seedSignedPackage(t, st, arts, "demo", "1.0.0")
+	_, err = im.ImportPackage(ctx, archive, sig)
+	require.NoError(t, err)
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{
+		ID: "dep-demo", Name: "app-web", PackageID: id, Runtime: "systemd",
+		Targets: `{"nodes":["n1"]}`, Values: `{}`, Bind: `{}`,
+		Rollout: `{"batch":1,"max_failures":0}`, Replicas: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}))
+
+	w = deletePkg(t, h, sess, "/api/v1/packages/"+id)
+	require.Equal(t, http.StatusConflict, w.Code, "body: %s", w.Body.String())
+	require.Contains(t, w.Body.String(), "app-web")
+	_, err = st.GetPackage(ctx, id)
+	require.NoError(t, err)
+
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, importPkgRequest(t, sess, archive, sig))
+	require.Equal(t, http.StatusConflict, w.Code, "body: %s", w.Body.String())
+	require.Contains(t, w.Body.String(), "app-web")
+
+	freeArchive, freeSig, freeID := seedSignedPackage(t, st, arts, "free", "1.0.0")
+	_, err = im.ImportPackage(ctx, freeArchive, freeSig)
+	require.NoError(t, err)
+	w = deletePkg(t, h, sess, "/api/v1/packages/"+freeID)
+	require.Equal(t, http.StatusNoContent, w.Code, "body: %s", w.Body.String())
+	w = getPkg(t, h, sess, "/api/v1/packages")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NotContains(t, w.Body.String(), freeID)
+	_, err = st.GetPackage(ctx, freeID)
+	require.ErrorIs(t, err, store.ErrNotFound)
+
+	w = deletePkg(t, h, sess, "/api/v1/packages/missing-package")
+	require.Equal(t, http.StatusNotFound, w.Code)
+
+	entries, err := audit.List(ctx, st, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), 0)
+	require.NoError(t, err)
+	var deleted bool
+	for _, e := range entries {
+		if e.Action == "package.delete" && e.Result == "success" && e.TargetID == freeID {
+			deleted = true
+		}
+	}
+	require.True(t, deleted, "package.delete audit entry missing: %+v", entries)
+}
+
+func TestUploadAndDeleteArtifactStreaming(t *testing.T) {
+	st := openTestStore(t)
+	dir := filepath.Join(t.TempDir(), "artifacts")
+	arts := artifact.NewService(dir, st)
+	im := pkgimport.NewImporter(st, arts, false)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Packages: im, Artifacts: arts})
+	sess := newSession(t, st)
+	ctx := context.Background()
+
+	content := []byte("artifact-bytes")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, multipartPkgRequest(t, sess, http.MethodPost, "/api/v1/artifacts", []pkgFormPart{
+		{field: "name", body: []byte("from-field.bin")},
+		{field: "file", filename: "from-part.bin", body: content},
+	}))
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	var uploaded struct {
+		Artifact     artifactView `json:"artifact"`
+		Deduplicated bool         `json:"deduplicated"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &uploaded))
+	require.False(t, uploaded.Deduplicated)
+	require.Equal(t, "from-field.bin", uploaded.Artifact.Name)
+	require.Equal(t, pkgSumHex(content), uploaded.Artifact.SHA256)
+	require.EqualValues(t, len(content), uploaded.Artifact.Size)
+	_, err := os.Stat(filepath.Join(dir, uploaded.Artifact.SHA256))
+	require.NoError(t, err)
+
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, multipartPkgRequest(t, sess, http.MethodPost, "/api/v1/artifacts", []pkgFormPart{
+		{field: "name", body: []byte("renamed.bin")},
+		{field: "file", filename: "renamed.bin", body: content},
+	}))
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &uploaded))
+	require.True(t, uploaded.Deduplicated)
+	require.Equal(t, "from-field.bin", uploaded.Artifact.Name)
+	require.Equal(t, pkgSumHex(content), uploaded.Artifact.SHA256)
+
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, multipartPkgRequest(t, sess, http.MethodPost, "/api/v1/artifacts", []pkgFormPart{
+		{field: "file", filename: "empty.bin", body: nil},
+	}))
+	require.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+	require.Contains(t, w.Body.String(), "empty")
+
+	prevLimit := maxLargeUploadBytes
+	maxLargeUploadBytes = 8
+	t.Cleanup(func() { maxLargeUploadBytes = prevLimit })
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, multipartPkgRequest(t, sess, http.MethodPost, "/api/v1/artifacts", []pkgFormPart{
+		{field: "file", filename: "too-big.bin", body: bytes.Repeat([]byte("x"), 9)},
+	}))
+	require.Equal(t, http.StatusRequestEntityTooLarge, w.Code, "body: %s", w.Body.String())
+	maxLargeUploadBytes = prevLimit
+
+	archive, sig, pkgID := seedSignedPackage(t, st, arts, "demo", "1.0.0")
+	_, err = im.ImportPackage(ctx, archive, sig)
+	require.NoError(t, err)
+	refSHA := pkgSumHex([]byte("artifact bytes for demo"))
+	w = deletePkg(t, h, sess, "/api/v1/artifacts/"+refSHA)
+	require.Equal(t, http.StatusConflict, w.Code, "body: %s", w.Body.String())
+	require.Contains(t, w.Body.String(), pkgID)
+	_, err = os.Stat(filepath.Join(dir, refSHA))
+	require.NoError(t, err)
+
+	w = deletePkg(t, h, sess, "/api/v1/artifacts/not-a-sha")
+	require.Equal(t, http.StatusNotFound, w.Code)
+	w = deletePkg(t, h, sess, "/api/v1/artifacts/"+strings.Repeat("a", 64))
+	require.Equal(t, http.StatusNotFound, w.Code)
+
+	orphan := []byte("orphan-artifact")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, multipartPkgRequest(t, sess, http.MethodPost, "/api/v1/artifacts", []pkgFormPart{
+		{field: "file", filename: "orphan.bin", body: orphan},
+	}))
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &uploaded))
+	require.False(t, uploaded.Deduplicated)
+	require.Equal(t, "orphan.bin", uploaded.Artifact.Name)
+	orphanSHA := uploaded.Artifact.SHA256
+	_, err = os.Stat(filepath.Join(dir, orphanSHA))
+	require.NoError(t, err)
+
+	w = deletePkg(t, h, sess, "/api/v1/artifacts/"+orphanSHA)
+	require.Equal(t, http.StatusNoContent, w.Code, "body: %s", w.Body.String())
+	_, err = os.Stat(filepath.Join(dir, orphanSHA))
+	require.True(t, os.IsNotExist(err))
+	w = getPkg(t, h, sess, "/api/v1/artifacts")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NotContains(t, w.Body.String(), orphanSHA)
+
+	entries, err := audit.List(ctx, st, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), 0)
+	require.NoError(t, err)
+	var uploadedAudit, deletedAudit bool
+	for _, e := range entries {
+		if e.Action == "artifact.upload" && e.Result == "success" {
+			uploadedAudit = true
+		}
+		if e.Action == "artifact.delete" && e.Result == "success" && e.TargetID == orphanSHA {
+			deletedAudit = true
+		}
+	}
+	require.True(t, uploadedAudit, "artifact.upload audit entry missing: %+v", entries)
+	require.True(t, deletedAudit, "artifact.delete audit entry missing: %+v", entries)
+}
+
+func TestImportBundleHTTP(t *testing.T) {
+	st, arts, im := newPkgTestEnv(t, false)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Packages: im, Artifacts: arts})
+	sess := newSession(t, st)
+	ctx := context.Background()
+
+	good, pkgID := signedOfflineBundle(t, st, false)
+	prevLimit := maxLargeUploadBytes
+	maxLargeUploadBytes = 32
+	t.Cleanup(func() { maxLargeUploadBytes = prevLimit })
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, multipartPkgRequest(t, sess, http.MethodPost, "/api/v1/bundles/import", []pkgFormPart{
+		{field: "bundle", filename: "bundle.tar", body: good},
+	}))
+	require.Equal(t, http.StatusRequestEntityTooLarge, w.Code, "body: %s", w.Body.String())
+	_, err := st.GetProductBundle(ctx, "demo-product", "2026.11")
+	require.ErrorIs(t, err, store.ErrNotFound)
+	maxLargeUploadBytes = prevLimit
+
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, multipartPkgRequest(t, sess, http.MethodPost, "/api/v1/bundles/import", []pkgFormPart{
+		{field: "bundle", filename: "bundle.tar", body: good},
+	}))
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	var imported struct {
+		Bundle struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"bundle"`
+		Packages []packageSummaryView `json:"packages"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &imported))
+	require.Equal(t, "demo-product", imported.Bundle.Name)
+	require.Equal(t, "2026.11", imported.Bundle.Version)
+	require.Len(t, imported.Packages, 1)
+	require.Equal(t, pkgID, imported.Packages[0].ID)
+	require.Equal(t, "alpha", imported.Packages[0].Name)
+	require.Equal(t, "1.0.0", imported.Packages[0].Version)
+
+	rec, err := st.GetProductBundle(ctx, "demo-product", "2026.11")
+	require.NoError(t, err)
+	require.Contains(t, rec.Manifest, "kind: Bundle")
+	stored, err := st.GetPackage(ctx, pkgID)
+	require.NoError(t, err)
+	require.Equal(t, "signed", stored.Trust)
+
+	tampered, _ := signedOfflineBundle(t, st, true)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, multipartPkgRequest(t, sess, http.MethodPost, "/api/v1/bundles/import", []pkgFormPart{
+		{field: "bundle", filename: "tampered.tar", body: tampered},
+	}))
+	require.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+
+	entries, err := audit.List(ctx, st, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), 0)
+	require.NoError(t, err)
+	var found bool
+	for _, e := range entries {
+		if e.Action == "bundle.import" && e.Result == "success" {
+			found = true
+		}
+	}
+	require.True(t, found, "bundle.import audit entry missing: %+v", entries)
 }

@@ -362,26 +362,17 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	mux.Handle("/api/v1/agent/join", enrollHandler)
 	mux.HandleFunc(wire.WSPath, s.handleConnect)
 
-	// Content-addressed artifact downloads (mTLS + Range). The trailing-slash
-	// subtree is more specific than the "/api/v1/" admin subtree below, so
-	// ServeMux routes artifact GETs here ahead of the management router.
-	mux.Handle("/api/v1/artifacts/", s.artifacts.Handler())
-
-	// The exact "/api/v1/artifacts" metadata list needs its own root-mux
-	// registration: without it ServeMux would 301-redirect the exact path
-	// to the trailing-slash download subtree above. The handler enforces
-	// the admin session itself (it bypasses the chi router's middleware).
-	mux.Handle("/api/v1/artifacts", api.ArtifactsListHandler(st, s.artifacts))
-
 	// Management REST API on the same port. The agent endpoints above are
 	// exact patterns, so ServeMux routes them ahead of this subtree; the
-	// SPA fallback below never sees /api/ paths.
+	// SPA fallback below never sees /api/ paths. Built before the artifact
+	// routes so the exact artifact path and DELETE under the download
+	// prefix share this router's session, CSRF and RBAC middleware.
 	var agentUpgrade *api.AgentUpgrader
 	if o.AgentStage != nil {
 		agentUpgrade = api.NewAgentUpgrader(time.Now, o.AgentStage)
 	}
 
-	mux.Handle("/api/v1/", api.NewRouter(st, api.RouterOptions{
+	apiRouter := api.NewRouter(st, api.RouterOptions{
 		CSRFEnabled:      true,
 		Enroll:           enrollSvc,
 		TSDB:             db,
@@ -408,7 +399,27 @@ func New(ctx context.Context, o Options) (*Server, error) {
 			}
 		},
 		AgentUpgrade: agentUpgrade,
+	})
+
+	// Content-addressed artifact downloads (mTLS + Range). GET and HEAD
+	// stay on the artifact handler. DELETE is an admin operation and is
+	// dispatched to the management router. The trailing-slash subtree is
+	// more specific than "/api/v1/", so ServeMux prefers it for
+	// /api/v1/artifacts/{sha256}.
+	download := s.artifacts.Handler()
+	mux.Handle("/api/v1/artifacts/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			apiRouter.ServeHTTP(w, r)
+			return
+		}
+		download.ServeHTTP(w, r)
 	}))
+	// The exact path must be registered on its own. Without it ServeMux
+	// would 301-redirect "/api/v1/artifacts" onto the download subtree.
+	// Sending it to the management router keeps list and upload on the
+	// admin session, CSRF and RBAC chain.
+	mux.Handle("/api/v1/artifacts", apiRouter)
+	mux.Handle("/api/v1/", apiRouter)
 
 	if *o.UIEnabled {
 		uiHandler := newUIHandler()

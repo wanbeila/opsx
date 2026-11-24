@@ -286,6 +286,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/catalog", requireAction(st, "package.read", catalogHandler(st)).ServeHTTP)
 		r.Get("/packages", requireAction(st, "package.read", listPackagesHandler(st)).ServeHTTP)
 		r.Get("/packages/{id}", requireAction(st, "package.read", getPackageHandler(st)).ServeHTTP)
+		r.Delete("/packages/{id}", requireAction(st, "package.upload", deletePackageHandler(st)).ServeHTTP)
 		r.Post("/packages/import", requireAction(st, "package.upload", importPackageHandler(opts.Packages, st)).ServeHTTP)
 		// Batch deployment creates one preflighted task per node; the
 		// preview renders steps/files/preflight without side effects.
@@ -323,6 +324,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		// the product state. Plan previews an upgrade read-only;
 		// pending-backups/confirm-backup drive the D-35 backup pause.
 		r.Get("/bundles", requireAction(st, "deployment.read", listBundlesHandler(st)).ServeHTTP)
+		r.Post("/bundles/import", requireAction(st, "package.upload", importBundleHandler(opts.Packages, st)).ServeHTTP)
 		r.Get("/products", requireAction(st, "deployment.read", listProductsHandler(opts.Products)).ServeHTTP)
 		r.Post("/products/install", requireAction(st, "deployment.apply", installProductHandler(opts.Products, st)).ServeHTTP)
 		r.Get("/products/{name}", requireAction(st, "deployment.read", getProductHandler(opts.Products)).ServeHTTP)
@@ -363,11 +365,14 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/site-secrets", requireAction(st, "secret.use", listSiteSecretsHandler(opts.SiteSecrets)).ServeHTTP)
 		r.Post("/site-secrets/{key}/rotate", requireAction(st, "secret.use", rotateSiteSecretHandler(opts.SiteSecrets, st)).ServeHTTP)
 		r.Post("/site-secrets/{key}/clear-previous", requireAction(st, "secret.use", clearPreviousSiteSecretHandler(opts.SiteSecrets, st)).ServeHTTP)
-		// Exact-path metadata list; artifact bytes are downloaded via
-		// the mTLS endpoint /api/v1/artifacts/{sha256} served elsewhere.
-		// The server's root mux must also register this exact path (see
-		// ArtifactsListHandler) to override ServeMux's slash redirect.
+		// Exact-path metadata list and upload. Artifact bytes are downloaded
+		// via the mTLS endpoint /api/v1/artifacts/{sha256}. The server's
+		// root mux sends the exact path here (so ServeMux does not
+		// slash-redirect it) and dispatches DELETE under the download
+		// prefix here as well; GET and HEAD stay on the downloader.
 		r.Get("/artifacts", requireAction(st, "package.read", listArtifactsHandler(opts.Artifacts)).ServeHTTP)
+		r.Post("/artifacts", requireAction(st, "package.upload", uploadArtifactHandler(opts.Artifacts)).ServeHTTP)
+		r.Delete("/artifacts/{sha256}", requireAction(st, "package.upload", deleteArtifactHandler(st, opts.Artifacts)).ServeHTTP)
 		r.Get("/trusted-keys", requireAction(st, "package.read", listTrustedKeysHandler(st)).ServeHTTP)
 		r.Post("/trusted-keys", requireAction(st, "package.upload", addTrustedKeyHandler(st)).ServeHTTP)
 		r.Delete("/trusted-keys/{key_id}", requireAction(st, "package.upload", removeTrustedKeyHandler(st)).ServeHTTP)
