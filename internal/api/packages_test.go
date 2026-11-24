@@ -30,6 +30,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -49,6 +50,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
 	"github.com/suaniao-tech/opsx/internal/pkgsign"
+	"github.com/suaniao-tech/opsx/internal/server/builtin"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -925,4 +927,128 @@ func TestImportBundleHTTP(t *testing.T) {
 		}
 	}
 	require.True(t, found, "bundle.import audit entry missing: %+v", entries)
+}
+
+// countingReadCloser counts bytes pulled from the request body. Close is
+// a no-op so the handler can abandon the remainder without the counter
+// losing the total already read.
+type countingReadCloser struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error { return nil }
+
+// multipartPeekSlack is mime/multipart's peek buffer (peekBufferSize).
+// MultipartReader fills that buffer while scanning the first part, so a
+// stopped read may include one peek past the bytes the handler copied.
+// It is not a budget for the rest of the part.
+const multipartPeekSlack int64 = 4096
+
+// oversizedMultipart builds a single-part form whose file body is payload.
+// framing is the preamble and headers before that payload.
+func oversizedMultipart(t *testing.T, field, filename string, payload []byte) (body []byte, contentType string, framing int64) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile(field, filename)
+	require.NoError(t, err)
+	_, err = fw.Write(payload)
+	require.NoError(t, err)
+	require.NoError(t, mw.Close())
+	raw := buf.Bytes()
+	idx := bytes.Index(raw, payload[:64])
+	require.GreaterOrEqual(t, idx, 0)
+	return raw, mw.FormDataContentType(), int64(idx)
+}
+
+// TestOversizedUploadStopsReading proves a 413 is returned without
+// draining the oversized part. The handler is invoked directly so the
+// count is the body it reads, not AuditLog's separate 64 KiB prefix.
+func TestOversizedUploadStopsReading(t *testing.T) {
+	prev := maxLargeUploadBytes
+	maxLargeUploadBytes = 32
+	t.Cleanup(func() { maxLargeUploadBytes = prev })
+
+	// Far larger than the limit and larger than one multipart peek, so a
+	// Part.Close drain of the part fails the budget below.
+	payload := bytes.Repeat([]byte("x"), 1<<20)
+	st, arts, im := newPkgTestEnv(t, false)
+
+	assertStopped := func(t *testing.T, h http.Handler, path, field, filename string) {
+		t.Helper()
+		body, ctype, framing := oversizedMultipart(t, field, filename, payload)
+		counted := &countingReadCloser{r: bytes.NewReader(body)}
+		req := httptest.NewRequest(http.MethodPost, path, counted)
+		req.Header.Set("Content-Type", ctype)
+		req.ContentLength = int64(len(body))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		require.Equal(t, http.StatusRequestEntityTooLarge, w.Code, "body: %s", w.Body.String())
+		// framing covers the first part's preamble and headers only.
+		// multipartPeekSlack covers the one bufio fill MultipartReader
+		// performs while parsing that part. Anything past that means the
+		// handler kept reading the oversized part or a later part.
+		allowed := framing + maxLargeUploadBytes + 1 + multipartPeekSlack
+		require.LessOrEqual(t, counted.n, allowed, "read %d bytes, allowed %d (framing %d)", counted.n, allowed, framing)
+	}
+
+	t.Run("artifact", func(t *testing.T) {
+		assertStopped(t, uploadArtifactHandler(arts), "/api/v1/artifacts", "file", "big.bin")
+	})
+	t.Run("bundle", func(t *testing.T) {
+		assertStopped(t, importBundleHandler(im, st), "/api/v1/bundles/import", "bundle", "big.tar")
+	})
+
+	t.Run("extra file part", func(t *testing.T) {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		fw, err := mw.CreateFormFile("file", "small.bin")
+		require.NoError(t, err)
+		_, err = fw.Write([]byte("tiny-file"))
+		require.NoError(t, err)
+		fw, err = mw.CreateFormFile("file", "huge.bin")
+		require.NoError(t, err)
+		_, err = fw.Write(payload)
+		require.NoError(t, err)
+		require.NoError(t, mw.Close())
+		raw := buf.Bytes()
+		idx := bytes.Index(raw, payload[:64])
+		require.GreaterOrEqual(t, idx, 0)
+
+		counted := &countingReadCloser{r: bytes.NewReader(raw)}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/artifacts", counted)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.ContentLength = int64(len(raw))
+		w := httptest.NewRecorder()
+		uploadArtifactHandler(arts).ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+		// The second file starts at idx. One peek into it is the slack;
+		// copying that part would read the rest of the 1 MiB payload.
+		allowed := int64(idx) + multipartPeekSlack
+		require.LessOrEqual(t, counted.n, allowed, "read %d bytes of a second file part, allowed %d", counted.n, allowed)
+	})
+}
+
+func TestBuiltinPackageDetailIncludesEmbeddedTemplates(t *testing.T) {
+	st := openTestStore(t)
+	require.NoError(t, builtin.Register(context.Background(), st))
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true})
+	sess := newSession(t, st)
+
+	w := getPkg(t, h, sess, "/api/v1/packages/"+builtin.DockerPackageID)
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	var body struct {
+		Templates map[string]string `json:"templates"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	content, ok := body.Templates["templates/daemon.json.tmpl"]
+	require.True(t, ok, "templates: %#v", body.Templates)
+	require.NotEmpty(t, content)
 }

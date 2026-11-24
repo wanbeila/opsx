@@ -43,8 +43,11 @@ const maxPackageUploadBytes = 256 << 20 // 256 MiB
 
 // maxLargeUploadBytes caps a streaming artifact or bundle upload. It is a
 // package variable so tests can exercise the limit with a tiny threshold;
-// production stays at 10 GiB. The handler reads at most one extra byte to
-// tell an exact-limit body from an overflow.
+// production stays at 10 GiB. The handler copies at most one extra byte of
+// the file or bundle part. Past that it closes the request body and
+// returns 413 without reading the rest of that part or any later part.
+// multipart.Part.Close is not called on an oversized part: Close reads
+// through to the next boundary.
 var maxLargeUploadBytes int64 = 10 << 30 // 10 GiB
 
 // packageSummaryView is the JSON representation of an imported package
@@ -141,17 +144,14 @@ func getPackageHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		templates := map[string]string{}
-		if len(p.Templates) > 0 {
-			parsed := map[string]string{}
-			if err := json.Unmarshal(p.Templates, &parsed); err != nil {
-				slog.Error("api: decode package templates", "id", id, "error", err)
-				writeError(w, http.StatusInternalServerError, "internal error")
-				return
-			}
-			if parsed != nil {
-				templates = parsed
-			}
+		templates, err := packageTemplates(p)
+		if err != nil {
+			slog.Error("api: decode package templates", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if templates == nil {
+			templates = map[string]string{}
 		}
 		usage, err := st.PackageUsage(r.Context(), id)
 		if err != nil {
@@ -422,6 +422,7 @@ func uploadArtifactHandler(arts *artifact.Service) http.HandlerFunc {
 				os.Remove(tmp.Name())
 			}
 		}()
+	parts:
 		for {
 			part, err := mr.NextPart()
 			if errors.Is(err, io.EOF) {
@@ -433,40 +434,52 @@ func uploadArtifactHandler(arts *artifact.Service) http.HandlerFunc {
 			}
 			switch part.FormName() {
 			case "name":
-				b, readErr := io.ReadAll(io.LimitReader(part, 1<<20))
-				part.Close()
+				b, readErr := io.ReadAll(io.LimitReader(part, 1<<20+1))
 				if readErr != nil {
+					abandonRequestBody(r)
 					writeError(w, http.StatusBadRequest, "invalid name field: "+readErr.Error())
 					return
 				}
+				if int64(len(b)) > 1<<20 {
+					abandonRequestBody(r)
+					writeError(w, http.StatusBadRequest, "name field is too large")
+					return
+				}
+				_ = part.Close()
 				name = strings.TrimSpace(string(b))
 			case "file":
 				if sawFile {
-					_, _ = io.Copy(io.Discard, part)
-					part.Close()
-					continue
+					abandonRequestBody(r)
+					break parts
 				}
 				sawFile = true
 				fileName = part.FileName()
 				tmp, err = os.CreateTemp("", "opsx-upload-artifact-*")
 				if err != nil {
-					part.Close()
+					abandonRequestBody(r)
 					slog.Error("api: create artifact upload temp", "error", err)
 					writeError(w, http.StatusInternalServerError, "internal error")
 					return
 				}
-				counter := &countingReader{r: io.LimitReader(part, maxLargeUploadBytes+1)}
-				if _, err = io.Copy(tmp, counter); err != nil {
-					part.Close()
-					slog.Error("api: read artifact upload", "error", err)
+				copied, overflow, readErr := copyLimited(tmp, part, maxLargeUploadBytes)
+				if readErr != nil {
+					abandonRequestBody(r)
+					slog.Error("api: read artifact upload", "error", readErr)
 					writeError(w, http.StatusInternalServerError, "internal error")
 					return
 				}
-				part.Close()
-				n = counter.n
+				n = copied
+				if overflow {
+					abandonRequestBody(r)
+					writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds the 10 GiB limit")
+					return
+				}
+				_ = part.Close()
 			default:
-				_, _ = io.Copy(io.Discard, io.LimitReader(part, 1<<20))
-				part.Close()
+				if err := discardBounded(part, r, 1<<20); err != nil {
+					writeError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
+					return
+				}
 			}
 		}
 		if !sawFile {
@@ -584,6 +597,7 @@ func importBundleHandler(im *pkgimport.Importer, st *store.Store) http.HandlerFu
 				os.Remove(tmp.Name())
 			}
 		}()
+	parts:
 		for {
 			part, err := mr.NextPart()
 			if errors.Is(err, io.EOF) {
@@ -594,32 +608,38 @@ func importBundleHandler(im *pkgimport.Importer, st *store.Store) http.HandlerFu
 				return
 			}
 			if part.FormName() != "bundle" {
-				_, _ = io.Copy(io.Discard, io.LimitReader(part, 1<<20))
-				part.Close()
+				if err := discardBounded(part, r, 1<<20); err != nil {
+					writeError(w, http.StatusBadRequest, "invalid multipart form: "+err.Error())
+					return
+				}
 				continue
 			}
 			if sawFile {
-				_, _ = io.Copy(io.Discard, part)
-				part.Close()
-				continue
+				abandonRequestBody(r)
+				break parts
 			}
 			sawFile = true
 			tmp, err = os.CreateTemp("", "opsx-upload-bundle-*.tar")
 			if err != nil {
-				part.Close()
+				abandonRequestBody(r)
 				slog.Error("api: create bundle upload temp", "error", err)
 				writeError(w, http.StatusInternalServerError, "internal error")
 				return
 			}
-			counter := &countingReader{r: io.LimitReader(part, maxLargeUploadBytes+1)}
-			if _, err = io.Copy(tmp, counter); err != nil {
-				part.Close()
-				slog.Error("api: read bundle upload", "error", err)
+			copied, overflow, readErr := copyLimited(tmp, part, maxLargeUploadBytes)
+			if readErr != nil {
+				abandonRequestBody(r)
+				slog.Error("api: read bundle upload", "error", readErr)
 				writeError(w, http.StatusInternalServerError, "internal error")
 				return
 			}
-			part.Close()
-			n = counter.n
+			n = copied
+			if overflow {
+				abandonRequestBody(r)
+				writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds the 10 GiB limit")
+				return
+			}
+			_ = part.Close()
 		}
 		if !sawFile {
 			writeError(w, http.StatusBadRequest, "multipart field bundle is required")
@@ -667,16 +687,41 @@ func importBundleHandler(im *pkgimport.Importer, st *store.Store) http.HandlerFu
 	}
 }
 
-// countingReader counts the bytes read from r.
-type countingReader struct {
-	r io.Reader
-	n int64
+// copyLimited copies at most limit+1 bytes from src to dst. overflow is
+// set when src still had data after limit bytes, so the caller can tell
+// an exact-limit body from one that is too large without reading further.
+func copyLimited(dst io.Writer, src io.Reader, limit int64) (n int64, overflow bool, err error) {
+	n, err = io.Copy(dst, io.LimitReader(src, limit+1))
+	if err != nil {
+		return n, false, err
+	}
+	return n, n > limit, nil
 }
 
-func (c *countingReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
-	return n, err
+// abandonRequestBody closes the request body so the unread remainder of a
+// multipart upload is dropped. Do not also Close the multipart.Part: that
+// reads until the next boundary.
+func abandonRequestBody(r *http.Request) {
+	if r != nil && r.Body != nil {
+		_ = r.Body.Close()
+	}
+}
+
+// discardBounded drops a non-file part, reading at most limit+1 bytes.
+// A longer part closes the request body and is not drained. A part that
+// fits is Closed, which is then a no-op because it is already at EOF.
+func discardBounded(part io.ReadCloser, r *http.Request, limit int64) error {
+	_, overflow, err := copyLimited(io.Discard, part, limit)
+	if err != nil {
+		abandonRequestBody(r)
+		return err
+	}
+	if overflow {
+		abandonRequestBody(r)
+		return errors.New("multipart part is too large")
+	}
+	_ = part.Close()
+	return nil
 }
 
 // canonicalSHA256 reports whether s is 64 lowercase hex characters.
