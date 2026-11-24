@@ -53,9 +53,7 @@ import {
 } from '../api/client'
 import { TABLE_SCROLL_Y } from '../layout'
 import DeployPackageModal from '../components/DeployPackageModal'
-
-// Phase 2 inserts 「制作安装包」 into the 安装包 toolbar. The button is not
-// rendered until the package builder exists.
+import PackageBuilderModal from '../components/PackageBuilderModal'
 
 type PackagesTab = 'packages' | 'artifacts' | 'keys'
 type UnsignedPolicy = 'loading' | 'allowed' | 'denied' | 'unknown'
@@ -572,6 +570,8 @@ export default function Packages() {
   const [totpEnabled, setTotpEnabled] = useState<boolean | null>(null)
   const [trustingID, setTrustingID] = useState<string | null>(null)
   const [deployID, setDeployID] = useState<string | null>(null)
+  const [builderOpen, setBuilderOpen] = useState(false)
+  const [builderCloneId, setBuilderCloneId] = useState<string | null>(null)
   const [detailID, setDetailID] = useState<string | null>(null)
   const [detail, setDetail] = useState<PackageDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
@@ -980,6 +980,11 @@ export default function Packages() {
     }
   }
 
+  const openBuilder = (cloneFromId: string | null) => {
+    setBuilderCloneId(cloneFromId)
+    setBuilderOpen(true)
+  }
+
   const packageColumns: TableProps<PackageView>['columns'] = [
     { title: 'ID', dataIndex: 'id', render: (v: string) => <Typography.Text code>{v}</Typography.Text> },
     { title: '名称', dataIndex: 'name' },
@@ -998,11 +1003,14 @@ export default function Packages() {
     { title: '创建时间', dataIndex: 'created_at', width: 180, render: (v: string) => formatTime(v) },
     {
       title: '操作',
-      width: 220,
+      width: 300,
       render: (_: unknown, row) => (
         <Space size={4} wrap>
           <Button size="small" onClick={() => setDetailID(row.id)}>
             详情
+          </Button>
+          <Button size="small" onClick={() => openBuilder(row.id)}>
+            克隆制作
           </Button>
           <Button size="small" type="primary" onClick={() => setDeployID(row.id)}>
             部署
@@ -1123,7 +1131,9 @@ export default function Packages() {
   const packagesPane = (
     <>
       <Space style={{ marginBottom: 16 }}>
-        {/* Phase 2 toolbar slot: 「制作安装包」 */}
+        <Button type="primary" onClick={() => openBuilder(null)}>
+          制作安装包
+        </Button>
         <Button type="primary" onClick={openImport}>
           导入安装包
         </Button>
@@ -1137,7 +1147,7 @@ export default function Packages() {
         columns={packageColumns}
         dataSource={packages}
         pagination={false}
-        scroll={{ x: 980, y: TABLE_SCROLL_Y }}
+        scroll={{ x: 1160, y: TABLE_SCROLL_Y }}
       />
     </>
   )
@@ -1238,6 +1248,16 @@ export default function Packages() {
       />
       {pane}
       <DeployPackageModal packageID={deployID} onClose={() => setDeployID(null)} />
+      <PackageBuilderModal
+        open={builderOpen}
+        cloneFromId={builderCloneId}
+        onClose={() => setBuilderOpen(false)}
+        onImportedAndDeploy={(packageId, deployNow) => {
+          setBuilderOpen(false)
+          void refreshPackages()
+          if (deployNow) setDeployID(packageId)
+        }}
+      />
       <Drawer
         title={detail?.package.id ?? '安装包详情'}
         open={detailID !== null}

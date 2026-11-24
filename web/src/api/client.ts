@@ -368,6 +368,118 @@ export function importPackage(archive: File, sig?: File | null) {
   return client.post<{ package: PackageView }>('/packages/import', body)
 }
 
+// PackageBuildInput is the JSON body of POST /api/v1/packages/validate.
+// templates and scripts use archive member names (templates/…, scripts/…).
+export interface PackageBuildInput {
+  manifest: string
+  lock: string
+  templates?: Record<string, string>
+  scripts?: Record<string, string>
+}
+
+export interface PackageBuildSign {
+  key_id: string
+  totp_code: string
+}
+
+export type PackageBuildMode = 'download' | 'import'
+
+export interface PackageBuildRequest extends PackageBuildInput {
+  mode: PackageBuildMode
+  sign?: PackageBuildSign
+}
+
+// PackageExistingStatus is existing_status on a successful validate preview.
+export type PackageExistingStatus = 'none' | 'replaceable' | 'in_use' | 'builtin'
+
+export interface PackageValidation {
+  valid: boolean
+  target_id: string
+  errors: string[]
+  missing_artifacts: string[]
+  rendered_templates: Record<string, string>
+  has_scripts: boolean
+  existing_status: PackageExistingStatus
+  used_by: PackageUsage
+}
+
+export type PackageBuildResult =
+  | { mode: 'download'; blob: Blob; filename: string }
+  | { mode: 'import'; package: PackageView }
+
+function packageSourceBody(input: PackageBuildInput) {
+  return {
+    manifest: input.manifest,
+    lock: input.lock,
+    templates: input.templates ?? {},
+    scripts: input.scripts ?? {},
+  }
+}
+
+function filenameFromContentDisposition(header: string): string | null {
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(header)
+  if (encoded?.[1]) {
+    const raw = encoded[1].trim().replace(/"/g, '')
+    try {
+      return decodeURIComponent(raw)
+    } catch {
+      return raw
+    }
+  }
+  const quoted = /filename="([^"]*)"/i.exec(header)
+  if (quoted?.[1]) return quoted[1]
+  const plain = /filename=([^;]+)/i.exec(header)
+  if (plain?.[1]) return plain[1].trim().replace(/^"|"$/g, '')
+  return null
+}
+
+function contentDispositionFilename(headers: unknown, signed: boolean): string {
+  let header = ''
+  if (headers && typeof headers === 'object') {
+    const record = headers as { get?: (name: string) => unknown } & Record<string, unknown>
+    const fromGet = typeof record.get === 'function' ? record.get('content-disposition') : undefined
+    const value = fromGet ?? record['content-disposition']
+    if (typeof value === 'string') header = value
+    else if (Array.isArray(value) && typeof value[0] === 'string') header = value[0]
+  }
+  const parsed = header ? filenameFromContentDisposition(header) : null
+  if (parsed) return parsed
+  return signed ? 'package-signed.zip' : 'package.opsx'
+}
+
+export function validatePackage(input: PackageBuildInput) {
+  return client.post<PackageValidation>('/packages/validate', packageSourceBody(input))
+}
+
+// buildPackage posts POST /api/v1/packages/build.
+// download is a gzip .opsx, or a zip named <id>-signed.zip when sign is set.
+// import is JSON {package}. Download errors are blobs; import errors are JSON.
+export async function buildPackage(req: PackageBuildRequest): Promise<PackageBuildResult> {
+  const body = {
+    ...packageSourceBody(req),
+    mode: req.mode,
+    ...(req.sign ? { sign: req.sign } : {}),
+  }
+  switch (req.mode) {
+    case 'download': {
+      const res = await client.post<Blob>('/packages/build', body, { responseType: 'blob', timeout: 0 })
+      return {
+        mode: 'download',
+        blob: res.data,
+        filename: contentDispositionFilename(res.headers, req.sign != null),
+      }
+    }
+    case 'import': {
+      const res = await client.post<{ package: PackageView }>('/packages/build', body, { timeout: 0 })
+      return { mode: 'import', package: res.data.package }
+    }
+    default: {
+      const unexpected: never = req.mode
+      throw new Error(`unexpected package build mode: ${String(unexpected)}`)
+    }
+  }
+}
+
 export function deletePackage(id: string) {
   return client.delete(`/packages/${encodeURIComponent(id)}`)
 }
