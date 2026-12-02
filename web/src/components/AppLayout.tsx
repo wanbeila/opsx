@@ -1,41 +1,32 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Dropdown, Layout, Menu, Spin } from 'antd'
+import { Badge, Dropdown, Layout, Menu, Spin, Tabs } from 'antd'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import axios from 'axios'
 import { canOpenTerminal, currentUser, listAlerts, logout } from '../api/client'
 import {
-  Server,
-  KeyRound,
-  Layers,
-  LayoutDashboard,
-  Clock,
-  ListChecks,
-  ScrollText,
-  Terminal,
-  Network,
-  Package,
-  Boxes,
-  GitCompare,
-  Route,
-  SlidersHorizontal,
-  Plug,
-  ArrowRightLeft,
-  Lock,
-  ShieldCheck,
-  Shield,
-  ClipboardCheck,
-  Users,
-  DatabaseBackup,
-  Settings,
+  Activity,
   Bell,
   BookOpen,
-  FileKey,
+  Boxes,
+  LayoutDashboard,
+  ListChecks,
   LogOut,
+  Network,
+  Package,
+  ScrollText,
+  Server,
+  Settings,
+  Shield,
+  ShieldCheck,
+  SlidersHorizontal,
+  Store,
+  Terminal,
 } from 'lucide-react'
 
 const { Sider, Header, Content } = Layout
 
 type MenuLeaf = { key: string; label: string; icon: JSX.Element }
+type SectionTab = { key: string; label: string }
 type Gate = 'checking' | 'authenticated' | 'enroll' | 'error'
 
 const roleNames: Record<string, string> = {
@@ -47,108 +38,151 @@ const roleNames: Record<string, string> = {
   vendor: '厂商协助',
 }
 
-// Sidebar groups fold in the inline menu. Leaf keys stay the route paths.
-// Day-to-day groups start open; setup and administration stay collapsed.
+// Slimmed-down sidebar: 4 clear groups (12 items) + Overview.
+// Secondary/low-frequency pages live as top sub-tabs under their parent section
+// while keeping every existing route URL working unchanged.
 const menuGroups: { key: string; label: string; icon: JSX.Element; children: MenuLeaf[] }[] = [
   {
-    key: 'host',
-    label: '主机',
+    key: 'infra',
+    label: '基础设施',
     icon: <Server size={16} />,
     children: [
       { key: '/nodes', label: '服务器', icon: <Server size={16} /> },
-      { key: '/tokens', label: '加入令牌', icon: <KeyRound size={16} /> },
-      { key: '/dashboard', label: '监控看板', icon: <LayoutDashboard size={16} /> },
-      { key: '/alerts', label: '告警', icon: <Bell size={16} /> },
-      { key: '/baseline', label: '服务器基线', icon: <Layers size={16} /> },
+      { key: '/dashboard', label: '监控与告警', icon: <Activity size={16} /> },
     ],
   },
   {
-    key: 'release',
-    label: '部署',
-    icon: <Package size={16} />,
+    key: 'delivery',
+    label: '应用交付',
+    icon: <Store size={16} />,
     children: [
-      { key: '/catalog', label: '应用商店', icon: <BookOpen size={16} /> },
-      { key: '/packages', label: '安装包', icon: <Package size={16} /> },
-      { key: '/instances', label: '实例', icon: <Boxes size={16} /> },
-      { key: '/products', label: '产品版本', icon: <Package size={16} /> },
-      { key: '/drift', label: '配置漂移', icon: <GitCompare size={16} /> },
+      { key: '/catalog', label: '应用商店', icon: <Store size={16} /> },
+      { key: '/instances', label: '应用实例', icon: <Boxes size={16} /> },
+      { key: '/registries', label: '镜像仓库', icon: <Package size={16} /> },
     ],
   },
   {
-    key: 'run',
-    label: '运维',
+    key: 'ops',
+    label: '运维工具',
     icon: <ListChecks size={16} />,
     children: [
-      { key: '/tasks', label: '任务', icon: <ListChecks size={16} /> },
-      { key: '/package-jobs', label: '定时任务', icon: <Clock size={16} /> },
+      { key: '/tasks', label: '任务中心', icon: <ListChecks size={16} /> },
       { key: '/logs', label: '实时日志', icon: <ScrollText size={16} /> },
       { key: '/terminal', label: 'Web 终端', icon: <Terminal size={16} /> },
       { key: '/port-forwards', label: '端口转发与隧道', icon: <Network size={16} /> },
     ],
   },
   {
-    key: 'connect',
-    label: '接入与配置',
-    icon: <Plug size={16} />,
-    children: [
-      { key: '/gateway-routes', label: '网关路由', icon: <Route size={16} /> },
-      { key: '/config-groups', label: '配置组', icon: <SlidersHorizontal size={16} /> },
-      { key: '/external-services', label: '外部服务', icon: <Plug size={16} /> },
-      { key: '/registries', label: '镜像仓库', icon: <Package size={16} /> },
-      { key: '/adoptions', label: '纳管迁移', icon: <ArrowRightLeft size={16} /> },
-      { key: '/site-secrets', label: '站点密钥', icon: <Lock size={16} /> },
-    ],
-  },
-  {
-    key: 'guard',
+    key: 'system',
     label: '安全与系统',
     icon: <Shield size={16} />,
     children: [
-      { key: '/approvals', label: '审批', icon: <ClipboardCheck size={16} /> },
-      { key: '/audit', label: '审计', icon: <ShieldCheck size={16} /> },
-      { key: '/users', label: '用户', icon: <Users size={16} /> },
-      { key: '/security', label: '个人安全', icon: <Shield size={16} /> },
-      { key: '/backup', label: '备份', icon: <DatabaseBackup size={16} /> },
-      { key: '/instance-backups', label: '实例备份', icon: <DatabaseBackup size={16} /> },
-      { key: '/license', label: '产品授权', icon: <FileKey size={16} /> },
-      { key: '/settings', label: '设置', icon: <Settings size={16} /> },
+      { key: '/audit', label: '审批与审计', icon: <ShieldCheck size={16} /> },
+      { key: '/config-groups', label: '高级配置', icon: <SlidersHorizontal size={16} /> },
+      { key: '/settings', label: '系统设置', icon: <Settings size={16} /> },
     ],
   },
 ]
+
+// Multi-tab sections: each route maps to its parent sidebar key and sibling tabs.
+const sectionTabsByParent: Record<string, SectionTab[]> = {
+  '/nodes': [
+    { key: '/nodes', label: '服务器列表' },
+    { key: '/tokens', label: '加入令牌与 API Token' },
+    { key: '/baseline', label: '服务器基线' },
+  ],
+  '/dashboard': [
+    { key: '/dashboard', label: '监控看板' },
+    { key: '/alerts', label: '告警管理' },
+  ],
+  '/instances': [
+    { key: '/instances', label: '实例列表' },
+    { key: '/products', label: '产品组合' },
+    { key: '/drift', label: '配置漂移' },
+    { key: '/instance-backups', label: '实例备份' },
+  ],
+  '/tasks': [
+    { key: '/tasks', label: '执行任务' },
+    { key: '/package-jobs', label: '定时任务' },
+  ],
+  '/audit': [
+    { key: '/audit', label: '审计日志' },
+    { key: '/approvals', label: '操作审批' },
+  ],
+  '/config-groups': [
+    { key: '/config-groups', label: '配置组' },
+    { key: '/external-services', label: '外部服务' },
+    { key: '/gateway-routes', label: '网关路由' },
+    { key: '/site-secrets', label: '站点密钥' },
+    { key: '/packages', label: '底层安装包与签名' },
+    { key: '/adoptions', label: '纳管迁移' },
+  ],
+  '/settings': [
+    { key: '/settings', label: '常规设置' },
+    { key: '/users', label: '用户与角色' },
+    { key: '/backup', label: '控制面备份' },
+    { key: '/license', label: '产品授权' },
+  ],
+}
+
+// Reverse lookup from any child route path to its parent sidebar key.
+const routeToParent: Record<string, string> = {}
+for (const [parent, tabs] of Object.entries(sectionTabsByParent)) {
+  for (const tab of tabs) {
+    routeToParent[tab.key] = parent
+  }
+}
 
 const menuItems = menuGroups.flatMap((group) => group.children)
 
 const pageTitles: Record<string, string> = {
   '/overview': '概览',
-  '/nodes': '服务器管理',
-  '/tokens': '加入令牌',
-  '/baseline': '服务器基线',
-  '/dashboard': '主机看板',
-  '/alerts': '告警',
-  '/tasks': '任务管理',
-  '/package-jobs': '定时任务',
+  '/nodes': '服务器',
+  '/tokens': '服务器 · 加入令牌与 API Token',
+  '/baseline': '服务器 · 服务器基线',
+  '/dashboard': '监控与告警 · 监控看板',
+  '/alerts': '监控与告警 · 告警管理',
+  '/catalog': '应用商店',
+  '/instances': '应用实例',
+  '/products': '应用实例 · 产品组合',
+  '/drift': '应用实例 · 配置漂移',
+  '/instance-backups': '应用实例 · 实例备份',
+  '/registries': '镜像仓库',
+  '/tasks': '任务中心',
+  '/package-jobs': '任务中心 · 定时任务',
   '/logs': '实时日志',
   '/terminal': 'Web 终端',
   '/port-forwards': '端口转发与隧道',
-  '/packages': '安装包管理',
-  '/catalog': '应用商店',
-  '/instances': '实例管理',
-  '/drift': '配置漂移',
-  '/products': '产品版本',
-  '/gateway-routes': '网关路由',
-  '/config-groups': '配置组',
-  '/external-services': '外部服务',
-  '/registries': '镜像仓库',
-  '/adoptions': '纳管迁移',
-  '/site-secrets': '站点密钥',
-  '/audit': '审计日志',
-  '/users': '用户与角色',
-  '/security': '个人安全',
-  '/approvals': '审批',
-  '/backup': '备份恢复',
-  '/instance-backups': '实例备份',
-  '/license': '产品授权',
+  '/audit': '审批与审计 · 审计日志',
+  '/approvals': '审批与审计 · 操作审批',
+  '/config-groups': '高级配置 · 配置组',
+  '/external-services': '高级配置 · 外部服务',
+  '/gateway-routes': '高级配置 · 网关路由',
+  '/site-secrets': '高级配置 · 站点密钥',
+  '/packages': '高级配置 · 底层安装包与签名',
+  '/adoptions': '高级配置 · 纳管迁移',
   '/settings': '系统设置',
+  '/users': '系统设置 · 用户与角色',
+  '/backup': '系统设置 · 控制面备份',
+  '/license': '系统设置 · 产品授权',
+  '/security': '个人安全',
+}
+
+function resolveSelectedKey(pathname: string): string {
+  if (pathname === '/overview' || pathname === '/security') return pathname
+  if (routeToParent[pathname]) return routeToParent[pathname]
+  const matched = menuItems.find((item) => pathname === item.key || pathname.startsWith(`${item.key}/`))
+  if (matched) return matched.key
+  for (const [route, parent] of Object.entries(routeToParent)) {
+    if (pathname.startsWith(`${route}/`)) return parent
+  }
+  return '/overview'
+}
+
+function resolvePageTitle(pathname: string, selectedKey: string): string {
+  if (pageTitles[pathname]) return pageTitles[pathname]
+  if (pathname.startsWith('/nodes/')) return '服务器 · 节点详情'
+  return pageTitles[selectedKey] ?? 'opsx'
 }
 
 export default function AppLayout() {
@@ -158,7 +192,7 @@ export default function AppLayout() {
   const [username, setUsername] = useState('')
   const [role, setRole] = useState('')
   const [firing, setFiring] = useState(0)
-  const [openKeys, setOpenKeys] = useState<string[]>(['host', 'release', 'run'])
+  const [openKeys, setOpenKeys] = useState<string[]>(['infra', 'delivery', 'ops'])
 
   useEffect(() => {
     let cancelled = false
@@ -210,25 +244,39 @@ export default function AppLayout() {
     }
   }, [gate])
 
-  const selectedKey =
-    pathname === '/overview'
-      ? '/overview'
-      : (menuItems.find((item) => pathname === item.key || pathname.startsWith(`${item.key}/`))?.key ??
-        '/overview')
+  const selectedKey = resolveSelectedKey(pathname)
+
+  // Only show section sub-tabs on exact section routes (hide on deep detail pages like /nodes/:id).
+  const activeSectionTabs =
+    gate === 'authenticated' && routeToParent[pathname] ? sectionTabsByParent[selectedKey] : undefined
 
   const visibleGroups = useMemo(
     () =>
       menuGroups
         .map((group) => ({
           ...group,
-          children: group.children.filter((item) => {
-            if (gate === 'enroll') return item.key === '/security'
-            if (item.key === '/terminal' || item.key === '/port-forwards') return canOpenTerminal(role)
-            return true
-          }),
+          children: group.children
+            .filter((item) => {
+              if (gate === 'enroll') return false
+              if (item.key === '/terminal' || item.key === '/port-forwards') return canOpenTerminal(role)
+              return true
+            })
+            .map((item) =>
+              item.key === '/dashboard' && firing > 0
+                ? {
+                    ...item,
+                    label: (
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <span>{item.label}</span>
+                        <Badge count={firing} size="small" />
+                      </span>
+                    ),
+                  }
+                : item,
+            ),
         }))
         .filter((group) => group.children.length > 0),
-    [gate, role],
+    [gate, role, firing],
   )
 
   useEffect(() => {
@@ -241,8 +289,7 @@ export default function AppLayout() {
     try {
       await logout()
     } catch {
-      // The cookie is cleared when the server accepts the call. A failed
-      // call still leaves the login page, which will ask again.
+      // The cookie is cleared when the server accepts the call.
     }
     navigate('/login', { replace: true })
   }
@@ -295,15 +342,15 @@ export default function AppLayout() {
     )
   }
 
-  const menu = [
-    ...(gate === 'enroll' ? [] : [{ key: '/overview', icon: <LayoutDashboard size={16} />, label: '概览' }]),
-    ...visibleGroups,
-  ]
+  const menu =
+    gate === 'enroll'
+      ? [{ key: '/security', icon: <Shield size={16} />, label: '个人安全' }]
+      : [{ key: '/overview', icon: <LayoutDashboard size={16} />, label: '概览' }, ...visibleGroups]
 
   return (
     <Layout style={{ height: '100vh', overflow: 'hidden' }}>
       <Sider
-        width={232}
+        width={228}
         style={{
           background: '#ffffff',
           borderRight: '1px solid #eef0f3',
@@ -359,7 +406,7 @@ export default function AppLayout() {
             height: 60,
             flexShrink: 0,
             background: '#ffffff',
-            borderBottom: '1px solid #eef0f3',
+            borderBottom: activeSectionTabs ? 'none' : '1px solid #eef0f3',
             padding: '0 24px',
             display: 'flex',
             alignItems: 'center',
@@ -367,7 +414,7 @@ export default function AppLayout() {
           }}
         >
           <span style={{ fontSize: 16, fontWeight: 600, letterSpacing: '-0.01em', color: '#18181b' }}>
-            {pageTitles[selectedKey] ?? 'opsx'}
+            {resolvePageTitle(pathname, selectedKey)}
           </span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <button
@@ -417,7 +464,7 @@ export default function AppLayout() {
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              title="上手引导"
+              title="概览"
               onClick={() => navigate('/overview')}
             >
               <BookOpen size={16} />
@@ -460,6 +507,34 @@ export default function AppLayout() {
             </Dropdown>
           </div>
         </Header>
+        {activeSectionTabs && (
+          <div
+            style={{
+              background: '#ffffff',
+              borderBottom: '1px solid #eef0f3',
+              padding: '0 24px',
+              flexShrink: 0,
+            }}
+          >
+            <Tabs
+              activeKey={pathname}
+              onChange={(key) => navigate(key)}
+              tabBarStyle={{ marginBottom: 0 }}
+              items={activeSectionTabs.map((t) => ({
+                key: t.key,
+                label:
+                  t.key === '/alerts' && firing > 0 ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <span>{t.label}</span>
+                      <Badge count={firing} size="small" />
+                    </span>
+                  ) : (
+                    t.label
+                  ),
+              }))}
+            />
+          </div>
+        )}
         <Content style={{ padding: 24, flex: 1, minHeight: 0, overflowY: 'auto' }}>
           <Outlet />
         </Content>
