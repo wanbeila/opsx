@@ -61,7 +61,7 @@ const actionOptions = [
   { value: 'portforward.delete', label: 'portforward.delete · 停止端口转发' },
   { value: 'portforward.ws', label: 'portforward.ws · CLI 端口穿透' },
   { value: 'sshtunnel.create', label: 'sshtunnel.create · 建立 SSH 反向隧道' },
-  { value: 'sshtunnel.bootstrap', label: 'sshtunnel.bootstrap · SSH 一键部署 Agent' },
+  { value: 'sshtunnel.bootstrap', label: 'sshtunnel.bootstrap · SSH 纳管部署 Agent' },
   { value: 'sshtunnel.delete', label: 'sshtunnel.delete · 关闭 SSH 反向隧道' },
   { value: 'registry.create', label: 'registry.create · 添加外部镜像仓库' },
   { value: 'registry.update', label: 'registry.update · 更新外部镜像仓库' },

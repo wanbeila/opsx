@@ -601,14 +601,14 @@ export default function PortForwards() {
             <>
               <Button onClick={() => setCliModalOpen(true)}>CLI 穿透命令</Button>
               <Button type="primary" onClick={() => setPfModalOpen(true)}>
-                + 新建端口转发
+                新建端口转发
               </Button>
             </>
           ) : (
             <>
-              <Button onClick={() => setSshModalOpen(true)}>+ 建立 SSH 反向隧道</Button>
+              <Button onClick={() => setSshModalOpen(true)}>建立 SSH 反向隧道</Button>
               <Button type="primary" onClick={() => setBootstrapOpen(true)}>
-                SSH 一键安装并纳管 Agent
+                SSH 纳管主机
               </Button>
             </>
           )}
@@ -660,7 +660,7 @@ export default function PortForwards() {
               <Empty description="当前没有活跃的 SSH 反向隧道">
                 <Space>
                   <Button type="primary" onClick={() => setBootstrapOpen(true)}>
-                    SSH 一键安装并纳管 Agent
+                    SSH 纳管主机
                   </Button>
                   <Button onClick={() => setSshModalOpen(true)}>仅建立 SSH 反向隧道</Button>
                 </Space>

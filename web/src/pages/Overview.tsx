@@ -83,7 +83,7 @@ export default function Overview() {
     const nextSteps: GuideStep[] = [
       {
         title: '接入第一台服务器',
-        detail: '通过 SSH 一键纳管或加入令牌安装 opsx-agent，让目标主机在线。',
+        detail: '通过 SSH 纳管或加入令牌安装 opsx-agent，让目标主机在线。',
         to: '/nodes',
         action: '前往服务器',
         done: nextNodes.some((n) => n.status === 'online'),
@@ -97,7 +97,7 @@ export default function Overview() {
       },
       {
         title: '从应用商店部署应用',
-        detail: '选择运行环境（如 Docker 引擎）或业务应用，先跑环境体检再一键部署。',
+        detail: '选择运行环境（如 Docker 引擎）或业务应用，通过环境预检后部署。',
         to: '/catalog',
         action: '逛应用商店',
         done: nextDeps.length > 0 || nextTasks.some((t) => Boolean(t.instance)),
@@ -149,14 +149,14 @@ export default function Overview() {
     {
       label: '应用实例',
       value: deployments.length === 0 ? '0' : `${runningInstances} / ${deployments.length}`,
-      sub: deployments.length === 0 ? '可在应用商店一键部署' : `${runningInstances} 个全部运行中`,
+      sub: deployments.length === 0 ? '可在应用商店部署' : `${runningInstances} 个运行中`,
       accent: '#18181b',
       to: '/instances',
     },
     {
       label: '活跃告警',
       value: String(firing),
-      sub: firing > 0 ? '建议优先处理触发告警' : '当前无触发告警',
+      sub: firing > 0 ? '有触发告警待处理' : '无活跃告警',
       accent: firing > 0 ? '#dc2626' : '#16a34a',
       to: '/alerts',
     },
@@ -164,7 +164,7 @@ export default function Overview() {
       label: '待审核 / 待审批',
       value: String(pendingTotal),
       sub: `应用待审 ${pendingSubs} · 操作审批 ${pendingApprovals}`,
-      accent: pendingTotal > 0 ? '#5e6ad2' : '#18181b',
+      accent: pendingTotal > 0 ? '#2563eb' : '#18181b',
       to: pendingSubs > 0 ? '/catalog' : '/approvals',
     },
   ]
@@ -174,15 +174,12 @@ export default function Overview() {
       <div
         style={{
           display: 'flex',
-          justifyContent: 'space-between',
+          justifyContent: 'flex-end',
           alignItems: 'center',
           gap: 12,
           flexWrap: 'wrap',
         }}
       >
-        <Typography.Text type="secondary" style={{ fontSize: 13 }}>
-          全局运行态势与常用入口
-        </Typography.Text>
         <Space wrap>
           <AutoRefreshControl
             onRefresh={load}
@@ -192,7 +189,7 @@ export default function Overview() {
             defaultIntervalMs={15_000}
           />
           <Button type="primary" onClick={() => navigate('/catalog')}>
-            打开应用商店
+            应用商店
           </Button>
         </Space>
       </div>
@@ -202,7 +199,7 @@ export default function Overview() {
           <Col key={card.label} xs={24} sm={12} lg={6}>
             <Card
               hoverable
-              style={{ borderRadius: 12, border: '1px solid #eef0f3' }}
+              style={{ borderRadius: 8, border: '1px solid #e5e7eb' }}
               onClick={() => navigate(card.to)}
             >
               <div style={{ fontSize: 13, color: '#6b7280' }}>{card.label}</div>
@@ -314,7 +311,7 @@ export default function Overview() {
                   type="primary"
                   onClick={() => navigate('/port-forwards?tab=ssh&bootstrap=1')}
                 >
-                  SSH 一键纳管
+                  SSH 纳管
                 </Button>
               </Empty>
             ) : (

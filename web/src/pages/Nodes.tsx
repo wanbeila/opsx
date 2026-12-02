@@ -477,10 +477,10 @@ export default function Nodes() {
                 defaultIntervalMs={10_000}
               />
               <Button onClick={() => navigate('/port-forwards?tab=ssh&bootstrap=1')}>
-                SSH 一键纳管
+                SSH 纳管
               </Button>
               <Button type="primary" onClick={() => navigate('/tokens')}>
-                + 创建令牌
+                创建令牌
               </Button>
             </>
           )}
@@ -490,7 +490,7 @@ export default function Nodes() {
                 刷新
               </Button>
               <Button type="primary" onClick={openCreateRelay}>
-                + 新建中继组
+                新建中继组
               </Button>
             </>
           )}
@@ -499,10 +499,10 @@ export default function Nodes() {
 
       {activeTab === 'nodes' &&
         (!loading && nodes.length === 0 ? (
-          <Empty description="还没有服务器。先创建一个加入令牌，或使用 SSH 一键纳管接入主机。">
+          <Empty description="暂无服务器，请通过 SSH 纳管或加入令牌接入主机">
             <Space>
               <Button onClick={() => navigate('/port-forwards?tab=ssh&bootstrap=1')}>
-                SSH 一键纳管
+                SSH 纳管
               </Button>
               <Button type="primary" onClick={() => navigate('/tokens')}>
                 创建加入令牌
@@ -545,7 +545,7 @@ export default function Nodes() {
           <Alert
             type="info"
             showIcon
-            message="人工发起、分批推送 Agent 新版本（D-55）。单批失败超过最大容忍数时自动中止后续批次；节点升级后 5 分钟内连不上将自动回退旧版本。"
+            message="分批推送 Agent 新版本；单批失败超过最大容忍数时自动中止，升级后 5 分钟内失联将自动回退旧版本。"
           />
           <Card title="发起分批升级">
             <Form<UpgradeFormValues>

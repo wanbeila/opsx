@@ -98,7 +98,7 @@ function preflightRemediation(type: string): string {
     case 'docker_ready':
       return '目标主机未安装 Docker 或服务未运行。请先从应用商店安装「Docker 引擎」。'
     case 'policy_manage':
-      return '目标节点未开启部署管理模式（mode: manage），请通过 SSH 一键纳管重新启用或手动编辑 /etc/opsx/policy.yaml。'
+      return '目标节点未开启部署管理模式（mode: manage），请通过 SSH 纳管重新启用或手动编辑 /etc/opsx/policy.yaml。'
     case 'disk_free':
       return '目标挂载分区剩余磁盘空间不足。可尝试修改上方数据目录到空闲磁盘，或进入节点终端清理空间后重新预检。'
     case 'port_free':
@@ -629,7 +629,7 @@ export default function DeployPackageModal({
                           }
                         }}
                       >
-                        一键安装 Docker 引擎
+                        安装 Docker 引擎
                       </Button>
                     )}
                     {hasPolicyIssue && (

@@ -195,7 +195,7 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
 
   return (
     <Modal
-      title="SSH 一键安装并纳管 opsx-agent"
+      title="SSH 纳管主机（安装 opsx-agent）"
       open={open}
       onCancel={onClose}
       width={720}

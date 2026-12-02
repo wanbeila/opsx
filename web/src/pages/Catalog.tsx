@@ -497,41 +497,29 @@ opsx store status`
   return (
     <div>
       {contextHolder}
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'flex-start',
-          gap: 16,
-          flexWrap: 'wrap',
-          marginBottom: 16,
-        }}
-      >
-        <div>
-          <Typography.Text type="secondary" style={{ fontSize: 13 }}>
-            统一管理运行环境、基础组件与团队应用；支持 MCP / CI 提交与人工审核上架，镜像托管于外部 OCI 仓库（华为云 SWR / 阿里云 ACR / 腾讯云 TCR / Harbor）。
-          </Typography.Text>
-        </div>
-        <Space wrap>
-          <Button onClick={() => navigate('/registries')}>镜像仓库配置</Button>
-          <Button type="primary" onClick={openSubmitApp}>
-            + 提交应用审核
-          </Button>
-          <Button
-            onClick={() => {
-              void refresh(arch)
-              void refreshSubmissions()
-            }}
-            loading={loading || subLoading}
-          >
-            刷新
-          </Button>
-        </Space>
-      </div>
-
       <Tabs
         activeKey={activeTab}
         onChange={setActiveTab}
+        tabBarExtraContent={
+          <Space size={8}>
+            <Button size="small" onClick={() => navigate('/registries')}>
+              镜像仓库
+            </Button>
+            <Button size="small" type="primary" onClick={openSubmitApp}>
+              提交应用
+            </Button>
+            <Button
+              size="small"
+              onClick={() => {
+                void refresh(arch)
+                void refreshSubmissions()
+              }}
+              loading={loading || subLoading}
+            >
+              刷新
+            </Button>
+          </Space>
+        }
         items={[
           {
             key: 'apps',
@@ -599,8 +587,7 @@ opsx store status`
                       return (
                         <Col xs={24} md={12} xl={8} key={item.package_id}>
                           <Card
-                            hoverable
-                            style={{ height: '100%', display: 'flex', flexDirection: 'column', borderRadius: 12 }}
+                            style={{ height: '100%', display: 'flex', flexDirection: 'column', borderRadius: 8 }}
                             styles={{ body: { flex: 1, display: 'flex', flexDirection: 'column', gap: 10 } }}
                           >
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
@@ -714,17 +701,18 @@ opsx store status`
           },
           {
             key: 'mcp',
-            label: 'MCP / CI 团队接入',
+            label: 'MCP / CI 接入',
             children: (
               <Space direction="vertical" size={16} style={{ width: '100%' }}>
-                <Alert
-                  type="info"
-                  showIcon
-                  message="最小权限接入原则"
-                  description="给业务团队或 AI Agent 签发 store.submit 作用域的 API Token：仅允许查询商店规范、预校验与提交待审核版本，无法自审上架，也无法访问任何生产主机、终端或密钥。"
-                />
-
-                <Card title="1. 签发团队提交令牌（store.submit）" size="small">
+                <Card
+                  title="1. 签发提交令牌（store.submit）"
+                  size="small"
+                  extra={
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      仅含规范查询、预检与提交权限，不含审核与节点权限
+                    </Typography.Text>
+                  }
+                >
                   <Space wrap>
                     <Input
                       value={tokenName}
@@ -733,9 +721,9 @@ opsx store status`
                       style={{ width: 240 }}
                     />
                     <Button type="primary" loading={mintingToken} onClick={() => void handleMintSubmitToken()}>
-                      一键签发 90 天提交令牌
+                      签发 90 天令牌
                     </Button>
-                    <Button onClick={() => navigate('/tokens')}>管理全部 API Token</Button>
+                    <Button onClick={() => navigate('/tokens')}>管理全部 Token</Button>
                   </Space>
                   {mintedToken && (
                     <Alert
@@ -829,17 +817,10 @@ opsx store status`
             key: 'offline',
             label: '离线导出 / 导入',
             children: (
-              <Space direction="vertical" size={16} style={{ width: '100%' }}>
-                <Alert
-                  type="info"
-                  showIcon
-                  message="云端统一管理 → 私有化纯离线交付闭环"
-                  description="在云端 OPSX 勾选已上架应用即可一键打包为 .opsx-store.tar.gz（自动从已配置的华为云 SWR / Harbor / Docker Hub 跨架构拉取容器镜像，无需本地安装 Docker）；到客户私有化现场直接上传导入，或放入 <DataDir>/preload/ 实现离线版 OPSX 开机自动预载。"
-                />
-                <Row gutter={[16, 16]}>
+              <Row gutter={[16, 16]}>
                   <Col xs={24} lg={13}>
                     <Card
-                      title="云端导出离线应用包"
+                      title="导出离线应用包"
                       size="small"
                       extra={
                         <Space size={6}>
@@ -1060,7 +1041,6 @@ opsx store status`
                     </Card>
                   </Col>
                 </Row>
-              </Space>
             ),
           },
         ]}

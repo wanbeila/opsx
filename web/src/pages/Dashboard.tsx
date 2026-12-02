@@ -51,14 +51,14 @@ function hostQueries(nodeId: string): HostQueries {
 
 function hostTrends(q: HostQueries) {
   return [
-    { title: 'CPU 使用率趋势', unit: '%', max: 100, series: [{ name: 'CPU', query: q.cpu, color: '#5e6ad2' }] },
+    { title: 'CPU 使用率趋势', unit: '%', max: 100, series: [{ name: 'CPU', query: q.cpu, color: '#2563eb' }] },
     { title: '内存使用率趋势', unit: '%', max: 100, series: [{ name: '内存', query: q.mem, color: '#7c3aed' }] },
     { title: '磁盘使用率趋势', unit: '%', max: 100, series: [{ name: '磁盘', query: q.disk, color: '#0891b2' }] },
     {
       title: '网络流量趋势',
       unit: 'B/s',
       series: [
-        { name: '入站', query: q.netIn, color: '#5e6ad2' },
+        { name: '入站', query: q.netIn, color: '#2563eb' },
         { name: '出站', query: q.netOut, color: '#16a34a' },
       ],
     },
@@ -95,11 +95,11 @@ const BOARD_CHARTS: Record<
   readonly { title: string; unit: string; name: string; query: string; color: string }[]
 > = {
   JVM: [
-    { title: 'JVM 内存', unit: 'B', name: 'jvm_memory_used_bytes', query: 'jvm_memory_used_bytes', color: '#5e6ad2' },
+    { title: 'JVM 内存', unit: 'B', name: 'jvm_memory_used_bytes', query: 'jvm_memory_used_bytes', color: '#2563eb' },
     { title: '进程 CPU', unit: '', name: 'process_cpu_usage', query: 'process_cpu_usage', color: '#7c3aed' },
   ],
   Postgres: [
-    { title: 'Postgres 存活', unit: '', name: 'pg_up', query: 'pg_up', color: '#5e6ad2' },
+    { title: 'Postgres 存活', unit: '', name: 'pg_up', query: 'pg_up', color: '#2563eb' },
     { title: '连接数', unit: '', name: 'pg_stat_activity_count', query: 'pg_stat_activity_count', color: '#16a34a' },
   ],
   Redis: [
@@ -108,7 +108,7 @@ const BOARD_CHARTS: Record<
   ],
   Nginx: [
     { title: 'Nginx 存活', unit: '', name: 'nginx_up', query: 'nginx_up', color: '#0891b2' },
-    { title: '活跃连接', unit: '', name: 'nginx_connections_active', query: 'nginx_connections_active', color: '#5e6ad2' },
+    { title: '活跃连接', unit: '', name: 'nginx_connections_active', query: 'nginx_connections_active', color: '#2563eb' },
   ],
 }
 
@@ -136,7 +136,7 @@ function usageColor(v: number | null): string {
   if (v == null) return '#e5e7eb'
   if (v >= 85) return '#dc2626'
   if (v >= 60) return '#d97706'
-  return '#5e6ad2'
+  return '#2563eb'
 }
 
 function UsageCard({ title, value }: { title: string; value: number | null }) {

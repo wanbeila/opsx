@@ -274,7 +274,7 @@ export default function SiteSecrets() {
             </div>
           </div>
           <div style={{ display: 'flex', gap: 7, alignItems: 'flex-start', maxWidth: 360 }}>
-            <RotateCw size={15} style={{ color: '#5e6ad2', marginTop: 2, flex: 'none' }} />
+            <RotateCw size={15} style={{ color: '#2563eb', marginTop: 2, flex: 'none' }} />
             <div>
               <strong>rotate:dual</strong>：轮换分两步——先下发 current + previous，确认所有引用方更新后再「清除 previous」。模板可同时取{' '}
               <Typography.Text code style={{ fontSize: 12 }}>.current</Typography.Text> /{' '}

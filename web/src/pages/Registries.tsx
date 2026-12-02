@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
-  Alert,
   Button,
   Form,
   Input,
@@ -253,29 +252,21 @@ export default function Registries() {
           alignItems: 'center',
           gap: 12,
           flexWrap: 'wrap',
-          marginBottom: 16,
+          marginBottom: 14,
         }}
       >
-        <div style={{ color: '#6b7280', fontSize: 13 }}>
-          对接外部 OCI 镜像仓库（华为云 SWR / 阿里云 ACR / 腾讯云 TCR / Harbor / Docker Hub）。部署与离线导出按镜像前缀自动匹配凭证。
-        </div>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          支持华为云 SWR / 阿里云 ACR / 腾讯云 TCR / Harbor / Docker Hub，部署与离线导出按镜像前缀自动匹配凭证。
+        </Typography.Text>
         <Space>
           <Button onClick={() => void load()} loading={loading}>
             刷新
           </Button>
           <Button type="primary" onClick={openCreate}>
-            + 添加镜像仓库
+            添加镜像仓库
           </Button>
         </Space>
       </div>
-
-      <Alert
-        type="info"
-        showIcon
-        style={{ marginBottom: 16 }}
-        message="安全机制"
-        description="仓库访问密钥经控制面主密钥加密落盘、只写不回显；Agent 执行 docker.pull 时仅在临时隔离目录（0700）完成登录并拉取，结束后立即销毁，不在主机残留明文 ~/.docker/config.json。"
-      />
 
       <Table<ContainerRegistryView>
         rowKey="id"

@@ -250,7 +250,7 @@ function OverviewTab({
               value={cpuLatest ?? '--'}
               precision={1}
               suffix={cpuLatest == null ? '' : '%'}
-              valueStyle={{ color: '#5e6ad2', fontSize: 28, fontWeight: 600 }}
+              valueStyle={{ color: '#2563eb', fontSize: 28, fontWeight: 600 }}
             />
             <div style={subTextStyle}>{facts ? `${facts.cpu_cores} 核` : '等待主机信息上报'}</div>
           </Card>
@@ -309,7 +309,7 @@ function OverviewTab({
           <Card title={`CPU 趋势（${rangeLabel}）`}>
             {cpuPoints.length > 0 ? (
               <ReactECharts
-                option={trendOption(cpuPoints, '#5e6ad2', 'CPU 使用率')}
+                option={trendOption(cpuPoints, '#2563eb', 'CPU 使用率')}
                 style={{ height: 260 }}
                 notMerge
                 lazyUpdate
@@ -532,7 +532,7 @@ function CertTab({ node }: { node: NodeDetailType }) {
     : 0
   const strokeColor =
     remainDays == null
-      ? '#5e6ad2'
+      ? '#2563eb'
       : remainDays <= 7
         ? '#dc2626'
         : remainDays <= 30

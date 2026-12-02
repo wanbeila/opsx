@@ -567,7 +567,7 @@ export default function Drift() {
         </Col>
         <Col xs={24} md={8}>
           <Card>
-            <Statistic title="涉及节点" value={nodeCount} valueStyle={{ color: '#5e6ad2' }} />
+            <Statistic title="涉及节点" value={nodeCount} valueStyle={{ color: '#2563eb' }} />
           </Card>
         </Col>
         <Col xs={24} md={8}>

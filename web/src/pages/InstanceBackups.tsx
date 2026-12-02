@@ -407,7 +407,7 @@ export default function InstanceBackups() {
         }}
       >
         <Typography.Text type="secondary" style={{ fontSize: 13 }}>
-          管理业务应用实例数据的定时备份计划、校验与一键恢复
+          管理应用实例的定时备份计划、校验与恢复
         </Typography.Text>
         <Space>
           <Button

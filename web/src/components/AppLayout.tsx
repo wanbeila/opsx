@@ -397,29 +397,26 @@ export default function AppLayout() {
           >
             <div
               style={{
-                width: 30,
-                height: 30,
-                borderRadius: 8,
-                background: 'linear-gradient(135deg, #5e6ad2, #8b5cf6)',
+                width: 28,
+                height: 28,
+                borderRadius: 6,
+                background: '#18181b',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
                 color: '#fff',
                 fontWeight: 700,
-                fontSize: 15,
-                boxShadow: '0 2px 6px rgba(94,106,210,0.35)',
+                fontSize: 14,
+                fontFamily: 'var(--mono)',
                 flexShrink: 0,
               }}
             >
               o
             </div>
             {!collapsed && (
-              <>
-                <span style={{ fontSize: 17, fontWeight: 650, letterSpacing: '-0.02em', color: '#18181b' }}>
-                  opsx
-                </span>
-                <span style={{ marginLeft: 'auto', fontSize: 11, color: '#9ca3af' }}>v0.2</span>
-              </>
+              <span style={{ fontSize: 16, fontWeight: 650, letterSpacing: '-0.02em', color: '#18181b' }}>
+                opsx
+              </span>
             )}
           </div>
           <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px 0 16px' }}>
@@ -527,16 +524,17 @@ export default function AppLayout() {
             >
               <div
                 style={{
-                  width: 36,
-                  height: 36,
+                  width: 32,
+                  height: 32,
                   borderRadius: '50%',
-                  background: 'linear-gradient(135deg, #5e6ad2, #8b5cf6)',
+                  background: '#f1f5f9',
+                  border: '1px solid #e2e8f0',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  fontSize: 14,
+                  fontSize: 13,
                   fontWeight: 600,
-                  color: '#fff',
+                  color: '#334155',
                   cursor: 'pointer',
                 }}
                 title={username || '当前用户'}

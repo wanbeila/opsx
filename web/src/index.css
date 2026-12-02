@@ -1,15 +1,14 @@
 :root {
-  /* Light palette — Linear / Vercel Geist / Stripe inspired. */
-  --bg: #f7f8fa;
+  --bg: #f5f6f8;
   --surface: #ffffff;
-  --surface-2: #f3f4f6;
-  --border: #e5e7eb;
-  --border-soft: #eef0f3;
+  --surface-2: #f1f5f9;
+  --border: #e2e5ea;
+  --border-soft: #eceef2;
   --text-1: #18181b;
-  --text-2: #6b7280;
-  --text-3: #9ca3af;
-  --accent: #5e6ad2;
-  --accent-soft: #eef0fb;
+  --text-2: #64748b;
+  --text-3: #94a3b8;
+  --accent: #2563eb;
+  --accent-soft: #eff6ff;
   --success: #16a34a;
   --warning: #d97706;
   --error: #dc2626;

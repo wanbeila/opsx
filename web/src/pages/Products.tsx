@@ -623,7 +623,7 @@ function stageState(statuses: string[]): StageState {
 
 const stageColors: Record<StageState, string> = {
   done: '#16a34a',
-  active: '#5e6ad2',
+  active: '#2563eb',
   fail: '#dc2626',
   wait: '#d97706',
   rolled: '#d97706',
@@ -719,12 +719,12 @@ function PickCard({
     <div
       onClick={onClick}
       style={{
-        border: `1.5px solid ${selected ? '#5e6ad2' : '#e5e7eb'}`,
+        border: `1.5px solid ${selected ? '#2563eb' : '#e5e7eb'}`,
         borderRadius: 10,
         padding: 14,
         cursor: 'pointer',
         position: 'relative',
-        background: selected ? '#eef0fb' : '#fff',
+        background: selected ? '#eff6ff' : '#fff',
         transition: 'border-color .12s, background .12s',
       }}
     >
@@ -737,7 +737,7 @@ function PickCard({
             width: 20,
             height: 20,
             borderRadius: '50%',
-            background: '#5e6ad2',
+            background: '#2563eb',
             color: '#fff',
             display: 'flex',
             alignItems: 'center',
@@ -1945,7 +1945,7 @@ export default function Products() {
                     <td style={{ ...allocTd, textAlign: 'left', fontFamily: 'var(--mono)', fontWeight: 600, whiteSpace: 'nowrap' }}>
                       {c.name}
                       {spread.has(c.name) && (
-                        <span style={{ fontSize: 10, color: '#5e6ad2', background: '#eef0fb', padding: '1px 5px', borderRadius: 4, marginLeft: 6 }}>
+                        <span style={{ fontSize: 10, color: '#2563eb', background: '#eff6ff', padding: '1px 5px', borderRadius: 4, marginLeft: 6 }}>
                           spread
                         </span>
                       )}
@@ -2406,9 +2406,9 @@ export default function Products() {
           const isFailedStage = detail.status === 'failed' && stage.name === detail.current_stage
           const isBackupStage = detail.status === 'awaiting_backup' && stage.name === detail.current_stage
           const nodeColor =
-            st === 'done' ? '#16a34a' : st === 'fail' ? '#dc2626' : st === 'wait' || st === 'rolled' ? '#d97706' : st === 'active' ? '#5e6ad2' : '#e5e7eb'
+            st === 'done' ? '#16a34a' : st === 'fail' ? '#dc2626' : st === 'wait' || st === 'rolled' ? '#d97706' : st === 'active' ? '#2563eb' : '#e5e7eb'
           const nodeBg =
-            st === 'done' ? '#16a34a' : st === 'fail' ? '#dc2626' : st === 'wait' || st === 'rolled' ? '#fffbeb' : st === 'active' ? '#eef0fb' : '#fff'
+            st === 'done' ? '#16a34a' : st === 'fail' ? '#dc2626' : st === 'wait' || st === 'rolled' ? '#fffbeb' : st === 'active' ? '#eff6ff' : '#fff'
           const nodeFg = st === 'done' || st === 'fail' ? '#fff' : nodeColor
           return (
             <div key={stage.name}>
