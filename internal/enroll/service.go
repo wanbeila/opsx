@@ -137,12 +137,21 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		return JoinResponse{}, ErrBadRole
 	}
 
-	// 4. Generate the node ID.
-	u, err := uuid.NewV7()
+	// 4. Determine the node ID: if an offline/stopped/pending node matches
+	// the exact same machine (same role, machine-id, hostname, and overlapping
+	// MACs), reuse its node ID in place instead of spawning duplicate rows.
+	reenrollID, err := s.findReenrollNode(ctx, role, req.Identity)
 	if err != nil {
-		return JoinResponse{}, fmt.Errorf("enroll: generate node id: %w", err)
+		return JoinResponse{}, err
 	}
-	nodeID := u.String()
+	nodeID := reenrollID
+	if nodeID == "" {
+		u, err := uuid.NewV7()
+		if err != nil {
+			return JoinResponse{}, fmt.Errorf("enroll: generate node id: %w", err)
+		}
+		nodeID = u.String()
+	}
 
 	// 5. Consume the token atomically.
 	tok, err = s.Store.ConsumeJoinToken(ctx, id, secretHash, now, nodeID)
@@ -153,7 +162,7 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		return JoinResponse{}, err
 	}
 
-	// 5. Sign the node certificate.
+	// 6. Sign the node certificate.
 	if s.CA == nil {
 		return JoinResponse{}, errors.New("enroll: CA is not configured")
 	}
@@ -162,8 +171,8 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		return JoinResponse{}, fmt.Errorf("enroll: sign node certificate: %w", err)
 	}
 
-	// 6. Create the node record as pending; the group comes from the token.
-	if err := s.Store.CreateNode(ctx, store.Node{
+	// 7. Create or refresh the node record; the group comes from the token.
+	nodeRec := store.Node{
 		ID:           nodeID,
 		Hostname:     req.Identity.Hostname,
 		Role:         role,
@@ -175,11 +184,18 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		Status:       store.StatusPending,
 		AgentVersion: req.AgentVersion,
 		CreatedAt:    now,
-	}); err != nil {
-		return JoinResponse{}, fmt.Errorf("enroll: create node: %w", err)
+	}
+	if reenrollID != "" {
+		if err := s.Store.ReenrollNode(ctx, nodeRec); err != nil {
+			return JoinResponse{}, fmt.Errorf("enroll: reenroll node: %w", err)
+		}
+	} else {
+		if err := s.Store.CreateNode(ctx, nodeRec); err != nil {
+			return JoinResponse{}, fmt.Errorf("enroll: create node: %w", err)
+		}
 	}
 
-	// 7. Warn about identity features shared with existing nodes.
+	// 8. Warn about identity features shared with other existing nodes.
 	warnings, err := s.duplicateWarnings(ctx, nodeID, req.Identity)
 	if err != nil {
 		return JoinResponse{}, err
@@ -191,6 +207,55 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 		Warnings: warnings,
 		Relays:   relays,
 	}, nil
+}
+
+// findReenrollNode returns the ID of an existing non-online node that belongs
+// to the exact same machine (same role, machine-id, hostname, and intersecting
+// NIC MACs). Cloned VMs with a different hostname or active online nodes are
+// never matched so clone detection continues to warn cleanly.
+func (s *Service) findReenrollNode(ctx context.Context, role pki.Role, f identity.Features) (string, error) {
+	if strings.TrimSpace(f.MachineID) == "" || strings.TrimSpace(f.Hostname) == "" {
+		return "", nil
+	}
+	nodes, err := s.Store.ListNodes(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, n := range nodes {
+		if n.Role != role || n.Status == store.StatusOnline {
+			continue
+		}
+		if n.Identity.MachineID != f.MachineID || n.Hostname != f.Hostname {
+			continue
+		}
+		if len(n.Identity.MACs) > 0 && len(f.MACs) > 0 && !slicesIntersect(n.Identity.MACs, f.MACs) {
+			continue
+		}
+		denied, derr := s.Store.IsDenied(ctx, n.ID)
+		if derr != nil {
+			return "", derr
+		}
+		if denied {
+			continue
+		}
+		return n.ID, nil
+	}
+	return "", nil
+}
+
+func slicesIntersect(a, b []string) bool {
+	set := make(map[string]struct{}, len(a))
+	for _, v := range a {
+		if v != "" {
+			set[v] = struct{}{}
+		}
+	}
+	for _, v := range b {
+		if _, ok := set[v]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // validateCSR parses and checks a DER-encoded CSR. It mirrors the checks

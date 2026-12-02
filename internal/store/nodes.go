@@ -172,6 +172,25 @@ func (s *Store) UpdateNodeCert(ctx context.Context, id, serial string, notAfter 
 	return checkUpdated(res, err, "update node cert", id)
 }
 
+// ReenrollNode refreshes an existing node record when the same physical/cloud
+// machine re-runs agent enrollment (reusing its node ID, history, and bindings
+// instead of creating a duplicate offline ghost row).
+func (s *Store) ReenrollNode(ctx context.Context, n Node) error {
+	identityJSON, err := json.Marshal(n.Identity)
+	if err != nil {
+		return fmt.Errorf("store: marshal identity: %w", err)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE nodes SET hostname = ?, role = ?, group_name = ?, relay_group = ?,
+		 identity = ?, cert_serial = ?, cert_not_after = ?, status = ?,
+		 agent_version = ?, suspected_copy = 0, outdated = 0
+		 WHERE id = ?`,
+		n.Hostname, string(n.Role), n.Group, n.RelayGroup,
+		string(identityJSON), n.CertSerial, n.CertNotAfter.UnixMilli(), n.Status,
+		n.AgentVersion, n.ID)
+	return checkUpdated(res, err, "reenroll node", n.ID)
+}
+
 // SetClockSkew records the measured clock skew of a node (stored in
 // nanoseconds).
 func (s *Store) SetClockSkew(ctx context.Context, id string, skew time.Duration) error {

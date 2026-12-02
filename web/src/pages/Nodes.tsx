@@ -17,6 +17,7 @@ import {
   Switch,
   Table,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd'
@@ -276,7 +277,22 @@ export default function Nodes() {
   }
 
   const columns: TableProps<NodeView>['columns'] = [
-    { title: 'ID', dataIndex: 'id', width: 100 },
+    {
+      title: 'ID',
+      dataIndex: 'id',
+      width: 120,
+      render: (id: string) => (
+        <Tooltip title={id}>
+          <Typography.Text
+            code
+            copyable={{ text: id }}
+            style={{ fontSize: 12, whiteSpace: 'nowrap' }}
+          >
+            {id.slice(0, 8)}
+          </Typography.Text>
+        </Tooltip>
+      ),
+    },
     {
       title: '主机名',
       dataIndex: 'hostname',

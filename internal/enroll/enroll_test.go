@@ -446,3 +446,47 @@ func TestJoinBadSecretHidesMissingRelayGroup(t *testing.T) {
 	_, err = svc.Join(ctx, JoinRequest{Token: bad, CSR: newTestCSR(t), Identity: testIdentity("bad-secret"), AgentVersion: "0.1.0"})
 	require.ErrorIs(t, err, ErrInvalidToken)
 }
+
+func TestJoinReusesExistingNodeOnSameMachineReenroll(t *testing.T) {
+	svc, st, _ := newTestService(t)
+	ctx := context.Background()
+
+	feat := testIdentity("VM-8-6-ubuntu")
+	tok1, err := svc.CreateToken(ctx, "cloud", 0)
+	require.NoError(t, err)
+	jr1, err := svc.Join(ctx, JoinRequest{
+		Token:        tok1,
+		CSR:          newTestCSR(t),
+		Identity:     feat,
+		AgentVersion: "0.1.0",
+	})
+	require.NoError(t, err)
+	require.Empty(t, jr1.Warnings)
+
+	// Simulate the host going offline and re-running SSH bootstrap / join.
+	require.NoError(t, st.UpdateNodeSession(ctx, jr1.NodeID, store.SessionUpdate{
+		Status: store.StatusOffline,
+		Seen:   time.Now(),
+	}))
+	oldNode, err := st.GetNode(ctx, jr1.NodeID)
+	require.NoError(t, err)
+
+	tok2, err := svc.CreateToken(ctx, "prod", 0)
+	require.NoError(t, err)
+	jr2, err := svc.Join(ctx, JoinRequest{
+		Token:        tok2,
+		CSR:          newTestCSR(t),
+		Identity:     feat,
+		AgentVersion: "0.2.0",
+	})
+	require.NoError(t, err)
+	require.Empty(t, jr2.Warnings)
+	require.Equal(t, jr1.NodeID, jr2.NodeID, "re-enrolling the exact same offline machine must reuse its node ID")
+
+	nodes, err := st.ListNodes(ctx)
+	require.NoError(t, err)
+	require.Len(t, nodes, 1)
+	require.Equal(t, "prod", nodes[0].Group)
+	require.Equal(t, "0.2.0", nodes[0].AgentVersion)
+	require.NotEqual(t, oldNode.CertSerial, nodes[0].CertSerial)
+}
