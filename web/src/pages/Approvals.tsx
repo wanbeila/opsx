@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Button, Card, Checkbox, Result, Space, Table, Typography, message } from 'antd'
+import { App, Button, Card, Checkbox, Result, Space, Table, Tag, Typography } from 'antd'
 import axios from 'axios'
 import {
   notifyError,
@@ -24,11 +24,11 @@ const KNOWN = [
   'vendor.assist',
 ]
 
-const STATUS: Record<string, string> = {
-  pending: '待处理',
-  approved: '已批准',
-  rejected: '已拒绝',
-  consumed: '已执行',
+const STATUS_META: Record<string, { label: string; color: string }> = {
+  pending: { label: '待处理', color: 'processing' },
+  approved: { label: '已批准', color: 'success' },
+  rejected: { label: '已拒绝', color: 'error' },
+  consumed: { label: '已执行', color: 'default' },
 }
 
 const LABELS: Record<string, string> = {
@@ -47,6 +47,7 @@ function operationLabel(name: string): string {
 }
 
 export default function Approvals() {
+  const { message } = App.useApp()
   const [ready, setReady] = useState(false)
   const [failed, setFailed] = useState(false)
   const [me, setMe] = useState<CurrentUser | null>(null)
@@ -140,10 +141,20 @@ export default function Approvals() {
           { title: '请求方', dataIndex: 'requester' },
           { title: '剩余时间', dataIndex: 'expires_at', render: (value: string) => remaining(value) },
           {
-            title: '',
+            title: '状态',
+            dataIndex: 'status',
+            width: 100,
+            render: (st: string) => {
+              const m = STATUS_META[st] ?? { label: st, color: 'default' }
+              return <Tag color={m.color}>{m.label}</Tag>
+            },
+          },
+          {
+            title: '操作',
             key: 'actions',
+            width: 150,
             render: (_, row) => {
-              if (row.status !== 'pending') return STATUS[row.status] ?? row.status
+              if (row.status !== 'pending') return <Typography.Text type="secondary">-</Typography.Text>
               if (row.requester === me?.username) {
                 return (
                   <Button size="small" disabled={busy} onClick={() => void decide(row.id, 'reject')}>

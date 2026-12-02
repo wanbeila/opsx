@@ -4,22 +4,23 @@ import {
   Alert,
   Badge,
   Button,
-  Card,
   Checkbox,
   Col,
+  Collapse,
+  Empty,
   Form,
   Input,
   InputNumber,
   Modal,
   Popconfirm,
-  Radio,
   Row,
+  Segmented,
   Select,
   Space,
   Table,
-  Tabs,
   Tag,
   Typography,
+  Upload,
   message,
 } from 'antd'
 import type { TableProps } from 'antd'
@@ -137,6 +138,9 @@ export default function PortForwards() {
   const [loading, setLoading] = useState(false)
   const [creating, setCreating] = useState(false)
   const [stoppingID, setStoppingID] = useState<string | null>(null)
+  const [pfModalOpen, setPfModalOpen] = useState(false)
+  const [cliModalOpen, setCliModalOpen] = useState(false)
+  const [sshModalOpen, setSshModalOpen] = useState(false)
 
   const [sshTunnels, setSSHTunnels] = useState<SSHTunnelView[]>([])
   const [sshCreating, setSSHCreating] = useState(false)
@@ -241,6 +245,7 @@ export default function PortForwards() {
         note: values.note?.trim() || '',
       })
       messageApi.success(`端口转发已开启：${res.data.tunnel.listen_addr}`)
+      setPfModalOpen(false)
       void load()
     } catch (err) {
       notifyError(messageApi, err, '开启端口转发失败')
@@ -285,6 +290,7 @@ export default function PortForwards() {
       })
       messageApi.success(`SSH 反向隧道已建立：远端可访问 ${res.data.tunnel.remote_server_url}`)
       sshForm.setFieldsValue({ password: '', private_key_pem: '', passphrase: '' })
+      setSshModalOpen(false)
       void load()
     } catch (err) {
       notifyError(messageApi, err, '建立 SSH 反向隧道失败')
@@ -582,333 +588,384 @@ export default function PortForwards() {
           gap: 12,
         }}
       >
-        <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>端口转发与穿透隧道</h1>
-        <Space>
-          <Button type="primary" onClick={() => setBootstrapOpen(true)}>
-            SSH 一键安装并纳管 Agent
-          </Button>
+        <Segmented
+          value={activeTab}
+          onChange={(v) => setActiveTab(String(v))}
+          options={[
+            { value: 'pf', label: `端口转发（${tunnels.length}）` },
+            { value: 'ssh', label: `SSH 反向接入隧道（${sshTunnels.length}）` },
+          ]}
+        />
+        <Space wrap>
+          {activeTab === 'pf' ? (
+            <>
+              <Button onClick={() => setCliModalOpen(true)}>CLI 穿透命令</Button>
+              <Button type="primary" onClick={() => setPfModalOpen(true)}>
+                + 新建端口转发
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button onClick={() => setSshModalOpen(true)}>+ 建立 SSH 反向隧道</Button>
+              <Button type="primary" onClick={() => setBootstrapOpen(true)}>
+                SSH 一键安装并纳管 Agent
+              </Button>
+            </>
+          )}
           <Button onClick={() => void load()} loading={loading}>
             刷新
           </Button>
         </Space>
       </div>
 
-      <Tabs
-        activeKey={activeTab}
-        onChange={setActiveTab}
-        items={[
-          {
-            key: 'pf',
-            label: `端口转发（${tunnels.length}）`,
-            children: (
-              <div style={{ display: 'grid', gap: 16 }}>
-                <Alert
-                  type="info"
-                  showIcon
-                  message="基于已有 mTLS 反连隧道穿透访问远端内网端口（无需目标主机开放任何入站安全组端口）"
-                  description="默认仅允许转发目标主机本机回环地址（127.0.0.1），需在目标主机 /etc/opsx/policy.yaml 中开启 port_forward: true（或加入时加 --enable-port-forward）。"
+      {activeTab === 'pf' ? (
+        <div style={{ display: 'grid', gap: 12 }}>
+          <Alert
+            type="info"
+            showIcon
+            message="基于已有 mTLS 反连隧道穿透访问远端内网端口（无需目标主机开放入站安全组；目标节点需开启 port_forward 本地策略）。"
+          />
+          {!loading && tunnels.length === 0 ? (
+            <div style={{ background: '#fff', border: '1px solid #eef0f3', borderRadius: 12, padding: '48px 24px' }}>
+              <Empty description="当前没有活跃的端口转发">
+                <Space>
+                  <Button type="primary" onClick={() => setPfModalOpen(true)}>
+                    + 新建端口转发
+                  </Button>
+                  <Button onClick={() => setCliModalOpen(true)}>查看 CLI 穿透命令</Button>
+                </Space>
+              </Empty>
+            </div>
+          ) : (
+            <Table<PortForwardView>
+              rowKey="id"
+              size="small"
+              loading={loading}
+              columns={columns}
+              dataSource={tunnels}
+              pagination={false}
+              scroll={{ x: 960, y: TABLE_SCROLL_Y }}
+            />
+          )}
+        </div>
+      ) : (
+        <div style={{ display: 'grid', gap: 12 }}>
+          <Alert
+            type="info"
+            showIcon
+            message="本机控制面直连公网云主机：由控制面主动 SSH 连往云主机并在远端监听 127.0.0.1:<端口> 安全回传，无需公网 IP 或第三方代理。"
+          />
+          {!loading && sshTunnels.length === 0 ? (
+            <div style={{ background: '#fff', border: '1px solid #eef0f3', borderRadius: 12, padding: '48px 24px' }}>
+              <Empty description="当前没有活跃的 SSH 反向隧道">
+                <Space>
+                  <Button type="primary" onClick={() => setBootstrapOpen(true)}>
+                    SSH 一键安装并纳管 Agent
+                  </Button>
+                  <Button onClick={() => setSshModalOpen(true)}>仅建立 SSH 反向隧道</Button>
+                </Space>
+              </Empty>
+            </div>
+          ) : (
+            <Table<SSHTunnelView>
+              rowKey="id"
+              size="small"
+              loading={loading}
+              columns={sshColumns}
+              dataSource={sshTunnels}
+              pagination={false}
+              scroll={{ x: 1020, y: TABLE_SCROLL_Y }}
+            />
+          )}
+        </div>
+      )}
+
+      <Modal
+        title="新建托管端口转发"
+        open={pfModalOpen}
+        width={680}
+        onCancel={() => setPfModalOpen(false)}
+        onOk={() => void handleCreate()}
+        confirmLoading={creating}
+        okText="开启端口转发"
+      >
+        <Form<CreatePFValues> form={form} layout="vertical" onFinish={() => void handleCreate()}>
+          <Row gutter={12}>
+            <Col xs={24} md={12}>
+              <Form.Item
+                name="node_id"
+                label="目标服务器"
+                rules={[{ required: true, message: '请选择目标服务器' }]}
+              >
+                <Select
+                  showSearch
+                  optionFilterProp="label"
+                  placeholder="选择在线服务器"
+                  options={nodes.map((n) => ({
+                    value: n.id,
+                    disabled: n.status !== 'online',
+                    label: `${n.hostname} (${n.status === 'online' ? '在线' : '离线'}${nodePolicies[n.id] ? ' · 已开转发' : ''})`,
+                  }))}
                 />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={12}>
+              <Form.Item label="常用端口快捷填充">
+                <Space size={6} wrap>
+                  {PORT_PRESETS.map((p) => (
+                    <Tag
+                      key={p.label}
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => form.setFieldsValue({ target_port: p.port, listen_port: p.local })}
+                    >
+                      {p.label}
+                    </Tag>
+                  ))}
+                </Space>
+              </Form.Item>
+            </Col>
+          </Row>
 
-                <Row gutter={[16, 16]}>
-                  <Col xs={24} lg={15}>
-                    <Card title="在控制面开启托管端口转发">
-                      <Form<CreatePFValues> form={form} layout="vertical" onFinish={() => void handleCreate()}>
-                        <Row gutter={12}>
-                          <Col xs={24} md={12}>
-                            <Form.Item
-                              name="node_id"
-                              label="目标服务器"
-                              rules={[{ required: true, message: '请选择目标服务器' }]}
-                            >
-                              <Select
-                                showSearch
-                                optionFilterProp="label"
-                                placeholder="选择在线服务器"
-                                options={nodes.map((n) => ({
-                                  value: n.id,
-                                  label: `${n.hostname} (${n.status === 'online' ? '在线' : '离线'}${nodePolicies[n.id] ? ' · 已开转发' : ''})`,
-                                }))}
-                              />
-                            </Form.Item>
-                          </Col>
-                          <Col xs={24} md={12}>
-                            <Form.Item label="常用端口快捷填充">
-                              <Space size={6} wrap>
-                                {PORT_PRESETS.map((p) => (
-                                  <Tag
-                                    key={p.label}
-                                    style={{ cursor: 'pointer' }}
-                                    onClick={() =>
-                                      form.setFieldsValue({ target_port: p.port, listen_port: p.local })
-                                    }
-                                  >
-                                    {p.label}
-                                  </Tag>
-                                ))}
-                              </Space>
-                            </Form.Item>
-                          </Col>
-                        </Row>
+          {selectedNode && !selectedPolicyOn && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message={`节点 ${selectedNode.hostname} 尚未上报开启 port_forward 本地策略`}
+              description="请在目标主机 /etc/opsx/policy.yaml 中添加 port_forward: true 并重启 opsx-agent。"
+            />
+          )}
 
-                        {selectedNode && !selectedPolicyOn && (
-                          <Alert
-                            type="warning"
-                            showIcon
-                            style={{ marginBottom: 12 }}
-                            message={`节点 ${selectedNode.hostname} 尚未上报开启 port_forward 本地策略`}
-                            description="请在目标主机 /etc/opsx/policy.yaml 中添加 port_forward: true 并重启 opsx-agent（或使用 opsx-agent join --enable-port-forward）。"
-                          />
-                        )}
+          <Row gutter={12}>
+            <Col xs={12} md={6}>
+              <Form.Item
+                name="target_host"
+                label="远端目标主机"
+                rules={[{ required: true, whitespace: true, message: '必填' }]}
+              >
+                <Input placeholder="127.0.0.1" />
+              </Form.Item>
+            </Col>
+            <Col xs={12} md={6}>
+              <Form.Item
+                name="target_port"
+                label="远端目标端口"
+                rules={[{ required: true, message: '必填' }]}
+              >
+                <InputNumber min={1} max={65535} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col xs={12} md={6}>
+              <Form.Item name="listen_host" label="控制面监听网卡" rules={[{ required: true }]}>
+                <Select
+                  options={[
+                    { value: '127.0.0.1', label: '127.0.0.1（仅本机）' },
+                    { value: '0.0.0.0', label: '0.0.0.0（允许远程）' },
+                  ]}
+                />
+              </Form.Item>
+            </Col>
+            <Col xs={12} md={6}>
+              <Form.Item
+                name="listen_port"
+                label="监听端口（0=自动）"
+                rules={[{ required: true }]}
+              >
+                <InputNumber min={0} max={65535} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+          </Row>
 
-                        <Row gutter={12}>
-                          <Col xs={24} sm={12} md={6}>
-                            <Form.Item
-                              name="target_host"
-                              label="远端目标主机"
-                              rules={[{ required: true, whitespace: true, message: '必填' }]}
-                            >
-                              <Input placeholder="127.0.0.1" />
-                            </Form.Item>
-                          </Col>
-                          <Col xs={24} sm={12} md={6}>
-                            <Form.Item
-                              name="target_port"
-                              label="远端目标端口"
-                              rules={[{ required: true, message: '必填' }]}
-                            >
-                              <InputNumber min={1} max={65535} style={{ width: '100%' }} />
-                            </Form.Item>
-                          </Col>
-                          <Col xs={24} sm={12} md={6}>
-                            <Form.Item name="listen_host" label="控制面监听网卡" rules={[{ required: true }]}>
-                              <Select
-                                options={[
-                                  { value: '127.0.0.1', label: '127.0.0.1（仅控制面本机）' },
-                                  { value: '0.0.0.0', label: '0.0.0.0（允许远程直连 VPS）' },
-                                ]}
-                              />
-                            </Form.Item>
-                          </Col>
-                          <Col xs={24} sm={12} md={6}>
-                            <Form.Item
-                              name="listen_port"
-                              label="控制面监听端口（0=自动）"
-                              rules={[{ required: true }]}
-                            >
-                              <InputNumber min={0} max={65535} style={{ width: '100%' }} />
-                            </Form.Item>
-                          </Col>
-                        </Row>
+          <Form.Item name="note" label="备注（可选）" style={{ marginBottom: 0 }}>
+            <Input placeholder="例如：临时联调测试库" />
+          </Form.Item>
+        </Form>
+      </Modal>
 
-                        <Row gutter={12} align="bottom">
-                          <Col xs={24} md={16}>
-                            <Form.Item name="note" label="备注（可选）" style={{ marginBottom: 0 }}>
-                              <Input placeholder="例如：临时联调腾讯云测试库" />
-                            </Form.Item>
-                          </Col>
-                          <Col xs={24} md={8}>
-                            <Button type="primary" htmlType="submit" loading={creating} block>
-                              开启端口转发
-                            </Button>
-                          </Col>
-                        </Row>
-                      </Form>
-                    </Card>
-                  </Col>
+      <Modal
+        title="本机 CLI 穿透命令（类似 kubectl port-forward）"
+        open={cliModalOpen}
+        width={620}
+        onCancel={() => setCliModalOpen(false)}
+        footer={[
+          <Button key="copy" type="primary" onClick={() => void copyText(liveCLICommand)}>
+            复制穿透命令
+          </Button>,
+          <Button key="close" onClick={() => setCliModalOpen(false)}>
+            关闭
+          </Button>,
+        ]}
+      >
+        <Typography.Paragraph type="secondary" style={{ fontSize: 13 }}>
+          当控制面部署在公网 VPS、且你只想把端口挂在自己笔记本电脑本地时，在本地终端执行以下命令（复用{' '}
+          <Typography.Text code>opsx login</Typography.Text> 会话）：
+        </Typography.Paragraph>
+        <div
+          style={{
+            background: '#f7f8fa',
+            border: '1px solid #e5e7eb',
+            borderRadius: 6,
+            padding: 12,
+            fontFamily: "'JetBrains Mono', monospace",
+            fontSize: 12,
+            wordBreak: 'break-all',
+            marginBottom: 12,
+          }}
+        >
+          {liveCLICommand}
+        </div>
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>
+          支持同时映射多个端口，例如{' '}
+          <Typography.Text code>opsx port-forward node-1 15432:5432 16379:6379</Typography.Text>。
+        </Typography.Paragraph>
+      </Modal>
 
-                  <Col xs={24} lg={9}>
-                    <Card title="本机 CLI 穿透（类似 kubectl port-forward）" style={{ height: '100%' }}>
-                      <Typography.Paragraph type="secondary" style={{ fontSize: 13 }}>
-                        当控制面部署在公网 VPS、且你只想把端口挂在自己笔记本电脑本地时，在本地终端执行以下命令（复用{' '}
-                        <Typography.Text code>opsx login</Typography.Text> 会话）：
-                      </Typography.Paragraph>
-                      <div
-                        style={{
-                          background: '#f7f8fa',
-                          border: '1px solid #e5e7eb',
-                          borderRadius: 6,
-                          padding: 12,
-                          fontFamily: "'JetBrains Mono', monospace",
-                          fontSize: 12,
-                          wordBreak: 'break-all',
-                          marginBottom: 12,
+      <Modal
+        title="建立 SSH 反向接入隧道"
+        open={sshModalOpen}
+        width={680}
+        onCancel={() => setSshModalOpen(false)}
+        onOk={() => void handleCreateSSHTunnel()}
+        confirmLoading={sshCreating}
+        okText="连接并建立反向隧道"
+      >
+        <Form<CreateSSHValues>
+          form={sshForm}
+          layout="vertical"
+          onFinish={() => void handleCreateSSHTunnel()}
+        >
+          <Row gutter={12}>
+            <Col xs={24} sm={12} md={8}>
+              <Form.Item
+                name="ssh_host"
+                label="云主机公网 IP / 域名"
+                rules={[{ required: true, whitespace: true, message: '请输入云主机地址' }]}
+              >
+                <Input placeholder="例如 43.138.x.x" />
+              </Form.Item>
+            </Col>
+            <Col xs={12} sm={6} md={4}>
+              <Form.Item name="ssh_port" label="SSH 端口" rules={[{ required: true }]}>
+                <InputNumber min={1} max={65535} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col xs={12} sm={6} md={6}>
+              <Form.Item
+                name="ssh_user"
+                label="SSH 用户名"
+                rules={[{ required: true, whitespace: true, message: '请输入用户名' }]}
+              >
+                <Input placeholder="root / ubuntu" />
+              </Form.Item>
+            </Col>
+            <Col xs={24} sm={12} md={6}>
+              <Form.Item
+                name="remote_bind_port"
+                label="云主机映射端口"
+                rules={[{ required: true }]}
+                tooltip="在云主机 127.0.0.1 监听该端口并回传至本机控制面"
+              >
+                <InputNumber min={1} max={65535} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+          </Row>
+
+          <Row gutter={12}>
+            <Col xs={24} md={12}>
+              <Form.Item name="auth_type" label="SSH 认证方式">
+                <Segmented
+                  block
+                  options={[
+                    { value: 'key', label: 'SSH 私钥 (PEM)' },
+                    { value: 'password', label: '密码登录' },
+                  ]}
+                />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={12}>
+              <Form.Item name="name" label="备注名称（可选）">
+                <Input placeholder="例如：腾讯云测试机" />
+              </Form.Item>
+            </Col>
+          </Row>
+
+          {sshAuthType === 'password' ? (
+            <Form.Item
+              name="password"
+              label="SSH 密码（仅内存会话使用，不落盘不入审计）"
+              rules={[{ required: true, message: '请输入 SSH 密码' }]}
+            >
+              <Input.Password placeholder="输入云主机 SSH 密码" />
+            </Form.Item>
+          ) : (
+            <Row gutter={12}>
+              <Col xs={24} md={16}>
+                <Form.Item
+                  name="private_key_pem"
+                  label={
+                    <Space size={8}>
+                      <span>SSH 私钥内容 (PEM)</span>
+                      <Upload
+                        accept=".pem,.key,.txt,*"
+                        showUploadList={false}
+                        beforeUpload={(file) => {
+                          void file.text().then((text) => {
+                            sshForm.setFieldValue('private_key_pem', text)
+                            messageApi.success(`已导入私钥文件 ${file.name}`)
+                          })
+                          return false
                         }}
                       >
-                        {liveCLICommand}
-                      </div>
-                      <Button size="small" type="primary" ghost onClick={() => void copyText(liveCLICommand)}>
-                        复制穿透命令
-                      </Button>
-                      <Typography.Paragraph
-                        type="secondary"
-                        style={{ fontSize: 12, marginTop: 12, marginBottom: 0 }}
-                      >
-                        支持同时映射多个端口，例如{' '}
-                        <Typography.Text code>
-                          opsx port-forward node-1 15432:5432 16379:6379
-                        </Typography.Text>
-                        。
-                      </Typography.Paragraph>
-                    </Card>
-                  </Col>
-                </Row>
-
-                <Card title={`当前活跃转发（${tunnels.length}）`}>
-                  <Table<PortForwardView>
-                    rowKey="id"
-                    size="small"
-                    loading={loading}
-                    columns={columns}
-                    dataSource={tunnels}
-                    pagination={false}
-                    scroll={{ x: 960, y: TABLE_SCROLL_Y }}
+                        <Button size="small" type="link" style={{ padding: 0, height: 'auto' }}>
+                          从本地导入私钥文件
+                        </Button>
+                      </Upload>
+                    </Space>
+                  }
+                  rules={[{ required: true, whitespace: true, message: '请提供 SSH 私钥' }]}
+                >
+                  <Input.TextArea
+                    rows={3}
+                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                    style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
                   />
-                </Card>
-              </div>
-            ),
-          },
-          {
-            key: 'ssh',
-            label: `SSH 反向接入隧道（${sshTunnels.length}）`,
-            children: (
-              <div style={{ display: 'grid', gap: 16 }}>
-                <Alert
-                  type="info"
-                  showIcon
-                  message="本机跑 opsx 控制面直连腾讯云/公网云主机，无需 VPS、无需 frp/Tailscale 等第三方代理"
-                  description="由本机 opsx 主动 SSH 连往云主机，在云主机本机监听 127.0.0.1:<端口> 并安全回传到本机控制面（不暴露云主机公网端口，支持心跳与断线自动重连）。云主机上的 opsx-agent 直接用 --server https://127.0.0.1:<端口> 加入即可，无需修改控制面 --advertise 证书。"
-                />
+                </Form.Item>
+              </Col>
+              <Col xs={24} md={8}>
+                <Form.Item name="passphrase" label="私钥口令（未加密留空）">
+                  <Input.Password placeholder="未加密留空" />
+                </Form.Item>
+              </Col>
+            </Row>
+          )}
 
-                <Card title="建立 SSH 反向接入隧道">
-                  <Form<CreateSSHValues>
-                    form={sshForm}
-                    layout="vertical"
-                    onFinish={() => void handleCreateSSHTunnel()}
+          <Collapse
+            size="small"
+            ghost
+            style={{ background: '#f8fafc', border: '1px solid #eef0f3', borderRadius: 8 }}
+            items={[
+              {
+                key: 'advanced',
+                forceRender: true,
+                label: (
+                  <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+                    高级选项（主机密钥指纹锁定，留空首次连接自动 TOFU 锁定）
+                  </Typography.Text>
+                ),
+                children: (
+                  <Form.Item
+                    name="host_key_fingerprint"
+                    label="主机密钥指纹（可选）"
+                    style={{ marginBottom: 0 }}
                   >
-                    <Row gutter={12}>
-                      <Col xs={24} sm={12} md={6}>
-                        <Form.Item name="name" label="备注名称（可选）">
-                          <Input placeholder="例如：腾讯云测试机" />
-                        </Form.Item>
-                      </Col>
-                      <Col xs={24} sm={12} md={6}>
-                        <Form.Item
-                          name="ssh_host"
-                          label="云主机公网 IP / 域名"
-                          rules={[{ required: true, whitespace: true, message: '请输入云主机地址' }]}
-                        >
-                          <Input placeholder="例如 43.138.x.x" />
-                        </Form.Item>
-                      </Col>
-                      <Col xs={12} sm={6} md={4}>
-                        <Form.Item name="ssh_port" label="SSH 端口" rules={[{ required: true }]}>
-                          <InputNumber min={1} max={65535} style={{ width: '100%' }} />
-                        </Form.Item>
-                      </Col>
-                      <Col xs={12} sm={6} md={4}>
-                        <Form.Item
-                          name="ssh_user"
-                          label="SSH 用户名"
-                          rules={[{ required: true, whitespace: true, message: '请输入用户名' }]}
-                        >
-                          <Input placeholder="root / ubuntu" />
-                        </Form.Item>
-                      </Col>
-                      <Col xs={24} sm={12} md={4}>
-                        <Form.Item
-                          name="remote_bind_port"
-                          label="云主机映射端口"
-                          rules={[{ required: true }]}
-                          tooltip="在云主机 127.0.0.1 上监听的端口，Agent 将通过 https://127.0.0.1:<端口> 连回本机"
-                        >
-                          <InputNumber min={1} max={65535} style={{ width: '100%' }} />
-                        </Form.Item>
-                      </Col>
-                    </Row>
-
-                    <Row gutter={12}>
-                      <Col xs={24} md={8}>
-                        <Form.Item name="auth_type" label="SSH 认证方式">
-                          <Radio.Group>
-                            <Radio.Button value="key">SSH 私钥 (PEM)</Radio.Button>
-                            <Radio.Button value="password">密码</Radio.Button>
-                          </Radio.Group>
-                        </Form.Item>
-                      </Col>
-                      <Col xs={24} md={16}>
-                        <Form.Item
-                          name="host_key_fingerprint"
-                          label="主机密钥指纹校验（可选，留空首次连接自动锁定防重连 MITM）"
-                        >
-                          <Input placeholder="SHA256:..." />
-                        </Form.Item>
-                      </Col>
-                    </Row>
-
-                    {sshAuthType === 'password' ? (
-                      <Form.Item
-                        name="password"
-                        label="SSH 密码（仅内存会话使用，不落审计日志）"
-                        rules={[{ required: true, message: '请输入 SSH 密码' }]}
-                      >
-                        <Input.Password placeholder="云主机 SSH 密码" style={{ maxWidth: 420 }} />
-                      </Form.Item>
-                    ) : (
-                      <Row gutter={12}>
-                        <Col xs={24} md={16}>
-                          <Form.Item
-                            name="private_key_pem"
-                            label="SSH 私钥内容（PEM，支持直接选择本地文件导入）"
-                            rules={[{ required: true, whitespace: true, message: '请提供 SSH 私钥' }]}
-                          >
-                            <Input.TextArea
-                              rows={4}
-                              placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
-                              style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
-                            />
-                          </Form.Item>
-                          <div style={{ marginTop: -12, marginBottom: 16 }}>
-                            <input
-                              type="file"
-                              onChange={async (e) => {
-                                const file = e.target.files?.[0]
-                                if (!file) return
-                                const text = await file.text()
-                                sshForm.setFieldValue('private_key_pem', text)
-                              }}
-                            />
-                          </div>
-                        </Col>
-                        <Col xs={24} md={8}>
-                          <Form.Item name="passphrase" label="私钥口令（如私钥已加密）">
-                            <Input.Password placeholder="未加密留空" />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                    )}
-
-                    <Button type="primary" htmlType="submit" loading={sshCreating}>
-                      连接并建立反向隧道
-                    </Button>
-                  </Form>
-                </Card>
-
-                <Card title={`活跃 SSH 反向隧道（${sshTunnels.length}）`}>
-                  <Table<SSHTunnelView>
-                    rowKey="id"
-                    size="small"
-                    loading={loading}
-                    columns={sshColumns}
-                    dataSource={sshTunnels}
-                    pagination={false}
-                    scroll={{ x: 1020, y: TABLE_SCROLL_Y }}
-                  />
-                </Card>
-              </div>
-            ),
-          },
-        ]}
-      />
+                    <Input placeholder="SHA256:..." />
+                  </Form.Item>
+                ),
+              },
+            ]}
+          />
+        </Form>
+      </Modal>
 
       <Modal
         title={joinTunnel ? `生成云主机加入命令 · ${joinTunnel.name}` : '生成加入命令'}

@@ -250,17 +250,14 @@ export default function Registries() {
         style={{
           display: 'flex',
           justifyContent: 'space-between',
-          alignItems: 'flex-start',
-          gap: 16,
+          alignItems: 'center',
+          gap: 12,
           flexWrap: 'wrap',
           marginBottom: 16,
         }}
       >
-        <div>
-          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>镜像仓库</h1>
-          <div style={{ marginTop: 6, color: '#6b7280', fontSize: 13 }}>
-            对接外部 OCI 镜像仓库（如华为云 SWR、Harbor）。opsx 不自建镜像仓库，部署 Compose 应用时按镜像前缀自动匹配凭证。
-          </div>
+        <div style={{ color: '#6b7280', fontSize: 13 }}>
+          对接外部 OCI 镜像仓库（华为云 SWR / 阿里云 ACR / 腾讯云 TCR / Harbor / Docker Hub）。部署与离线导出按镜像前缀自动匹配凭证。
         </div>
         <Space>
           <Button onClick={() => void load()} loading={loading}>

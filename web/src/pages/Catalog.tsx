@@ -7,6 +7,7 @@ import {
   Card,
   Checkbox,
   Col,
+  Collapse,
   Divider,
   Empty,
   Form,
@@ -1196,37 +1197,58 @@ opsx store status`
             </Col>
           </Row>
 
-          <Row gutter={12}>
-            <Col xs={12}>
-              <Form.Item name="data_dir" label="宿主机挂载目录（可选）">
-                <Input placeholder="例如 /data/order-api" />
-              </Form.Item>
-            </Col>
-            <Col xs={12}>
-              <Form.Item name="container_data" label="容器内挂载路径（可选）">
-                <Input placeholder="例如 /app/data" />
-              </Form.Item>
-            </Col>
-          </Row>
+          <Collapse
+            size="small"
+            ghost
+            style={{ background: '#f8fafc', border: '1px solid #eef0f3', borderRadius: 8 }}
+            items={[
+              {
+                key: 'advanced',
+                forceRender: true,
+                label: (
+                  <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+                    高级配置（可选：数据卷挂载、环境变量、更新说明、自定义 Compose 模板）
+                  </Typography.Text>
+                ),
+                children: (
+                  <div>
+                    <Row gutter={12}>
+                      <Col xs={12}>
+                        <Form.Item name="data_dir" label="宿主机挂载目录">
+                          <Input placeholder="例如 /data/order-api" />
+                        </Form.Item>
+                      </Col>
+                      <Col xs={12}>
+                        <Form.Item name="container_data" label="容器内挂载路径">
+                          <Input placeholder="例如 /app/data" />
+                        </Form.Item>
+                      </Col>
+                    </Row>
 
-          <Form.Item name="env_text" label="环境变量（可选，每行一条 KEY=VALUE）">
-            <Input.TextArea rows={2} placeholder={'SPRING_PROFILES_ACTIVE=prod\nTZ=Asia/Shanghai'} />
-          </Form.Item>
+                    <Form.Item name="env_text" label="环境变量（每行一条 KEY=VALUE）">
+                      <Input.TextArea rows={2} placeholder={'SPRING_PROFILES_ACTIVE=prod\nTZ=Asia/Shanghai'} />
+                    </Form.Item>
 
-          <Form.Item name="release_notes" label="本次版本更新说明（可选）">
-            <Input placeholder="例如：新增导出接口、修复内存泄漏" />
-          </Form.Item>
+                    <Form.Item name="release_notes" label="本次版本更新说明">
+                      <Input placeholder="例如：新增导出接口、修复内存泄漏" />
+                    </Form.Item>
 
-          <Form.Item
-            name="compose_yaml"
-            label="自定义 docker-compose.yml 模板（可选，留空自动生成）"
-          >
-            <Input.TextArea
-              rows={4}
-              style={{ fontFamily: "'Courier New', monospace", fontSize: 12 }}
-              placeholder="留空则根据上面字段自动生成标准 Compose 编排"
-            />
-          </Form.Item>
+                    <Form.Item
+                      name="compose_yaml"
+                      label="自定义 docker-compose.yml 模板（留空自动生成）"
+                      style={{ marginBottom: 0 }}
+                    >
+                      <Input.TextArea
+                        rows={4}
+                        style={{ fontFamily: "'Courier New', monospace", fontSize: 12 }}
+                        placeholder="留空则根据上面字段自动生成标准 Compose 编排"
+                      />
+                    </Form.Item>
+                  </div>
+                ),
+              },
+            ]}
+          />
         </Form>
       </Modal>
     </div>

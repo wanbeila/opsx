@@ -15,6 +15,7 @@ import {
   Tag,
   Timeline,
   Typography,
+  Upload,
 } from 'antd'
 import {
   approvalHold,
@@ -643,15 +644,31 @@ export default function Tasks() {
             />
           </Form.Item>
           <Form.Item label="方式一：选择本地文件">
-            <input
-              type="file"
-              onChange={(e) => setPickedFile(e.target.files?.[0] ?? null)}
-            />
-            {pickedFile && (
-              <div style={{ marginTop: 6, fontSize: 12, color: '#6b7280' }}>
-                已选择：{pickedFile.name}（{pickedFile.size} 字节）
-              </div>
-            )}
+            <Space wrap>
+              <Upload
+                showUploadList={false}
+                beforeUpload={(file) => {
+                  setPickedFile(file)
+                  return false
+                }}
+              >
+                <Button>选择本地文件</Button>
+              </Upload>
+              {pickedFile ? (
+                <Space size={6}>
+                  <Typography.Text style={{ fontSize: 12 }}>
+                    {pickedFile.name}（{pickedFile.size} 字节）
+                  </Typography.Text>
+                  <Button size="small" type="link" danger onClick={() => setPickedFile(null)}>
+                    清除
+                  </Button>
+                </Space>
+              ) : (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  未选择文件时将使用下方文本内容
+                </Typography.Text>
+              )}
+            </Space>
           </Form.Item>
           <Form.Item name="text" label="方式二：直接粘贴文本内容（未选文件时生效）">
             <Input.TextArea

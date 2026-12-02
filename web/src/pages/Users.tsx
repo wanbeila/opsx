@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Alert, Button, Form, Input, Modal, Result, Select, Space, Table, Tag, message } from 'antd'
+import { Alert, App, Button, Form, Input, Modal, Result, Select, Space, Table, Tag } from 'antd'
 import {
   createUser,
   createVendorAccount,
@@ -54,6 +54,7 @@ function emptyScope(): UserScope {
 }
 
 export default function Users() {
+  const { message, modal } = App.useApp()
   const [role, setRole] = useState<string | null>(null)
   const [meName, setMeName] = useState('')
   const [ready, setReady] = useState(false)
@@ -61,6 +62,10 @@ export default function Users() {
   const [users, setUsers] = useState<AccountUser[]>([])
   const [loading, setLoading] = useState(false)
   const [editing, setEditing] = useState<AccountUser | null>(null)
+  const [createOpen, setCreateOpen] = useState(false)
+  const [creating, setCreating] = useState(false)
+  const [vendorOpen, setVendorOpen] = useState(false)
+  const [vendorCreating, setVendorCreating] = useState(false)
   const [separation, setSeparation] = useState<'on' | 'off'>('off')
   const [sepOpen, setSepOpen] = useState(false)
   const [sepSaving, setSepSaving] = useState(false)
@@ -168,101 +173,17 @@ export default function Users() {
             三权分立：{separation === 'on' ? '已开启' : '未开启'}
           </Tag>
         </Space>
-        <Space>
+        <Space wrap>
           {separation === 'off' ? (
             <Button onClick={openSeparationWizard}>开启三权分立</Button>
           ) : (
             <Tag color="blue">关闭三权分立需在控制面本机执行 opsx separation disable</Tag>
           )}
+          <Button onClick={() => setVendorOpen(true)}>开通厂商协助</Button>
+          <Button type="primary" onClick={() => setCreateOpen(true)}>
+            + 新建用户
+          </Button>
         </Space>
-      </div>
-      <Space style={{ marginBottom: 16 }} align="start">
-        <Form
-          form={createForm}
-          layout="inline"
-          onFinish={async (values: { username: string; password: string; role: string; groups?: string; email?: string }) => {
-            const groups = (values.groups ?? '')
-              .split(',')
-              .map((item) => item.trim())
-              .filter(Boolean)
-            try {
-              await createUser({
-                username: values.username,
-                password: values.password,
-                role: values.role,
-                email: values.email?.trim() ?? '',
-                scope: { ...emptyScope(), groups },
-              })
-              message.success('已创建用户')
-              createForm.resetFields()
-              refresh()
-            } catch (err) {
-              notifyError(message, err, '创建用户失败')
-            }
-          }}
-        >
-          <Form.Item name="username" rules={[{ required: true, message: '请输入用户名' }]}>
-            <Input placeholder="用户名" />
-          </Form.Item>
-          <Form.Item name="email">
-            <Input placeholder="邮箱，用于 OIDC" />
-          </Form.Item>
-          <Form.Item name="password" rules={[{ required: true, message: '请输入密码' }]}>
-            <Input.Password placeholder="密码" />
-          </Form.Item>
-          <Form.Item name="role" rules={[{ required: true, message: '请选择角色' }]}>
-            <Select placeholder="角色" style={{ width: 140 }} options={ROLE_OPTIONS} />
-          </Form.Item>
-          <Form.Item name="groups">
-            <Input placeholder="分组，逗号分隔" />
-          </Form.Item>
-          <Button type="primary" htmlType="submit">
-            创建用户
-          </Button>
-        </Form>
-      </Space>
-      <div style={{ marginBottom: 16 }}>
-        <div style={{ marginBottom: 8 }}>厂商协助</div>
-        <Form
-          form={vendorForm}
-          layout="inline"
-          onFinish={async (values: { username: string; password: string; expires_at: string; approval_id: string }) => {
-            const expires = new Date(values.expires_at)
-            if (Number.isNaN(expires.getTime())) {
-              message.error('请输入到期时间')
-              return
-            }
-            try {
-              await createVendorAccount({
-                username: values.username,
-                password: values.password,
-                expires_at: expires.toISOString(),
-                approval_id: values.approval_id,
-              })
-              message.success('已开通厂商协助账号')
-              vendorForm.resetFields()
-              refresh()
-            } catch (err) {
-              notifyError(message, err, '开通厂商协助失败')
-            }
-          }}
-        >
-          <Form.Item name="username" rules={[{ required: true, message: '请输入用户名' }]}>
-            <Input placeholder="用户名" />
-          </Form.Item>
-          <Form.Item name="password" rules={[{ required: true, message: '请输入密码' }]}>
-            <Input.Password placeholder="密码" />
-          </Form.Item>
-          <Form.Item name="expires_at" rules={[{ required: true, message: '请输入到期时间' }]}>
-            <Input type="datetime-local" />
-          </Form.Item>
-          <Form.Item name="approval_id" rules={[{ required: true, message: '请输入批准号' }]}>
-            <Input placeholder="批准号" />
-          </Form.Item>
-          <Button type="primary" htmlType="submit">
-            开通厂商协助
-          </Button>
-        </Form>
       </div>
       <Table
         rowKey="username"
@@ -310,7 +231,7 @@ export default function Users() {
                   <Button
                     size="small"
                     onClick={() => {
-                      Modal.confirm({
+                      modal.confirm({
                         title: `重置 ${row.username} 的两步验证`,
                         onOk: async () => {
                           try {
@@ -332,6 +253,115 @@ export default function Users() {
           },
         ]}
       />
+      <Modal
+        title="新建用户"
+        open={createOpen}
+        width={480}
+        onCancel={() => setCreateOpen(false)}
+        onOk={() => createForm.submit()}
+        confirmLoading={creating}
+        okText="创建用户"
+        destroyOnClose
+      >
+        <Form
+          form={createForm}
+          layout="vertical"
+          onFinish={async (values: { username: string; password: string; role: string; groups?: string; email?: string }) => {
+            const groups = (values.groups ?? '')
+              .split(',')
+              .map((item) => item.trim())
+              .filter(Boolean)
+            setCreating(true)
+            try {
+              await createUser({
+                username: values.username,
+                password: values.password,
+                role: values.role,
+                email: values.email?.trim() ?? '',
+                scope: { ...emptyScope(), groups },
+              })
+              message.success('已创建用户')
+              createForm.resetFields()
+              setCreateOpen(false)
+              refresh()
+            } catch (err) {
+              notifyError(message, err, '创建用户失败')
+            } finally {
+              setCreating(false)
+            }
+          }}
+        >
+          <Form.Item name="username" label="用户名" rules={[{ required: true, message: '请输入用户名' }]}>
+            <Input placeholder="例如 ops-zhang" />
+          </Form.Item>
+          <Form.Item name="password" label="初始密码" rules={[{ required: true, message: '请输入密码' }]}>
+            <Input.Password placeholder="符合系统密码复杂度规则" />
+          </Form.Item>
+          <Form.Item name="role" label="角色" rules={[{ required: true, message: '请选择角色' }]}>
+            <Select placeholder="选择角色" options={ROLE_OPTIONS} />
+          </Form.Item>
+          <Form.Item name="email" label="邮箱（可选，用于 OIDC 匹配）">
+            <Input placeholder="user@example.com" />
+          </Form.Item>
+          <Form.Item name="groups" label="可见主机分组（可选，逗号分隔，留空为全部）" style={{ marginBottom: 0 }}>
+            <Input placeholder="例如 cloud, prod" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Modal
+        title="开通厂商临时协助账号"
+        open={vendorOpen}
+        width={480}
+        onCancel={() => setVendorOpen(false)}
+        onOk={() => vendorForm.submit()}
+        confirmLoading={vendorCreating}
+        okText="开通账号"
+        destroyOnClose
+      >
+        <Form
+          form={vendorForm}
+          layout="vertical"
+          onFinish={async (values: { username: string; password: string; expires_at: string; approval_id: string }) => {
+            const expires = new Date(values.expires_at)
+            if (Number.isNaN(expires.getTime())) {
+              message.error('请输入有效的到期时间')
+              return
+            }
+            setVendorCreating(true)
+            try {
+              await createVendorAccount({
+                username: values.username,
+                password: values.password,
+                expires_at: expires.toISOString(),
+                approval_id: values.approval_id,
+              })
+              message.success('已开通厂商协助账号')
+              vendorForm.resetFields()
+              setVendorOpen(false)
+              refresh()
+            } catch (err) {
+              notifyError(message, err, '开通厂商协助失败')
+            } finally {
+              setVendorCreating(false)
+            }
+          }}
+        >
+          <Form.Item name="username" label="临时用户名" rules={[{ required: true, message: '请输入用户名' }]}>
+            <Input placeholder="例如 vendor-support" />
+          </Form.Item>
+          <Form.Item name="password" label="临时密码" rules={[{ required: true, message: '请输入密码' }]}>
+            <Input.Password />
+          </Form.Item>
+          <Form.Item name="expires_at" label="到期时间" rules={[{ required: true, message: '请选择到期时间' }]}>
+            <Input type="datetime-local" />
+          </Form.Item>
+          <Form.Item name="approval_id" label="审批单号（approval_id）" rules={[{ required: true, message: '请输入批准号' }]} style={{ marginBottom: 0 }}>
+            <Input placeholder="由操作审批页批准后生成" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
       <Modal
         title={editing ? `修改 ${editing.username}` : ''}
         open={editing != null}

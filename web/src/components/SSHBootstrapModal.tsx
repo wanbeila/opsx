@@ -5,17 +5,19 @@ import {
   Button,
   Checkbox,
   Col,
+  Collapse,
   Form,
   Input,
   InputNumber,
   Modal,
-  Radio,
   Row,
+  Segmented,
   Select,
   Space,
   Tag,
   Timeline,
   Typography,
+  Upload,
   message,
 } from 'antd'
 import axios from 'axios'
@@ -220,19 +222,23 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
         </Row>
 
         <Row gutter={12}>
-          <Col xs={24} md={12}>
+          <Col xs={24} md={14}>
             <Form.Item name="connect_mode" label="Agent 接入方式">
-              <Radio.Group>
-                <Radio.Button value="tunnel">自动挂 SSH 反向隧道（本机测试）</Radio.Button>
-                <Radio.Button value="direct">直连公网/ELB 地址（上云）</Radio.Button>
-              </Radio.Group>
+              <Segmented
+                block
+                options={[
+                  { value: 'tunnel', label: 'SSH 反向隧道（本机测试）' },
+                  { value: 'direct', label: '直连控制面地址（上云）' },
+                ]}
+              />
             </Form.Item>
           </Col>
-          <Col xs={24} md={12}>
+          <Col xs={24} md={10}>
             {connectMode === 'tunnel' ? (
               <Form.Item
                 name="remote_bind_port"
-                label="云主机 127.0.0.1 映射端口"
+                label="云主机映射端口"
+                tooltip="在云主机 127.0.0.1 监听该端口并回传至本机控制面"
                 rules={[{ required: true }]}
               >
                 <InputNumber min={1} max={65535} style={{ width: '100%' }} />
@@ -243,52 +249,54 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
                 label="控制面接入地址（--server）"
                 rules={[{ required: true, whitespace: true, message: '请填写控制面 HTTPS 地址' }]}
               >
-                <Input placeholder="https://<华为云ELB>:9443" />
+                <Input placeholder="https://<公网或内网域名>:9443" />
               </Form.Item>
             )}
           </Col>
         </Row>
 
-        <Row gutter={12}>
-          <Col xs={24} md={8}>
-            <Form.Item name="auth_type" label="SSH 认证方式">
-              <Radio.Group>
-                <Radio.Button value="key">私钥 (PEM)</Radio.Button>
-                <Radio.Button value="password">密码</Radio.Button>
-              </Radio.Group>
-            </Form.Item>
-          </Col>
-          <Col xs={24} md={16}>
-            <Form.Item
-              name="artifact_sha256"
-              label="opsx-agent 二进制来源（留空自动匹配控制面本地 bin/linux-<arch>）"
-            >
-              <Select
-                allowClear
-                placeholder="自动匹配控制面本地 opsx-agent-linux-<arch>"
-                options={artifacts.map((a) => ({
-                  value: a.sha256,
-                  label: `制品库: ${a.name || a.sha256.slice(0, 12)} (${a.sha256.slice(0, 10)}…)`,
-                }))}
-              />
-            </Form.Item>
-          </Col>
-        </Row>
+        <Form.Item name="auth_type" label="SSH 认证方式">
+          <Segmented
+            options={[
+              { value: 'key', label: 'SSH 私钥 (PEM)' },
+              { value: 'password', label: '密码登录' },
+            ]}
+          />
+        </Form.Item>
 
         {authType === 'password' ? (
           <Form.Item
             name="password"
-            label="SSH 密码（仅用于本次安装与隧道，不落审计日志）"
+            label="SSH 密码（仅内存会话使用，不落审计日志）"
             rules={[{ required: true, message: '请输入 SSH 密码' }]}
           >
-            <Input.Password placeholder="云主机 SSH 密码" />
+            <Input.Password placeholder="输入云主机 SSH 密码" />
           </Form.Item>
         ) : (
           <Row gutter={12}>
             <Col xs={24} md={16}>
               <Form.Item
                 name="private_key_pem"
-                label="SSH 私钥 (PEM)"
+                label={
+                  <Space size={8}>
+                    <span>SSH 私钥 (PEM)</span>
+                    <Upload
+                      accept=".pem,.key,.txt,*"
+                      showUploadList={false}
+                      beforeUpload={(file) => {
+                        void file.text().then((text) => {
+                          form.setFieldValue('private_key_pem', text)
+                          messageApi.success(`已导入私钥文件 ${file.name}`)
+                        })
+                        return false
+                      }}
+                    >
+                      <Button size="small" type="link" style={{ padding: 0, height: 'auto' }}>
+                        从本地导入私钥文件
+                      </Button>
+                    </Upload>
+                  </Space>
+                }
                 rules={[{ required: true, whitespace: true, message: '请粘贴或导入 SSH 私钥' }]}
               >
                 <Input.TextArea
@@ -297,36 +305,60 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
                   style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
                 />
               </Form.Item>
-              <div style={{ marginTop: -12, marginBottom: 12 }}>
-                <input
-                  type="file"
-                  onChange={async (e) => {
-                    const f = e.target.files?.[0]
-                    if (!f) return
-                    form.setFieldValue('private_key_pem', await f.text())
-                  }}
-                />
-              </div>
             </Col>
             <Col xs={24} md={8}>
               <Form.Item name="passphrase" label="私钥口令（未加密留空）">
-                <Input.Password />
+                <Input.Password placeholder="未加密留空" />
               </Form.Item>
             </Col>
           </Row>
         )}
 
-        <Space size={24} wrap>
-          <Form.Item name="enable_manage" valuePropName="checked" style={{ marginBottom: 8 }}>
-            <Checkbox>开启部署管理模式（--enable-manage，允许下发 Docker/应用部署任务）</Checkbox>
-          </Form.Item>
-          <Form.Item name="enable_port_forward" valuePropName="checked" style={{ marginBottom: 8 }}>
-            <Checkbox>同时开启端口转发（--enable-port-forward）</Checkbox>
-          </Form.Item>
-          <Form.Item name="enable_terminal" valuePropName="checked" style={{ marginBottom: 8 }}>
-            <Checkbox>同时开启 Web 终端（--enable-terminal）</Checkbox>
-          </Form.Item>
-        </Space>
+        <Collapse
+          size="small"
+          ghost
+          style={{ background: '#f8fafc', border: '1px solid #eef0f3', borderRadius: 8 }}
+          items={[
+            {
+              key: 'advanced',
+              forceRender: true,
+              label: (
+                <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+                  高级选项（Agent 二进制来源与节点能力开关，默认已按推荐值开启）
+                </Typography.Text>
+              ),
+              children: (
+                <div>
+                  <Form.Item
+                    name="artifact_sha256"
+                    label="opsx-agent 二进制来源（留空自动匹配控制面本地 bin/opsx-agent-linux-<arch>）"
+                    style={{ marginBottom: 12 }}
+                  >
+                    <Select
+                      allowClear
+                      placeholder="自动匹配控制面本地 opsx-agent-linux-<arch>"
+                      options={artifacts.map((a) => ({
+                        value: a.sha256,
+                        label: `制品库: ${a.name || a.sha256.slice(0, 12)} (${a.sha256.slice(0, 10)}…)`,
+                      }))}
+                    />
+                  </Form.Item>
+                  <Space direction="vertical" size={4}>
+                    <Form.Item name="enable_manage" valuePropName="checked" style={{ marginBottom: 0 }}>
+                      <Checkbox>开启部署管理模式（--enable-manage，允许下发 Docker 与应用部署任务）</Checkbox>
+                    </Form.Item>
+                    <Form.Item name="enable_port_forward" valuePropName="checked" style={{ marginBottom: 0 }}>
+                      <Checkbox>开启端口转发能力（--enable-port-forward）</Checkbox>
+                    </Form.Item>
+                    <Form.Item name="enable_terminal" valuePropName="checked" style={{ marginBottom: 0 }}>
+                      <Checkbox>开启 Web 终端能力（--enable-terminal）</Checkbox>
+                    </Form.Item>
+                  </Space>
+                </div>
+              ),
+            },
+          ]}
+        />
       </Form>
 
       {errorMsg && (
