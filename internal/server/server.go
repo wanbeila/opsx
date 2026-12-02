@@ -72,6 +72,7 @@ import (
 type Options struct {
 	DataDir       string        // directory holding opsx.db (required)
 	Listen        string        // TCP listen address, e.g. "127.0.0.1:8443"
+	AgentListen   string        // optional dedicated agent-only TLS listen address, e.g. ":9443" (no Web UI / admin API)
 	Advertise     []string      // addresses agents should connect to
 	MasterKeyFile string        // path of the base64 master key file
 	Timing        wire.Timing   // session heartbeat parameters
@@ -173,10 +174,11 @@ type Server struct {
 	opts        Options
 	store       *store.Store
 	masterKey   seal.Key
-	ca          *pki.CA
-	tlsCfg      *tls.Config
-	handler     http.Handler
-	logger      *slog.Logger
+	ca           *pki.CA
+	tlsCfg       *tls.Config
+	handler      http.Handler
+	agentHandler http.Handler
+	logger       *slog.Logger
 	sessions    *registry
 	statusMu    sync.Mutex // serializes online/offline writes against the session registry
 	tasks        *task.Service
@@ -204,11 +206,13 @@ type Server struct {
 	instanceID string
 	leader     atomic.Bool
 
-	mu      sync.Mutex // guards started/closed/addr/httpSrv
-	started bool
-	closed  bool
-	addr    string
-	httpSrv *http.Server
+	mu           sync.Mutex // guards started/closed/addr/httpSrv/agentAddr/agentHTTPSrv
+	started      bool
+	closed       bool
+	addr         string
+	httpSrv      *http.Server
+	agentAddr    string
+	agentHTTPSrv *http.Server
 }
 
 // New bootstraps the control plane without listening yet:
@@ -457,6 +461,28 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	}
 	s.handler = mux
 
+	// Dedicated agent-only mux for Options.AgentListen: exposes strictly
+	// /health, /api/v1/agent/{ca,join,connect} and mTLS GET/HEAD artifact
+	// downloads — zero Web UI, login, or management REST endpoints.
+	agentMux := http.NewServeMux()
+	agentMux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	agentMux.Handle("/api/v1/agent/ca", enrollHandler)
+	agentMux.Handle("/api/v1/agent/join", enrollHandler)
+	agentMux.HandleFunc(wire.WSPath, s.handleConnect)
+	agentMux.HandleFunc("/api/v1/artifacts", http.NotFound)
+	agentMux.Handle("/api/v1/artifacts/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.NotFound(w, r)
+			return
+		}
+		download.ServeHTTP(w, r)
+	}))
+	s.agentHandler = agentMux
+
 	return s, nil
 }
 
@@ -537,6 +563,14 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("server: listen: %w", err)
 	}
+	var agentLn net.Listener
+	if strings.TrimSpace(s.opts.AgentListen) != "" {
+		agentLn, err = net.Listen("tcp", strings.TrimSpace(s.opts.AgentListen))
+		if err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("server: agent listen: %w", err)
+		}
+	}
 	s.addr = ln.Addr().String()
 	s.httpSrv = &http.Server{
 		Handler:           s.handler,
@@ -548,6 +582,15 @@ func (s *Server) Start() error {
 	if s.opts.Standby {
 		workers++
 	}
+	if agentLn != nil {
+		s.agentAddr = agentLn.Addr().String()
+		s.agentHTTPSrv = &http.Server{
+			Handler:           s.agentHandler,
+			ReadHeaderTimeout: 10 * time.Second,
+			ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelError),
+		}
+		workers++
+	}
 	s.wg.Add(workers)
 	go func() {
 		defer s.wg.Done()
@@ -555,6 +598,15 @@ func (s *Server) Start() error {
 			s.logger.Error("server: serve", "err", err)
 		}
 	}()
+	if agentLn != nil {
+		agentTLSLn := tls.NewListener(agentLn, s.tlsCfg)
+		go func() {
+			defer s.wg.Done()
+			if err := s.agentHTTPSrv.Serve(agentTLSLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				s.logger.Error("server: agent serve", "err", err)
+			}
+		}()
+	}
 	go s.denySweepLoop()
 	go s.offlineSweepLoop()
 	go s.auditMaintainLoop()
@@ -781,6 +833,7 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	httpSrv := s.httpSrv
+	agentHTTPSrv := s.agentHTTPSrv
 	s.mu.Unlock()
 
 	s.cancel()
@@ -793,6 +846,9 @@ func (s *Server) Close() error {
 	s.sessions.closeAll()
 	if httpSrv != nil {
 		httpSrv.Close()
+	}
+	if agentHTTPSrv != nil {
+		agentHTTPSrv.Close()
 	}
 	s.wg.Wait()
 	var leaseErr error
@@ -807,11 +863,25 @@ func (s *Server) TSDB() *tsdb.DB {
 	return s.tsdb
 }
 
-// localDialAddr returns a loopback host:port pointing at this server's
-// bound HTTPS listener, normalizing wildcard addresses like ":8443" or
-// "[::]:8443" to "127.0.0.1:<port>".
+// AgentAddr returns the bound address of the dedicated agent-only listener,
+// or empty string when --agent-listen was not configured.
+func (s *Server) AgentAddr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.agentAddr
+}
+
+// localDialAddr returns a loopback host:port pointing at the agent-facing
+// HTTPS listener (preferring AgentAddr when --agent-listen is enabled so
+// SSH reverse tunnels never expose the management UI/API).
 func (s *Server) localDialAddr() string {
-	addr := s.Addr()
+	addr := s.AgentAddr()
+	if addr == "" {
+		addr = s.Addr()
+	}
+	if addr == "" {
+		addr = s.opts.AgentListen
+	}
 	if addr == "" {
 		addr = s.opts.Listen
 	}

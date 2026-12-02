@@ -483,6 +483,7 @@ func newServerRunCommand() *cobra.Command {
 	var (
 		dataDir               string
 		listen                string
+		agentListen           string
 		advertise             []string
 		masterKeyFile         string
 		denySweep             time.Duration
@@ -515,6 +516,7 @@ func newServerRunCommand() *cobra.Command {
 			srv, err := server.New(ctx, server.Options{
 				DataDir:               dataDir,
 				Listen:                listen,
+				AgentListen:           agentListen,
 				Advertise:             advertise,
 				MasterKeyFile:         masterKeyFile,
 				Timing:                wire.Timing{Interval: heartbeat},
@@ -538,8 +540,11 @@ func newServerRunCommand() *cobra.Command {
 				srv.Close()
 				return err
 			}
-			logger.Info("opsx: control plane listening", "addr", srv.Addr(), "data_dir", dataDir)
+			logger.Info("opsx: control plane listening", "addr", srv.Addr(), "agent_addr", srv.AgentAddr(), "data_dir", dataDir)
 			fmt.Fprintf(cmd.OutOrStdout(), "控制面已启动，监听 %s\n", srv.Addr())
+			if aa := srv.AgentAddr(); aa != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), "Agent 专用接入端口已启动，监听 %s（仅开放 Agent 协议与制品下载，不暴露管理台）\n", aa)
+			}
 
 			// First startup: the users table is empty, so print the
 			// one-time initialization token and point the operator at
@@ -556,6 +561,7 @@ func newServerRunCommand() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&dataDir, "data-dir", defaultServerDataDir, "数据目录")
 	cmd.Flags().StringVar(&listen, "listen", defaultListen, "监听地址")
+	cmd.Flags().StringVar(&agentListen, "agent-listen", "", "可选：单独监听 Agent 接入端口（如 :9443），仅开放 /api/v1/agent/* 与制品下载，与管理控制台隔离")
 	cmd.Flags().StringSliceVar(&advertise, "advertise", nil, "对外通告地址（逗号分隔，可重复）")
 	cmd.Flags().StringVar(&masterKeyFile, "master-key-file", defaultMasterKeyFile, "主密钥文件路径")
 	cmd.Flags().DurationVar(&denySweep, "deny-sweep-interval", 0, "吊销清扫间隔（测试用）")
