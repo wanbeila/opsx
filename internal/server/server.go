@@ -178,11 +178,12 @@ type Server struct {
 	logger      *slog.Logger
 	sessions    *registry
 	statusMu    sync.Mutex // serializes online/offline writes against the session registry
-	tasks       *task.Service
-	deployments *deployment.Service
-	artifacts   *artifact.Service
-	importer    *pkgimport.Importer
-	tsdb        *tsdb.DB
+	tasks        *task.Service
+	deployments  *deployment.Service
+	artifacts    *artifact.Service
+	importer     *pkgimport.Importer
+	portForwards *api.PortForwardManager
+	tsdb         *tsdb.DB
 	limiter     *tsdb.SeriesLimiter
 	initToken   string // pending initialization token, empty once initialized
 
@@ -374,6 +375,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	}
 	instBackups := s.newInstanceBackupService()
 	go s.runInstanceBackups(instBackups)
+	s.portForwards = api.NewPortForwardManager(taskSessionLookup{srv: s})
 
 	apiRouter := api.NewRouter(st, api.RouterOptions{
 		CSRFEnabled:      true,
@@ -404,6 +406,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		AgentUpgrade:    agentUpgrade,
 		InstanceBackups: instBackups,
 		CA:              ca,
+		PortForwards:    s.portForwards,
 	})
 
 	// Content-addressed artifact downloads (mTLS + Range). GET and HEAD
@@ -777,6 +780,9 @@ func (s *Server) Close() error {
 	s.mu.Unlock()
 
 	s.cancel()
+	if s.portForwards != nil {
+		s.portForwards.Close()
+	}
 	s.sessions.closeAll()
 	if httpSrv != nil {
 		httpSrv.Close()

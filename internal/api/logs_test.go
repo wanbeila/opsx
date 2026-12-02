@@ -43,6 +43,7 @@ import (
 // the request and stream context, then returns tailFn's stream. The
 // remaining RPCs are unexpected.
 type logsAgentClient struct {
+	agentv1.AgentServiceClient
 	mu        sync.Mutex
 	req       *agentv1.LogRequest
 	streamCtx context.Context

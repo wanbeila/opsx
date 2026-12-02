@@ -3644,6 +3644,54 @@ const openAPISpec = `{
           "501": { "description": "未配置站点 CA" }
         }
       }
+    },
+    "/api/v1/port-forwards": {
+      "get": {
+        "tags": ["port-forwards"],
+        "summary": "列出当前活跃的控制面端口转发",
+        "operationId": "listPortForwards",
+        "responses": {
+          "200": { "description": "活跃转发列表与节点策略状态" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      },
+      "post": {
+        "tags": ["port-forwards"],
+        "summary": "在控制面开启一条到远端节点的 TCP 端口转发",
+        "operationId": "createPortForward",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "201": { "description": "已开启端口转发" },
+          "400": { "description": "参数错误或监听失败" },
+          "503": { "description": "目标节点离线" }
+        }
+      }
+    },
+    "/api/v1/port-forwards/{id}": {
+      "delete": {
+        "tags": ["port-forwards"],
+        "summary": "停止并移除一条端口转发",
+        "operationId": "deletePortForward",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "204": { "description": "已停止" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/nodes/{id}/port-forward/ws": {
+      "get": {
+        "tags": ["port-forwards"],
+        "summary": "CLI 端口转发 WebSocket 字节流桥接",
+        "operationId": "openPortForwardWS",
+        "responses": {
+          "101": { "description": "WebSocket 切换成功" },
+          "403": { "description": "节点本地策略拒绝" },
+          "502": { "description": "远端目标端口连接失败" },
+          "503": { "description": "目标节点离线" }
+        }
+      }
     }
   },
   "components": {

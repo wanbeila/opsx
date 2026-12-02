@@ -68,6 +68,7 @@ func (s *baselineRunStream) RecvMsg(any) error            { return nil }
 // probeFn when set); RunTask records the spec and streams eventsFn's
 // events. The remaining RPCs are unexpected.
 type baselineAgentClient struct {
+	agentv1.AgentServiceClient
 	mu        sync.Mutex
 	probeReqs []*agentv1.ProbeRequest
 	runSpec   *agentv1.TaskSpec

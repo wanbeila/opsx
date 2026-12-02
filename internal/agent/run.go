@@ -799,6 +799,7 @@ func (r *runner) hello(ctx context.Context, control agentv1.ControlServiceClient
 		Policy: &agentv1.PolicySummary{
 			Mode:              r.opts.Policy.Mode,
 			Terminal:          r.opts.Policy.Terminal,
+			PortForward:       r.opts.Policy.PortForward,
 			Scripts:           r.opts.Policy.Scripts.Enabled,
 			ReadonlyAllowlist: r.opts.Policy.AdhocCommand.ReadonlyAllowlist,
 		},

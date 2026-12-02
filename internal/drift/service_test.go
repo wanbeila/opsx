@@ -360,6 +360,7 @@ func (f *fakeStream) RecvMsg(any) error            { return nil }
 // scriptedAgent succeeds every RunTask. When result is set, the stream
 // includes a step_succeeded event carrying that JSON before task_succeeded.
 type scriptedAgent struct {
+	agentv1.AgentServiceClient
 	mu      sync.Mutex
 	specLog []*agentv1.TaskSpec
 	result  []byte

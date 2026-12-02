@@ -72,6 +72,7 @@ func (f *fakeRunStream) RecvMsg(any) error            { return nil }
 // the received spec and streams the events built by eventsFn for the
 // task; CancelTask records the request. All other methods are unexpected.
 type fakeAgentClient struct {
+	agentv1.AgentServiceClient
 	mu         sync.Mutex
 	runSpec    *agentv1.TaskSpec
 	stream     *fakeRunStream

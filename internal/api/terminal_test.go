@@ -45,6 +45,7 @@ import (
 // terminalAgentClient counts OpenTerminal calls. The other RPCs are not
 // part of this flow. open, when set, supplies the stream.
 type terminalAgentClient struct {
+	agentv1.AgentServiceClient
 	mu    sync.Mutex
 	opens int
 	open  func(context.Context) grpc.BidiStreamingClient[agentv1.TerminalInput, agentv1.TerminalOutput]

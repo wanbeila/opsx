@@ -143,8 +143,9 @@ func newAgentJoinCommand() *cobra.Command {
 		caPin          string
 		configPath     string
 		pkiDir         string
-		policyPath     string
-		enableTerminal bool
+		policyPath        string
+		enableTerminal    bool
+		enablePortForward bool
 	)
 	cmd := &cobra.Command{
 		Use:   "join",
@@ -180,6 +181,12 @@ func newAgentJoinCommand() *cobra.Command {
 			} else {
 				fmt.Fprintf(out, "如需在平台里打开 Web 终端，请在本机 %s 设置 terminal: true 后重启 opsx-agent，或重新执行 join --enable-terminal。\n", policyPath)
 			}
+			if enablePortForward {
+				if err := agent.EnablePortForwardPolicy(policyPath); err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "已在 %s 打开端口转发（port_forward: true，默认仅限本机回环地址）。请重启 opsx-agent 后生效。\n", policyPath)
+			}
 			return nil
 		},
 	}
@@ -191,6 +198,7 @@ func newAgentJoinCommand() *cobra.Command {
 	cmd.Flags().StringVar(&pkiDir, "pki-dir", defaultAgentPKIDir, "PKI 材料目录")
 	cmd.Flags().StringVar(&policyPath, "policy", agent.DefaultPolicyFile, "本机策略文件路径")
 	cmd.Flags().BoolVar(&enableTerminal, "enable-terminal", false, "在本机策略中打开 Web 终端（terminal: true）")
+	cmd.Flags().BoolVar(&enablePortForward, "enable-port-forward", false, "在本机策略中打开端口转发（port_forward: true）")
 	_ = cmd.MarkFlagRequired("server")
 	_ = cmd.MarkFlagRequired("token")
 	_ = cmd.MarkFlagRequired("ca-pin")

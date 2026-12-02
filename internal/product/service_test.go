@@ -68,6 +68,7 @@ func (f *fakeStream) RecvMsg(any) error            { return nil }
 // fakeAgent streams task_started plus a terminal event (succeeded, or failed
 // when failTask is set or failIf matches the spec). Probe reports all ok.
 type fakeAgent struct {
+	agentv1.AgentServiceClient
 	mu       sync.Mutex
 	specs    []*agentv1.TaskSpec
 	failTask bool

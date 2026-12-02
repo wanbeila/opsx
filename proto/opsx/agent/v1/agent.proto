@@ -28,6 +28,7 @@ service AgentService {
   rpc Probe(ProbeRequest) returns (ProbeResult); // 端口、HTTP、时钟偏差等预检
   rpc ReloadScrapeTargets(ScrapeTargets) returns (Ack);
   rpc SetRelays(RelayList) returns (Ack);
+  rpc PortForward(stream PortForwardFrame) returns (stream PortForwardFrame);
 }
 
 // ===== 本计划（M1-P1）用到的消息 =====
@@ -42,6 +43,7 @@ message PolicySummary {
   bool terminal = 2;
   bool scripts = 3;
   repeated string readonly_allowlist = 4; // 临时命令只读白名单，控制面只用来判断是否免审批
+  bool port_forward = 5;                  // 本机策略是否开启端口转发
 }
 
 message HelloResponse {
@@ -242,4 +244,20 @@ message ScrapeTargets {
 // RelayList replaces the agent's relay addresses. An empty list clears them.
 message RelayList {
   repeated string addresses = 1;
+}
+
+// ===== 端口转发（PortForward） =====
+
+// PortForwardFrame carries one bidirectional TCP tunnel message between
+// control plane and agent. The first frame from the control plane carries
+// target_host and target_port; the agent responds with ready=true once
+// connected (or error if policy denies or dialing fails), after which both
+// sides stream raw TCP payloads in data until close=true or EOF.
+message PortForwardFrame {
+  string target_host = 1;
+  uint32 target_port = 2;
+  bytes data = 3;
+  bool ready = 4;
+  bool close = 5;
+  string error = 6;
 }

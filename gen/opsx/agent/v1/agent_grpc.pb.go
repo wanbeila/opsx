@@ -379,6 +379,7 @@ const (
 	AgentService_Probe_FullMethodName               = "/opsx.agent.v1.AgentService/Probe"
 	AgentService_ReloadScrapeTargets_FullMethodName = "/opsx.agent.v1.AgentService/ReloadScrapeTargets"
 	AgentService_SetRelays_FullMethodName           = "/opsx.agent.v1.AgentService/SetRelays"
+	AgentService_PortForward_FullMethodName         = "/opsx.agent.v1.AgentService/PortForward"
 )
 
 // AgentServiceClient is the client API for AgentService service.
@@ -395,6 +396,7 @@ type AgentServiceClient interface {
 	Probe(ctx context.Context, in *ProbeRequest, opts ...grpc.CallOption) (*ProbeResult, error)
 	ReloadScrapeTargets(ctx context.Context, in *ScrapeTargets, opts ...grpc.CallOption) (*Ack, error)
 	SetRelays(ctx context.Context, in *RelayList, opts ...grpc.CallOption) (*Ack, error)
+	PortForward(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[PortForwardFrame, PortForwardFrame], error)
 }
 
 type agentServiceClient struct {
@@ -506,6 +508,19 @@ func (c *agentServiceClient) SetRelays(ctx context.Context, in *RelayList, opts 
 	return out, nil
 }
 
+func (c *agentServiceClient) PortForward(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[PortForwardFrame, PortForwardFrame], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &AgentService_ServiceDesc.Streams[3], AgentService_PortForward_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[PortForwardFrame, PortForwardFrame]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AgentService_PortForwardClient = grpc.BidiStreamingClient[PortForwardFrame, PortForwardFrame]
+
 // AgentServiceServer is the server API for AgentService service.
 // All implementations must embed UnimplementedAgentServiceServer
 // for forward compatibility.
@@ -520,6 +535,7 @@ type AgentServiceServer interface {
 	Probe(context.Context, *ProbeRequest) (*ProbeResult, error)
 	ReloadScrapeTargets(context.Context, *ScrapeTargets) (*Ack, error)
 	SetRelays(context.Context, *RelayList) (*Ack, error)
+	PortForward(grpc.BidiStreamingServer[PortForwardFrame, PortForwardFrame]) error
 	mustEmbedUnimplementedAgentServiceServer()
 }
 
@@ -553,6 +569,9 @@ func (UnimplementedAgentServiceServer) ReloadScrapeTargets(context.Context, *Scr
 }
 func (UnimplementedAgentServiceServer) SetRelays(context.Context, *RelayList) (*Ack, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetRelays not implemented")
+}
+func (UnimplementedAgentServiceServer) PortForward(grpc.BidiStreamingServer[PortForwardFrame, PortForwardFrame]) error {
+	return status.Error(codes.Unimplemented, "method PortForward not implemented")
 }
 func (UnimplementedAgentServiceServer) mustEmbedUnimplementedAgentServiceServer() {}
 func (UnimplementedAgentServiceServer) testEmbeddedByValue()                      {}
@@ -694,6 +713,13 @@ func _AgentService_SetRelays_Handler(srv interface{}, ctx context.Context, dec f
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AgentService_PortForward_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(AgentServiceServer).PortForward(&grpc.GenericServerStream[PortForwardFrame, PortForwardFrame]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AgentService_PortForwardServer = grpc.BidiStreamingServer[PortForwardFrame, PortForwardFrame]
+
 // AgentService_ServiceDesc is the grpc.ServiceDesc for AgentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -736,6 +762,12 @@ var AgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "OpenTerminal",
 			Handler:       _AgentService_OpenTerminal_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "PortForward",
+			Handler:       _AgentService_PortForward_Handler,
 			ServerStreams: true,
 			ClientStreams: true,
 		},

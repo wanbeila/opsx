@@ -193,6 +193,8 @@ var auditActions = map[string]string{
 	"DELETE /api/v1/relay-groups/{name}":                           "relaygroup.delete",
 	"POST /api/v1/api-tokens":                                      "apitoken.create",
 	"DELETE /api/v1/api-tokens/{id}":                               "apitoken.delete",
+	"POST /api/v1/port-forwards":                                   "portforward.create",
+	"DELETE /api/v1/port-forwards/{id}":                            "portforward.delete",
 	"PUT /api/v1/settings":                                         "settings.update",
 	"POST /api/v1/separation/enable":                               "separation.enable",
 	"POST /api/v1/adoptions":                                       "adoption.create",

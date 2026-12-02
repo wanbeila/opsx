@@ -18,8 +18,10 @@ import (
 	"bytes"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -38,14 +40,17 @@ const (
 // be edited on the machine itself; the control plane has no interface to
 // change it.
 type Policy struct {
-	Mode               string       `yaml:"mode"`
-	Modules            Modules      `yaml:"modules"`
-	Terminal           bool         `yaml:"terminal"`
-	AdhocCommand       AdhocCommand `yaml:"adhoc_command"`
-	Scripts            Scripts      `yaml:"scripts"`
-	Paths              Paths        `yaml:"paths"`
-	Systemd            Systemd      `yaml:"systemd"`
-	MaxConcurrentTasks int          `yaml:"max_concurrent_tasks"`
+	Mode                  string       `yaml:"mode"`
+	Modules               Modules      `yaml:"modules"`
+	Terminal              bool         `yaml:"terminal"`
+	PortForward           bool         `yaml:"port_forward,omitempty"`
+	PortForwardAllowHosts []string     `yaml:"port_forward_allow_hosts,omitempty"`
+	PortForwardAllowPorts []int        `yaml:"port_forward_allow_ports,omitempty"`
+	AdhocCommand          AdhocCommand `yaml:"adhoc_command"`
+	Scripts               Scripts      `yaml:"scripts"`
+	Paths                 Paths        `yaml:"paths"`
+	Systemd               Systemd      `yaml:"systemd"`
+	MaxConcurrentTasks    int          `yaml:"max_concurrent_tasks"`
 }
 
 // Modules lists the task modules the agent may execute.
@@ -129,6 +134,21 @@ func LoadPolicy(path string) (Policy, error) {
 // A missing file is created in monitor mode so task execution stays off.
 // The file mode is 0600 because a looser policy is rejected on Linux.
 func EnableTerminalPolicy(path string) error {
+	return updateLocalPolicy(path, func(p *Policy) {
+		p.Terminal = true
+	})
+}
+
+// EnablePortForwardPolicy sets port_forward: true in the local policy file.
+// Target hosts still default to loopback only unless port_forward_allow_hosts
+// is configured locally.
+func EnablePortForwardPolicy(path string) error {
+	return updateLocalPolicy(path, func(p *Policy) {
+		p.PortForward = true
+	})
+}
+
+func updateLocalPolicy(path string, mutate func(*Policy)) error {
 	p := DefaultPolicy()
 	data, err := os.ReadFile(path)
 	if err == nil {
@@ -144,7 +164,7 @@ func EnableTerminalPolicy(path string) error {
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("agent: read policy: %w", err)
 	}
-	p.Terminal = true
+	mutate(&p)
 	blob, err := yaml.Marshal(&p)
 	if err != nil {
 		return fmt.Errorf("agent: encode policy: %w", err)
@@ -156,4 +176,63 @@ func EnableTerminalPolicy(path string) error {
 		return fmt.Errorf("agent: write policy %s: %w", path, err)
 	}
 	return nil
+}
+
+// AllowsPortForwardTarget checks whether local policy allows dialing
+// host:port. When PortForwardAllowHosts is empty, only loopback targets
+// (127.0.0.1, ::1, localhost) are allowed so an agent cannot be abused as
+// a lateral-movement pivot by default.
+func (p Policy) AllowsPortForwardTarget(host string, port int) error {
+	if !p.PortForward {
+		return errPortForwardClosed
+	}
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("目标端口无效: %d", port)
+	}
+	h := strings.TrimSpace(host)
+	if h == "" {
+		h = "127.0.0.1"
+	}
+	if !portForwardHostAllowed(h, p.PortForwardAllowHosts) {
+		return fmt.Errorf("本地策略禁止转发到目标主机 %s", h)
+	}
+	if len(p.PortForwardAllowPorts) > 0 {
+		ok := false
+		for _, allowed := range p.PortForwardAllowPorts {
+			if allowed == port {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return fmt.Errorf("本地策略禁止转发到端口 %d", port)
+		}
+	}
+	return nil
+}
+
+func portForwardHostAllowed(host string, allowlist []string) bool {
+	if len(allowlist) == 0 {
+		if strings.EqualFold(host, "localhost") {
+			return true
+		}
+		ip := net.ParseIP(host)
+		return ip != nil && ip.IsLoopback()
+	}
+	targetIP := net.ParseIP(host)
+	for _, entry := range allowlist {
+		e := strings.TrimSpace(entry)
+		if e == "" {
+			continue
+		}
+		if e == "*" || strings.EqualFold(e, host) {
+			return true
+		}
+		if targetIP != nil {
+			if _, cidr, err := net.ParseCIDR(e); err == nil && cidr.Contains(targetIP) {
+				return true
+			}
+		}
+	}
+	return false
 }

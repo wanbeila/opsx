@@ -76,6 +76,7 @@ func (f *fakeStream) RecvMsg(any) error            { return nil }
 // reports every item ok with a current agent clock so the package preflight
 // passes. The remaining methods are unused stubs.
 type fakeAgent struct {
+	agentv1.AgentServiceClient
 	mu        sync.Mutex
 	spec      *agentv1.TaskSpec
 	specs     []*agentv1.TaskSpec

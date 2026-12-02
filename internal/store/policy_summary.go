@@ -28,6 +28,7 @@ import (
 type NodePolicySummary struct {
 	Mode              string   `json:"mode,omitempty"`
 	Terminal          bool     `json:"terminal,omitempty"`
+	PortForward       bool     `json:"port_forward,omitempty"`
 	Scripts           bool     `json:"scripts,omitempty"`
 	ReadonlyAllowlist []string `json:"readonly_allowlist,omitempty"`
 }

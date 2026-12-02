@@ -68,6 +68,7 @@ func (c *controlService) Hello(ctx context.Context, req *agentv1.HelloRequest) (
 		if err := c.srv.store.SaveNodePolicySummary(ctx, c.sess.NodeID, store.NodePolicySummary{
 			Mode:              policy.GetMode(),
 			Terminal:          policy.GetTerminal(),
+			PortForward:       policy.GetPortForward(),
 			Scripts:           policy.GetScripts(),
 			ReadonlyAllowlist: policy.GetReadonlyAllowlist(),
 		}); err != nil {

@@ -153,6 +153,9 @@ type RouterOptions struct {
 	// GET /api/v1/license/activation-request. When nil, that endpoint
 	// returns 501.
 	CA *pki.CA
+	// PortForwards manages control-plane TCP listeners forwarding to remote
+	// agents. When nil, /api/v1/port-forwards endpoints return 501.
+	PortForwards *PortForwardManager
 }
 
 // NewRouter assembles the management REST API. The middleware chain is
@@ -240,6 +243,12 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		// Web terminal. GET is CSRF-exempt. Every open consumes a
 		// terminal.open approval; the handler does not guess an environment.
 		r.Get("/terminal/ws", requireAction(st, "terminal.open", terminalHandler(st, opts.Sessions, opts.DataDir)).ServeHTTP)
+		// Port forwarding: WebSocket bridge for CLI ("opsx port-forward") and
+		// control-plane managed TCP listeners for the Web console.
+		r.Get("/nodes/{id}/port-forward/ws", requireAction(st, "terminal.open", portForwardWSHandler(st, opts.Sessions)).ServeHTTP)
+		r.Get("/port-forwards", requireAction(st, "terminal.open", listPortForwardsHandler(st, opts.PortForwards)).ServeHTTP)
+		r.Post("/port-forwards", requireAction(st, "terminal.open", createPortForwardHandler(st, opts.PortForwards)).ServeHTTP)
+		r.Delete("/port-forwards/{id}", requireAction(st, "terminal.open", deletePortForwardHandler(st, opts.PortForwards)).ServeHTTP)
 
 		r.Post("/relay-groups", requireAction(st, "user.manage", createRelayGroupHandler(st, opts.PushRelays)).ServeHTTP)
 		r.Get("/relay-groups", requireAction(st, "user.manage", listRelayGroupsHandler(st)).ServeHTTP)
