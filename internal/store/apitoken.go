@@ -24,8 +24,9 @@ import (
 
 // API token scopes. Join tokens are a different credential.
 const (
-	APITokenScopeWrite = "metrics.write"
-	APITokenScopeRead  = "metrics.read"
+	APITokenScopeWrite       = "metrics.write"
+	APITokenScopeRead        = "metrics.read"
+	APITokenScopeStoreSubmit = "store.submit"
 )
 
 // ErrAPITokenNotFound is returned when no stored hash matches.
@@ -83,6 +84,37 @@ func (s *Store) LookupAPIToken(ctx context.Context, hash string) (id, scope stri
 		return "", "", time.Time{}, ErrAPITokenNotFound
 	}
 	return foundID, foundScope, time.UnixMilli(foundExp), nil
+}
+
+// LookupAPITokenWithName is like LookupAPIToken and also returns the token's
+// human-readable name for attribution in audit logs and store submissions.
+func (s *Store) LookupAPITokenWithName(ctx context.Context, hash string) (id, name, scope string, expires time.Time, err error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, hash, scope, expires_at FROM api_tokens`)
+	if err != nil {
+		return "", "", "", time.Time{}, fmt.Errorf("store: lookup api token: %w", err)
+	}
+	defer rows.Close()
+	var foundID, foundName, foundScope string
+	var foundExp int64
+	matched := false
+	for rows.Next() {
+		var rowID, rowName, rowHash, rowScope string
+		var exp int64
+		if err := rows.Scan(&rowID, &rowName, &rowHash, &rowScope, &exp); err != nil {
+			return "", "", "", time.Time{}, fmt.Errorf("store: lookup api token: %w", err)
+		}
+		if subtle.ConstantTimeCompare([]byte(rowHash), []byte(hash)) == 1 {
+			matched = true
+			foundID, foundName, foundScope, foundExp = rowID, rowName, rowScope, exp
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", "", "", time.Time{}, fmt.Errorf("store: lookup api token: %w", err)
+	}
+	if !matched {
+		return "", "", "", time.Time{}, ErrAPITokenNotFound
+	}
+	return foundID, foundName, foundScope, time.UnixMilli(foundExp), nil
 }
 
 // ListAPITokens returns every token without its hash.

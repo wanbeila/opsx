@@ -296,6 +296,7 @@ export interface CatalogItem {
   title?: string
   category?: string
   description?: string
+  readme?: string
   platforms?: string[]
   provides?: string[]
   scope?: string
@@ -1792,7 +1793,7 @@ export function restoreInstanceBackup(id: string, approvalId?: string) {
 export interface APITokenView {
   id: string
   name: string
-  scope: 'metrics.read' | 'metrics.write'
+  scope: 'metrics.read' | 'metrics.write' | 'store.submit'
   expires_at: string
 }
 
@@ -1804,7 +1805,11 @@ export function listAPITokens() {
   return client.get<APITokenView[]>('/api-tokens')
 }
 
-export function createAPIToken(req: { name: string; scope: 'metrics.read' | 'metrics.write'; expires_at: string }) {
+export function createAPIToken(req: {
+  name: string
+  scope: 'metrics.read' | 'metrics.write' | 'store.submit'
+  expires_at: string
+}) {
   return client.post<CreateAPITokenResponse>('/api-tokens', req)
 }
 
@@ -2043,6 +2048,75 @@ export function deleteRegistry(id: string) {
 
 export function testRegistry(id: string) {
   return client.post<RegistryTestResult>(`/registries/${encodeURIComponent(id)}/test`)
+}
+
+// ---- App Store Submissions & Review ----
+
+export interface LintFinding {
+  level: 'ok' | 'warn' | 'error'
+  code: string
+  message: string
+}
+
+export interface StoreSubmissionView {
+  id: string
+  package_id: string
+  name: string
+  version: string
+  title: string
+  category: string
+  description: string
+  readme: string
+  release_notes: string
+  manifest_yaml?: string
+  templates?: Record<string, string>
+  status: 'pending_review' | 'approved' | 'rejected'
+  lint_report: LintFinding[]
+  submitted_by: string
+  source: string
+  reviewed_by?: string
+  review_comment?: string
+  reviewed_at?: string
+  created_at: string
+}
+
+export interface CreateStoreSubmissionRequest extends CreateCatalogAppRequest {
+  title?: string
+  description?: string
+  readme?: string
+  release_notes?: string
+  manifest_yaml?: string
+  lock_yaml?: string
+  templates?: Record<string, string>
+  source?: string
+}
+
+export function listStoreSubmissions(status?: string) {
+  return client.get<{ submissions: StoreSubmissionView[] }>('/store/submissions', {
+    params: status ? { status } : undefined,
+  })
+}
+
+export function getStoreSubmission(id: string) {
+  return client.get<{ submission: StoreSubmissionView }>(`/store/submissions/${encodeURIComponent(id)}`)
+}
+
+export function createStoreSubmission(req: CreateStoreSubmissionRequest) {
+  return client.post<{ submission: StoreSubmissionView }>('/store/submissions', req)
+}
+
+export function approveStoreSubmission(id: string, body?: { comment?: string; signing_key_id?: string }) {
+  return client.post<{ submission: StoreSubmissionView; package_id: string; trust: string }>(
+    `/store/submissions/${encodeURIComponent(id)}/approve`,
+    body ?? {},
+  )
+}
+
+export function rejectStoreSubmission(id: string, comment: string) {
+  return client.post<{ submission: StoreSubmissionView }>(
+    `/store/submissions/${encodeURIComponent(id)}/reject`,
+    { comment },
+  )
 }
 
 export default client

@@ -47,6 +47,7 @@ type catalogItem struct {
 	Title         string                      `json:"title"`
 	Category      string                      `json:"category"`
 	Description   string                      `json:"description"`
+	Readme        string                      `json:"readme,omitempty"`
 	Platforms     []string                    `json:"platforms"`
 	Provides      []string                    `json:"provides"`
 	Scope         string                      `json:"scope"`
@@ -103,6 +104,14 @@ func catalogHandler(st *store.Store) http.HandlerFunc {
 			return
 		}
 		arch := strings.TrimSpace(r.URL.Query().Get("arch"))
+		approvedMeta := map[string]store.StoreSubmission{}
+		if subs, serr := st.ListStoreSubmissions(r.Context(), store.SubmissionStatusApproved); serr == nil {
+			for _, sub := range subs {
+				if _, exists := approvedMeta[sub.PackageID]; !exists {
+					approvedMeta[sub.PackageID] = sub
+				}
+			}
+		}
 		items := make([]catalogItem, 0, len(pkgs))
 		for _, rec := range pkgs {
 			pkg, err := pkgformat.ParsePackage(rec.Manifest)
@@ -134,6 +143,19 @@ func catalogHandler(st *store.Store) http.HandlerFunc {
 			}
 			status := evaluateRuntimeReadiness(r.Context(), st, pkg, lock, runtimes, effectiveArch)
 			meta := resolveCatalogMeta(pkg)
+			readme := ""
+			if sub, ok := approvedMeta[rec.ID]; ok {
+				if sub.Title != "" {
+					meta.Title = sub.Title
+				}
+				if sub.Category != "" {
+					meta.Category = sub.Category
+				}
+				if sub.Description != "" {
+					meta.Description = sub.Description
+				}
+				readme = sub.Readme
+			}
 			var paramsSchema map[string]any
 			if pkg.Params.Kind != 0 {
 				_ = pkg.Params.Decode(&paramsSchema)
@@ -153,6 +175,7 @@ func catalogHandler(st *store.Store) http.HandlerFunc {
 				Title:         meta.Title,
 				Category:      meta.Category,
 				Description:   meta.Description,
+				Readme:        readme,
 				Platforms:     platforms,
 				Provides:      provides,
 				Scope:         pkg.Scope,
@@ -362,6 +385,14 @@ func createCatalogAppHandler(st *store.Store) http.HandlerFunc {
 					"tcp":      map[string]any{"addr": "127.0.0.1:{{ .Params.port }}"},
 					"period":   "3s",
 					"failures": 20,
+				},
+			}
+		} else {
+			health = map[string]any{
+				"readiness": map[string]any{
+					"exec":     map[string]any{"command": []string{"docker", "compose", "-p", "{{ .Instance.Name }}", "ps"}},
+					"period":   "3s",
+					"failures": 10,
 				},
 			}
 		}

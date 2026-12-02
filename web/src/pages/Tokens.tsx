@@ -107,7 +107,7 @@ interface CreateForm {
 
 interface CreateAPITokenForm {
   name: string
-  scope: 'metrics.read' | 'metrics.write'
+  scope: 'metrics.read' | 'metrics.write' | 'store.submit'
   ttl_days: number
 }
 
@@ -334,8 +334,12 @@ export default function Tokens() {
       dataIndex: 'scope',
       width: 150,
       render: (scope: string) => (
-        <Tag color={scope === 'metrics.write' ? 'blue' : 'green'}>
-          {scope === 'metrics.write' ? '指标写入 (metrics.write)' : '指标查询 (metrics.read)'}
+        <Tag color={scope === 'metrics.write' ? 'blue' : scope === 'store.submit' ? 'purple' : 'green'}>
+          {scope === 'metrics.write'
+            ? '指标写入 (metrics.write)'
+            : scope === 'store.submit'
+              ? '商店提交 (store.submit)'
+              : '指标查询 (metrics.read)'}
         </Tag>
       ),
     },
@@ -606,6 +610,7 @@ export default function Tokens() {
                 options={[
                   { value: 'metrics.write', label: 'metrics.write（remote_write / OTLP 指标上报）' },
                   { value: 'metrics.read', label: 'metrics.read（PromQL 兼容接口查询）' },
+                  { value: 'store.submit', label: 'store.submit（应用商店提交 · MCP / CI 专用，不可自审）' },
                 ]}
               />
             </Form.Item>

@@ -3806,6 +3806,98 @@ const openAPISpec = `{
           "409": { "description": "同版本应用已存在" }
         }
       }
+    },
+    "/mcp": {
+      "post": {
+        "tags": ["store"],
+        "summary": "opsx 应用商店内置 MCP Server（Streamable HTTP JSON-RPC 2.0，支持 store.submit Bearer Token）",
+        "operationId": "storeMCP",
+        "security": [{ "bearerToken": [] }],
+        "responses": {
+          "200": { "description": "JSON-RPC 2.0 响应" },
+          "202": { "description": "通知已接收" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/v1/store/spec": {
+      "get": {
+        "tags": ["store"],
+        "summary": "获取应用商店提交规范与示例",
+        "operationId": "getStoreSpec",
+        "security": [{ "sessionCookie": [] }, { "bearerToken": [] }],
+        "responses": {
+          "200": { "description": "提交规范" }
+        }
+      }
+    },
+    "/api/v1/store/submissions": {
+      "get": {
+        "tags": ["store"],
+        "summary": "列出应用提交与审核记录",
+        "operationId": "listStoreSubmissions",
+        "security": [{ "sessionCookie": [] }, { "bearerToken": [] }],
+        "responses": {
+          "200": { "description": "提交列表" }
+        }
+      },
+      "post": {
+        "tags": ["store"],
+        "summary": "提交新应用版本进入人工审核队列",
+        "operationId": "createStoreSubmission",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }, { "bearerToken": [] }],
+        "responses": {
+          "201": { "description": "已提交待审核" },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/api/v1/store/submissions/validate": {
+      "post": {
+        "tags": ["store"],
+        "summary": "预校验应用清单、Compose 编排与安全规则",
+        "operationId": "validateStoreSubmission",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }, { "bearerToken": [] }],
+        "responses": {
+          "200": { "description": "校验报告" }
+        }
+      }
+    },
+    "/api/v1/store/submissions/{id}": {
+      "get": {
+        "tags": ["store"],
+        "summary": "查询单个应用提交单详情",
+        "operationId": "getStoreSubmission",
+        "security": [{ "sessionCookie": [] }, { "bearerToken": [] }],
+        "responses": {
+          "200": { "description": "提交详情" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/store/submissions/{id}/approve": {
+      "post": {
+        "tags": ["store"],
+        "summary": "管理员批准应用提交并上架到应用商店（可选自动签名）",
+        "operationId": "approveStoreSubmission",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "200": { "description": "已批准并上架" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/store/submissions/{id}/reject": {
+      "post": {
+        "tags": ["store"],
+        "summary": "管理员驳回应用提交并填写驳回原因",
+        "operationId": "rejectStoreSubmission",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "200": { "description": "已驳回" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
     }
   },
   "components": {

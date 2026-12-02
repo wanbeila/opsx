@@ -437,6 +437,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	// admin session, CSRF and RBAC chain.
 	mux.Handle("/api/v1/artifacts", apiRouter)
 	mux.Handle("/api/v1/", apiRouter)
+	mux.Handle("/mcp", apiRouter)
 
 	if *o.UIEnabled {
 		uiHandler := newUIHandler()

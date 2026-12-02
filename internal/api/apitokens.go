@@ -41,8 +41,10 @@ func createAPITokenHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid json")
 			return
 		}
-		if req.Scope != store.APITokenScopeWrite && req.Scope != store.APITokenScopeRead {
-			writeError(w, http.StatusBadRequest, "scope must be metrics.write or metrics.read")
+		if req.Scope != store.APITokenScopeWrite &&
+			req.Scope != store.APITokenScopeRead &&
+			req.Scope != store.APITokenScopeStoreSubmit {
+			writeError(w, http.StatusBadRequest, "scope must be metrics.write, metrics.read, or store.submit")
 			return
 		}
 		exp, err := time.Parse(time.RFC3339, req.ExpiresAt)

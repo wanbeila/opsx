@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
+  Alert,
+  Badge,
   Button,
   Card,
   Col,
@@ -14,18 +16,26 @@ import {
   Select,
   Space,
   Spin,
+  Table,
+  Tabs,
   Tag,
   Typography,
   message,
 } from 'antd'
+import type { TableProps } from 'antd'
 import {
-  createCatalogApp,
+  createAPIToken,
+  createStoreSubmission,
   listCatalog,
+  listStoreSubmissions,
   notifyError,
   type CatalogItem,
   type RuntimeReadiness,
+  type StoreSubmissionView,
 } from '../api/client'
 import DeployPackageModal from '../components/DeployPackageModal'
+import StoreReviewDrawer from '../components/StoreReviewDrawer'
+import { TABLE_SCROLL_Y } from '../layout'
 
 const CATEGORY_TABS = [
   { value: 'all', label: '全部应用' },
@@ -47,7 +57,13 @@ const CATEGORY_LABELS: Record<string, { label: string; color: string }> = {
 const TRUST_LABELS: Record<string, { label: string; color: string }> = {
   builtin: { label: '内置', color: 'green' },
   signed: { label: '已签名', color: 'blue' },
-  unsigned: { label: '自定义', color: 'default' },
+  unsigned: { label: '已审核', color: 'default' },
+}
+
+const SUBMISSION_STATUS: Record<string, { label: string; color: string }> = {
+  pending_review: { label: '待审核', color: 'processing' },
+  approved: { label: '已上架', color: 'success' },
+  rejected: { label: '已驳回', color: 'error' },
 }
 
 function runtimeTagText(rt: string, status?: RuntimeReadiness): { text: string; color: string } {
@@ -61,6 +77,9 @@ function runtimeTagText(rt: string, status?: RuntimeReadiness): { text: string; 
 interface CustomAppFormValues {
   name: string
   version: string
+  title?: string
+  description?: string
+  release_notes?: string
   image: string
   category: string
   platforms: string[]
@@ -85,19 +104,40 @@ function parseEnvText(raw?: string): Record<string, string> | undefined {
   return Object.keys(out).length > 0 ? out : undefined
 }
 
+async function copySnippet(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export default function Catalog() {
   const navigate = useNavigate()
   const [messageApi, contextHolder] = message.useMessage()
   const [form] = Form.useForm<CustomAppFormValues>()
 
+  const [activeTab, setActiveTab] = useState('apps')
   const [arch, setArch] = useState('amd64')
   const [category, setCategory] = useState('all')
   const [keyword, setKeyword] = useState('')
   const [items, setItems] = useState<CatalogItem[]>([])
   const [loading, setLoading] = useState(false)
   const [install, setInstall] = useState<CatalogItem | null>(null)
+  const [detailApp, setDetailApp] = useState<CatalogItem | null>(null)
+
+  const [submissions, setSubmissions] = useState<StoreSubmissionView[]>([])
+  const [subFilter, setSubFilter] = useState<string>('pending_review')
+  const [subLoading, setSubLoading] = useState(false)
+  const [reviewId, setReviewId] = useState<string | null>(null)
+
   const [createOpen, setCreateOpen] = useState(false)
   const [creating, setCreating] = useState(false)
+
+  const [tokenName, setTokenName] = useState('team-app-publisher')
+  const [mintingToken, setMintingToken] = useState(false)
+  const [mintedToken, setMintedToken] = useState('')
 
   const refresh = useCallback(
     async (nextArch = arch) => {
@@ -114,11 +154,29 @@ export default function Catalog() {
     [arch, messageApi],
   )
 
+  const refreshSubmissions = useCallback(async () => {
+    setSubLoading(true)
+    try {
+      const res = await listStoreSubmissions()
+      setSubmissions(res.data.submissions ?? [])
+    } catch {
+      setSubmissions([])
+    } finally {
+      setSubLoading(false)
+    }
+  }, [])
+
   useEffect(() => {
     void refresh('amd64')
-  }, [refresh])
+    void refreshSubmissions()
+  }, [refresh, refreshSubmissions])
 
-  const filtered = useMemo(() => {
+  const pendingCount = useMemo(
+    () => submissions.filter((s) => s.status === 'pending_review').length,
+    [submissions],
+  )
+
+  const filteredApps = useMemo(() => {
     const q = keyword.trim().toLowerCase()
     return items.filter((it) => {
       if (category !== 'all' && (it.category || 'app') !== category) return false
@@ -131,10 +189,18 @@ export default function Catalog() {
     })
   }, [items, category, keyword])
 
-  const openCreateApp = () => {
+  const filteredSubmissions = useMemo(() => {
+    if (subFilter === 'all') return submissions
+    return submissions.filter((s) => s.status === subFilter)
+  }, [submissions, subFilter])
+
+  const openSubmitApp = () => {
     form.setFieldsValue({
       name: '',
       version: '1.0.0',
+      title: '',
+      description: '',
+      release_notes: '',
       image: '',
       category: 'app',
       platforms: ['linux/amd64', 'linux/arm64'],
@@ -148,7 +214,7 @@ export default function Catalog() {
     setCreateOpen(true)
   }
 
-  const handleCreateApp = async () => {
+  const handleSubmitApp = async () => {
     let values: CustomAppFormValues
     try {
       values = await form.validateFields()
@@ -157,9 +223,12 @@ export default function Catalog() {
     }
     setCreating(true)
     try {
-      await createCatalogApp({
+      const res = await createStoreSubmission({
         name: values.name.trim(),
         version: values.version.trim(),
+        title: values.title?.trim() || undefined,
+        description: values.description?.trim() || undefined,
+        release_notes: values.release_notes?.trim() || undefined,
         image: values.image.trim(),
         category: values.category,
         platforms: values.platforms,
@@ -169,12 +238,15 @@ export default function Catalog() {
         container_data: values.container_data?.trim() || undefined,
         env: parseEnvText(values.env_text),
         compose_yaml: values.compose_yaml?.trim() || undefined,
+        source: 'web',
       })
-      messageApi.success('应用已添加到应用商店')
+      messageApi.success(`已提交 ${res.data.submission.package_id} 进入人工审核队列`)
       setCreateOpen(false)
-      await refresh(arch)
+      setActiveTab('review')
+      setSubFilter('pending_review')
+      await refreshSubmissions()
     } catch (err) {
-      notifyError(messageApi, err, '创建应用失败')
+      notifyError(messageApi, err, '提交应用失败')
     } finally {
       setCreating(false)
     }
@@ -189,6 +261,135 @@ export default function Catalog() {
       messageApi.info('请在「运行环境」分类中选择 Docker 引擎安装')
     }
   }
+
+  const handleMintSubmitToken = async () => {
+    const cleanName = tokenName.trim()
+    if (!cleanName) {
+      messageApi.warning('请输入 Token 名称')
+      return
+    }
+    setMintingToken(true)
+    try {
+      const exp = new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString()
+      const res = await createAPIToken({
+        name: cleanName,
+        scope: 'store.submit',
+        expires_at: exp,
+      })
+      setMintedToken(res.data.token)
+      messageApi.success('已签发 90 天有效的 store.submit 提交令牌（请妥善保存，离开页面不再显示）')
+    } catch (err) {
+      notifyError(messageApi, err, '签发提交令牌失败')
+    } finally {
+      setMintingToken(false)
+    }
+  }
+
+  const origin = window.location.origin
+  const tokenDisplay = mintedToken || '<YOUR_STORE_SUBMIT_TOKEN>'
+  const mcpSnippet = JSON.stringify(
+    {
+      mcpServers: {
+        'opsx-store': {
+          type: 'http',
+          url: `${origin}/mcp`,
+          headers: {
+            Authorization: `Bearer ${tokenDisplay}`,
+          },
+        },
+      },
+    },
+    null,
+    2,
+  )
+  const cliSnippet = `export OPSX_SERVER="${origin}"
+export OPSX_STORE_TOKEN="${tokenDisplay}"
+
+# 方式 A：CI 快捷提交 Docker 镜像应用（进入人工审核队列）
+opsx store submit \\
+  --name order-api \\
+  --version 1.0.0 \\
+  --title "订单服务" \\
+  --image swr.cn-north-4.myhuaweicloud.com/myorg/order-api:1.0.0 \\
+  --host-port 18080 --container-port 8080 \\
+  --notes "CI 自动发版"
+
+# 方式 B：从代码仓库目录提交完整 package.yaml + templates/
+opsx store submit --dir ./opsx --notes "发布 v1.0.0"
+
+# 查询审核进度与驳回意见
+opsx store status`
+
+  const submissionColumns: TableProps<StoreSubmissionView>['columns'] = [
+    {
+      title: '应用 / 版本',
+      key: 'app',
+      render: (_, row) => (
+        <div>
+          <Space size={6}>
+            <Typography.Text strong>{row.title || row.name}</Typography.Text>
+            <Tag style={{ margin: 0 }}>v{row.version}</Tag>
+          </Space>
+          <div style={{ fontSize: 12, color: '#6b7280', fontFamily: 'monospace' }}>{row.package_id}</div>
+        </div>
+      ),
+    },
+    {
+      title: '状态',
+      dataIndex: 'status',
+      width: 110,
+      render: (st: string) => {
+        const meta = SUBMISSION_STATUS[st] ?? { label: st, color: 'default' }
+        return <Tag color={meta.color}>{meta.label}</Tag>
+      },
+    },
+    {
+      title: '机审结果',
+      key: 'lint',
+      width: 140,
+      render: (_, row) => {
+        const warns = (row.lint_report ?? []).filter((f) => f.level === 'warn').length
+        return warns > 0 ? (
+          <Tag color="warning">{warns} 项安全提醒</Tag>
+        ) : (
+          <Tag color="success">全部通过</Tag>
+        )
+      },
+    },
+    {
+      title: '来源 / 提交人',
+      key: 'src',
+      width: 200,
+      render: (_, row) => (
+        <Space size={6}>
+          <Tag color={row.source === 'mcp' ? 'purple' : row.source === 'cli' ? 'blue' : 'default'}>
+            {row.source.toUpperCase()}
+          </Tag>
+          <span style={{ fontSize: 12 }}>{row.submitted_by}</span>
+        </Space>
+      ),
+    },
+    {
+      title: '提交时间',
+      dataIndex: 'created_at',
+      width: 170,
+      render: (v: string) => new Date(v).toLocaleString('zh-CN', { hour12: false }),
+    },
+    {
+      title: '操作',
+      key: 'actions',
+      width: 120,
+      render: (_, row) => (
+        <Button
+          size="small"
+          type={row.status === 'pending_review' ? 'primary' : 'default'}
+          onClick={() => setReviewId(row.id)}
+        >
+          {row.status === 'pending_review' ? '审核' : '查看详情'}
+        </Button>
+      ),
+    },
+  ]
 
   return (
     <div>
@@ -206,145 +407,321 @@ export default function Catalog() {
         <div>
           <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>应用商店</h1>
           <div style={{ marginTop: 6, color: '#6b7280', fontSize: 13 }}>
-            统一管理运行环境、基础组件与团队应用。Docker 应用部署前会自动执行实时环境预检，并按镜像前缀自动匹配外部镜像仓库（如华为云 SWR）凭证。
+            统一管理运行环境、基础组件与团队应用。团队可通过 MCP 或 CI 提交新版本，经人工审核批准后正式上架；镜像托管于华为云 SWR 等外部仓库。
           </div>
         </div>
         <Space wrap>
           <Button onClick={() => navigate('/registries')}>镜像仓库（SWR）</Button>
-          <Button type="primary" onClick={openCreateApp}>
-            + 新建 Docker 应用
+          <Button type="primary" onClick={openSubmitApp}>
+            + 提交应用审核
           </Button>
-          <Button onClick={() => void refresh(arch)} loading={loading}>
+          <Button
+            onClick={() => {
+              void refresh(arch)
+              void refreshSubmissions()
+            }}
+            loading={loading || subLoading}
+          >
             刷新
           </Button>
         </Space>
       </div>
 
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          gap: 12,
-          flexWrap: 'wrap',
-          marginBottom: 16,
-        }}
-      >
-        <Segmented
-          options={CATEGORY_TABS}
-          value={category}
-          onChange={(v) => setCategory(String(v))}
-        />
-        <Space wrap>
-          <Input.Search
-            allowClear
-            placeholder="搜索应用名 / 说明"
-            value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
-            style={{ width: 220 }}
-          />
-          <Select
-            value={arch}
-            style={{ width: 140 }}
-            onChange={(value) => {
-              setArch(value)
-              void refresh(value)
-            }}
-            options={[
-              { value: 'amd64', label: '架构: amd64' },
-              { value: 'arm64', label: '架构: arm64' },
-              { value: 'loong64', label: '架构: loong64' },
-              { value: 'all', label: '全部架构' },
-            ]}
-          />
-        </Space>
-      </div>
-
-      {loading && items.length === 0 ? (
-        <div style={{ textAlign: 'center', padding: '64px 0' }}>
-          <Spin />
-        </div>
-      ) : filtered.length === 0 ? (
-        <Empty description="当前筛选条件下暂无应用" style={{ padding: '48px 0' }}>
-          <Button type="primary" onClick={openCreateApp}>
-            新建 Docker 应用
-          </Button>
-        </Empty>
-      ) : (
-        <Row gutter={[16, 16]}>
-          {filtered.map((item) => {
-            const cat = CATEGORY_LABELS[item.category || 'app'] ?? CATEGORY_LABELS.app
-            const trust = TRUST_LABELS[item.trust || 'unsigned'] ?? TRUST_LABELS.unsigned
-            const anyReady =
-              !item.runtime_status ||
-              Object.values(item.runtime_status).some((s) => s.ready)
-            return (
-              <Col xs={24} md={12} xl={8} key={item.package_id}>
-                <Card
-                  hoverable
-                  style={{ height: '100%', display: 'flex', flexDirection: 'column', borderRadius: 12 }}
-                  styles={{ body: { flex: 1, display: 'flex', flexDirection: 'column', gap: 10 } }}
+      <Tabs
+        activeKey={activeTab}
+        onChange={setActiveTab}
+        items={[
+          {
+            key: 'apps',
+            label: `已上架应用（${items.length}）`,
+            children: (
+              <>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 12,
+                    flexWrap: 'wrap',
+                    marginBottom: 16,
+                  }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                    <div>
-                      <Space size={6} wrap>
-                        <Typography.Text strong style={{ fontSize: 16 }}>
-                          {item.title || item.name}
-                        </Typography.Text>
-                        <Tag style={{ margin: 0 }}>v{item.version}</Tag>
-                      </Space>
-                      <div style={{ fontSize: 12, color: '#9ca3af', fontFamily: 'monospace', marginTop: 2 }}>
-                        {item.name}
-                      </div>
-                    </div>
-                    <Space size={4}>
-                      <Tag color={cat.color} style={{ margin: 0 }}>{cat.label}</Tag>
-                      <Tag color={trust.color} style={{ margin: 0 }}>{trust.label}</Tag>
-                    </Space>
-                  </div>
+                  <Segmented
+                    options={CATEGORY_TABS}
+                    value={category}
+                    onChange={(v) => setCategory(String(v))}
+                  />
+                  <Space wrap>
+                    <Input.Search
+                      allowClear
+                      placeholder="搜索应用名 / 说明"
+                      value={keyword}
+                      onChange={(e) => setKeyword(e.target.value)}
+                      style={{ width: 220 }}
+                    />
+                    <Select
+                      value={arch}
+                      style={{ width: 140 }}
+                      onChange={(value) => {
+                        setArch(value)
+                        void refresh(value)
+                      }}
+                      options={[
+                        { value: 'amd64', label: '架构: amd64' },
+                        { value: 'arm64', label: '架构: arm64' },
+                        { value: 'loong64', label: '架构: loong64' },
+                        { value: 'all', label: '全部架构' },
+                      ]}
+                    />
+                  </Space>
+                </div>
 
-                  <div style={{ fontSize: 13, color: '#4b5563', flex: 1 }}>
-                    {item.description || `应用包 ${item.name}`}
+                {loading && items.length === 0 ? (
+                  <div style={{ textAlign: 'center', padding: '64px 0' }}>
+                    <Spin />
                   </div>
-
-                  <Space size={4} wrap>
-                    {(item.runtimes ?? []).map((rt) => {
-                      const badge = runtimeTagText(rt, item.runtime_status?.[rt])
+                ) : filteredApps.length === 0 ? (
+                  <Empty description="当前筛选条件下暂无应用" style={{ padding: '48px 0' }}>
+                    <Button type="primary" onClick={openSubmitApp}>
+                      提交新应用
+                    </Button>
+                  </Empty>
+                ) : (
+                  <Row gutter={[16, 16]}>
+                    {filteredApps.map((item) => {
+                      const cat = CATEGORY_LABELS[item.category || 'app'] ?? CATEGORY_LABELS.app
+                      const trust = TRUST_LABELS[item.trust || 'unsigned'] ?? TRUST_LABELS.unsigned
+                      const anyReady =
+                        !item.runtime_status ||
+                        Object.values(item.runtime_status).some((s) => s.ready)
                       return (
-                        <Tag key={rt} color={badge.color} style={{ margin: 0 }}>
-                          {badge.text}
-                        </Tag>
+                        <Col xs={24} md={12} xl={8} key={item.package_id}>
+                          <Card
+                            hoverable
+                            style={{ height: '100%', display: 'flex', flexDirection: 'column', borderRadius: 12 }}
+                            styles={{ body: { flex: 1, display: 'flex', flexDirection: 'column', gap: 10 } }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                              <div>
+                                <Space size={6} wrap>
+                                  <Typography.Text strong style={{ fontSize: 16 }}>
+                                    {item.title || item.name}
+                                  </Typography.Text>
+                                  <Tag style={{ margin: 0 }}>v{item.version}</Tag>
+                                </Space>
+                                <div style={{ fontSize: 12, color: '#9ca3af', fontFamily: 'monospace', marginTop: 2 }}>
+                                  {item.name}
+                                </div>
+                              </div>
+                              <Space size={4}>
+                                <Tag color={cat.color} style={{ margin: 0 }}>{cat.label}</Tag>
+                                <Tag color={trust.color} style={{ margin: 0 }}>{trust.label}</Tag>
+                              </Space>
+                            </div>
+
+                            <div style={{ fontSize: 13, color: '#4b5563', flex: 1 }}>
+                              {item.description || `应用包 ${item.name}`}
+                            </div>
+
+                            <Space size={4} wrap>
+                              {(item.runtimes ?? []).map((rt) => {
+                                const badge = runtimeTagText(rt, item.runtime_status?.[rt])
+                                return (
+                                  <Tag key={rt} color={badge.color} style={{ margin: 0 }}>
+                                    {badge.text}
+                                  </Tag>
+                                )
+                              })}
+                            </Space>
+
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                paddingTop: 8,
+                                borderTop: '1px solid #f3f4f6',
+                              }}
+                            >
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                {(item.platforms ?? []).map((p) => p.replace('linux/', '')).join(' / ') || '通用'}
+                              </Typography.Text>
+                              <Space size={6}>
+                                {item.readme && (
+                                  <Button size="small" onClick={() => setDetailApp(item)}>
+                                    说明
+                                  </Button>
+                                )}
+                                <Button
+                                  type="primary"
+                                  size="small"
+                                  disabled={!anyReady}
+                                  onClick={() => setInstall(item)}
+                                >
+                                  安装
+                                </Button>
+                              </Space>
+                            </div>
+                          </Card>
+                        </Col>
                       )
                     })}
-                  </Space>
+                  </Row>
+                )}
+              </>
+            ),
+          },
+          {
+            key: 'review',
+            label: (
+              <Space size={6}>
+                <span>审核队列</span>
+                {pendingCount > 0 && <Badge count={pendingCount} size="small" />}
+              </Space>
+            ),
+            children: (
+              <>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
+                  <Segmented
+                    value={subFilter}
+                    onChange={(v) => setSubFilter(String(v))}
+                    options={[
+                      { value: 'pending_review', label: `待审核（${pendingCount}）` },
+                      { value: 'approved', label: '已上架' },
+                      { value: 'rejected', label: '已驳回' },
+                      { value: 'all', label: '全部记录' },
+                    ]}
+                  />
+                  <Button size="small" onClick={() => void refreshSubmissions()} loading={subLoading}>
+                    刷新队列
+                  </Button>
+                </div>
+                <Table<StoreSubmissionView>
+                  rowKey="id"
+                  loading={subLoading}
+                  columns={submissionColumns}
+                  dataSource={filteredSubmissions}
+                  pagination={{ pageSize: 10, showSizeChanger: false }}
+                  scroll={{ x: 860, y: TABLE_SCROLL_Y }}
+                />
+              </>
+            ),
+          },
+          {
+            key: 'mcp',
+            label: 'MCP / CI 团队接入',
+            children: (
+              <Space direction="vertical" size={16} style={{ width: '100%' }}>
+                <Alert
+                  type="info"
+                  showIcon
+                  message="最小权限接入原则"
+                  description="给业务团队或 AI Agent 签发 store.submit 作用域的 API Token：仅允许查询商店规范、预校验与提交待审核版本，无法自审上架，也无法访问任何生产主机、终端或密钥。"
+                />
 
-                  <div
+                <Card title="1. 签发团队提交令牌（store.submit）" size="small">
+                  <Space wrap>
+                    <Input
+                      value={tokenName}
+                      onChange={(e) => setTokenName(e.target.value)}
+                      placeholder="例如 team-order-mcp"
+                      style={{ width: 240 }}
+                    />
+                    <Button type="primary" loading={mintingToken} onClick={() => void handleMintSubmitToken()}>
+                      一键签发 90 天提交令牌
+                    </Button>
+                    <Button onClick={() => navigate('/tokens')}>管理全部 API Token</Button>
+                  </Space>
+                  {mintedToken && (
+                    <Alert
+                      type="success"
+                      style={{ marginTop: 12 }}
+                      message="新令牌已签发（仅展示一次，已自动填入下方配置示例）"
+                      description={
+                        <Space wrap>
+                          <Typography.Text code copyable>
+                            {mintedToken}
+                          </Typography.Text>
+                        </Space>
+                      }
+                    />
+                  )}
+                </Card>
+
+                <Card
+                  title="2. AI Agent 接入（Claude Code / Cursor / Codex / Antigravity MCP 配置）"
+                  size="small"
+                  extra={
+                    <Button
+                      size="small"
+                      onClick={() =>
+                        void copySnippet(mcpSnippet).then((ok) =>
+                          ok ? messageApi.success('已复制 MCP 配置') : messageApi.error('复制失败'),
+                        )
+                      }
+                    >
+                      复制 JSON
+                    </Button>
+                  }
+                >
+                  <Typography.Paragraph type="secondary" style={{ fontSize: 13, marginBottom: 8 }}>
+                    内置 MCP 端点：<Typography.Text code>{origin}/mcp</Typography.Text>（Streamable HTTP JSON-RPC 2.0）。
+                    暴露 5 个工具：<Typography.Text code>opsx_store_get_spec</Typography.Text>、
+                    <Typography.Text code>opsx_store_list_apps</Typography.Text>、
+                    <Typography.Text code>opsx_store_validate_submission</Typography.Text>、
+                    <Typography.Text code>opsx_store_submit_app</Typography.Text>、
+                    <Typography.Text code>opsx_store_get_submission</Typography.Text>。
+                  </Typography.Paragraph>
+                  <pre
                     style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      paddingTop: 8,
-                      borderTop: '1px solid #f3f4f6',
+                      margin: 0,
+                      padding: 12,
+                      background: '#0f172a',
+                      color: '#e2e8f0',
+                      borderRadius: 8,
+                      fontSize: 12,
+                      overflowX: 'auto',
                     }}
                   >
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      {(item.platforms ?? []).map((p) => p.replace('linux/', '')).join(' / ') || '通用'}
-                    </Typography.Text>
-                    <Button
-                      type="primary"
-                      size="small"
-                      disabled={!anyReady}
-                      onClick={() => setInstall(item)}
-                    >
-                      安装
-                    </Button>
-                  </div>
+                    {mcpSnippet}
+                  </pre>
                 </Card>
-              </Col>
-            )
-          })}
-        </Row>
-      )}
+
+                <Card
+                  title="3. CI/CD 流水线接入（opsx store CLI）"
+                  size="small"
+                  extra={
+                    <Button
+                      size="small"
+                      onClick={() =>
+                        void copySnippet(cliSnippet).then((ok) =>
+                          ok ? messageApi.success('已复制 CLI 示例') : messageApi.error('复制失败'),
+                        )
+                      }
+                    >
+                      复制命令
+                    </Button>
+                  }
+                >
+                  <pre
+                    style={{
+                      margin: 0,
+                      padding: 12,
+                      background: '#0f172a',
+                      color: '#e2e8f0',
+                      borderRadius: 8,
+                      fontSize: 12,
+                      overflowX: 'auto',
+                    }}
+                  >
+                    {cliSnippet}
+                  </pre>
+                </Card>
+              </Space>
+            ),
+          },
+        ]}
+      />
 
       <DeployPackageModal
         packageID={install?.package_id ?? null}
@@ -358,28 +735,63 @@ export default function Catalog() {
         onClose={() => setInstall(null)}
       />
 
+      <StoreReviewDrawer
+        submissionID={reviewId}
+        onClose={() => setReviewId(null)}
+        onReviewed={() => {
+          void refresh(arch)
+          void refreshSubmissions()
+        }}
+      />
+
       <Modal
-        title="新建 Docker Compose 应用"
+        title={detailApp ? `${detailApp.title || detailApp.name} v${detailApp.version}` : '应用说明'}
+        open={detailApp !== null}
+        footer={[
+          <Button
+            key="install"
+            type="primary"
+            onClick={() => {
+              const target = detailApp
+              setDetailApp(null)
+              if (target) setInstall(target)
+            }}
+          >
+            安装此应用
+          </Button>,
+          <Button key="close" onClick={() => setDetailApp(null)}>
+            关闭
+          </Button>,
+        ]}
+        onCancel={() => setDetailApp(null)}
+      >
+        <pre style={{ whiteSpace: 'pre-wrap', fontFamily: 'inherit', margin: 0 }}>
+          {detailApp?.readme || detailApp?.description}
+        </pre>
+      </Modal>
+
+      <Modal
+        title="提交 Docker Compose 应用进入人工审核"
         open={createOpen}
         width={680}
         onCancel={() => setCreateOpen(false)}
-        onOk={() => void handleCreateApp()}
+        onOk={() => void handleSubmitApp()}
         confirmLoading={creating}
-        okText="保存到应用商店"
+        okText="提交审核"
         destroyOnClose
       >
         <Form form={form} layout="vertical">
           <Row gutter={12}>
-            <Col xs={24} sm={12}>
+            <Col xs={24} sm={8}>
               <Form.Item
                 name="name"
-                label="应用标识（唯一英文名）"
-                rules={[{ required: true, whitespace: true, message: '请输入小写英文标识，如 order-api' }]}
+                label="应用标识（英文）"
+                rules={[{ required: true, whitespace: true, message: '请输入小写英文标识' }]}
               >
                 <Input placeholder="例如 order-api" />
               </Form.Item>
             </Col>
-            <Col xs={24} sm={12}>
+            <Col xs={24} sm={8}>
               <Form.Item
                 name="version"
                 label="版本号"
@@ -388,13 +800,17 @@ export default function Catalog() {
                 <Input placeholder="例如 1.0.0" />
               </Form.Item>
             </Col>
+            <Col xs={24} sm={8}>
+              <Form.Item name="title" label="中文展示名（可选）">
+                <Input placeholder="例如 订单服务" />
+              </Form.Item>
+            </Col>
           </Row>
 
           <Form.Item
             name="image"
-            label="默认容器镜像地址（支持华为云 SWR / Harbor / Docker Hub）"
+            label="容器镜像地址（华为云 SWR / Harbor / Docker Hub）"
             rules={[{ required: true, whitespace: true, message: '请填写镜像地址' }]}
-            extra="若镜像来自私有仓库，请先在「镜像仓库」页面添加对应前缀的拉取凭证。"
           >
             <Input placeholder="例如 swr.cn-north-4.myhuaweicloud.com/myorg/order-api:1.0.0" />
           </Form.Item>
@@ -426,6 +842,10 @@ export default function Catalog() {
             </Col>
           </Row>
 
+          <Form.Item name="description" label="应用简介（可选）">
+            <Input placeholder="一句话说明这个应用的功能与用途" />
+          </Form.Item>
+
           <Row gutter={12}>
             <Col xs={12}>
               <Form.Item name="host_port" label="默认宿主机端口（可选）">
@@ -453,18 +873,21 @@ export default function Catalog() {
           </Row>
 
           <Form.Item name="env_text" label="环境变量（可选，每行一条 KEY=VALUE）">
-            <Input.TextArea rows={3} placeholder={'SPRING_PROFILES_ACTIVE=prod\nTZ=Asia/Shanghai'} />
+            <Input.TextArea rows={2} placeholder={'SPRING_PROFILES_ACTIVE=prod\nTZ=Asia/Shanghai'} />
+          </Form.Item>
+
+          <Form.Item name="release_notes" label="本次版本更新说明（可选）">
+            <Input placeholder="例如：新增导出接口、修复内存泄漏" />
           </Form.Item>
 
           <Form.Item
             name="compose_yaml"
             label="自定义 docker-compose.yml 模板（可选，留空自动生成）"
-            extra="支持 Go 模板变量，如 {{ .Params.image }}、{{ .Params.port }}、{{ .Params.data_dir }}。"
           >
             <Input.TextArea
-              rows={5}
+              rows={4}
               style={{ fontFamily: "'Courier New', monospace", fontSize: 12 }}
-              placeholder="留空则根据上面的镜像、端口、目录和环境变量自动生成标准 Compose 编排"
+              placeholder="留空则根据上面字段自动生成标准 Compose 编排"
             />
           </Form.Item>
         </Form>

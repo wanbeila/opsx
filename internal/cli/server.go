@@ -98,6 +98,7 @@ func NewServerCommand() *cobra.Command {
 		newArtifactCommand(),
 		newQueryCommand(),
 		newPortForwardCommand(),
+		newStoreCommand(),
 		newLoginCommand(),
 		newSeparationCommand(),
 		newVersionCommand("opsx"),

@@ -212,6 +212,18 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 	r.Get("/api/v1/prom/api/v1/query_range", ingest.promQueryRange)
 	r.Post("/api/v1/prom/api/v1/query_range", ingest.promQueryRange)
 
+	// App Store submission & cloud MCP endpoints: accept either a scoped
+	// Bearer API token (store.submit) for CI/AI Agents OR an authenticated
+	// console session cookie. Approval/rejection stays strictly inside the
+	// session+CSRF+RBAC /api/v1 group below.
+	r.Post("/mcp", storeMCPHandler(st))
+	r.Post("/api/v1/mcp", storeMCPHandler(st))
+	r.Get("/api/v1/store/spec", storeSpecHandler(st))
+	r.Post("/api/v1/store/submissions/validate", validateStoreSubmissionHandler(st))
+	r.Post("/api/v1/store/submissions", createStoreSubmissionHandler(st))
+	r.Get("/api/v1/store/submissions", listStoreSubmissionsHandler(st))
+	r.Get("/api/v1/store/submissions/{id}", getStoreSubmissionHandler(st))
+
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Use(CSRF(opts.CSRFEnabled))
 		r.Use(SessionAuth(st, idleTimeout))
@@ -316,6 +328,8 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 
 		r.Get("/catalog", requireAction(st, "package.read", catalogHandler(st)).ServeHTTP)
 		r.Post("/catalog/apps", requireAction(st, "package.upload", createCatalogAppHandler(st)).ServeHTTP)
+		r.Post("/store/submissions/{id}/approve", requireAction(st, "package.upload", approveStoreSubmissionHandler(st, opts.MasterKey)).ServeHTTP)
+		r.Post("/store/submissions/{id}/reject", requireAction(st, "package.upload", rejectStoreSubmissionHandler(st)).ServeHTTP)
 		r.Get("/packages", requireAction(st, "package.read", listPackagesHandler(st)).ServeHTTP)
 		r.Get("/packages/{id}", requireAction(st, "package.read", getPackageHandler(st)).ServeHTTP)
 		r.Delete("/packages/{id}", requireAction(st, "package.upload", deletePackageHandler(st)).ServeHTTP)
