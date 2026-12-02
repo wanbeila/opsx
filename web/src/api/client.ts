@@ -2119,4 +2119,91 @@ export function rejectStoreSubmission(id: string, comment: string) {
   )
 }
 
+// ---- App Store Offline Bundle Export / Import ----
+
+export interface ExportOfflineStoreRequest {
+  package_ids: string[]
+  arch: string
+  include_images: boolean
+  include_opsx_binaries: boolean
+}
+
+export interface OfflineBundlePkg {
+  package_id: string
+  name: string
+  version: string
+  revision: number
+  title?: string
+  category?: string
+  description?: string
+  images?: string[]
+}
+
+export interface OfflineBundleMeta {
+  format_version: number
+  arch: string
+  exported_at: string
+  exported_by?: string
+  include_images: boolean
+  include_opsx_binaries?: boolean
+  packages: OfflineBundlePkg[]
+  artifacts: { sha256: string; size: number; name?: string }[]
+}
+
+export interface OfflineImportResult {
+  bundle_meta: OfflineBundleMeta
+  imported_packages: string[]
+  imported_artifacts: number
+  skipped_artifacts: number
+}
+
+export async function exportOfflineStoreBundle(req: ExportOfflineStoreRequest): Promise<{
+  blob: Blob
+  filename: string
+  packagesCount: number
+  artifactsCount: number
+}> {
+  try {
+    const res = await client.post<Blob>('/store/offline/export', req, {
+      responseType: 'blob',
+      timeout: 0,
+    })
+    const cd = String(res.headers['content-disposition'] ?? '')
+    const match = /filename="?([^";]+)"?/i.exec(cd)
+    const fallback = req.include_opsx_binaries
+      ? `opsx-offline-${req.arch}.tar.gz`
+      : `opsx-store-${req.arch}.opsx-store.tar.gz`
+    return {
+      blob: res.data,
+      filename: match?.[1] || fallback,
+      packagesCount: Number(res.headers['x-opsx-bundle-packages'] ?? req.package_ids.length),
+      artifactsCount: Number(res.headers['x-opsx-bundle-artifacts'] ?? 0),
+    }
+  } catch (err: unknown) {
+    // Axios with responseType:'blob' delivers JSON error bodies as a Blob.
+    if (axios.isAxiosError(err) && err.response?.data instanceof Blob) {
+      try {
+        const text = await err.response.data.text()
+        const parsed = JSON.parse(text) as { error?: string }
+        if (parsed?.error) {
+          throw new Error(parsed.error)
+        }
+      } catch (inner) {
+        if (inner instanceof Error && inner.message && !inner.message.startsWith('Unexpected')) {
+          throw inner
+        }
+      }
+    }
+    throw err
+  }
+}
+
+export function importOfflineStoreBundle(file: File) {
+  const fd = new FormData()
+  fd.append('file', file)
+  return client.post<OfflineImportResult>('/store/offline/import', fd, {
+    timeout: 0,
+  })
+}
+
 export default client

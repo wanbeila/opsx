@@ -44,6 +44,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/sitesecret"
 	"github.com/suaniao-tech/opsx/internal/sshtunnel"
 	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/storebundle"
 	"github.com/suaniao-tech/opsx/internal/task"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
 )
@@ -143,6 +144,12 @@ type RouterOptions struct {
 	// OnSeriesDrop is called when a remote_write or agent batch drops
 	// series. Nil only logs at the caller.
 	OnSeriesDrop func(nodeID, target string, dropped int)
+	// StoreBundlePuller optionally overrides the OCI image puller used by
+	// POST /api/v1/store/offline/export (defaults to HTTPS OCI puller).
+	StoreBundlePuller *storebundle.OCIPuller
+	// StoreBundleBinDir optionally overrides where offline opsx binaries are
+	// located when include_opsx_binaries is requested.
+	StoreBundleBinDir string
 	// AgentUpgrade backs POST /api/v1/agents/upgrade. When nil, that
 	// endpoint returns 501. Nothing stages a binary until the endpoint
 	// is called.
@@ -330,6 +337,8 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/catalog/apps", requireAction(st, "package.upload", createCatalogAppHandler(st)).ServeHTTP)
 		r.Post("/store/submissions/{id}/approve", requireAction(st, "package.upload", approveStoreSubmissionHandler(st, opts.MasterKey)).ServeHTTP)
 		r.Post("/store/submissions/{id}/reject", requireAction(st, "package.upload", rejectStoreSubmissionHandler(st)).ServeHTTP)
+		r.Post("/store/offline/export", requireAction(st, "package.read", exportOfflineStoreHandler(st, opts.Artifacts, opts.MasterKey, opts.StoreBundlePuller, opts.StoreBundleBinDir)).ServeHTTP)
+		r.Post("/store/offline/import", requireAction(st, "package.upload", importOfflineStoreHandler(st, opts.Artifacts)).ServeHTTP)
 		r.Get("/packages", requireAction(st, "package.read", listPackagesHandler(st)).ServeHTTP)
 		r.Get("/packages/{id}", requireAction(st, "package.read", getPackageHandler(st)).ServeHTTP)
 		r.Delete("/packages/{id}", requireAction(st, "package.upload", deletePackageHandler(st)).ServeHTTP)

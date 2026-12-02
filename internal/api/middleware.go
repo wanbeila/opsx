@@ -236,9 +236,11 @@ var handlerOwnedAuditRoutes = map[string]bool{
 	"POST /api/v1/registries":        true,
 	"PUT /api/v1/registries/{id}":    true,
 	"DELETE /api/v1/registries/{id}": true,
-	// store submission review writes structured store.approve / store.reject logs.
+	// store submission review & offline store export/import write structured audit logs.
 	"POST /api/v1/store/submissions/{id}/approve": true,
 	"POST /api/v1/store/submissions/{id}/reject":  true,
+	"POST /api/v1/store/offline/export":           true,
+	"POST /api/v1/store/offline/import":           true,
 }
 
 // handlerOwnsAudit reports whether the matched route's handler writes

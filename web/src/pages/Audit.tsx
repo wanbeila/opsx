@@ -70,6 +70,8 @@ const actionOptions = [
   { value: 'store.submit', label: 'store.submit · 提交商店应用待审' },
   { value: 'store.approve', label: 'store.approve · 批准应用上架' },
   { value: 'store.reject', label: 'store.reject · 驳回应用提交' },
+  { value: 'store.offline_export', label: 'store.offline_export · 导出离线应用商店包' },
+  { value: 'store.offline_import', label: 'store.offline_import · 导入离线应用商店包' },
   { value: 'separation.enable', label: 'separation.enable · 开启三权分立' },
   { value: 'system.init', label: 'system.init · 系统初始化' },
   { value: 'policy.denial', label: 'policy.denial · 策略拒绝' },

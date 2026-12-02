@@ -221,7 +221,7 @@ func registerOne(ctx context.Context, st *store.Store, manifest, lock []byte) er
 
 	createdAt := time.Now()
 	if existing, err := st.GetPackage(ctx, p.ID()); err == nil {
-		if existing.Trust != TrustBuiltin || bytes.Equal(existing.Manifest, manifest) {
+		if existing.Trust != TrustBuiltin || existing.SignerKeyID != TrustBuiltin || bytes.Equal(existing.Manifest, manifest) {
 			return nil
 		}
 		// Refresh outdated built-in manifest while keeping any custom lock

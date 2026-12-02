@@ -5,7 +5,9 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   Col,
+  Divider,
   Empty,
   Form,
   Input,
@@ -16,20 +18,25 @@ import {
   Select,
   Space,
   Spin,
+  Switch,
   Table,
   Tabs,
   Tag,
   Typography,
+  Upload,
   message,
 } from 'antd'
-import type { TableProps } from 'antd'
+import type { TableProps, UploadProps } from 'antd'
 import {
   createAPIToken,
   createStoreSubmission,
+  exportOfflineStoreBundle,
+  importOfflineStoreBundle,
   listCatalog,
   listStoreSubmissions,
   notifyError,
   type CatalogItem,
+  type OfflineImportResult,
   type RuntimeReadiness,
   type StoreSubmissionView,
 } from '../api/client'
@@ -138,6 +145,14 @@ export default function Catalog() {
   const [tokenName, setTokenName] = useState('team-app-publisher')
   const [mintingToken, setMintingToken] = useState(false)
   const [mintedToken, setMintedToken] = useState('')
+
+  const [exportArch, setExportArch] = useState('amd64')
+  const [exportSelected, setExportSelected] = useState<string[]>([])
+  const [exportIncludeImages, setExportIncludeImages] = useState(true)
+  const [exportIncludeOpsx, setExportIncludeOpsx] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const [importing, setImporting] = useState(false)
+  const [lastImport, setLastImport] = useState<OfflineImportResult | null>(null)
 
   const refresh = useCallback(
     async (nextArch = arch) => {
@@ -283,6 +298,62 @@ export default function Catalog() {
     } finally {
       setMintingToken(false)
     }
+  }
+
+  const handleExportOffline = async () => {
+    if (exportSelected.length === 0) {
+      messageApi.warning('请至少勾选一个要导出的应用')
+      return
+    }
+    setExporting(true)
+    try {
+      const { blob, filename, packagesCount, artifactsCount } = await exportOfflineStoreBundle({
+        package_ids: exportSelected,
+        arch: exportArch,
+        include_images: exportIncludeImages,
+        include_opsx_binaries: exportIncludeOpsx,
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      messageApi.success(
+        `离线包 ${filename} 导出成功（包含 ${packagesCount} 个应用、${artifactsCount} 个制品/镜像）`,
+      )
+    } catch (err) {
+      notifyError(messageApi, err, '导出离线包失败')
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const offlineUploadProps: UploadProps = {
+    name: 'file',
+    multiple: false,
+    showUploadList: false,
+    accept: '.gz,.tar.gz',
+    disabled: importing,
+    customRequest: async ({ file, onSuccess, onError }) => {
+      setImporting(true)
+      try {
+        const res = await importOfflineStoreBundle(file as File)
+        setLastImport(res.data)
+        messageApi.success(
+          `导入成功：${res.data.imported_packages.length} 个应用已上架，新增 ${res.data.imported_artifacts} 个离线制品`,
+        )
+        await refresh(arch)
+        onSuccess?.(res.data)
+      } catch (err) {
+        notifyError(messageApi, err, '导入离线包失败')
+        onError?.(err as Error)
+      } finally {
+        setImporting(false)
+      }
+    },
   }
 
   const origin = window.location.origin
@@ -717,6 +788,231 @@ opsx store status`
                     {cliSnippet}
                   </pre>
                 </Card>
+              </Space>
+            ),
+          },
+          {
+            key: 'offline',
+            label: '离线导出 / 导入',
+            children: (
+              <Space direction="vertical" size={16} style={{ width: '100%' }}>
+                <Alert
+                  type="info"
+                  showIcon
+                  message="云端统一管理 → 私有化纯离线交付闭环"
+                  description="在云端 OPSX 勾选已上架应用即可一键打包为 .opsx-store.tar.gz（自动从已配置的华为云 SWR / Harbor / Docker Hub 跨架构拉取容器镜像，无需本地安装 Docker）；到客户私有化现场直接上传导入，或放入 <DataDir>/preload/ 实现离线版 OPSX 开机自动预载。"
+                />
+                <Row gutter={[16, 16]}>
+                  <Col xs={24} lg={13}>
+                    <Card
+                      title="云端导出离线应用包"
+                      size="small"
+                      extra={
+                        <Space size={6}>
+                          <Button
+                            size="small"
+                            onClick={() => setExportSelected(items.map((i) => i.package_id))}
+                          >
+                            全选 ({items.length})
+                          </Button>
+                          <Button
+                            size="small"
+                            onClick={() =>
+                              setExportSelected(
+                                items.filter((i) => i.category === 'app').map((i) => i.package_id),
+                              )
+                            }
+                          >
+                            仅业务应用
+                          </Button>
+                          <Button size="small" onClick={() => setExportSelected([])}>
+                            清空
+                          </Button>
+                        </Space>
+                      }
+                    >
+                      <Space direction="vertical" size={14} style={{ width: '100%' }}>
+                        <Space wrap align="center">
+                          <Typography.Text strong>目标运行架构：</Typography.Text>
+                          <Segmented
+                            value={exportArch}
+                            onChange={(v) => setExportArch(String(v))}
+                            options={[
+                              { value: 'amd64', label: 'linux/amd64' },
+                              { value: 'arm64', label: 'linux/arm64' },
+                              { value: 'loong64', label: 'linux/loong64' },
+                            ]}
+                          />
+                        </Space>
+
+                        <div
+                          style={{
+                            maxHeight: 280,
+                            overflowY: 'auto',
+                            border: '1px solid #f0f0f0',
+                            borderRadius: 8,
+                            padding: 10,
+                          }}
+                        >
+                          {items.length === 0 ? (
+                            <Empty description="当前没有可导出的应用" />
+                          ) : (
+                            <Checkbox.Group
+                              style={{ width: '100%' }}
+                              value={exportSelected}
+                              onChange={(vals) => setExportSelected(vals.map(String))}
+                            >
+                              <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                                {items.map((it) => (
+                                  <div
+                                    key={it.package_id}
+                                    style={{
+                                      display: 'flex',
+                                      justifyContent: 'space-between',
+                                      alignItems: 'center',
+                                      gap: 8,
+                                      padding: '4px 6px',
+                                      borderRadius: 6,
+                                      background: exportSelected.includes(it.package_id)
+                                        ? '#f0f5ff'
+                                        : 'transparent',
+                                    }}
+                                  >
+                                    <Checkbox value={it.package_id}>
+                                      <Space size={6} wrap>
+                                        <Typography.Text strong>
+                                          {it.title || it.name}
+                                        </Typography.Text>
+                                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                          v{it.version} ({it.package_id})
+                                        </Typography.Text>
+                                      </Space>
+                                    </Checkbox>
+                                    <Space size={4}>
+                                      {it.runtimes.map((rt) => (
+                                        <Tag
+                                          key={rt}
+                                          color={rt === 'compose' ? 'blue' : 'default'}
+                                          style={{ marginInlineEnd: 0 }}
+                                        >
+                                          {rt === 'compose' ? 'Docker' : '原生'}
+                                        </Tag>
+                                      ))}
+                                    </Space>
+                                  </div>
+                                ))}
+                              </Space>
+                            </Checkbox.Group>
+                          )}
+                        </div>
+
+                        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                          <Space align="center">
+                            <Switch
+                              checked={exportIncludeImages}
+                              onChange={setExportIncludeImages}
+                            />
+                            <div>
+                              <Typography.Text strong>打包关联容器镜像（纯离线部署必选）</Typography.Text>
+                              <div>
+                                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                  自动按所选目标架构从 SWR / Harbor / Docker Hub 拉取镜像并生成离线 tar + artifacts.lock
+                                </Typography.Text>
+                              </div>
+                            </div>
+                          </Space>
+
+                          <Space align="center">
+                            <Switch
+                              checked={exportIncludeOpsx}
+                              onChange={setExportIncludeOpsx}
+                            />
+                            <div>
+                              <Typography.Text strong>附带离线版 OPSX 安装器（全新客户机房交付）</Typography.Text>
+                              <div>
+                                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                  输出 opsx-offline-{exportArch}.tar.gz，内含 opsx 二进制 + preload/ 预载应用包 + install-offline.sh
+                                </Typography.Text>
+                              </div>
+                            </div>
+                          </Space>
+                        </Space>
+
+                        <Button
+                          type="primary"
+                          size="large"
+                          block
+                          loading={exporting}
+                          disabled={exportSelected.length === 0}
+                          onClick={() => void handleExportOffline()}
+                        >
+                          {exporting
+                            ? '正在拉取镜像并打包离线交付包，请稍候…'
+                            : `导出并下载离线包（已选 ${exportSelected.length} 个应用）`}
+                        </Button>
+                      </Space>
+                    </Card>
+                  </Col>
+
+                  <Col xs={24} lg={11}>
+                    <Card title="私有化现场导入离线包" size="small">
+                      <Space direction="vertical" size={14} style={{ width: '100%' }}>
+                        <Upload.Dragger {...offlineUploadProps}>
+                          <p style={{ fontSize: 16, fontWeight: 600, marginBottom: 6 }}>
+                            {importing ? '正在校验 SHA256SUMS 并导入离线制品…' : '点击或拖拽 .opsx-store.tar.gz 到此处'}
+                          </p>
+                          <p style={{ color: '#64748b', fontSize: 12, marginBottom: 0 }}>
+                            导入时强制校验全部文件完整性，相同 SHA-256 镜像自动去重跳过，导入后应用自动变为「Docker · 离线就绪」
+                          </p>
+                        </Upload.Dragger>
+
+                        {lastImport && (
+                          <Alert
+                            type="success"
+                            showIcon
+                            message={`离线包导入完成（架构：linux/${lastImport.bundle_meta.arch}）`}
+                            description={
+                              <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                                <div>
+                                  上架应用（{lastImport.imported_packages.length}）：{' '}
+                                  {lastImport.imported_packages.map((id) => (
+                                    <Tag key={id} color="green">
+                                      {id}
+                                    </Tag>
+                                  ))}
+                                </div>
+                                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                  新增离线制品 {lastImport.imported_artifacts} 个，去重跳过{' '}
+                                  {lastImport.skipped_artifacts} 个。
+                                </Typography.Text>
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  style={{ padding: 0 }}
+                                  onClick={() => setActiveTab('apps')}
+                                >
+                                  前往「已上架应用」查看并部署 →
+                                </Button>
+                              </Space>
+                            }
+                          />
+                        )}
+
+                        <Divider style={{ margin: '4px 0' }} />
+                        <div>
+                          <Typography.Text strong style={{ fontSize: 13 }}>
+                            离线版 OPSX 开机自动预载（preload/）
+                          </Typography.Text>
+                          <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 4, marginBottom: 0 }}>
+                            将导出的 <Typography.Text code>.opsx-store.tar.gz</Typography.Text> 直接放入{' '}
+                            <Typography.Text code>{'<DataDir>/preload/'}</Typography.Text>{' '}
+                            目录后启动 <Typography.Text code>opsx server</Typography.Text>，系统会自动校验并导入全部预载应用（重复重启自动幂等跳过）。
+                          </Typography.Paragraph>
+                        </div>
+                      </Space>
+                    </Card>
+                  </Col>
+                </Row>
               </Space>
             ),
           },

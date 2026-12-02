@@ -3898,6 +3898,30 @@ const openAPISpec = `{
           "404": { "$ref": "#/components/responses/NotFound" }
         }
       }
+    },
+    "/api/v1/store/offline/export": {
+      "post": {
+        "tags": ["store"],
+        "summary": "导出离线应用商店交付包（可选跨架构拉取容器镜像与附带离线版 opsx 安装器）",
+        "operationId": "exportOfflineStore",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "200": { "description": ".opsx-store.tar.gz 或 opsx-offline-<arch>.tar.gz 归档流" },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/api/v1/store/offline/import": {
+      "post": {
+        "tags": ["store"],
+        "summary": "私有化现场导入离线应用商店交付包（校验 SHA256SUMS 并自动去重导入制品与应用元数据）",
+        "operationId": "importOfflineStore",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "200": { "description": "导入结果摘要" },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
     }
   },
   "components": {

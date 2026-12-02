@@ -60,6 +60,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/sitesecret"
 	"github.com/suaniao-tech/opsx/internal/sshtunnel"
 	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/storebundle"
 	"github.com/suaniao-tech/opsx/internal/task"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
 	"github.com/suaniao-tech/opsx/internal/ui"
@@ -271,6 +272,20 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		db.Close()
 		st.Close()
 		return nil, err
+	}
+	// Auto-import any offline App Store bundles dropped into <DataDir>/preload
+	// (or <exeDir>/preload) so offline-distributed opsx instances boot ready.
+	preloadDirs := []string{filepath.Join(o.DataDir, "preload")}
+	if exe, exeErr := os.Executable(); exeErr == nil {
+		exePreload := filepath.Join(filepath.Dir(exe), "preload")
+		if exePreload != preloadDirs[0] {
+			preloadDirs = append(preloadDirs, exePreload)
+		}
+	}
+	for _, dir := range preloadDirs {
+		if _, perr := storebundle.ImportPreloadDir(ctx, st, s.artifacts, dir, o.Logger); perr != nil {
+			o.Logger.Warn("failed to import preload app store bundles", "dir", dir, "error", perr)
+		}
 	}
 	if o.AllowUnsignedPackages {
 		_, getErr := st.GetSetting(ctx, api.SettingAllowUnsignedPackages)
