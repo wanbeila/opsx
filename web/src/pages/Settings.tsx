@@ -5,7 +5,6 @@ import {
   Card,
   Checkbox,
   Col,
-  Divider,
   Form,
   Input,
   InputNumber,
@@ -817,33 +816,6 @@ export default function Settings() {
           </Row>
         </Form>
       </Spin>
-
-      <Divider style={{ margin: '20px 0 12px' }} />
-
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          gap: 16,
-          flexWrap: 'wrap',
-        }}
-      >
-        <span style={{ fontSize: 12, color: '#6b7280' }}>
-          「恢复默认」仅重置表单，需点击「保存设置」后生效。
-        </span>
-        <Space>
-          <Button
-            onClick={handleResetDefaults}
-            disabled={loading || saving || Object.keys(defaults).length === 0}
-          >
-            恢复默认
-          </Button>
-          <Button type="primary" loading={saving} disabled={loading} onClick={() => void handleSave()}>
-            保存设置
-          </Button>
-        </Space>
-      </div>
     </div>
   )
 }

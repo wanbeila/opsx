@@ -378,57 +378,64 @@ export default function AppLayout() {
         style={{
           background: '#ffffff',
           borderRight: '1px solid #eef0f3',
-          overflowY: 'auto',
+          overflow: 'hidden',
           height: '100vh',
         }}
       >
-        <div
-          style={{
-            padding: collapsed ? '20px 0 16px' : '20px 20px 16px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: collapsed ? 'center' : 'flex-start',
-            gap: 10,
-          }}
-        >
+        <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
           <div
             style={{
-              width: 30,
-              height: 30,
-              borderRadius: 8,
-              background: 'linear-gradient(135deg, #5e6ad2, #8b5cf6)',
+              height: 60,
+              flexShrink: 0,
+              padding: collapsed ? '0' : '0 20px',
               display: 'flex',
               alignItems: 'center',
-              justifyContent: 'center',
-              color: '#fff',
-              fontWeight: 700,
-              fontSize: 15,
-              boxShadow: '0 2px 6px rgba(94,106,210,0.35)',
-              flexShrink: 0,
+              justifyContent: collapsed ? 'center' : 'flex-start',
+              gap: 10,
+              borderBottom: '1px solid #eef0f3',
             }}
           >
-            o
+            <div
+              style={{
+                width: 30,
+                height: 30,
+                borderRadius: 8,
+                background: 'linear-gradient(135deg, #5e6ad2, #8b5cf6)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: '#fff',
+                fontWeight: 700,
+                fontSize: 15,
+                boxShadow: '0 2px 6px rgba(94,106,210,0.35)',
+                flexShrink: 0,
+              }}
+            >
+              o
+            </div>
+            {!collapsed && (
+              <>
+                <span style={{ fontSize: 17, fontWeight: 650, letterSpacing: '-0.02em', color: '#18181b' }}>
+                  opsx
+                </span>
+                <span style={{ marginLeft: 'auto', fontSize: 11, color: '#9ca3af' }}>v0.2</span>
+              </>
+            )}
           </div>
-          {!collapsed && (
-            <>
-              <span style={{ fontSize: 17, fontWeight: 650, letterSpacing: '-0.02em', color: '#18181b' }}>
-                opsx
-              </span>
-              <span style={{ marginLeft: 'auto', fontSize: 11, color: '#9ca3af' }}>v0.2</span>
-            </>
-          )}
+          <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px 0 16px' }}>
+            <Menu
+              mode="inline"
+              selectedKeys={[selectedKey]}
+              openKeys={collapsed ? undefined : openKeys}
+              onOpenChange={(keys) => setOpenKeys(keys)}
+              items={menu}
+              onClick={({ key }) => {
+                if (key.startsWith('/')) navigate(key)
+              }}
+              style={{ background: 'transparent', borderInlineEnd: 'none', padding: '0 8px' }}
+            />
+          </div>
         </div>
-        <Menu
-          mode="inline"
-          selectedKeys={[selectedKey]}
-          openKeys={collapsed ? undefined : openKeys}
-          onOpenChange={(keys) => setOpenKeys(keys)}
-          items={menu}
-          onClick={({ key }) => {
-            if (key.startsWith('/')) navigate(key)
-          }}
-          style={{ background: 'transparent', borderInlineEnd: 'none', padding: '0 8px 16px' }}
-        />
       </Sider>
       <Layout style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
         <Header
