@@ -15,6 +15,7 @@ import {
   type AlertView,
   type SilenceView,
 } from '../api/client'
+import AutoRefreshControl from '../components/AutoRefreshControl'
 
 const RULE_NAMES: Record<string, string> = {
   agent_offline: 'agent 离线',
@@ -80,28 +81,33 @@ export default function Alerts() {
   const [silences, setSilences] = useState<SilenceView[]>([])
   const [channels, setChannels] = useState<AlertChannelView[]>([])
   const [loading, setLoading] = useState(false)
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
   const [matchers, setMatchers] = useState('')
   const [endsAt, setEndsAt] = useState('')
   const [comment, setComment] = useState('')
   const [draft, setDraft] = useState<ChannelDraft>(EMPTY_DRAFT)
   const [editing, setEditing] = useState(false)
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    try {
-      const [a, s, c] = await Promise.all([listAlerts(), listSilences(), listAlertChannels()])
-      setAlerts(a.data.alerts ?? [])
-      setSilences(s.data.silences ?? [])
-      setChannels(c.data.channels ?? [])
-    } catch (err) {
-      notifyError(messageApi, err, '加载告警失败')
-    } finally {
-      setLoading(false)
-    }
-  }, [messageApi])
+  const load = useCallback(
+    async (quiet = false) => {
+      if (!quiet) setLoading(true)
+      try {
+        const [a, s, c] = await Promise.all([listAlerts(), listSilences(), listAlertChannels()])
+        setAlerts(a.data.alerts ?? [])
+        setSilences(s.data.silences ?? [])
+        setChannels(c.data.channels ?? [])
+        setUpdatedAt(new Date())
+      } catch (err) {
+        if (!quiet) notifyError(messageApi, err, '加载告警失败')
+      } finally {
+        if (!quiet) setLoading(false)
+      }
+    },
+    [messageApi],
+  )
 
   useEffect(() => {
-    void load()
+    void load(false)
   }, [load])
 
   const addSilence = async () => {
@@ -236,11 +242,29 @@ export default function Alerts() {
   return (
     <div>
       {contextHolder}
-      <div style={{ marginBottom: 16 }}>
-        <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>告警</h1>
-        <div style={{ marginTop: 6, color: '#6b7280', fontSize: 13 }}>
-          维护模式在服务器页和实例页开关。开启后命中的告警仍会记下，但在到期前不发送通知。
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'flex-start',
+          gap: 16,
+          flexWrap: 'wrap',
+          marginBottom: 16,
+        }}
+      >
+        <div>
+          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>告警</h1>
+          <div style={{ marginTop: 6, color: '#6b7280', fontSize: 13 }}>
+            维护模式在服务器页和实例页开关。开启后命中的告警仍会记下，但在到期前不发送通知。
+          </div>
         </div>
+        <AutoRefreshControl
+          onRefresh={load}
+          loading={loading}
+          updatedAt={updatedAt}
+          storageKey="opsx.refresh.alerts"
+          defaultIntervalMs={15_000}
+        />
       </div>
 
       <h2 style={{ fontSize: 15, margin: '0 0 12px' }}>正在告警</h2>

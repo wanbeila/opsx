@@ -38,6 +38,7 @@ import {
   type NodeView,
   type RelayGroupView,
 } from '../api/client'
+import AutoRefreshControl from '../components/AutoRefreshControl'
 import { TABLE_SCROLL_Y } from '../layout'
 
 function nodePresence(status: string): { badge: 'success' | 'warning' | 'error'; text: string } {
@@ -86,6 +87,7 @@ export default function Nodes() {
 
   const [nodes, setNodes] = useState<NodeView[]>([])
   const [loading, setLoading] = useState(false)
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
   const [statusFilter, setStatusFilter] = useState('all')
   const [groupFilter, setGroupFilter] = useState('all')
   const [maintenance, setMaintenance] = useState<Record<string, string>>({})
@@ -112,6 +114,7 @@ export default function Nodes() {
           if (row.target_type === 'node') next[row.target_id] = row.until
         }
         setMaintenance(next)
+        setUpdatedAt(new Date())
       } catch (err) {
         if (!quiet) notifyError(messageApi, err, '加载服务器列表失败')
       } finally {
@@ -147,8 +150,6 @@ export default function Nodes() {
     void load()
     void loadRelays()
     void loadArtifacts()
-    const timer = window.setInterval(() => void load(true), 5000)
-    return () => window.clearInterval(timer)
   }, [load, loadRelays, loadArtifacts])
 
   const groups = useMemo(
@@ -444,9 +445,13 @@ export default function Nodes() {
                   ...groups.map((g) => ({ value: g, label: g })),
                 ]}
               />
-              <Button onClick={() => void load()} loading={loading}>
-                刷新
-              </Button>
+              <AutoRefreshControl
+                onRefresh={load}
+                loading={loading}
+                updatedAt={updatedAt}
+                storageKey="opsx.refresh.nodes"
+                defaultIntervalMs={10_000}
+              />
               <Button onClick={() => navigate('/port-forwards?tab=ssh&bootstrap=1')}>
                 SSH 一键纳管
               </Button>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Card, Col, Row, Tag } from 'antd'
 import {
@@ -9,6 +9,7 @@ import {
   listTasks,
   listTokens,
 } from '../api/client'
+import AutoRefreshControl from '../components/AutoRefreshControl'
 
 interface GuideStep {
   title: string
@@ -29,73 +30,81 @@ export default function Overview() {
   const [pending, setPending] = useState(0)
   const [steps, setSteps] = useState<GuideStep[]>([])
   const [guideOpen, setGuideOpen] = useState(true)
+  const [loading, setLoading] = useState(false)
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
+  const guideInitRef = useRef(false)
+
+  const load = useCallback(async (quiet = false) => {
+    if (!quiet) setLoading(true)
+    const [nodesRes, tokensRes, deploymentsRes, tasksRes, alertsRes, approvalsRes] =
+      await Promise.allSettled([
+        listNodes(),
+        listTokens(),
+        listDeployments(),
+        listTasks(),
+        listAlerts(),
+        listApprovals(),
+      ])
+    const nodes = nodesRes.status === 'fulfilled' ? (nodesRes.value.data.nodes ?? []) : []
+    const tokens = tokensRes.status === 'fulfilled' ? (tokensRes.value.data.tokens ?? []) : []
+    const deployments =
+      deploymentsRes.status === 'fulfilled' ? (deploymentsRes.value.data.deployments ?? []) : []
+    const tasks = tasksRes.status === 'fulfilled' ? (tasksRes.value.data.tasks ?? []) : []
+    const alerts = alertsRes.status === 'fulfilled' ? (alertsRes.value.data.alerts ?? []) : []
+    const approvals =
+      approvalsRes.status === 'fulfilled' ? (approvalsRes.value.data.approvals ?? []) : []
+    const since = Date.now() - DAY_MS
+    setHosts(nodes.length)
+    setOnline(nodes.filter((node) => node.status === 'online').length)
+    setFailed(
+      tasks.filter(
+        (task) => task.status === 'failed' && new Date(task.updated_at).getTime() >= since,
+      ).length,
+    )
+    setFiring(alerts.filter((alert) => alert.state === 'firing').length)
+    setPending(approvals.filter((row) => row.status === 'pending').length)
+    const next: GuideStep[] = [
+      {
+        title: '创建加入令牌',
+        detail: '在目标主机上安装并启动 opsx-agent，用一次性令牌把它接入平台。',
+        to: '/tokens',
+        action: '去创建令牌',
+        done: tokens.length > 0 || nodes.length > 0,
+      },
+      {
+        title: '确认主机在线',
+        detail: '服务器列表里出现在线主机后，再按需要做基线。',
+        to: '/nodes',
+        action: '查看服务器',
+        done: nodes.some((node) => node.status === 'online'),
+      },
+      {
+        title: '部署第一个实例',
+        detail: '从软件目录或安装包选择一个服务，部署到已经在线的主机。',
+        to: '/instances',
+        action: '去部署',
+        done: deployments.length > 0,
+      },
+      {
+        title: '确认运行结果',
+        detail: '到任务里看这次部署是否成功，需要排障时再打开实时日志。',
+        to: '/tasks',
+        action: '查看任务',
+        done: tasks.some((task) => task.status === 'succeeded'),
+      },
+    ]
+    setSteps(next)
+    if (!guideInitRef.current) {
+      guideInitRef.current = true
+      if (next.every((step) => step.done)) setGuideOpen(false)
+    }
+    setUpdatedAt(new Date())
+    if (!quiet) setLoading(false)
+  }, [])
 
   useEffect(() => {
-    let cancelled = false
-    Promise.allSettled([
-      listNodes(),
-      listTokens(),
-      listDeployments(),
-      listTasks(),
-      listAlerts(),
-      listApprovals(),
-    ]).then(([nodesRes, tokensRes, deploymentsRes, tasksRes, alertsRes, approvalsRes]) => {
-      if (cancelled) return
-      const nodes = nodesRes.status === 'fulfilled' ? (nodesRes.value.data.nodes ?? []) : []
-      const tokens = tokensRes.status === 'fulfilled' ? (tokensRes.value.data.tokens ?? []) : []
-      const deployments =
-        deploymentsRes.status === 'fulfilled' ? (deploymentsRes.value.data.deployments ?? []) : []
-      const tasks = tasksRes.status === 'fulfilled' ? (tasksRes.value.data.tasks ?? []) : []
-      const alerts = alertsRes.status === 'fulfilled' ? (alertsRes.value.data.alerts ?? []) : []
-      const approvals =
-        approvalsRes.status === 'fulfilled' ? (approvalsRes.value.data.approvals ?? []) : []
-      const since = Date.now() - DAY_MS
-      setHosts(nodes.length)
-      setOnline(nodes.filter((node) => node.status === 'online').length)
-      setFailed(
-        tasks.filter(
-          (task) => task.status === 'failed' && new Date(task.updated_at).getTime() >= since,
-        ).length,
-      )
-      setFiring(alerts.filter((alert) => alert.state === 'firing').length)
-      setPending(approvals.filter((row) => row.status === 'pending').length)
-      const next: GuideStep[] = [
-        {
-          title: '创建加入令牌',
-          detail: '在目标主机上安装并启动 opsx-agent，用一次性令牌把它接入平台。',
-          to: '/tokens',
-          action: '去创建令牌',
-          done: tokens.length > 0 || nodes.length > 0,
-        },
-        {
-          title: '确认主机在线',
-          detail: '服务器列表里出现在线主机后，再按需要做基线。',
-          to: '/nodes',
-          action: '查看服务器',
-          done: nodes.some((node) => node.status === 'online'),
-        },
-        {
-          title: '部署第一个实例',
-          detail: '从软件目录或安装包选择一个服务，部署到已经在线的主机。',
-          to: '/instances',
-          action: '去部署',
-          done: deployments.length > 0,
-        },
-        {
-          title: '确认运行结果',
-          detail: '到任务里看这次部署是否成功，需要排障时再打开实时日志。',
-          to: '/tasks',
-          action: '查看任务',
-          done: tasks.some((task) => task.status === 'succeeded'),
-        },
-      ]
-      setSteps(next)
-      if (next.every((step) => step.done)) setGuideOpen(false)
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [])
+    void load(false)
+  }, [load])
 
   const cards = [
     { label: '在线主机', value: hosts === 0 ? '0' : `${online} / ${hosts}`, to: '/nodes' },
@@ -106,6 +115,25 @@ export default function Overview() {
 
   return (
     <div>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          marginBottom: 16,
+          gap: 12,
+          flexWrap: 'wrap',
+        }}
+      >
+        <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>概览</h1>
+        <AutoRefreshControl
+          onRefresh={load}
+          loading={loading}
+          updatedAt={updatedAt}
+          storageKey="opsx.refresh.overview"
+          defaultIntervalMs={15_000}
+        />
+      </div>
       <Row gutter={[16, 16]}>
         {cards.map((card) => (
           <Col key={card.label} xs={24} sm={12} lg={6}>

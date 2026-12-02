@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Alert, Button, Card, Col, Progress, Row, Segmented, Select, Space, Statistic, message } from 'antd'
+import { Alert, Card, Col, Progress, Row, Segmented, Select, Space, Statistic, message } from 'antd'
 import ReactECharts from 'echarts-for-react'
 import axios from 'axios'
 import {
@@ -10,8 +10,7 @@ import {
   type QueryResponse,
   type RangeQueryResponse,
 } from '../api/client'
-
-const REFRESH_INTERVAL_MS = 15_000
+import AutoRefreshControl, { METRIC_TIME_RANGES } from '../components/AutoRefreshControl'
 
 const ALL_HOSTS = ''
 
@@ -113,11 +112,7 @@ const BOARD_CHARTS: Record<
   ],
 }
 
-const RANGES = [
-  { label: '近 1 小时', seconds: 3600, step: '60s' },
-  { label: '近 6 小时', seconds: 6 * 3600, step: '300s' },
-  { label: '近 24 小时', seconds: 24 * 3600, step: '900s' },
-]
+const RANGES = METRIC_TIME_RANGES
 
 interface Stats {
   online: number
@@ -181,6 +176,7 @@ function TrendChart({
   series,
   rangeSeconds,
   step,
+  refreshTick,
 }: {
   title: string
   unit: string
@@ -188,6 +184,7 @@ function TrendChart({
   series: readonly { name: string; query: string; color: string }[]
   rangeSeconds: number
   step: string
+  refreshTick: number
 }) {
   const [data, setData] = useState<Record<string, [number, number][]>>({})
   const [empty, setEmpty] = useState(false)
@@ -217,9 +214,7 @@ function TrendChart({
 
   useEffect(() => {
     void load()
-    const timer = setInterval(() => void load(), REFRESH_INTERVAL_MS)
-    return () => clearInterval(timer)
-  }, [load])
+  }, [load, refreshTick])
 
   const option = {
     backgroundColor: 'transparent',
@@ -265,7 +260,8 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(false)
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
   const [metricsDisabled, setMetricsDisabled] = useState(false)
-  const [rangeIdx, setRangeIdx] = useState(0)
+  const [rangeIdx, setRangeIdx] = useState(2)
+  const [refreshTick, setRefreshTick] = useState(0)
   const [board, setBoard] = useState<Board>('主机')
   const [nodes, setNodes] = useState<NodeView[]>([])
   const [hostId, setHostId] = useState(ALL_HOSTS)
@@ -273,64 +269,73 @@ export default function Dashboard() {
   const queries = useMemo(() => hostQueries(hostId), [hostId])
   const trends = useMemo(() => hostTrends(queries), [queries])
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    const [nodesRes, cpuRes, memRes, diskRes] = await Promise.allSettled([
-      listNodes(),
-      queryMetrics(queries.cpu),
-      queryMetrics(queries.mem),
-      queryMetrics(queries.disk),
-    ])
+  const load = useCallback(
+    async (quiet = false) => {
+      if (!quiet) setLoading(true)
+      const [nodesRes, cpuRes, memRes, diskRes] = await Promise.allSettled([
+        listNodes(),
+        queryMetrics(queries.cpu),
+        queryMetrics(queries.mem),
+        queryMetrics(queries.disk),
+      ])
 
-    let anyFailed = false
-    let disabled = false
-    const next: Stats = { ...EMPTY_STATS }
+      let anyFailed = false
+      let disabled = false
+      const next: Stats = { ...EMPTY_STATS }
 
-    if (nodesRes.status === 'fulfilled') {
-      const listed = nodesRes.value.data.nodes ?? []
-      setNodes(listed)
-      next.total = listed.length
-      next.online = listed.filter((n) => n.status === 'online').length
-      if (hostId && !listed.some((n) => n.id === hostId)) {
-        setHostId(ALL_HOSTS)
-      }
-    } else {
-      anyFailed = true
-    }
-
-    const metricResults = [
-      ['cpu', cpuRes],
-      ['mem', memRes],
-      ['disk', diskRes],
-    ] as const
-    for (const [key, res] of metricResults) {
-      if (res.status === 'fulfilled') {
-        next[key] = firstScalar(res.value.data)
+      if (nodesRes.status === 'fulfilled') {
+        const listed = nodesRes.value.data.nodes ?? []
+        setNodes(listed)
+        next.total = listed.length
+        next.online = listed.filter((n) => n.status === 'online').length
+        if (hostId && !listed.some((n) => n.id === hostId)) {
+          setHostId(ALL_HOSTS)
+        }
       } else {
         anyFailed = true
-        if (axios.isAxiosError(res.reason) && res.reason.response?.status === 501) {
-          disabled = true
+      }
+
+      const metricResults = [
+        ['cpu', cpuRes],
+        ['mem', memRes],
+        ['disk', diskRes],
+      ] as const
+      for (const [key, res] of metricResults) {
+        if (res.status === 'fulfilled') {
+          next[key] = firstScalar(res.value.data)
+        } else {
+          anyFailed = true
+          if (axios.isAxiosError(res.reason) && res.reason.response?.status === 501) {
+            disabled = true
+          }
         }
       }
-    }
 
-    setStats(next)
-    setMetricsDisabled(disabled)
-    setUpdatedAt(new Date())
-    if (anyFailed && !warnedRef.current) {
-      warnedRef.current = true
-      messageApi.warning('部分数据加载失败，将自动重试')
-    } else if (!anyFailed) {
-      warnedRef.current = false
-    }
-    setLoading(false)
-  }, [hostId, messageApi, queries])
+      setStats(next)
+      setMetricsDisabled(disabled)
+      setUpdatedAt(new Date())
+      if (anyFailed && !warnedRef.current) {
+        warnedRef.current = true
+        messageApi.warning('部分数据加载失败，将自动重试')
+      } else if (!anyFailed) {
+        warnedRef.current = false
+      }
+      if (!quiet) setLoading(false)
+    },
+    [hostId, messageApi, queries],
+  )
 
   useEffect(() => {
-    void load()
-    const timer = setInterval(() => void load(), REFRESH_INTERVAL_MS)
-    return () => clearInterval(timer)
+    void load(false)
   }, [load])
+
+  const handleRefresh = useCallback(
+    async (quiet: boolean) => {
+      setRefreshTick((t) => t + 1)
+      await load(quiet)
+    },
+    [load],
+  )
 
   const range = RANGES[rangeIdx]
   const scopeText = hostScopeText(nodes, hostId)
@@ -381,13 +386,13 @@ export default function Dashboard() {
             value={RANGES[rangeIdx].label}
             onChange={(v) => setRangeIdx(RANGES.findIndex((r) => r.label === v))}
           />
-          <span style={{ fontSize: 12, color: '#6b7280' }}>
-            {updatedAt ? `最后更新 ${updatedAt.toLocaleTimeString('zh-CN', { hour12: false })}` : ''}
-            {' · 每 15 秒自动刷新'}
-          </span>
-          <Button onClick={() => void load()} loading={loading}>
-            刷新
-          </Button>
+          <AutoRefreshControl
+            onRefresh={handleRefresh}
+            loading={loading}
+            updatedAt={updatedAt}
+            storageKey="opsx.refresh.dashboard"
+            defaultIntervalMs={15_000}
+          />
         </Space>
       </div>
 
@@ -410,6 +415,7 @@ export default function Dashboard() {
                 series={[{ name: chart.name, query: chart.query, color: chart.color }]}
                 rangeSeconds={range.seconds}
                 step={range.step}
+                refreshTick={refreshTick}
               />
             </Col>
           ))}
@@ -451,6 +457,7 @@ export default function Dashboard() {
               series={t.series}
               rangeSeconds={range.seconds}
               step={range.step}
+              refreshTick={refreshTick}
             />
           </Col>
         ))}

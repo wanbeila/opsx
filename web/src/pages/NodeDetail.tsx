@@ -11,6 +11,7 @@ import {
   Popconfirm,
   Progress,
   Row,
+  Segmented,
   Space,
   Spin,
   Statistic,
@@ -40,6 +41,7 @@ import {
   type NodeDetail as NodeDetailType,
   type RangeQueryResponse,
 } from '../api/client'
+import AutoRefreshControl, { METRIC_TIME_RANGES } from '../components/AutoRefreshControl'
 
 // Chart point: [unixMillis, value].
 type ChartPoint = [number, number]
@@ -49,7 +51,6 @@ interface HistoryEntry {
   facts: FactsView
 }
 
-const HOUR_MS = 3_600_000
 const DAY_MS = 86_400_000
 
 const subTextStyle: React.CSSProperties = { marginTop: 8, fontSize: 12, color: '#6b7280' }
@@ -204,6 +205,8 @@ function OverviewTab({
   memPoints,
   loadLatest,
   metricsDisabled,
+  rangeIdx,
+  onRangeChange,
 }: {
   node: NodeDetailType
   facts: FactsView | null
@@ -211,7 +214,10 @@ function OverviewTab({
   memPoints: ChartPoint[]
   loadLatest: number | null
   metricsDisabled: boolean
+  rangeIdx: number
+  onRangeChange: (idx: number) => void
 }) {
+  const rangeLabel = METRIC_TIME_RANGES[rangeIdx]?.label ?? '近 1 小时'
   const cpuLatest = lastValue(cpuPoints)
   const memLatest = lastValue(memPoints)
   const biggestDisk = useMemo(() => {
@@ -286,9 +292,21 @@ function OverviewTab({
         </Col>
       </Row>
 
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 12 }}>
+        <Segmented
+          size="small"
+          options={METRIC_TIME_RANGES.map((r) => r.label)}
+          value={rangeLabel}
+          onChange={(v) => {
+            const idx = METRIC_TIME_RANGES.findIndex((r) => r.label === v)
+            if (idx >= 0) onRangeChange(idx)
+          }}
+        />
+      </div>
+
       <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
         <Col xs={24} lg={12}>
-          <Card title="CPU 趋势（近 1 小时）">
+          <Card title={`CPU 趋势（${rangeLabel}）`}>
             {cpuPoints.length > 0 ? (
               <ReactECharts
                 option={trendOption(cpuPoints, '#5e6ad2', 'CPU 使用率')}
@@ -305,7 +323,7 @@ function OverviewTab({
           </Card>
         </Col>
         <Col xs={24} lg={12}>
-          <Card title="内存趋势（近 1 小时）">
+          <Card title={`内存趋势（${rangeLabel}）`}>
             {memPoints.length > 0 ? (
               <ReactECharts
                 option={trendOption(memPoints, '#16a34a', '内存使用率')}
@@ -793,7 +811,10 @@ export default function NodeDetail() {
   const [memPoints, setMemPoints] = useState<ChartPoint[]>([])
   const [loadLatest, setLoadLatest] = useState<number | null>(null)
   const [metricsDisabled, setMetricsDisabled] = useState(false)
+  const [rangeIdx, setRangeIdx] = useState(2)
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const [loadFailed, setLoadFailed] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [role, setRole] = useState('')
@@ -804,85 +825,86 @@ export default function NodeDetail() {
       .catch(() => setRole(''))
   }, [])
 
-  const loadAll = useCallback(async () => {
-    if (!id) return
-    setLoading(true)
-    setLoadFailed(false)
+  const loadAll = useCallback(
+    async (quiet = false) => {
+      if (!id) return
+      if (!quiet) {
+        setRefreshing(true)
+        setLoadFailed(false)
+      }
 
-    let detail: NodeDetailType
-    try {
-      const res = await getNode(id)
-      detail = res.data
-    } catch (err) {
-      notifyError(messageApi, err, '加载节点详情失败')
-      setLoadFailed(true)
+      let detail: NodeDetailType
+      try {
+        const res = await getNode(id)
+        detail = res.data
+      } catch (err) {
+        if (!quiet) {
+          notifyError(messageApi, err, '加载节点详情失败')
+          setLoadFailed(true)
+          setRefreshing(false)
+        }
+        setLoading(false)
+        return
+      }
+      setNode(detail)
       setLoading(false)
-      return
-    }
-    setNode(detail)
-    setLoading(false)
 
-    const end = new Date()
-    const start = new Date(end.getTime() - HOUR_MS)
-    const startISO = start.toISOString()
-    const endISO = end.toISOString()
-    const sel = `{node_id="${promLabelValue(id)}"}`
-    // Same series as the dashboard, scoped to this node via the node_id label.
-    const cpuQuery = `100 - avg(cpu_usage_idle${sel})`
-    const memQuery = `100 * (1 - sum(mem_available_bytes${sel}) / sum(mem_total_bytes${sel}))`
-    const loadQuery = `load1${sel}`
+      const range = METRIC_TIME_RANGES[rangeIdx] ?? METRIC_TIME_RANGES[2]
+      const end = new Date()
+      const start = new Date(end.getTime() - range.seconds * 1000)
+      const startISO = start.toISOString()
+      const endISO = end.toISOString()
+      const sel = `{node_id="${promLabelValue(id)}"}`
+      // Same series as the dashboard, scoped to this node via the node_id label.
+      const cpuQuery = `100 - avg(cpu_usage_idle${sel})`
+      const memQuery = `100 * (1 - sum(mem_available_bytes${sel}) / sum(mem_total_bytes${sel}))`
+      const loadQuery = `load1${sel}`
 
-    const [factsRes, historyRes, cpuRes, memRes, loadRes] = await Promise.allSettled([
-      getNodeFacts(id),
-      getNodeFactsHistory(id),
-      queryMetricsRange(cpuQuery, startISO, endISO, '60s'),
-      queryMetricsRange(memQuery, startISO, endISO, '60s'),
-      queryMetricsRange(loadQuery, startISO, endISO, '60s'),
-    ])
+      const [factsRes, historyRes, cpuRes, memRes, loadRes] = await Promise.allSettled([
+        getNodeFacts(id),
+        getNodeFactsHistory(id),
+        queryMetricsRange(cpuQuery, startISO, endISO, range.step),
+        queryMetricsRange(memQuery, startISO, endISO, range.step),
+        queryMetricsRange(loadQuery, startISO, endISO, range.step),
+      ])
 
-    if (factsRes.status === 'fulfilled') {
-      setFacts(factsRes.value.data)
-      setFactsMissing(false)
-    } else if (axios.isAxiosError(factsRes.reason) && factsRes.reason.response?.status === 404) {
-      setFacts(null)
-      setFactsMissing(true)
-    } else {
-      notifyError(messageApi, factsRes.reason, '加载主机信息失败')
-    }
+      if (factsRes.status === 'fulfilled') {
+        setFacts(factsRes.value.data)
+        setFactsMissing(false)
+      } else if (axios.isAxiosError(factsRes.reason) && factsRes.reason.response?.status === 404) {
+        setFacts(null)
+        setFactsMissing(true)
+      } else if (!quiet) {
+        notifyError(messageApi, factsRes.reason, '加载主机信息失败')
+      }
 
-    if (historyRes.status === 'fulfilled') {
-      setHistory(historyRes.value.data.history ?? [])
-    } else {
-      setHistory([])
-      notifyError(messageApi, historyRes.reason, '加载变更历史失败')
-    }
+      if (historyRes.status === 'fulfilled') {
+        setHistory(historyRes.value.data.history ?? [])
+      } else if (!quiet) {
+        setHistory([])
+        notifyError(messageApi, historyRes.reason, '加载变更历史失败')
+      }
 
-    const metricResults = [cpuRes, memRes, loadRes]
-    const is501 = (r: PromiseSettledResult<unknown>) =>
-      r.status === 'rejected' && axios.isAxiosError(r.reason) && r.reason.response?.status === 501
-    setMetricsDisabled(metricResults.every(is501))
-    if (cpuRes.status === 'fulfilled') setCpuPoints(matrixPoints(cpuRes.value.data, true))
-    if (memRes.status === 'fulfilled') setMemPoints(matrixPoints(memRes.value.data, true))
-    if (loadRes.status === 'fulfilled') setLoadLatest(lastValue(matrixPoints(loadRes.value.data)))
-    const firstErr = metricResults.find((r) => r.status === 'rejected' && !is501(r))
-    if (firstErr && firstErr.status === 'rejected') {
-      notifyError(messageApi, firstErr.reason, '加载监控指标失败')
-    }
-  }, [id, messageApi])
+      const metricResults = [cpuRes, memRes, loadRes]
+      const is501 = (r: PromiseSettledResult<unknown>) =>
+        r.status === 'rejected' && axios.isAxiosError(r.reason) && r.reason.response?.status === 501
+      setMetricsDisabled(metricResults.every(is501))
+      if (cpuRes.status === 'fulfilled') setCpuPoints(matrixPoints(cpuRes.value.data, true))
+      if (memRes.status === 'fulfilled') setMemPoints(matrixPoints(memRes.value.data, true))
+      if (loadRes.status === 'fulfilled') setLoadLatest(lastValue(matrixPoints(loadRes.value.data)))
+      const firstErr = metricResults.find((r) => r.status === 'rejected' && !is501(r))
+      if (!quiet && firstErr && firstErr.status === 'rejected') {
+        notifyError(messageApi, firstErr.reason, '加载监控指标失败')
+      }
+      setUpdatedAt(new Date())
+      if (!quiet) setRefreshing(false)
+    },
+    [id, messageApi, rangeIdx],
+  )
 
   useEffect(() => {
-    void loadAll()
+    void loadAll(false)
   }, [loadAll])
-
-  useEffect(() => {
-    if (!id) return
-    const timer = window.setInterval(() => {
-      void getNode(id)
-        .then((res) => setNode(res.data))
-        .catch(() => {})
-    }, 5000)
-    return () => window.clearInterval(timer)
-  }, [id])
 
   const handleDelete = async () => {
     if (!id) return
@@ -951,9 +973,13 @@ export default function NodeDetail() {
           </div>
         </div>
         <Space wrap>
-          <Button onClick={() => void loadAll()} loading={loading}>
-            刷新
-          </Button>
+          <AutoRefreshControl
+            onRefresh={loadAll}
+            loading={refreshing}
+            updatedAt={updatedAt}
+            storageKey="opsx.refresh.node_detail"
+            defaultIntervalMs={15_000}
+          />
           <Button onClick={() => navigate(`/logs?node_id=${encodeURIComponent(node.id)}`)}>查看日志</Button>
           {canOpenTerminal(role) && (
             <>
@@ -1008,6 +1034,8 @@ export default function NodeDetail() {
                 memPoints={memPoints}
                 loadLatest={loadLatest}
                 metricsDisabled={metricsDisabled}
+                rangeIdx={rangeIdx}
+                onRangeChange={setRangeIdx}
               />
             ),
           },
