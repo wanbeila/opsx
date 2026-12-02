@@ -7,10 +7,10 @@ import {
   Input,
   Modal,
   Popconfirm,
+  Segmented,
   Select,
   Space,
   Table,
-  Tabs,
   Tag,
   Typography,
   message,
@@ -384,9 +384,18 @@ export default function Tokens() {
           justifyContent: 'space-between',
           alignItems: 'center',
           marginBottom: 16,
+          flexWrap: 'wrap',
+          gap: 12,
         }}
       >
-        <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>令牌管理</h1>
+        <Segmented
+          value={activeTab}
+          onChange={(v) => setActiveTab(String(v))}
+          options={[
+            { value: 'join', label: `节点加入令牌（${tokens.length}）` },
+            { value: 'api', label: `API Token（${apiTokens.length}）` },
+          ]}
+        />
         <Space>
           <Button
             onClick={() => {
@@ -409,48 +418,33 @@ export default function Tokens() {
         </Space>
       </div>
 
-      <Tabs
-        activeKey={activeTab}
-        onChange={setActiveTab}
-        items={[
-          {
-            key: 'join',
-            label: `节点加入令牌（${tokens.length}）`,
-            children: (
-              <Table<TokenView>
-                rowKey="id"
-                columns={columns}
-                dataSource={tokens}
-                loading={loading}
-                pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 个` }}
-                scroll={{ x: 730, y: TABLE_SCROLL_Y }}
-              />
-            ),
-          },
-          {
-            key: 'api',
-            label: `指标 API Token（${apiTokens.length}）`,
-            children: (
-              <div>
-                <Alert
-                  type="info"
-                  showIcon
-                  style={{ marginBottom: 12 }}
-                  message="用于业务系统/采集器调用 /api/v1/remote_write、/api/v1/otlp/v1/metrics（需 metrics.write）或 Prometheus 兼容查询 /api/v1/prom/api/v1/*（需 metrics.read）。"
-                />
-                <Table<APITokenView>
-                  rowKey="id"
-                  columns={apiTokenColumns}
-                  dataSource={apiTokens}
-                  loading={apiLoading}
-                  pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 个` }}
-                  scroll={{ x: 760, y: TABLE_SCROLL_Y }}
-                />
-              </div>
-            ),
-          },
-        ]}
-      />
+      {activeTab === 'join' ? (
+        <Table<TokenView>
+          rowKey="id"
+          columns={columns}
+          dataSource={tokens}
+          loading={loading}
+          pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 个` }}
+          scroll={{ x: 730, y: TABLE_SCROLL_Y }}
+        />
+      ) : (
+        <div>
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="支持按最小作用域签发 API Token：store.submit（MCP / CI 提交应用待审）、metrics.write / metrics.read（指标写入与查询）。"
+          />
+          <Table<APITokenView>
+            rowKey="id"
+            columns={apiTokenColumns}
+            dataSource={apiTokens}
+            loading={apiLoading}
+            pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 个` }}
+            scroll={{ x: 760, y: TABLE_SCROLL_Y }}
+          />
+        </div>
+      )}
 
       <Modal
         open={modalOpen}

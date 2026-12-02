@@ -401,10 +401,14 @@ export default function Settings() {
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
-          marginBottom: 20,
+          marginBottom: 16,
+          gap: 12,
+          flexWrap: 'wrap',
         }}
       >
-        <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>系统设置</h1>
+        <span style={{ fontSize: 13, color: '#6b7280' }}>
+          控制面运行参数、安全策略与外部身份源配置
+        </span>
         <span
           style={{
             fontSize: 12,

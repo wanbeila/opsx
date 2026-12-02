@@ -402,9 +402,13 @@ export default function InstanceBackups() {
           justifyContent: 'space-between',
           alignItems: 'center',
           marginBottom: 16,
+          flexWrap: 'wrap',
+          gap: 12,
         }}
       >
-        <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>实例备份</h1>
+        <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+          管理业务应用实例数据的定时备份计划、校验与一键恢复
+        </Typography.Text>
         <Space>
           <Button
             onClick={() => {

@@ -6,13 +6,14 @@ import { canOpenTerminal, currentUser, listAlerts, logout } from '../api/client'
 import {
   Activity,
   Bell,
-  BookOpen,
   Boxes,
   LayoutDashboard,
   ListChecks,
   LogOut,
   Network,
   Package,
+  PanelLeftClose,
+  PanelLeftOpen,
   ScrollText,
   Server,
   Settings,
@@ -193,6 +194,25 @@ export default function AppLayout() {
   const [role, setRole] = useState('')
   const [firing, setFiring] = useState(0)
   const [openKeys, setOpenKeys] = useState<string[]>(['infra', 'delivery', 'ops'])
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('opsx.sidebar.collapsed') === '1'
+    } catch {
+      return false
+    }
+  })
+
+  const toggleCollapsed = () => {
+    setCollapsed((prev) => {
+      const next = !prev
+      try {
+        window.localStorage.setItem('opsx.sidebar.collapsed', next ? '1' : '0')
+      } catch {
+        // ignore storage errors
+      }
+      return next
+    })
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -351,6 +371,10 @@ export default function AppLayout() {
     <Layout style={{ height: '100vh', overflow: 'hidden' }}>
       <Sider
         width={228}
+        collapsedWidth={64}
+        collapsible
+        collapsed={collapsed}
+        trigger={null}
         style={{
           background: '#ffffff',
           borderRight: '1px solid #eef0f3',
@@ -360,9 +384,10 @@ export default function AppLayout() {
       >
         <div
           style={{
-            padding: '20px 20px 16px',
+            padding: collapsed ? '20px 0 16px' : '20px 20px 16px',
             display: 'flex',
             alignItems: 'center',
+            justifyContent: collapsed ? 'center' : 'flex-start',
             gap: 10,
           }}
         >
@@ -379,19 +404,24 @@ export default function AppLayout() {
               fontWeight: 700,
               fontSize: 15,
               boxShadow: '0 2px 6px rgba(94,106,210,0.35)',
+              flexShrink: 0,
             }}
           >
             o
           </div>
-          <span style={{ fontSize: 17, fontWeight: 650, letterSpacing: '-0.02em', color: '#18181b' }}>
-            opsx
-          </span>
-          <span style={{ marginLeft: 'auto', fontSize: 11, color: '#9ca3af' }}>v0.2</span>
+          {!collapsed && (
+            <>
+              <span style={{ fontSize: 17, fontWeight: 650, letterSpacing: '-0.02em', color: '#18181b' }}>
+                opsx
+              </span>
+              <span style={{ marginLeft: 'auto', fontSize: 11, color: '#9ca3af' }}>v0.2</span>
+            </>
+          )}
         </div>
         <Menu
           mode="inline"
           selectedKeys={[selectedKey]}
-          openKeys={openKeys}
+          openKeys={collapsed ? undefined : openKeys}
           onOpenChange={(keys) => setOpenKeys(keys)}
           items={menu}
           onClick={({ key }) => {
@@ -413,9 +443,30 @@ export default function AppLayout() {
             justifyContent: 'space-between',
           }}
         >
-          <span style={{ fontSize: 16, fontWeight: 600, letterSpacing: '-0.01em', color: '#18181b' }}>
-            {resolvePageTitle(pathname, selectedKey)}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <button
+              type="button"
+              onClick={toggleCollapsed}
+              title={collapsed ? '展开侧边栏' : '收起侧边栏'}
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: 8,
+                border: '1px solid #eef0f3',
+                background: '#fff',
+                color: '#6b7280',
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+            </button>
+            <span style={{ fontSize: 16, fontWeight: 600, letterSpacing: '-0.01em', color: '#18181b' }}>
+              {resolvePageTitle(pathname, selectedKey)}
+            </span>
+          </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <button
               type="button"
@@ -432,7 +483,7 @@ export default function AppLayout() {
                 justifyContent: 'center',
                 position: 'relative',
               }}
-              title={firing > 0 ? `${firing} 条告警` : '告警'}
+              title={firing > 0 ? `${firing} 条活跃告警` : '告警管理'}
               onClick={() => navigate('/alerts')}
             >
               <Bell size={16} />
@@ -449,25 +500,6 @@ export default function AppLayout() {
                   }}
                 />
               )}
-            </button>
-            <button
-              type="button"
-              style={{
-                width: 36,
-                height: 36,
-                borderRadius: 8,
-                border: '1px solid #eef0f3',
-                background: '#fff',
-                color: '#6b7280',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-              title="概览"
-              onClick={() => navigate('/overview')}
-            >
-              <BookOpen size={16} />
             </button>
             <Dropdown
               menu={{

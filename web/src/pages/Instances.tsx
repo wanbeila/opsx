@@ -51,6 +51,7 @@ import {
 } from '../api/client'
 import { asRecord, asStringList, yamlField } from '../lib/yamlmini'
 import { TABLE_SCROLL_Y } from '../layout'
+import AutoRefreshControl from '../components/AutoRefreshControl'
 import { InstanceDriftPanel } from './Drift'
 
 // Per-node rollout state (store.DeploymentNode.Status).
@@ -1230,12 +1231,13 @@ export default function Instances() {
             onChange={setStatusFilter}
             options={statusFilterOptions}
           />
-          <Button onClick={() => refresh()}>刷新</Button>
-          {lastRefresh && (
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              上次刷新 {lastRefresh.toLocaleTimeString('zh-CN', { hour12: false })}
-            </Typography.Text>
-          )}
+          <AutoRefreshControl
+            onRefresh={refresh}
+            loading={loading}
+            updatedAt={lastRefresh}
+            storageKey="opsx.refresh.instances"
+            defaultIntervalMs={15_000}
+          />
         </Space>
       </Card>
 

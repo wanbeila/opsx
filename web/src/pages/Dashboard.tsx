@@ -357,16 +357,13 @@ export default function Dashboard() {
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
-          marginBottom: 24,
-          gap: 16,
+          marginBottom: 16,
+          gap: 12,
           flexWrap: 'wrap',
         }}
       >
-        <div>
-          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>监控看板</h1>
-          {board === '主机' ? (
-            <div style={{ marginTop: 4, fontSize: 13, color: '#6b7280' }}>当前显示：{scopeText}</div>
-          ) : null}
+        <div style={{ fontSize: 13, color: '#6b7280' }}>
+          {board === '主机' ? `当前主机：${scopeText}` : '控制面服务自身监控指标'}
         </div>
         <Space wrap>
           <Segmented options={[...BOARD_OPTIONS]} value={board} onChange={(v) => setBoard(v as Board)} />

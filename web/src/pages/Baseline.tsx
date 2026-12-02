@@ -469,9 +469,8 @@ export default function Baseline() {
   return (
     <div>
       {contextHolder}
-      <div style={{ marginBottom: 16 }}>
-        <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>服务器基线</h1>
-        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+      <div style={{ marginBottom: 12 }}>
+        <Typography.Text type="secondary" style={{ fontSize: 13 }}>
           {pkgMeta
             ? `内置包 ${pkgMeta.name ?? 'server-baseline'} · 版本 ${pkgMeta.version ?? '-'}-${pkgMeta.revision ?? '-'} · 信任级别 ${pkgMeta.trust ?? 'builtin'}`
             : 'scope:node 内置基线包'}

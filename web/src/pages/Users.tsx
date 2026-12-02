@@ -164,7 +164,6 @@ export default function Users() {
         }}
       >
         <Space>
-          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>用户与角色</h1>
           <Tag color={separation === 'on' ? 'success' : 'default'}>
             三权分立：{separation === 'on' ? '已开启' : '未开启'}
           </Tag>

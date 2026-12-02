@@ -11,11 +11,11 @@ import {
   InputNumber,
   Modal,
   Popconfirm,
+  Segmented,
   Select,
   Space,
   Switch,
   Table,
-  Tabs,
   Tag,
   Typography,
   message,
@@ -417,11 +417,19 @@ export default function Nodes() {
           justifyContent: 'space-between',
           alignItems: 'center',
           marginBottom: 16,
-          gap: 16,
+          gap: 12,
           flexWrap: 'wrap',
         }}
       >
-        <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>服务器管理</h1>
+        <Segmented
+          value={activeTab}
+          onChange={(v) => setActiveTab(String(v))}
+          options={[
+            { value: 'nodes', label: `服务器列表（${nodes.length}）` },
+            { value: 'relays', label: `中继组（${relayGroups.length}）` },
+            { value: 'upgrade', label: 'Agent 升级' },
+          ]}
+        />
         <Space wrap>
           {activeTab === 'nodes' && (
             <>
@@ -473,142 +481,131 @@ export default function Nodes() {
         </Space>
       </div>
 
-      <Tabs
-        activeKey={activeTab}
-        onChange={setActiveTab}
-        items={[
-          {
-            key: 'nodes',
-            label: `服务器列表（${nodes.length}）`,
-            children:
-              !loading && nodes.length === 0 ? (
-                <Empty description="还没有服务器。先创建一个加入令牌，再到主机上安装 opsx-agent。">
-                  <Button type="primary" onClick={() => navigate('/tokens')}>
-                    创建加入令牌
-                  </Button>
-                </Empty>
-              ) : (
-                <Table<NodeView>
-                  rowKey="id"
-                  columns={columns}
-                  dataSource={filtered}
-                  loading={loading}
-                  pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 台` }}
-                  scroll={{ x: 900, y: TABLE_SCROLL_Y }}
+      {activeTab === 'nodes' &&
+        (!loading && nodes.length === 0 ? (
+          <Empty description="还没有服务器。先创建一个加入令牌，或使用 SSH 一键纳管接入主机。">
+            <Space>
+              <Button onClick={() => navigate('/port-forwards?tab=ssh&bootstrap=1')}>
+                SSH 一键纳管
+              </Button>
+              <Button type="primary" onClick={() => navigate('/tokens')}>
+                创建加入令牌
+              </Button>
+            </Space>
+          </Empty>
+        ) : (
+          <Table<NodeView>
+            rowKey="id"
+            columns={columns}
+            dataSource={filtered}
+            loading={loading}
+            pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 台` }}
+            scroll={{ x: 900, y: TABLE_SCROLL_Y }}
+          />
+        ))}
+
+      {activeTab === 'relays' && (
+        <div>
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="为隔离网段配置一级中继地址列表（多地址支持自动故障切换），保存后会主动推送给对应分组的在线 Agent。"
+          />
+          <Table<RelayGroupView>
+            rowKey="name"
+            size="small"
+            columns={relayColumns}
+            dataSource={relayGroups}
+            loading={relayLoading}
+            pagination={false}
+            scroll={{ y: TABLE_SCROLL_Y }}
+          />
+        </div>
+      )}
+
+      {activeTab === 'upgrade' && (
+        <div style={{ display: 'grid', gap: 16 }}>
+          <Alert
+            type="info"
+            showIcon
+            message="人工发起、分批推送 Agent 新版本（D-55）。单批失败超过最大容忍数时自动中止后续批次；节点升级后 5 分钟内连不上将自动回退旧版本。"
+          />
+          <Card title="发起分批升级">
+            <Form<UpgradeFormValues>
+              form={upgradeForm}
+              layout="inline"
+              initialValues={{ batch: 2, max_failures: 0 }}
+              onFinish={() => void handleUpgradeAgents()}
+              style={{ rowGap: 12 }}
+            >
+              <Form.Item
+                name="artifact_id"
+                label="目标制品"
+                rules={[{ required: true, whitespace: true, message: '请选择或输入 Agent 制品 SHA-256' }]}
+              >
+                <Select
+                  showSearch
+                  style={{ width: 320 }}
+                  placeholder="选择已上传的 opsx-agent 制品"
+                  options={artifacts.map((a) => ({
+                    value: a.sha256,
+                    label: `${a.name || a.sha256.slice(0, 12)} (${a.sha256.slice(0, 10)}…)`,
+                  }))}
                 />
-              ),
-          },
-          {
-            key: 'relays',
-            label: `中继组（${relayGroups.length}）`,
-            children: (
-              <div>
-                <Alert
-                  type="info"
-                  showIcon
-                  style={{ marginBottom: 12 }}
-                  message="为隔离网段配置一级中继地址列表（多地址支持自动故障切换），保存后会主动推送给对应分组的在线 Agent。"
-                />
-                <Table<RelayGroupView>
-                  rowKey="name"
-                  size="small"
-                  columns={relayColumns}
-                  dataSource={relayGroups}
-                  loading={relayLoading}
-                  pagination={false}
-                  scroll={{ y: TABLE_SCROLL_Y }}
-                />
-              </div>
-            ),
-          },
-          {
-            key: 'upgrade',
-            label: 'Agent 升级',
-            children: (
-              <div style={{ display: 'grid', gap: 16 }}>
-                <Alert
-                  type="info"
-                  showIcon
-                  message="人工发起、分批推送 Agent 新版本（D-55）。单批失败超过最大容忍数时自动中止后续批次；节点升级后 5 分钟内连不上将自动回退旧版本。"
-                />
-                <Card title="发起分批升级">
-                  <Form<UpgradeFormValues>
-                    form={upgradeForm}
-                    layout="inline"
-                    initialValues={{ batch: 2, max_failures: 0 }}
-                    onFinish={() => void handleUpgradeAgents()}
-                    style={{ rowGap: 12 }}
-                  >
-                    <Form.Item
-                      name="artifact_id"
-                      label="目标制品"
-                      rules={[{ required: true, whitespace: true, message: '请选择或输入 Agent 制品 SHA-256' }]}
-                    >
-                      <Select
-                        showSearch
-                        style={{ width: 320 }}
-                        placeholder="选择已上传的 opsx-agent 制品"
-                        options={artifacts.map((a) => ({
-                          value: a.sha256,
-                          label: `${a.name || a.sha256.slice(0, 12)} (${a.sha256.slice(0, 10)}…)`,
-                        }))}
-                      />
-                    </Form.Item>
-                    <Form.Item name="batch" label="每批台数" rules={[{ required: true }]}>
-                      <InputNumber min={1} max={100} style={{ width: 90 }} />
-                    </Form.Item>
-                    <Form.Item name="max_failures" label="最大允许失败数" rules={[{ required: true }]}>
-                      <InputNumber min={0} max={100} style={{ width: 90 }} />
-                    </Form.Item>
-                    <Form.Item>
-                      <Button type="primary" htmlType="submit" loading={upgrading}>
-                        开始分批升级
-                      </Button>
-                    </Form.Item>
-                  </Form>
-                  {upgradeResult && (
-                    <Alert
-                      style={{ marginTop: 16 }}
-                      type={upgradeResult.stopped ? 'warning' : 'success'}
-                      showIcon
-                      message={`升级状态：${upgradeResult.status}（失败数：${upgradeResult.failed}，是否中止后续批次：${upgradeResult.stopped ? '是' : '否'}）`}
-                    />
-                  )}
-                </Card>
-                <Card title="当前节点 Agent 版本概览">
-                  <Table<NodeView>
-                    rowKey="id"
-                    size="small"
-                    dataSource={nodes}
-                    pagination={false}
-                    columns={[
-                      { title: '主机名', dataIndex: 'hostname' },
-                      { title: '分组', dataIndex: 'group', width: 120 },
-                      { title: 'Agent 版本', dataIndex: 'agent_version', width: 140 },
-                      {
-                        title: '状态',
-                        dataIndex: 'status',
-                        width: 110,
-                        render: (status: string) => {
-                          const presence = nodePresence(status)
-                          return <Badge status={presence.badge} text={presence.text} />
-                        },
-                      },
-                      {
-                        title: '版本提示',
-                        dataIndex: 'outdated',
-                        width: 120,
-                        render: (outdated: boolean) =>
-                          outdated ? <Tag color="warning">建议升级</Tag> : <Tag color="success">最新</Tag>,
-                      },
-                    ]}
-                  />
-                </Card>
-              </div>
-            ),
-          },
-        ]}
-      />
+              </Form.Item>
+              <Form.Item name="batch" label="每批台数" rules={[{ required: true }]}>
+                <InputNumber min={1} max={100} style={{ width: 90 }} />
+              </Form.Item>
+              <Form.Item name="max_failures" label="最大允许失败数" rules={[{ required: true }]}>
+                <InputNumber min={0} max={100} style={{ width: 90 }} />
+              </Form.Item>
+              <Form.Item>
+                <Button type="primary" htmlType="submit" loading={upgrading}>
+                  开始分批升级
+                </Button>
+              </Form.Item>
+            </Form>
+            {upgradeResult && (
+              <Alert
+                style={{ marginTop: 16 }}
+                type={upgradeResult.stopped ? 'warning' : 'success'}
+                showIcon
+                message={`升级状态：${upgradeResult.status}（失败数：${upgradeResult.failed}，是否中止后续批次：${upgradeResult.stopped ? '是' : '否'}）`}
+              />
+            )}
+          </Card>
+          <Card title="当前节点 Agent 版本概览">
+            <Table<NodeView>
+              rowKey="id"
+              size="small"
+              dataSource={nodes}
+              pagination={false}
+              columns={[
+                { title: '主机名', dataIndex: 'hostname' },
+                { title: '分组', dataIndex: 'group', width: 120 },
+                { title: 'Agent 版本', dataIndex: 'agent_version', width: 140 },
+                {
+                  title: '状态',
+                  dataIndex: 'status',
+                  width: 110,
+                  render: (status: string) => {
+                    const presence = nodePresence(status)
+                    return <Badge status={presence.badge} text={presence.text} />
+                  },
+                },
+                {
+                  title: '版本提示',
+                  dataIndex: 'outdated',
+                  width: 120,
+                  render: (outdated: boolean) =>
+                    outdated ? <Tag color="warning">建议升级</Tag> : <Tag color="success">最新</Tag>,
+                },
+              ]}
+            />
+          </Card>
+        </div>
+      )}
 
       <Modal
         title={relayEditing ? '编辑中继组' : '新建中继组'}

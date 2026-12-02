@@ -130,6 +130,7 @@ export default function Catalog() {
   const [category, setCategory] = useState('all')
   const [keyword, setKeyword] = useState('')
   const [items, setItems] = useState<CatalogItem[]>([])
+  const [allExportItems, setAllExportItems] = useState<CatalogItem[]>([])
   const [loading, setLoading] = useState(false)
   const [install, setInstall] = useState<CatalogItem | null>(null)
   const [detailApp, setDetailApp] = useState<CatalogItem | null>(null)
@@ -158,8 +159,13 @@ export default function Catalog() {
     async (nextArch = arch) => {
       setLoading(true)
       try {
-        const res = await listCatalog(nextArch)
-        setItems(res.data.catalog ?? [])
+        const [res, allRes] = await Promise.all([
+          listCatalog(nextArch),
+          nextArch === 'all' ? Promise.resolve(null) : listCatalog('all'),
+        ])
+        const nextItems = res.data.catalog ?? []
+        setItems(nextItems)
+        setAllExportItems(allRes ? (allRes.data.catalog ?? []) : nextItems)
       } catch (err) {
         notifyError(messageApi, err, '加载应用商店失败')
       } finally {
@@ -298,6 +304,29 @@ export default function Catalog() {
     } finally {
       setMintingToken(false)
     }
+  }
+
+  const supportsExportArch = useCallback(
+    (it: CatalogItem, targetArch: string) => {
+      if (!it.platforms || it.platforms.length === 0) return true
+      return it.platforms.includes(`linux/${targetArch}`) || it.platforms.includes(targetArch)
+    },
+    [],
+  )
+
+  const compatibleExportItems = useMemo(
+    () => allExportItems.filter((it) => supportsExportArch(it, exportArch)),
+    [allExportItems, exportArch, supportsExportArch],
+  )
+
+  const handleExportArchChange = (nextArch: string) => {
+    setExportArch(nextArch)
+    setExportSelected((prev) =>
+      prev.filter((id) => {
+        const found = allExportItems.find((i) => i.package_id === id)
+        return found ? supportsExportArch(found, nextArch) : false
+      }),
+    )
   }
 
   const handleExportOffline = async () => {
@@ -476,13 +505,12 @@ opsx store status`
         }}
       >
         <div>
-          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>应用商店</h1>
-          <div style={{ marginTop: 6, color: '#6b7280', fontSize: 13 }}>
-            统一管理运行环境、基础组件与团队应用。团队可通过 MCP 或 CI 提交新版本，经人工审核批准后正式上架；镜像托管于华为云 SWR 等外部仓库。
-          </div>
+          <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+            统一管理运行环境、基础组件与团队应用；支持 MCP / CI 提交与人工审核上架，镜像托管于外部 OCI 仓库（华为云 SWR / 阿里云 ACR / 腾讯云 TCR / Harbor）。
+          </Typography.Text>
         </div>
         <Space wrap>
-          <Button onClick={() => navigate('/registries')}>镜像仓库（SWR）</Button>
+          <Button onClick={() => navigate('/registries')}>镜像仓库配置</Button>
           <Button type="primary" onClick={openSubmitApp}>
             + 提交应用审核
           </Button>
@@ -811,15 +839,19 @@ opsx store status`
                         <Space size={6}>
                           <Button
                             size="small"
-                            onClick={() => setExportSelected(items.map((i) => i.package_id))}
+                            onClick={() =>
+                              setExportSelected(compatibleExportItems.map((i) => i.package_id))
+                            }
                           >
-                            全选 ({items.length})
+                            全选兼容 ({compatibleExportItems.length})
                           </Button>
                           <Button
                             size="small"
                             onClick={() =>
                               setExportSelected(
-                                items.filter((i) => i.category === 'app').map((i) => i.package_id),
+                                compatibleExportItems
+                                  .filter((i) => i.category === 'app')
+                                  .map((i) => i.package_id),
                               )
                             }
                           >
@@ -836,7 +868,7 @@ opsx store status`
                           <Typography.Text strong>目标运行架构：</Typography.Text>
                           <Segmented
                             value={exportArch}
-                            onChange={(v) => setExportArch(String(v))}
+                            onChange={(v) => handleExportArchChange(String(v))}
                             options={[
                               { value: 'amd64', label: 'linux/amd64' },
                               { value: 'arm64', label: 'linux/arm64' },
@@ -854,7 +886,7 @@ opsx store status`
                             padding: 10,
                           }}
                         >
-                          {items.length === 0 ? (
+                          {allExportItems.length === 0 ? (
                             <Empty description="当前没有可导出的应用" />
                           ) : (
                             <Checkbox.Group
@@ -863,44 +895,53 @@ opsx store status`
                               onChange={(vals) => setExportSelected(vals.map(String))}
                             >
                               <Space direction="vertical" style={{ width: '100%' }} size={8}>
-                                {items.map((it) => (
-                                  <div
-                                    key={it.package_id}
-                                    style={{
-                                      display: 'flex',
-                                      justifyContent: 'space-between',
-                                      alignItems: 'center',
-                                      gap: 8,
-                                      padding: '4px 6px',
-                                      borderRadius: 6,
-                                      background: exportSelected.includes(it.package_id)
-                                        ? '#f0f5ff'
-                                        : 'transparent',
-                                    }}
-                                  >
-                                    <Checkbox value={it.package_id}>
-                                      <Space size={6} wrap>
-                                        <Typography.Text strong>
-                                          {it.title || it.name}
-                                        </Typography.Text>
-                                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                                          v{it.version} ({it.package_id})
-                                        </Typography.Text>
+                                {allExportItems.map((it) => {
+                                  const compat = supportsExportArch(it, exportArch)
+                                  return (
+                                    <div
+                                      key={it.package_id}
+                                      style={{
+                                        display: 'flex',
+                                        justifyContent: 'space-between',
+                                        alignItems: 'center',
+                                        gap: 8,
+                                        padding: '4px 6px',
+                                        borderRadius: 6,
+                                        opacity: compat ? 1 : 0.5,
+                                        background: exportSelected.includes(it.package_id)
+                                          ? '#f0f5ff'
+                                          : 'transparent',
+                                      }}
+                                    >
+                                      <Checkbox value={it.package_id} disabled={!compat}>
+                                        <Space size={6} wrap>
+                                          <Typography.Text strong>
+                                            {it.title || it.name}
+                                          </Typography.Text>
+                                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                            v{it.version} ({it.package_id})
+                                          </Typography.Text>
+                                        </Space>
+                                      </Checkbox>
+                                      <Space size={4}>
+                                        {!compat && (
+                                          <Tag color="default" style={{ marginInlineEnd: 0 }}>
+                                            不支持 {exportArch}
+                                          </Tag>
+                                        )}
+                                        {it.runtimes.map((rt) => (
+                                          <Tag
+                                            key={rt}
+                                            color={rt === 'compose' ? 'blue' : 'default'}
+                                            style={{ marginInlineEnd: 0 }}
+                                          >
+                                            {rt === 'compose' ? 'Docker' : '原生'}
+                                          </Tag>
+                                        ))}
                                       </Space>
-                                    </Checkbox>
-                                    <Space size={4}>
-                                      {it.runtimes.map((rt) => (
-                                        <Tag
-                                          key={rt}
-                                          color={rt === 'compose' ? 'blue' : 'default'}
-                                          style={{ marginInlineEnd: 0 }}
-                                        >
-                                          {rt === 'compose' ? 'Docker' : '原生'}
-                                        </Tag>
-                                      ))}
-                                    </Space>
-                                  </div>
-                                ))}
+                                    </div>
+                                  )
+                                })}
                               </Space>
                             </Checkbox.Group>
                           )}

@@ -545,12 +545,9 @@ export default function Drift() {
   return (
     <div>
       {contextHolder}
-      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap', marginBottom: 16 }}>
-        <div>
-          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 650 }}>配置漂移</h1>
-          <div style={{ color: '#6b7280', fontSize: 13, marginTop: 4 }}>
-            检测周期 5m · 只告警不自动覆盖（D-29）· 接受 = 存为补丁，后续部署保留
-          </div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 16 }}>
+        <div style={{ color: '#6b7280', fontSize: 13 }}>
+          检测周期 5m · 只告警不自动覆盖（D-29）· 接受 = 存为补丁，后续部署保留
         </div>
         <Button type="primary" loading={checking} onClick={() => void onCheck()}>
           立即检测

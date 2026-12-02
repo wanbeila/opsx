@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import {
   Alert,
+  App,
   Button,
   Drawer,
   Form,
@@ -9,12 +11,10 @@ import {
   Popconfirm,
   Select,
   Space,
-  Switch,
   Table,
   Tag,
   Timeline,
   Typography,
-  message,
 } from 'antd'
 import {
   approvalHold,
@@ -31,26 +31,31 @@ import {
   type TaskEventView,
   type TaskView,
 } from '../api/client'
+import AutoRefreshControl from '../components/AutoRefreshControl'
 import { TABLE_SCROLL_Y } from '../layout'
 
-const statusColors: Record<string, string> = {
-  pending: 'default',
-  running: 'processing',
-  succeeded: 'success',
-  failed: 'error',
-  cancelled: 'warning',
-  unknown: 'gold',
+const statusMeta: Record<string, { label: string; color: string }> = {
+  pending: { label: '等待中', color: 'default' },
+  running: { label: '执行中', color: 'processing' },
+  succeeded: { label: '已成功', color: 'success' },
+  failed: { label: '失败', color: 'error' },
+  cancelled: { label: '已取消', color: 'warning' },
+  unknown: { label: '未知', color: 'gold' },
 }
 
-const eventColors: Record<string, string> = {
-  task_started: 'blue',
-  step_started: 'blue',
-  log: 'gray',
-  step_succeeded: 'green',
-  step_failed: 'red',
-  task_succeeded: 'green',
-  task_failed: 'red',
-  task_cancelled: 'orange',
+const eventMeta: Record<string, { label: string; color: string }> = {
+  task_started: { label: '任务开始', color: 'blue' },
+  step_started: { label: '步骤开始', color: 'blue' },
+  log: { label: '日志输出', color: 'gray' },
+  step_succeeded: { label: '步骤完成', color: 'green' },
+  step_failed: { label: '步骤失败', color: 'red' },
+  task_succeeded: { label: '任务完成', color: 'green' },
+  task_failed: { label: '任务失败', color: 'red' },
+  task_cancelled: { label: '任务取消', color: 'orange' },
+}
+
+function isActiveStatus(status?: string): boolean {
+  return status === 'pending' || status === 'running'
 }
 
 function formatTime(iso: string): string {
@@ -119,15 +124,17 @@ interface FileFormValues {
 }
 
 export default function Tasks() {
+  const { message } = App.useApp()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [tasks, setTasks] = useState<TaskView[]>([])
   const [nodes, setNodes] = useState<NodeView[]>([])
   const [nodeFilter, setNodeFilter] = useState<string>()
   const [statusFilter, setStatusFilter] = useState<string>()
-  const [autoRefresh, setAutoRefresh] = useState(true)
   const [loading, setLoading] = useState(false)
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
   const [detail, setDetail] = useState<{ task: TaskView; events: TaskEventView[] } | null>(null)
   const [detailOpen, setDetailOpen] = useState(false)
-  const timer = useRef<number>()
+  const [detailRefreshing, setDetailRefreshing] = useState(false)
 
   const [cmdOpen, setCmdOpen] = useState(false)
   const [cmdSubmitting, setCmdSubmitting] = useState(false)
@@ -138,17 +145,45 @@ export default function Tasks() {
   const [pickedFile, setPickedFile] = useState<File | null>(null)
   const [fileForm] = Form.useForm<FileFormValues>()
 
-  const refresh = useCallback(async () => {
-    setLoading(true)
-    try {
-      const res = await listTasks(nodeFilter, statusFilter)
-      setTasks(res.data.tasks ?? [])
-    } catch (err) {
-      notifyError(message, err, '加载任务列表失败')
-    } finally {
-      setLoading(false)
+  const nodeNameById = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const n of nodes) {
+      map[n.id] = n.hostname
     }
-  }, [nodeFilter, statusFilter])
+    return map
+  }, [nodes])
+
+  const refresh = useCallback(
+    async (quiet = false) => {
+      if (!quiet) setLoading(true)
+      try {
+        const res = await listTasks(nodeFilter, statusFilter)
+        setTasks(res.data.tasks ?? [])
+        setUpdatedAt(new Date())
+      } catch (err) {
+        if (!quiet) notifyError(message, err, '加载任务列表失败')
+      } finally {
+        if (!quiet) setLoading(false)
+      }
+    },
+    [nodeFilter, statusFilter, message],
+  )
+
+  const openDetail = useCallback(
+    async (id: string, quiet = false) => {
+      if (!quiet) setDetailRefreshing(true)
+      try {
+        const res = await getTask(id)
+        setDetail(res.data)
+        setDetailOpen(true)
+      } catch (err) {
+        if (!quiet) notifyError(message, err, '加载任务详情失败')
+      } finally {
+        if (!quiet) setDetailRefreshing(false)
+      }
+    },
+    [message],
+  )
 
   useEffect(() => {
     listNodes()
@@ -157,22 +192,47 @@ export default function Tasks() {
   }, [])
 
   useEffect(() => {
-    refresh()
+    void refresh(false)
   }, [refresh])
 
+  // Deep-link support: /tasks?task_id=<id> opens the task drawer automatically.
+  const queryTaskId = searchParams.get('task_id')
   useEffect(() => {
-    if (!autoRefresh) return
-    timer.current = window.setInterval(refresh, 5000)
-    return () => window.clearInterval(timer.current)
-  }, [autoRefresh, refresh])
+    if (!queryTaskId) return
+    void openDetail(queryTaskId, false)
+  }, [queryTaskId, openDetail])
 
-  const openDetail = async (id: string) => {
-    try {
-      const res = await getTask(id)
-      setDetail(res.data)
-      setDetailOpen(true)
-    } catch (err) {
-      notifyError(message, err, '加载任务详情失败')
+  // Live polling for active tasks while the detail drawer is open.
+  const activeDetailId = detailOpen ? detail?.task.id : undefined
+  const activeDetailStatus = detailOpen ? detail?.task.status : undefined
+  useEffect(() => {
+    if (!activeDetailId || !isActiveStatus(activeDetailStatus)) return
+    let stopped = false
+    const timer = window.setInterval(async () => {
+      if (stopped || document.hidden) return
+      try {
+        const res = await getTask(activeDetailId)
+        if (stopped) return
+        setDetail(res.data)
+        if (!isActiveStatus(res.data.task.status)) {
+          void refresh(true)
+        }
+      } catch {
+        // Transient poll error; keep existing timeline visible.
+      }
+    }, 2000)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+    }
+  }, [activeDetailId, activeDetailStatus, refresh])
+
+  const closeDetail = () => {
+    setDetailOpen(false)
+    if (searchParams.has('task_id')) {
+      const next = new URLSearchParams(searchParams)
+      next.delete('task_id')
+      setSearchParams(next, { replace: true })
     }
   }
 
@@ -180,7 +240,10 @@ export default function Tasks() {
     try {
       await cancelTask(id)
       message.success('已提交取消请求')
-      refresh()
+      void refresh(true)
+      if (detail?.task.id === id) {
+        void openDetail(id, true)
+      }
     } catch (err) {
       notifyError(message, err, '取消任务失败')
     }
@@ -206,14 +269,14 @@ export default function Tasks() {
       if (approvalPending(res)) {
         const hold = approvalHold(res.data)
         message.info(
-          `该命令不在节点只读白名单中，已发起两人审批（ID: ${hold?.id ?? '-'}），待「审批」页批准后再次提交即可执行`,
+          `该命令不在节点只读白名单中，已发起两人审批（ID: ${hold?.id ?? '-'}），待「审批与审计 → 操作审批」批准后再次提交即可执行`,
         )
         return
       }
       message.success('临时命令任务已下发')
       setCmdOpen(false)
       cmdForm.resetFields()
-      await refresh()
+      await refresh(true)
       if (res.data.task?.id) {
         void openDetail(res.data.task.id)
       }
@@ -258,7 +321,7 @@ export default function Tasks() {
       setFileOpen(false)
       setPickedFile(null)
       fileForm.resetFields()
-      await refresh()
+      await refresh(true)
       if (res.data.task?.id) {
         void openDetail(res.data.task.id)
       }
@@ -269,40 +332,71 @@ export default function Tasks() {
     }
   }
 
+  const renderNodeLabel = (nodeId: string) => {
+    const hostname = nodeNameById[nodeId]
+    if (!hostname) {
+      return <Typography.Text code style={{ fontSize: 12 }}>{nodeId.slice(0, 13)}…</Typography.Text>
+    }
+    return (
+      <Space size={6}>
+        <span>{hostname}</span>
+        <Typography.Text type="secondary" style={{ fontSize: 11, fontFamily: 'monospace' }}>
+          {nodeId.slice(0, 8)}
+        </Typography.Text>
+      </Space>
+    )
+  }
+
   const columns = [
     {
-      title: 'ID',
+      title: '任务 ID',
       dataIndex: 'id',
+      width: 160,
       render: (id: string) => (
         <Typography.Text code style={{ fontSize: 12 }}>
           {id.slice(0, 13)}…
         </Typography.Text>
       ),
     },
-    { title: '节点', dataIndex: 'node_id', render: (v: string) => v.slice(0, 13) + '…' },
-    { title: '实例', dataIndex: 'instance', render: (v: string) => v || '-' },
+    {
+      title: '目标服务器',
+      dataIndex: 'node_id',
+      render: (v: string) => renderNodeLabel(v),
+    },
+    { title: '实例 / 动作', dataIndex: 'instance', render: (v: string) => v || '-' },
     {
       title: '状态',
       dataIndex: 'status',
-      render: (s: string) => <Tag color={statusColors[s] ?? 'default'}>{s}</Tag>,
+      width: 110,
+      render: (s: string) => {
+        const meta = statusMeta[s] ?? { label: s, color: 'default' }
+        return <Tag color={meta.color}>{meta.label}</Tag>
+      },
     },
-    { title: '创建时间', dataIndex: 'created_at', render: formatTime },
+    { title: '创建时间', dataIndex: 'created_at', width: 175, render: formatTime },
     {
       title: '操作',
-      render: (_: unknown, t: TaskView) =>
-        t.status === 'running' || t.status === 'pending' ? (
-          <Popconfirm title="确认取消该任务？" onConfirm={() => doCancel(t.id)}>
-            <Button size="small" danger>
-              取消
-            </Button>
-          </Popconfirm>
-        ) : null,
+      width: 130,
+      render: (_: unknown, t: TaskView) => (
+        <Space size={4} onClick={(e) => e.stopPropagation()}>
+          <Button type="link" size="small" onClick={() => void openDetail(t.id)}>
+            日志
+          </Button>
+          {isActiveStatus(t.status) && (
+            <Popconfirm title="确认取消该任务？" onConfirm={() => void doCancel(t.id)}>
+              <Button type="link" size="small" danger>
+                取消
+              </Button>
+            </Popconfirm>
+          )}
+        </Space>
+      ),
     },
   ]
 
   const nodeOptions = nodes.map((n) => ({
     value: n.id,
-    label: `${n.hostname} (${n.id.slice(0, 8)})`,
+    label: `${n.hostname} (${n.status === 'online' ? '在线' : '离线'} · ${n.id.slice(0, 8)})`,
   }))
 
   return (
@@ -320,7 +414,7 @@ export default function Tasks() {
         <Space wrap>
           <Select
             allowClear
-            placeholder="按节点过滤"
+            placeholder="按服务器过滤"
             style={{ width: 220 }}
             value={nodeFilter}
             onChange={setNodeFilter}
@@ -329,18 +423,21 @@ export default function Tasks() {
           <Select
             allowClear
             placeholder="按状态过滤"
-            style={{ width: 160 }}
+            style={{ width: 140 }}
             value={statusFilter}
             onChange={setStatusFilter}
-            options={['pending', 'running', 'succeeded', 'failed', 'cancelled', 'unknown'].map((s) => ({
-              value: s,
-              label: s,
+            options={Object.entries(statusMeta).map(([value, meta]) => ({
+              value,
+              label: meta.label,
             }))}
           />
-          <span>
-            自动刷新 <Switch size="small" checked={autoRefresh} onChange={setAutoRefresh} />
-          </span>
-          <Button onClick={refresh}>刷新</Button>
+          <AutoRefreshControl
+            onRefresh={refresh}
+            loading={loading}
+            updatedAt={updatedAt}
+            storageKey="opsx.refresh.tasks"
+            defaultIntervalMs={5_000}
+          />
         </Space>
         <Space wrap>
           <Button onClick={() => setCmdOpen(true)}>执行临时命令</Button>
@@ -356,60 +453,116 @@ export default function Tasks() {
         loading={loading}
         columns={columns}
         dataSource={tasks}
-        onRow={(t) => ({ onClick: () => openDetail(t.id), style: { cursor: 'pointer' } })}
+        onRow={(t) => ({ onClick: () => void openDetail(t.id), style: { cursor: 'pointer' } })}
         scroll={{ y: TABLE_SCROLL_Y }}
-        pagination={{ pageSize: 20, showSizeChanger: false }}
+        pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (t) => `共 ${t} 条` }}
       />
 
       <Drawer
-        title={detail ? `任务 ${detail.task.id}` : '任务详情'}
-        width={640}
+        title={
+          detail ? (
+            <Space size={8} wrap>
+              <span>任务详情</span>
+              <Typography.Text code style={{ fontSize: 12 }}>
+                {detail.task.id.slice(0, 16)}
+              </Typography.Text>
+              {isActiveStatus(detail.task.status) && <Tag color="processing">实时追踪中…</Tag>}
+            </Space>
+          ) : (
+            '任务详情'
+          )
+        }
+        width={680}
         open={detailOpen}
-        onClose={() => setDetailOpen(false)}
+        onClose={closeDetail}
+        extra={
+          detail && (
+            <Space size={8}>
+              <Button
+                size="small"
+                loading={detailRefreshing}
+                onClick={() => void openDetail(detail.task.id)}
+              >
+                刷新
+              </Button>
+              {isActiveStatus(detail.task.status) && (
+                <Popconfirm title="确认取消该任务？" onConfirm={() => void doCancel(detail.task.id)}>
+                  <Button size="small" danger>
+                    取消任务
+                  </Button>
+                </Popconfirm>
+              )}
+            </Space>
+          )
+        }
       >
         {detail && (
           <>
             <Space style={{ marginBottom: 16 }} wrap>
-              <Tag color={statusColors[detail.task.status]}>{detail.task.status}</Tag>
-              <span>节点：{detail.task.node_id}</span>
+              <Tag color={statusMeta[detail.task.status]?.color ?? 'default'}>
+                {statusMeta[detail.task.status]?.label ?? detail.task.status}
+              </Tag>
+              <span>
+                服务器：
+                <Typography.Text strong>
+                  {nodeNameById[detail.task.node_id] ?? detail.task.node_id}
+                </Typography.Text>
+              </span>
               <span>实例：{detail.task.instance || '-'}</span>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                创建于 {formatTime(detail.task.created_at)}
+              </Typography.Text>
             </Space>
             <Timeline
-              items={detail.events.map((ev) => ({
-                color: eventColors[ev.type] ?? 'gray',
-                children: (
-                  <div>
-                    <Space size={8} wrap>
-                      <Typography.Text strong>{ev.type}</Typography.Text>
-                      {ev.step_id && <Tag>{ev.step_id}</Tag>}
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                        #{ev.seq} · {formatTime(ev.timestamp)}
-                      </Typography.Text>
-                    </Space>
-                    {ev.message && (
-                      <pre
-                        style={{
-                          margin: '4px 0',
-                          fontSize: 12,
-                          whiteSpace: 'pre-wrap',
-                          wordBreak: 'break-all',
-                          color: ev.type === 'step_failed' || ev.type === 'task_failed' ? '#dc2626' : undefined,
-                        }}
-                      >
-                        {ev.message}
-                      </pre>
-                    )}
-                    {ev.result && (
-                      <details>
-                        <summary style={{ fontSize: 12, cursor: 'pointer' }}>结果 JSON</summary>
-                        <pre style={{ fontSize: 12, whiteSpace: 'pre-wrap' }}>
-                          {JSON.stringify(ev.result, null, 2)}
+              items={detail.events.map((ev) => {
+                const em = eventMeta[ev.type] ?? { label: ev.type, color: 'gray' }
+                return {
+                  color: em.color,
+                  children: (
+                    <div>
+                      <Space size={8} wrap>
+                        <Typography.Text strong>{em.label}</Typography.Text>
+                        {ev.step_id && <Tag>{ev.step_id}</Tag>}
+                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          #{ev.seq} · {formatTime(ev.timestamp)}
+                        </Typography.Text>
+                      </Space>
+                      {ev.message && (
+                        <pre
+                          style={{
+                            margin: '4px 0',
+                            padding: '6px 10px',
+                            background:
+                              ev.type === 'step_failed' || ev.type === 'task_failed'
+                                ? '#fef2f2'
+                                : '#f8fafc',
+                            borderRadius: 6,
+                            fontSize: 12,
+                            whiteSpace: 'pre-wrap',
+                            wordBreak: 'break-all',
+                            color:
+                              ev.type === 'step_failed' || ev.type === 'task_failed'
+                                ? '#dc2626'
+                                : '#1e293b',
+                          }}
+                        >
+                          {ev.message}
                         </pre>
-                      </details>
-                    )}
-                  </div>
-                ),
-              }))}
+                      )}
+                      {ev.result && (
+                        <details>
+                          <summary style={{ fontSize: 12, cursor: 'pointer', color: '#6b7280' }}>
+                            查看返回 JSON
+                          </summary>
+                          <pre style={{ fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                            {JSON.stringify(ev.result, null, 2)}
+                          </pre>
+                        </details>
+                      )}
+                    </div>
+                  ),
+                }
+              })}
             />
           </>
         )}

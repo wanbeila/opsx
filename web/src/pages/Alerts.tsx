@@ -246,17 +246,14 @@ export default function Alerts() {
         style={{
           display: 'flex',
           justifyContent: 'space-between',
-          alignItems: 'flex-start',
-          gap: 16,
+          alignItems: 'center',
+          gap: 12,
           flexWrap: 'wrap',
           marginBottom: 16,
         }}
       >
-        <div>
-          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>告警</h1>
-          <div style={{ marginTop: 6, color: '#6b7280', fontSize: 13 }}>
-            维护模式在服务器页和实例页开关。开启后命中的告警仍会记下，但在到期前不发送通知。
-          </div>
+        <div style={{ color: '#6b7280', fontSize: 13 }}>
+          维护模式在服务器页和实例页开关。开启后命中的告警仍会记下，但在到期前不发送通知。
         </div>
         <AutoRefreshControl
           onRefresh={load}

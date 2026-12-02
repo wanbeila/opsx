@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   Alert,
+  App,
   Button,
   Col,
   Collapse,
@@ -16,7 +17,6 @@ import {
   Table,
   Tag,
   Typography,
-  message,
 } from 'antd'
 import { useNavigate } from 'react-router-dom'
 import {
@@ -121,6 +121,7 @@ export default function DeployPackageModal({
   onInstallDocker?: () => void
   onClose: () => void
 }) {
+  const { message } = App.useApp()
   const navigate = useNavigate()
   const schemaProps = useMemo(() => extractSchemaProps(paramsSchema), [paramsSchema])
   const [nodes, setNodes] = useState<NodeView[]>([])
@@ -134,7 +135,17 @@ export default function DeployPackageModal({
   const [instance, setInstance] = useState('')
   const [preview, setPreview] = useState<DeployPreview | null>(null)
   const [results, setResults] = useState<DeployTargetResult[] | null>(null)
-  const [busy, setBusy] = useState(false)
+  const [checkingEnv, setCheckingEnv] = useState(false)
+  const [previewing, setPreviewing] = useState(false)
+  const [deploying, setDeploying] = useState(false)
+
+  const nodeNameById = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const n of nodes) map[n.id] = n.hostname
+    return map
+  }, [nodes])
+
+  const onlineNodes = useMemo(() => nodes.filter((n) => n.status === 'online'), [nodes])
 
   useEffect(() => {
     if (!packageID) return
@@ -150,7 +161,14 @@ export default function DeployPackageModal({
     setPreview(null)
     setResults(null)
     listNodes()
-      .then((res) => setNodes(res.data.nodes ?? []))
+      .then((res) => {
+        const list = res.data.nodes ?? []
+        setNodes(list)
+        const online = list.filter((n) => n.status === 'online')
+        if (online.length === 1) {
+          setSelectedNodes([online[0].id])
+        }
+      })
       .catch(() => undefined)
   }, [packageID, packageName, scope, initialRuntime, schemaProps])
 
@@ -198,12 +216,13 @@ export default function DeployPackageModal({
     if (!packageID) return
     const params = parseParams()
     if (!params) return
-    const nodeID = targetMode === 'nodes' ? selectedNodes[0] : nodes[0]?.id
+    const nodeID = targetMode === 'nodes' ? selectedNodes[0] : onlineNodes[0]?.id ?? nodes[0]?.id
     if (!nodeID) {
-      message.warning('预检与预览需要至少一个目标节点（请先选择节点）')
+      message.warning('预检与预览需要至少一个在线节点（请先选择节点）')
       return
     }
-    setBusy(true)
+    if (checkEnv) setCheckingEnv(true)
+    else setPreviewing(true)
     try {
       const res = await deployPreview(packageID, nodeID, params, {
         instance: instance.trim() || undefined,
@@ -221,7 +240,8 @@ export default function DeployPackageModal({
     } catch (err) {
       notifyError(message, err, checkEnv ? '环境预检失败' : '预览失败')
     } finally {
-      setBusy(false)
+      if (checkEnv) setCheckingEnv(false)
+      else setPreviewing(false)
     }
   }
 
@@ -241,7 +261,7 @@ export default function DeployPackageModal({
       message.warning('该应用支持多实例部署，请填写实例名')
       return
     }
-    setBusy(true)
+    setDeploying(true)
     try {
       const res = await retryWhenApproved((id) =>
         deployPackage(
@@ -256,24 +276,31 @@ export default function DeployPackageModal({
         ),
       )
       if (approvalPending(res)) {
-        message.info('已提交审批，等待另一位有权限的人')
+        message.info('已提交审批，等待另一位有权限的人批准')
         return
       }
       setResults(res.data.tasks ?? [])
-      message.success('部署请求已提交')
+      message.success('部署任务已下发，可点击下方任务链接查看实时日志')
     } catch (err) {
       notifyError(message, err, '部署失败')
     } finally {
-      setBusy(false)
+      setDeploying(false)
     }
   }
 
+  const anyBusy = checkingEnv || previewing || deploying
   const runtimeChoices = (availableRuntimes ?? []).filter((r) => r === 'compose' || r === 'systemd')
   const activeRuntime = runtime || initialRuntime || runtimeChoices[0] || ''
   const activeReadiness = activeRuntime && runtimeStatus ? runtimeStatus[activeRuntime] : undefined
   const missingDocker = Boolean(
     preview?.preflight_results?.some((r) => r.type === 'docker_ready' && !r.ok),
   )
+  const firstTaskID = results?.find((r) => r.task_id)?.task_id
+
+  const jumpToTask = (taskID: string) => {
+    onClose()
+    navigate(`/tasks?task_id=${encodeURIComponent(taskID)}`)
+  }
 
   return (
     <Modal
@@ -282,22 +309,32 @@ export default function DeployPackageModal({
       width={780}
       onCancel={onClose}
       footer={[
-        <Button key="check-env" onClick={() => void doPreview(true)} loading={busy}>
+        <Button
+          key="check-env"
+          onClick={() => void doPreview(true)}
+          loading={checkingEnv}
+          disabled={previewing || deploying}
+        >
           环境预检
         </Button>,
-        <Button key="preview" onClick={() => void doPreview(false)} loading={busy}>
+        <Button
+          key="preview"
+          onClick={() => void doPreview(false)}
+          loading={previewing}
+          disabled={checkingEnv || deploying}
+        >
           预览渲染
         </Button>,
         <Button
           key="deploy"
           type="primary"
           onClick={doDeploy}
-          loading={busy}
-          disabled={activeReadiness?.ready === false}
+          loading={deploying}
+          disabled={activeReadiness?.ready === false || checkingEnv || previewing}
         >
           立即部署
         </Button>,
-        <Button key="close" onClick={onClose}>
+        <Button key="close" onClick={onClose} disabled={anyBusy}>
           关闭
         </Button>,
       ]}
@@ -378,13 +415,18 @@ export default function DeployPackageModal({
             {targetMode === 'nodes' ? (
               <Select
                 mode="multiple"
-                placeholder="选择目标节点（建议先选节点后点「环境预检」）"
+                placeholder={
+                  onlineNodes.length === 0
+                    ? '当前没有在线节点（请先接入并上线服务器）'
+                    : '选择目标在线节点（建议先点「环境预检」）'
+                }
                 style={{ width: '100%' }}
                 value={selectedNodes}
                 onChange={setSelectedNodes}
                 options={nodes.map((n) => ({
                   value: n.id,
-                  label: `${n.hostname} (${n.status === 'online' ? '在线' : '离线'} · ${n.id.slice(0, 8)})`,
+                  disabled: n.status !== 'online',
+                  label: `${n.hostname} (${n.status === 'online' ? '在线' : '离线 · 不可部署'} · ${n.id.slice(0, 8)})`,
                 }))}
               />
             ) : (
@@ -569,21 +611,36 @@ export default function DeployPackageModal({
         )}
         {results && (
           <>
-            <Alert type="info" message="部署结果（每节点一个任务）" />
+            <Alert
+              type="success"
+              showIcon
+              message="部署任务已创建（每节点一个任务）"
+              action={
+                firstTaskID ? (
+                  <Button size="small" type="primary" onClick={() => jumpToTask(firstTaskID)}>
+                    查看实时部署日志 →
+                  </Button>
+                ) : undefined
+              }
+            />
             <Table
               rowKey={(r) => r.node_id}
               size="small"
               pagination={false}
               dataSource={results}
               columns={[
-                { title: '节点', dataIndex: 'node_id', render: (v: string) => v.slice(0, 13) + '…' },
+                {
+                  title: '服务器',
+                  dataIndex: 'node_id',
+                  render: (v: string) => nodeNameById[v] ?? `${v.slice(0, 13)}…`,
+                },
                 {
                   title: '任务',
                   dataIndex: 'task_id',
                   render: (v: string) =>
                     v ? (
-                      <Button type="link" size="small" onClick={() => navigate('/tasks')}>
-                        {v.slice(0, 13)}…
+                      <Button type="link" size="small" onClick={() => jumpToTask(v)}>
+                        {v.slice(0, 13)}…（看日志）
                       </Button>
                     ) : (
                       '-'

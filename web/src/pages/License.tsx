@@ -90,7 +90,9 @@ export default function License() {
     <div style={{ display: 'grid', gap: 16 }}>
       {contextHolder}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
-        <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>产品授权</h1>
+        <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+          查看当前产品授权状态、导出离线激活请求或导入授权文件
+        </Typography.Text>
         <Space>
           <Button onClick={() => void load()} loading={loading}>
             刷新

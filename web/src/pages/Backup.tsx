@@ -146,11 +146,8 @@ export default function Backup() {
           flexWrap: 'wrap',
         }}
       >
-        <div>
-          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>备份恢复</h1>
-          <div style={{ marginTop: 4, fontSize: 12, color: '#6b7280' }}>
-            备份归档存放于数据目录 backups 下 · 恢复需停止服务后通过 CLI 执行
-          </div>
+        <div style={{ fontSize: 13, color: '#6b7280' }}>
+          备份归档存放于数据目录 backups 下 · 恢复需停止服务后通过 CLI 执行
         </div>
         <Space wrap>
           <Button onClick={() => void refresh()} loading={loading}>
