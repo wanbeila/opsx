@@ -151,7 +151,7 @@ func TestDockerPackageValid(t *testing.T) {
 	require.Equal(t, "conflicts", items[2].Type)
 	require.JSONEq(t, `{"packages":["docker-ce","podman-docker"]}`, string(items[2].Args))
 	require.Equal(t, "disk_free", items[3].Type)
-	require.JSONEq(t, `{"path":"{{ .Params.data_root }}","min":"30Gi"}`, string(items[3].Args))
+	require.JSONEq(t, `{"path":"{{ .Params.data_root }}","min":"5Gi"}`, string(items[3].Args))
 
 	// Parameter schema defaults per spec 17.4.
 	var params map[string]any

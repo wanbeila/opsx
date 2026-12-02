@@ -42,7 +42,7 @@ preflight:
   - kernel: ">=4.18"
   - cgroup: v2_or_v1
   - conflicts: [docker-ce, podman-docker]     # 已存在系统包时停止并提示
-  - disk_free: { path: "{{ .Params.data_root }}", min: 30Gi }
+  - disk_free: { path: "{{ .Params.data_root }}", min: 5Gi }
 
 health:
   readiness: { exec: { command: ["{{ .Instance.Current }}/bin/docker", "info"] }, period: 3s, failures: 20 }

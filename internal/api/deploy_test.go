@@ -608,7 +608,7 @@ func TestDeployPreviewRendersFiles(t *testing.T) {
 	require.Equal(t, []string{"kernel", "cgroup", "conflicts", "disk_free"}, types)
 	require.Equal(t, ">=4.18", body.Preflight[0].Args["constraint"])
 	require.Equal(t, "/srv/docker", body.Preflight[3].Args["path"], "disk_free path must render the params override")
-	require.Equal(t, "30Gi", body.Preflight[3].Args["min"])
+	require.Equal(t, "5Gi", body.Preflight[3].Args["min"])
 	require.Empty(t, body.Note, "facts present: no platform fallback")
 }
 
