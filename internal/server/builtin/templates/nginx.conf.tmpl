@@ -1,0 +1,13 @@
+server {
+    listen 80;
+    server_name {{ .Params.server_name }};
+
+    location / {
+        root /usr/share/nginx/html;
+        index index.html index.htm;
+    }
+
+    location /healthz {
+        return 200 "ok\n";
+    }
+}

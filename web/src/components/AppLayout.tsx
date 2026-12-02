@@ -67,7 +67,7 @@ const menuGroups: { key: string; label: string; icon: JSX.Element; children: Men
     label: '部署',
     icon: <Package size={16} />,
     children: [
-      { key: '/catalog', label: '软件目录', icon: <BookOpen size={16} /> },
+      { key: '/catalog', label: '应用商店', icon: <BookOpen size={16} /> },
       { key: '/packages', label: '安装包', icon: <Package size={16} /> },
       { key: '/instances', label: '实例', icon: <Boxes size={16} /> },
       { key: '/products', label: '产品版本', icon: <Package size={16} /> },
@@ -131,7 +131,7 @@ const pageTitles: Record<string, string> = {
   '/terminal': 'Web 终端',
   '/port-forwards': '端口转发与隧道',
   '/packages': '安装包管理',
-  '/catalog': '软件目录',
+  '/catalog': '应用商店',
   '/instances': '实例管理',
   '/drift': '配置漂移',
   '/products': '产品版本',

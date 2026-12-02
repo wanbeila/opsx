@@ -127,6 +127,7 @@ func TestOpenAPISpecCoversAllRoutes(t *testing.T) {
 		{http.MethodPut, "/api/v1/registries/{id}"},
 		{http.MethodDelete, "/api/v1/registries/{id}"},
 		{http.MethodPost, "/api/v1/registries/{id}/test"},
+		{http.MethodPost, "/api/v1/catalog/apps"},
 	}
 	for _, rt := range routes {
 		pathItem, ok := doc.Paths[rt.path]

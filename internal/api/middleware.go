@@ -182,6 +182,7 @@ var auditActions = map[string]string{
 	"DELETE /api/v1/signing-keys/{key_id}":                         "signingkey.delete",
 	"POST /api/v1/packages/sign":                                   "package.sign",
 	"POST /api/v1/packages/build":                                  "package.build",
+	"POST /api/v1/catalog/apps":                                    "catalog.app_create",
 	"POST /api/v1/backup":                                          "backup.create",
 	"POST /api/v1/instance-backups/schedules":                      "instancebackup.schedule_save",
 	"DELETE /api/v1/instance-backups/schedules/{id}":               "instancebackup.schedule_delete",

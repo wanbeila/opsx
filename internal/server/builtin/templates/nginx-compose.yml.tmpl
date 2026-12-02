@@ -1,0 +1,9 @@
+services:
+  nginx:
+    image: {{ .Params.image }}
+    restart: unless-stopped
+    ports:
+      - "{{ .Params.http_port }}:80"
+    volumes:
+      - "{{ .Instance.Shared }}/default.conf:/etc/nginx/conf.d/default.conf:ro"
+      - "{{ .Params.data_dir }}/html:/usr/share/nginx/html"

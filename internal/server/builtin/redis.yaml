@@ -3,18 +3,26 @@
 apiVersion: opsx.suaniao.tech/v1alpha1
 kind: Package
 metadata: { name: redis, version: 7.4.2, revision: 1 }
-platforms: [linux/amd64]
+platforms: [linux/amd64, linux/arm64]
 scope: node
 provides: [redis]
 
 params:
   type: object
   properties:
+    image:    { type: string, default: "redis:7.4-alpine" }
     port:     { type: integer, default: 6379 }
     bind:     { type: string, default: 127.0.0.1 }
+    password: { type: string, default: "" }
     data_dir: { type: string, default: /var/lib/opsx-redis }
 
 runtimes:
+  compose:
+    images:
+      - ref: "{{ .Params.image }}"
+    files:
+      - template: templates/redis-compose.yml.tmpl
+        dest: docker-compose.yml
   systemd:
     artifacts:
       - src: "redis-{{ .Version }}-{{ .Arch }}.tgz"

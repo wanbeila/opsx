@@ -3793,6 +3793,19 @@ const openAPISpec = `{
           "404": { "$ref": "#/components/responses/NotFound" }
         }
       }
+    },
+    "/api/v1/catalog/apps": {
+      "post": {
+        "tags": ["catalog"],
+        "summary": "在应用商店快速创建自定义 Docker Compose 应用",
+        "operationId": "createCatalogApp",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "201": { "description": "已创建" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "409": { "description": "同版本应用已存在" }
+        }
+      }
     }
   },
   "components": {

@@ -1,0 +1,39 @@
+# 内置 Nginx 应用（Docker Compose 运行方式）。
+# 支持在线直接从 Docker Hub / 华为云 SWR 拉取镜像，也支持离线导出镜像 tar 后导入部署。
+apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata: { name: nginx, version: 1.27.3, revision: 1 }
+platforms: [linux/amd64, linux/arm64]
+scope: instance
+provides: [nginx, web]
+
+params:
+  type: object
+  properties:
+    image:       { type: string, default: "nginx:1.27-alpine" }
+    http_port:   { type: integer, default: 8080 }
+    server_name: { type: string, default: "_" }
+    data_dir:    { type: string, default: "/data/opsx-nginx" }
+
+runtimes:
+  compose:
+    images:
+      - ref: "{{ .Params.image }}"
+    files:
+      - template: templates/nginx-compose.yml.tmpl
+        dest: docker-compose.yml
+      - template: templates/nginx.conf.tmpl
+        dest: shared/default.conf
+
+preflight:
+  - port_free: "{{ .Params.http_port }}"
+  - disk_free: { path: /data, min: 256Mi }
+
+health:
+  readiness:
+    tcp: { addr: "127.0.0.1:{{ .Params.http_port }}" }
+    period: 3s
+    failures: 20
+
+upgrade:
+  rollback: switch

@@ -283,16 +283,49 @@ export function listPackages() {
   return client.get<{ packages: PackageView[] }>('/packages')
 }
 
+export interface RuntimeReadiness {
+  ready: boolean
+  mode: 'online' | 'offline' | 'missing'
+  missing_artifacts?: string[]
+}
+
 export interface CatalogItem {
   package_id: string
   name: string
   version: string
+  title?: string
+  category?: string
+  description?: string
+  platforms?: string[]
+  provides?: string[]
+  scope?: string
+  trust?: string
   runtimes: string[]
   recommended: string
+  params?: Record<string, unknown>
+  runtime_status?: Record<string, RuntimeReadiness>
 }
 
 export function listCatalog(arch?: string) {
   return client.get<{ catalog: CatalogItem[] }>('/catalog', { params: arch ? { arch } : undefined })
+}
+
+export interface CreateCatalogAppRequest {
+  name: string
+  version: string
+  image: string
+  category?: string
+  platforms?: string[]
+  host_port?: number
+  container_port?: number
+  data_dir?: string
+  container_data?: string
+  env?: Record<string, string>
+  compose_yaml?: string
+}
+
+export function createCatalogApp(req: CreateCatalogAppRequest) {
+  return client.post<{ package_id: string; name: string; version: string }>('/catalog/apps', req)
 }
 
 export interface DeployTargetResult {

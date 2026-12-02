@@ -1,0 +1,39 @@
+# 内置 PostgreSQL 应用（Docker Compose 运行方式）。
+apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata: { name: postgres, version: 16.6.0, revision: 1 }
+platforms: [linux/amd64, linux/arm64]
+scope: instance
+provides: [postgres, database]
+
+params:
+  type: object
+  properties:
+    image:    { type: string, default: "postgres:16-alpine" }
+    port:     { type: integer, default: 5432 }
+    bind:     { type: string, default: "127.0.0.1" }
+    database: { type: string, default: "app" }
+    username: { type: string, default: "postgres" }
+    password: { type: string, default: "opsx-change-me" }
+    data_dir: { type: string, default: "/data/opsx-postgres" }
+
+runtimes:
+  compose:
+    images:
+      - ref: "{{ .Params.image }}"
+    files:
+      - template: templates/postgres-compose.yml.tmpl
+        dest: docker-compose.yml
+
+preflight:
+  - port_free: "{{ .Params.port }}"
+  - disk_free: { path: /data, min: 1Gi }
+
+health:
+  readiness:
+    tcp: { addr: "127.0.0.1:{{ .Params.port }}" }
+    period: 3s
+    failures: 30
+
+upgrade:
+  rollback: switch

@@ -1,0 +1,12 @@
+services:
+  postgres:
+    image: {{ .Params.image }}
+    restart: unless-stopped
+    ports:
+      - "{{ .Params.bind }}:{{ .Params.port }}:5432"
+    environment:
+      POSTGRES_DB: "{{ .Params.database }}"
+      POSTGRES_USER: "{{ .Params.username }}"
+      POSTGRES_PASSWORD: "{{ .Params.password }}"
+    volumes:
+      - "{{ .Params.data_dir }}:/var/lib/postgresql/data"

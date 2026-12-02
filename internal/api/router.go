@@ -315,6 +315,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/baseline/params", baselineParamsHandler(opts.Tasks, st))
 
 		r.Get("/catalog", requireAction(st, "package.read", catalogHandler(st)).ServeHTTP)
+		r.Post("/catalog/apps", requireAction(st, "package.upload", createCatalogAppHandler(st)).ServeHTTP)
 		r.Get("/packages", requireAction(st, "package.read", listPackagesHandler(st)).ServeHTTP)
 		r.Get("/packages/{id}", requireAction(st, "package.read", getPackageHandler(st)).ServeHTTP)
 		r.Delete("/packages/{id}", requireAction(st, "package.upload", deletePackageHandler(st)).ServeHTTP)

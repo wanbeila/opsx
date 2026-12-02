@@ -18,6 +18,7 @@
 package builtin
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"errors"
@@ -48,6 +49,12 @@ const RedisPackageID = "redis-7.4.2-1"
 // MySQLPackageID is the package ID of the embedded MySQL package.
 const MySQLPackageID = "mysql-8.0.40-1"
 
+// NginxPackageID is the package ID of the embedded Nginx Compose package.
+const NginxPackageID = "nginx-1.27.3-1"
+
+// PostgresPackageID is the package ID of the embedded PostgreSQL Compose package.
+const PostgresPackageID = "postgres-16.6.0-1"
+
 //go:embed baseline.yaml
 var baselineYAML []byte
 
@@ -59,6 +66,12 @@ var redisYAML []byte
 
 //go:embed mysql.yaml
 var mysqlYAML []byte
+
+//go:embed nginx.yaml
+var nginxYAML []byte
+
+//go:embed postgres.yaml
+var postgresYAML []byte
 
 //go:embed redis.lock.yaml
 var redisLockYAML []byte
@@ -75,8 +88,23 @@ var containerdServiceTemplate []byte
 //go:embed templates/redis.conf.tmpl
 var redisConfTemplate []byte
 
+//go:embed templates/redis-compose.yml.tmpl
+var redisComposeTemplate []byte
+
 //go:embed templates/my.cnf.tmpl
 var myCnfTemplate []byte
+
+//go:embed templates/mysql-compose.yml.tmpl
+var mysqlComposeTemplate []byte
+
+//go:embed templates/nginx-compose.yml.tmpl
+var nginxComposeTemplate []byte
+
+//go:embed templates/nginx.conf.tmpl
+var nginxConfTemplate []byte
+
+//go:embed templates/postgres-compose.yml.tmpl
+var postgresComposeTemplate []byte
 
 // baselineLockYAML is the empty artifact lock of the built-in baseline:
 // it ships no runtime artifacts (steps run through agent baseline modules).
@@ -88,6 +116,8 @@ var baselineLockYAML = []byte("artifacts: {}\n")
 // artifacts; deployment validates the lock at deploy time.
 var dockerLockYAML = []byte("artifacts: {}\n")
 
+var emptyLockYAML = []byte("artifacts: {}\n")
+
 // dockerTemplates holds the docker-engine template contents keyed by
 // package-relative path, for deploy.BuildSystemdSteps.
 var dockerTemplates = map[string]string{
@@ -96,11 +126,22 @@ var dockerTemplates = map[string]string{
 }
 
 var redisTemplates = map[string]string{
-	"templates/redis.conf.tmpl": string(redisConfTemplate),
+	"templates/redis.conf.tmpl":        string(redisConfTemplate),
+	"templates/redis-compose.yml.tmpl": string(redisComposeTemplate),
 }
 
 var mysqlTemplates = map[string]string{
-	"templates/my.cnf.tmpl": string(myCnfTemplate),
+	"templates/my.cnf.tmpl":            string(myCnfTemplate),
+	"templates/mysql-compose.yml.tmpl": string(mysqlComposeTemplate),
+}
+
+var nginxTemplates = map[string]string{
+	"templates/nginx-compose.yml.tmpl": string(nginxComposeTemplate),
+	"templates/nginx.conf.tmpl":        string(nginxConfTemplate),
+}
+
+var postgresTemplates = map[string]string{
+	"templates/postgres-compose.yml.tmpl": string(postgresComposeTemplate),
 }
 
 // DockerTemplates returns a copy of the docker-engine package's template
@@ -120,6 +161,10 @@ func TemplatesFor(packageID string) map[string]string {
 		return copyTemplates(redisTemplates)
 	case MySQLPackageID:
 		return copyTemplates(mysqlTemplates)
+	case NginxPackageID:
+		return copyTemplates(nginxTemplates)
+	case PostgresPackageID:
+		return copyTemplates(postgresTemplates)
 	default:
 		return map[string]string{}
 	}
@@ -134,7 +179,8 @@ func copyTemplates(in map[string]string) map[string]string {
 }
 
 // Register parses, validates and stores the embedded built-in packages.
-// A package whose ID already exists is skipped, so Register is idempotent
+// A package whose ID already exists is refreshed only when its stored trust
+// is "builtin" and the embedded manifest changed, so Register is idempotent
 // and safe to call on every control-plane startup after store migrations.
 func Register(ctx context.Context, st *store.Store) error {
 	pkgs := []struct {
@@ -143,6 +189,8 @@ func Register(ctx context.Context, st *store.Store) error {
 	}{
 		{baselineYAML, baselineLockYAML},
 		{dockerYAML, dockerLockYAML},
+		{nginxYAML, emptyLockYAML},
+		{postgresYAML, emptyLockYAML},
 		{redisYAML, redisLockYAML},
 		{mysqlYAML, mysqlLockYAML},
 	}
@@ -154,8 +202,7 @@ func Register(ctx context.Context, st *store.Store) error {
 	return nil
 }
 
-// registerOne parses, validates and stores a single built-in package,
-// skipping it when its ID is already present.
+// registerOne parses, validates and stores a single built-in package.
 func registerOne(ctx context.Context, st *store.Store, manifest, lock []byte) error {
 	p, err := pkgformat.ParsePackage(manifest)
 	if err != nil {
@@ -172,8 +219,22 @@ func registerOne(ctx context.Context, st *store.Store, manifest, lock []byte) er
 		return fmt.Errorf("builtin: preflight %q: %w", p.ID(), err)
 	}
 
-	if _, err := st.GetPackage(ctx, p.ID()); err == nil {
-		return nil // already registered; keep the existing record untouched
+	createdAt := time.Now()
+	if existing, err := st.GetPackage(ctx, p.ID()); err == nil {
+		if existing.Trust != TrustBuiltin || bytes.Equal(existing.Manifest, manifest) {
+			return nil
+		}
+		// Refresh outdated built-in manifest while keeping any custom lock
+		// entries imported offline and the original CreatedAt timestamp.
+		createdAt = existing.CreatedAt
+		if len(existing.Lock) > 0 && !bytes.Equal(existing.Lock, lock) {
+			if el, lerr := pkgformat.ParseLock(existing.Lock); lerr == nil && len(el.Artifacts) > 0 {
+				lock = existing.Lock
+			}
+		}
+		if derr := st.DeletePackage(ctx, p.ID()); derr != nil {
+			return fmt.Errorf("builtin: refresh package %q: %w", p.ID(), derr)
+		}
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("builtin: check package %q: %w", p.ID(), err)
 	}
@@ -187,7 +248,7 @@ func registerOne(ctx context.Context, st *store.Store, manifest, lock []byte) er
 		Lock:        lock,
 		Trust:       TrustBuiltin,
 		SignerKeyID: TrustBuiltin,
-		CreatedAt:   time.Now(),
+		CreatedAt:   createdAt,
 	}
 	if err := st.PutPackage(ctx, rec); err != nil {
 		return fmt.Errorf("builtin: register package %q: %w", p.ID(), err)

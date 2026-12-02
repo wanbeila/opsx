@@ -1,0 +1,9 @@
+services:
+  redis:
+    image: {{ .Params.image }}
+    restart: unless-stopped
+    ports:
+      - "{{ .Params.bind }}:{{ .Params.port }}:6379"
+    volumes:
+      - "{{ .Params.data_dir }}:/data"
+    command: ["redis-server", "--appendonly", "yes"{{ if .Params.password }}, "--requirepass", "{{ .Params.password }}"{{ end }}]

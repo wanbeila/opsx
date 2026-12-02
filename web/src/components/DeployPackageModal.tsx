@@ -1,5 +1,23 @@
-import { useEffect, useState } from 'react'
-import { Alert, Button, Collapse, Input, Modal, Radio, Select, Space, Table, Tag, Typography, message } from 'antd'
+import { useEffect, useMemo, useState } from 'react'
+import {
+  Alert,
+  Button,
+  Col,
+  Collapse,
+  Input,
+  InputNumber,
+  Modal,
+  Radio,
+  Row,
+  Segmented,
+  Select,
+  Space,
+  Switch,
+  Table,
+  Tag,
+  Typography,
+  message,
+} from 'antd'
 import { useNavigate } from 'react-router-dom'
 import {
   notifyError,
@@ -11,28 +29,107 @@ import {
   type DeployPreview,
   type DeployTargetResult,
   type NodeView,
+  type RuntimeReadiness,
 } from '../api/client'
 
-// DeployPackageModal is the package deploy dialog. initialRuntime is the
-// catalog recommendation; availableRuntimes lets the user switch between
-// compose and systemd when a package declares both.
+interface SchemaProperty {
+  type?: string
+  default?: unknown
+  enum?: unknown[]
+  description?: string
+}
+
+const PARAM_LABELS: Record<string, string> = {
+  image: '容器镜像地址',
+  port: '监听端口',
+  http_port: 'HTTP 端口',
+  bind: '绑定地址',
+  data_dir: '数据持久化目录',
+  data_root: 'Docker 数据目录',
+  password: '访问密码',
+  root_password: 'Root 密码',
+  username: '用户名',
+  database: '初始数据库名',
+  server_name: '站点域名（server_name）',
+  install_mode: '安装模式',
+  mirror: '下载镜像源',
+  registry_mirrors: '镜像加速地址（registry-mirrors）',
+  log_max_size: '单日志文件上限',
+  log_max_file: '日志文件保留份数',
+}
+
+const ENUM_LABELS: Record<string, Record<string, string>> = {
+  install_mode: {
+    online: '在线安装（镜像源）',
+    offline: '离线安装（静态包）',
+  },
+  mirror: {
+    huaweicloud: '华为云镜像源',
+    aliyun: '阿里云镜像源',
+    tencent: '腾讯云镜像源',
+    official: 'Docker 官方源',
+  },
+}
+
+function extractSchemaProps(schema?: Record<string, unknown>): [string, SchemaProperty][] {
+  if (!schema || typeof schema !== 'object') return []
+  const props = schema.properties
+  if (!props || typeof props !== 'object' || Array.isArray(props)) return []
+  return Object.entries(props as Record<string, SchemaProperty>)
+}
+
+function buildDefaultParams(props: [string, SchemaProperty][]): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, def] of props) {
+    if (def.default !== undefined) {
+      out[k] = def.default
+    } else if (def.type === 'boolean') {
+      out[k] = false
+    } else if (def.type === 'array') {
+      out[k] = []
+    }
+  }
+  return out
+}
+
+function isSecretKey(key: string): boolean {
+  const low = key.toLowerCase()
+  return low.includes('password') || low.includes('secret') || low.includes('token')
+}
+
+// DeployPackageModal is the package deploy dialog. When paramsSchema is
+// supplied (from the App Store), it renders a structured parameter form with
+// defaults and a synchronized JSON toggle.
 export default function DeployPackageModal({
   packageID,
+  packageName,
+  scope,
   initialRuntime,
   availableRuntimes,
+  paramsSchema,
+  runtimeStatus,
+  onInstallDocker,
   onClose,
 }: {
   packageID: string | null
+  packageName?: string
+  scope?: string
   initialRuntime?: string
   availableRuntimes?: string[]
+  paramsSchema?: Record<string, unknown>
+  runtimeStatus?: Record<string, RuntimeReadiness>
+  onInstallDocker?: () => void
   onClose: () => void
 }) {
   const navigate = useNavigate()
+  const schemaProps = useMemo(() => extractSchemaProps(paramsSchema), [paramsSchema])
   const [nodes, setNodes] = useState<NodeView[]>([])
   const [targetMode, setTargetMode] = useState<'nodes' | 'group'>('nodes')
   const [selectedNodes, setSelectedNodes] = useState<string[]>([])
   const [group, setGroup] = useState('')
   const [runtime, setRuntime] = useState<string>(initialRuntime ?? '')
+  const [editMode, setEditMode] = useState<'form' | 'json'>('form')
+  const [paramsObj, setParamsObj] = useState<Record<string, unknown>>({})
   const [paramsText, setParamsText] = useState('{}')
   const [instance, setInstance] = useState('')
   const [preview, setPreview] = useState<DeployPreview | null>(null)
@@ -41,20 +138,49 @@ export default function DeployPackageModal({
 
   useEffect(() => {
     if (!packageID) return
+    const defaults = buildDefaultParams(schemaProps)
     setTargetMode('nodes')
     setSelectedNodes([])
     setGroup('')
     setRuntime(initialRuntime ?? '')
-    setParamsText('{}')
-    setInstance('')
+    setEditMode(schemaProps.length > 0 ? 'form' : 'json')
+    setParamsObj(defaults)
+    setParamsText(JSON.stringify(defaults, null, 2))
+    setInstance(scope === 'instance' && packageName ? packageName : '')
     setPreview(null)
     setResults(null)
     listNodes()
       .then((res) => setNodes(res.data.nodes ?? []))
       .catch(() => undefined)
-  }, [packageID, initialRuntime])
+  }, [packageID, packageName, scope, initialRuntime, schemaProps])
+
+  const updateFormParam = (key: string, value: unknown) => {
+    setParamsObj((prev) => {
+      const next = { ...prev, [key]: value }
+      setParamsText(JSON.stringify(next, null, 2))
+      return next
+    })
+  }
+
+  const handleEditModeChange = (nextMode: 'form' | 'json') => {
+    if (nextMode === 'form') {
+      try {
+        const parsed = JSON.parse(paramsText)
+        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          setParamsObj(parsed as Record<string, unknown>)
+        }
+      } catch {
+        message.error('当前 JSON 格式有误，请修正后再切回表单模式')
+        return
+      }
+    } else {
+      setParamsText(JSON.stringify(paramsObj, null, 2))
+    }
+    setEditMode(nextMode)
+  }
 
   const parseParams = (): Record<string, unknown> | null => {
+    if (editMode === 'form') return paramsObj
     try {
       const parsed = JSON.parse(paramsText)
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
@@ -111,6 +237,10 @@ export default function DeployPackageModal({
       message.warning('请输入分组名')
       return
     }
+    if (scope === 'instance' && !instance.trim()) {
+      message.warning('该应用支持多实例部署，请填写实例名')
+      return
+    }
     setBusy(true)
     try {
       const res = await retryWhenApproved((id) =>
@@ -119,7 +249,7 @@ export default function DeployPackageModal({
             package_id: packageID,
             ...(targetMode === 'nodes' ? { node_ids: selectedNodes } : { group: group.trim() }),
             params,
-            ...(instance ? { instance } : {}),
+            ...(instance.trim() ? { instance: instance.trim() } : {}),
             ...(runtime ? { runtime } : {}),
           },
           id,
@@ -139,15 +269,17 @@ export default function DeployPackageModal({
   }
 
   const runtimeChoices = (availableRuntimes ?? []).filter((r) => r === 'compose' || r === 'systemd')
+  const activeRuntime = runtime || initialRuntime || runtimeChoices[0] || ''
+  const activeReadiness = activeRuntime && runtimeStatus ? runtimeStatus[activeRuntime] : undefined
   const missingDocker = Boolean(
     preview?.preflight_results?.some((r) => r.type === 'docker_ready' && !r.ok),
   )
 
   return (
     <Modal
-      title={packageID ? `部署 ${packageID}` : '部署'}
+      title={packageID ? `安装 / 部署：${packageID}` : '部署'}
       open={packageID !== null}
-      width={760}
+      width={780}
       onCancel={onClose}
       footer={[
         <Button key="check-env" onClick={() => void doPreview(true)} loading={busy}>
@@ -156,8 +288,14 @@ export default function DeployPackageModal({
         <Button key="preview" onClick={() => void doPreview(false)} loading={busy}>
           预览渲染
         </Button>,
-        <Button key="deploy" type="primary" onClick={doDeploy} loading={busy}>
-          部署
+        <Button
+          key="deploy"
+          type="primary"
+          onClick={doDeploy}
+          loading={busy}
+          disabled={activeReadiness?.ready === false}
+        >
+          立即部署
         </Button>,
         <Button key="close" onClick={onClose}>
           关闭
@@ -165,61 +303,186 @@ export default function DeployPackageModal({
       ]}
     >
       <Space direction="vertical" style={{ width: '100%' }} size={12}>
-        {runtimeChoices.length > 1 ? (
-          <Space>
-            <Typography.Text>部署方式：</Typography.Text>
-            <Radio.Group
-              value={runtime}
-              onChange={(e) => setRuntime(e.target.value)}
-              optionType="button"
-              size="small"
-              options={runtimeChoices.map((r) => ({
-                value: r,
-                label: r === 'compose' ? 'Docker (Compose)' : '原生 (systemd)',
-              }))}
-            />
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          <Space wrap>
+            <Typography.Text strong>部署方式：</Typography.Text>
+            {runtimeChoices.length > 1 ? (
+              <Radio.Group
+                value={activeRuntime}
+                onChange={(e) => {
+                  setRuntime(e.target.value)
+                  setPreview(null)
+                }}
+                optionType="button"
+                size="small"
+                options={runtimeChoices.map((r) => ({
+                  value: r,
+                  label: r === 'compose' ? 'Docker (Compose)' : '原生 (systemd)',
+                }))}
+              />
+            ) : (
+              <Tag color={activeRuntime === 'compose' ? 'blue' : 'geekblue'}>
+                {activeRuntime === 'compose' ? 'Docker (Compose)' : '原生 (systemd)'}
+              </Tag>
+            )}
+            {activeReadiness && (
+              <Tag color={activeReadiness.ready ? (activeReadiness.mode === 'offline' ? 'green' : 'processing') : 'error'}>
+                {activeReadiness.ready
+                  ? activeReadiness.mode === 'offline'
+                    ? '离线制品已就绪'
+                    : '在线拉取就绪'
+                  : '缺少离线制品'}
+              </Tag>
+            )}
           </Space>
-        ) : initialRuntime ? (
-          <Typography.Text>
-            部署方式：{initialRuntime === 'systemd' ? '原生 systemd' : 'Docker (Compose)'}
-          </Typography.Text>
-        ) : null}
-        <Radio.Group
-          value={targetMode}
-          onChange={(e) => setTargetMode(e.target.value)}
-          options={[
-            { value: 'nodes', label: '指定节点' },
-            { value: 'group', label: '按分组' },
-          ]}
-          optionType="button"
-        />
-        {targetMode === 'nodes' ? (
-          <Select
-            mode="multiple"
-            placeholder="选择目标节点"
-            style={{ width: '100%' }}
-            value={selectedNodes}
-            onChange={setSelectedNodes}
-            options={nodes.map((n) => ({ value: n.id, label: `${n.hostname} (${n.id.slice(0, 8)})` }))}
-          />
-        ) : (
-          <Input placeholder="分组名（如 prod）" value={group} onChange={(e) => setGroup(e.target.value)} />
-        )}
-        <Input
-          addonBefore="实例名"
-          placeholder="scope:instance 包必填，其余留空"
-          value={instance}
-          onChange={(e) => setInstance(e.target.value)}
-        />
-        <div>
-          <Typography.Text type="secondary">部署参数（JSON 对象）</Typography.Text>
-          <Input.TextArea
-            rows={5}
-            value={paramsText}
-            onChange={(e) => setParamsText(e.target.value)}
-            style={{ fontFamily: "'Courier New', monospace", fontSize: 12 }}
-          />
+          {schemaProps.length > 0 && (
+            <Segmented
+              size="small"
+              value={editMode}
+              onChange={(v) => handleEditModeChange(v as 'form' | 'json')}
+              options={[
+                { value: 'form', label: '参数表单' },
+                { value: 'json', label: '高级 JSON' },
+              ]}
+            />
+          )}
         </div>
+
+        {activeReadiness && !activeReadiness.ready && (
+          <Alert
+            type="warning"
+            showIcon
+            message={`当前所选部署方式（${activeRuntime}）缺少离线制品，暂不可直接部署`}
+            description={
+              activeReadiness.missing_artifacts && activeReadiness.missing_artifacts.length > 0
+                ? `缺失制品：${activeReadiness.missing_artifacts.join('、')}。请切换到 Docker (Compose) 模式或先在安装包页面导入对应离线制品。`
+                : '请切换为 Docker (Compose) 运行方式或先上传对应离线制品。'
+            }
+          />
+        )}
+
+        <Row gutter={12}>
+          <Col xs={24} md={8}>
+            <Radio.Group
+              value={targetMode}
+              onChange={(e) => setTargetMode(e.target.value)}
+              options={[
+                { value: 'nodes', label: '指定节点' },
+                { value: 'group', label: '按分组' },
+              ]}
+              optionType="button"
+              style={{ width: '100%' }}
+            />
+          </Col>
+          <Col xs={24} md={16}>
+            {targetMode === 'nodes' ? (
+              <Select
+                mode="multiple"
+                placeholder="选择目标节点（建议先选节点后点「环境预检」）"
+                style={{ width: '100%' }}
+                value={selectedNodes}
+                onChange={setSelectedNodes}
+                options={nodes.map((n) => ({
+                  value: n.id,
+                  label: `${n.hostname} (${n.status === 'online' ? '在线' : '离线'} · ${n.id.slice(0, 8)})`,
+                }))}
+              />
+            ) : (
+              <Input placeholder="分组名（如 cloud / prod）" value={group} onChange={(e) => setGroup(e.target.value)} />
+            )}
+          </Col>
+        </Row>
+
+        {(scope === 'instance' || !scope) && (
+          <Input
+            addonBefore="实例名"
+            placeholder={scope === 'instance' ? '必填（如 nginx-prod，同主机可部署多实例）' : 'scope:instance 包必填，节点级包留空'}
+            value={instance}
+            onChange={(e) => setInstance(e.target.value)}
+          />
+        )}
+
+        {editMode === 'form' && schemaProps.length > 0 ? (
+          <div
+            style={{
+              padding: 12,
+              borderRadius: 8,
+              border: '1px solid #eef0f3',
+              background: '#fafafa',
+            }}
+          >
+            <Row gutter={[12, 10]}>
+              {schemaProps.map(([key, prop]) => {
+                const label = PARAM_LABELS[key] ?? key
+                const val = paramsObj[key]
+                return (
+                  <Col xs={24} sm={prop.type === 'array' || key === 'image' ? 24 : 12} key={key}>
+                    <div style={{ fontSize: 12, color: '#374151', marginBottom: 4, fontWeight: 500 }}>
+                      {label}{' '}
+                      <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                        ({key})
+                      </Typography.Text>
+                    </div>
+                    {Array.isArray(prop.enum) && prop.enum.length > 0 ? (
+                      <Select
+                        style={{ width: '100%' }}
+                        value={val as string}
+                        onChange={(v) => updateFormParam(key, v)}
+                        options={prop.enum.map((ev) => {
+                          const s = String(ev)
+                          return { value: ev, label: ENUM_LABELS[key]?.[s] ?? s }
+                        })}
+                      />
+                    ) : prop.type === 'integer' || prop.type === 'number' ? (
+                      <InputNumber
+                        style={{ width: '100%' }}
+                        value={typeof val === 'number' ? val : Number(val ?? 0)}
+                        onChange={(v) => updateFormParam(key, v ?? 0)}
+                      />
+                    ) : prop.type === 'boolean' ? (
+                      <Switch
+                        checked={Boolean(val)}
+                        onChange={(v) => updateFormParam(key, v)}
+                      />
+                    ) : prop.type === 'array' ? (
+                      <Select
+                        mode="tags"
+                        style={{ width: '100%' }}
+                        placeholder="输入后按回车添加（可选）"
+                        value={Array.isArray(val) ? (val as string[]) : []}
+                        onChange={(v) => updateFormParam(key, v)}
+                      />
+                    ) : isSecretKey(key) ? (
+                      <Input.Password
+                        value={String(val ?? '')}
+                        onChange={(e) => updateFormParam(key, e.target.value)}
+                      />
+                    ) : (
+                      <Input
+                        value={String(val ?? '')}
+                        onChange={(e) => updateFormParam(key, e.target.value)}
+                      />
+                    )}
+                    {prop.description && (
+                      <div style={{ fontSize: 11, color: '#6b7280', marginTop: 2 }}>{prop.description}</div>
+                    )}
+                  </Col>
+                )
+              })}
+            </Row>
+          </div>
+        ) : (
+          <div>
+            <Typography.Text type="secondary">部署参数（JSON 对象）</Typography.Text>
+            <Input.TextArea
+              rows={6}
+              value={paramsText}
+              onChange={(e) => setParamsText(e.target.value)}
+              style={{ fontFamily: "'Courier New', monospace", fontSize: 12, marginTop: 4 }}
+            />
+          </div>
+        )}
+
         {preview && preview.preflight_error && (
           <Alert type="error" showIcon message="环境预检未能完成" description={preview.preflight_error} />
         )}
@@ -243,11 +506,15 @@ export default function DeployPackageModal({
                       size="small"
                       type="primary"
                       onClick={() => {
-                        onClose()
-                        navigate('/catalog')
+                        if (onInstallDocker) {
+                          onInstallDocker()
+                        } else {
+                          onClose()
+                          navigate('/catalog')
+                        }
                       }}
                     >
-                      前往软件目录安装 Docker 引擎
+                      立即安装 Docker 引擎
                     </Button>
                   </div>
                 )}
@@ -261,7 +528,7 @@ export default function DeployPackageModal({
             items={[
               {
                 key: 'steps',
-                label: `步骤（${preview.steps.length}）`,
+                label: `执行步骤（${preview.steps.length}）`,
                 children: (
                   <ol style={{ margin: 0, paddingLeft: 20, fontSize: 12 }}>
                     {preview.steps.map((s) => (
@@ -286,7 +553,7 @@ export default function DeployPackageModal({
               },
               {
                 key: 'preflight',
-                label: `预检（${preview.preflight.length}）`,
+                label: `声明预检项（${preview.preflight.length}）`,
                 children: (
                   <ul style={{ margin: 0, paddingLeft: 20, fontSize: 12 }}>
                     {preview.preflight.map((p, i) => (

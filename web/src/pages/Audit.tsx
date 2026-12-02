@@ -66,6 +66,7 @@ const actionOptions = [
   { value: 'registry.create', label: 'registry.create · 添加外部镜像仓库' },
   { value: 'registry.update', label: 'registry.update · 更新外部镜像仓库' },
   { value: 'registry.delete', label: 'registry.delete · 删除外部镜像仓库' },
+  { value: 'catalog.app_create', label: 'catalog.app_create · 新建商店应用' },
   { value: 'separation.enable', label: 'separation.enable · 开启三权分立' },
   { value: 'system.init', label: 'system.init · 系统初始化' },
   { value: 'policy.denial', label: 'policy.denial · 策略拒绝' },
