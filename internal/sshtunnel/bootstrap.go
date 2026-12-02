@@ -51,6 +51,7 @@ type BootstrapOptions struct {
 	CAPin             string
 	EnablePortForward bool
 	EnableTerminal    bool
+	EnableManage      bool
 
 	// BinaryProvider returns a stream for the opsx-agent Linux binary
 	// matching arch ("amd64"|"arm64"|"loong64") plus a display label.
@@ -236,6 +237,9 @@ func BootstrapAgent(ctx context.Context, opts BootstrapOptions) (BootstrapResult
 	}
 	if opts.EnableTerminal {
 		joinParts = append(joinParts, "--enable-terminal")
+	}
+	if opts.EnableManage {
+		joinParts = append(joinParts, "--enable-manage")
 	}
 	joinOut, err := runPriv(strings.Join(joinParts, " "))
 	safeJoinOut := strings.ReplaceAll(strings.TrimSpace(joinOut), opts.Token, "***")

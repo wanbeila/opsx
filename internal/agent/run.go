@@ -951,5 +951,5 @@ func (s *agentService) TailLogs(req *agentv1.LogRequest, stream agentv1.AgentSer
 // item yields its own outcome (a failing item never aborts the rest) and
 // the result carries the agent wall clock for skew computation.
 func (s *agentService) Probe(ctx context.Context, req *agentv1.ProbeRequest) (*agentv1.ProbeResult, error) {
-	return probe.Run(ctx, req), nil
+	return probe.RunWithPolicy(ctx, req, s.policy.Mode, s.policy.Modules.Allow), nil
 }

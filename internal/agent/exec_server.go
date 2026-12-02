@@ -62,9 +62,11 @@ func buildTaskRegistry(o Options) (*task.Registry, *Fetcher, *artifact.Cache, er
 	reg.Register(task.NewFirewallOpen())
 	reg.Register(task.NewSelinuxCheck())
 	reg.Register(task.NewDiskIdentify())
-	// Deployment modules (M3-P1): offline image import, atomic current
-	// symlink switch and compose lifecycle for the deployment runtimes.
+	// Deployment modules: image import/pull, online Docker install, atomic
+	// current symlink switch and compose lifecycle for the deployment runtimes.
 	reg.Register(task.NewDockerLoad())
+	reg.Register(task.NewDockerPull())
+	reg.Register(task.NewDockerInstall())
 	reg.Register(task.NewReleaseSwitch())
 	reg.Register(task.NewComposeUp())
 	reg.Register(task.NewComposeDown())

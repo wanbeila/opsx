@@ -148,6 +148,26 @@ func EnablePortForwardPolicy(path string) error {
 	})
 }
 
+// EnableManagePolicy switches the local policy to mode: manage and seeds
+// safe default writable path prefixes and systemd unit prefix when unset,
+// preserving existing terminal, port_forward, and allowlist settings.
+func EnableManagePolicy(path string) error {
+	return updateLocalPolicy(path, func(p *Policy) {
+		p.Mode = ModeManage
+		if len(p.Paths.Writable) == 0 {
+			p.Paths.Writable = []string{
+				"/opt/opsx",
+				"/data",
+				"/var/lib/opsx",
+				"/etc/opsx",
+			}
+		}
+		if p.Systemd.UnitPrefix == "" {
+			p.Systemd.UnitPrefix = "opsx-"
+		}
+	})
+}
+
 func updateLocalPolicy(path string, mutate func(*Policy)) error {
 	p := DefaultPolicy()
 	data, err := os.ReadFile(path)

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Alert, Button, Collapse, Input, Modal, Radio, Select, Space, Table, Typography, message } from 'antd'
+import { Alert, Button, Collapse, Input, Modal, Radio, Select, Space, Table, Tag, Typography, message } from 'antd'
 import { useNavigate } from 'react-router-dom'
 import {
   notifyError,
@@ -14,14 +14,17 @@ import {
 } from '../api/client'
 
 // DeployPackageModal is the package deploy dialog. initialRuntime is the
-// catalog recommendation; the packages page leaves it unset.
+// catalog recommendation; availableRuntimes lets the user switch between
+// compose and systemd when a package declares both.
 export default function DeployPackageModal({
   packageID,
   initialRuntime,
+  availableRuntimes,
   onClose,
 }: {
   packageID: string | null
   initialRuntime?: string
+  availableRuntimes?: string[]
   onClose: () => void
 }) {
   const navigate = useNavigate()
@@ -29,6 +32,7 @@ export default function DeployPackageModal({
   const [targetMode, setTargetMode] = useState<'nodes' | 'group'>('nodes')
   const [selectedNodes, setSelectedNodes] = useState<string[]>([])
   const [group, setGroup] = useState('')
+  const [runtime, setRuntime] = useState<string>(initialRuntime ?? '')
   const [paramsText, setParamsText] = useState('{}')
   const [instance, setInstance] = useState('')
   const [preview, setPreview] = useState<DeployPreview | null>(null)
@@ -40,6 +44,7 @@ export default function DeployPackageModal({
     setTargetMode('nodes')
     setSelectedNodes([])
     setGroup('')
+    setRuntime(initialRuntime ?? '')
     setParamsText('{}')
     setInstance('')
     setPreview(null)
@@ -63,21 +68,32 @@ export default function DeployPackageModal({
     }
   }
 
-  const doPreview = async () => {
+  const doPreview = async (checkEnv: boolean) => {
     if (!packageID) return
     const params = parseParams()
     if (!params) return
     const nodeID = targetMode === 'nodes' ? selectedNodes[0] : nodes[0]?.id
     if (!nodeID) {
-      message.warning('预览需要至少一个节点（选择节点或确保存在节点）')
+      message.warning('预检与预览需要至少一个目标节点（请先选择节点）')
       return
     }
     setBusy(true)
     try {
-      const res = await deployPreview(packageID, nodeID, params)
+      const res = await deployPreview(packageID, nodeID, params, {
+        instance: instance.trim() || undefined,
+        runtime: runtime || undefined,
+        checkEnv,
+      })
       setPreview(res.data)
+      if (checkEnv) {
+        if (res.data.preflight_ok) {
+          message.success('目标节点环境预检全部通过')
+        } else {
+          message.warning('目标节点环境预检未通过，请先处理下方提示项')
+        }
+      }
     } catch (err) {
-      notifyError(message, err, '预览失败')
+      notifyError(message, err, checkEnv ? '环境预检失败' : '预览失败')
     } finally {
       setBusy(false)
     }
@@ -104,6 +120,7 @@ export default function DeployPackageModal({
             ...(targetMode === 'nodes' ? { node_ids: selectedNodes } : { group: group.trim() }),
             params,
             ...(instance ? { instance } : {}),
+            ...(runtime ? { runtime } : {}),
           },
           id,
         ),
@@ -121,15 +138,23 @@ export default function DeployPackageModal({
     }
   }
 
+  const runtimeChoices = (availableRuntimes ?? []).filter((r) => r === 'compose' || r === 'systemd')
+  const missingDocker = Boolean(
+    preview?.preflight_results?.some((r) => r.type === 'docker_ready' && !r.ok),
+  )
+
   return (
     <Modal
       title={packageID ? `部署 ${packageID}` : '部署'}
       open={packageID !== null}
-      width={720}
+      width={760}
       onCancel={onClose}
       footer={[
-        <Button key="preview" onClick={doPreview} loading={busy}>
-          预览
+        <Button key="check-env" onClick={() => void doPreview(true)} loading={busy}>
+          环境预检
+        </Button>,
+        <Button key="preview" onClick={() => void doPreview(false)} loading={busy}>
+          预览渲染
         </Button>,
         <Button key="deploy" type="primary" onClick={doDeploy} loading={busy}>
           部署
@@ -140,9 +165,23 @@ export default function DeployPackageModal({
       ]}
     >
       <Space direction="vertical" style={{ width: '100%' }} size={12}>
-        {initialRuntime ? (
+        {runtimeChoices.length > 1 ? (
+          <Space>
+            <Typography.Text>部署方式：</Typography.Text>
+            <Radio.Group
+              value={runtime}
+              onChange={(e) => setRuntime(e.target.value)}
+              optionType="button"
+              size="small"
+              options={runtimeChoices.map((r) => ({
+                value: r,
+                label: r === 'compose' ? 'Docker (Compose)' : '原生 (systemd)',
+              }))}
+            />
+          </Space>
+        ) : initialRuntime ? (
           <Typography.Text>
-            建议运行方式：{initialRuntime === 'systemd' ? '原生 systemd' : initialRuntime}
+            部署方式：{initialRuntime === 'systemd' ? '原生 systemd' : 'Docker (Compose)'}
           </Typography.Text>
         ) : null}
         <Radio.Group
@@ -181,6 +220,41 @@ export default function DeployPackageModal({
             style={{ fontFamily: "'Courier New', monospace", fontSize: 12 }}
           />
         </div>
+        {preview && preview.preflight_error && (
+          <Alert type="error" showIcon message="环境预检未能完成" description={preview.preflight_error} />
+        )}
+        {preview && preview.preflight_results && preview.preflight_results.length > 0 && (
+          <Alert
+            type={preview.preflight_ok ? 'success' : 'warning'}
+            showIcon
+            message={preview.preflight_ok ? '环境预检全部通过，可以部署' : '环境预检存在未通过项'}
+            description={
+              <Space direction="vertical" size={6} style={{ width: '100%', marginTop: 4 }}>
+                {preview.preflight_results.map((item) => (
+                  <div key={item.id} style={{ fontSize: 12 }}>
+                    <Tag color={item.ok ? 'success' : 'error'}>{item.ok ? '通过' : '未通过'}</Tag>
+                    <Typography.Text code>{item.type}</Typography.Text>{' '}
+                    <span>{item.message}</span>
+                  </div>
+                ))}
+                {missingDocker && (
+                  <div style={{ marginTop: 4 }}>
+                    <Button
+                      size="small"
+                      type="primary"
+                      onClick={() => {
+                        onClose()
+                        navigate('/catalog')
+                      }}
+                    >
+                      前往软件目录安装 Docker 引擎
+                    </Button>
+                  </div>
+                )}
+              </Space>
+            }
+          />
+        )}
         {preview && (
           <Collapse
             size="small"

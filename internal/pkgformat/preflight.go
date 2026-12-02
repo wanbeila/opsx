@@ -120,6 +120,22 @@ func parsePreflightItem(n *yaml.Node) (PreflightItem, error) {
 			return PreflightItem{}, fmt.Errorf("clock takes no arguments")
 		}
 		args = map[string]any{}
+	case "docker_ready", "policy_manage":
+		emptyScalar := val.Kind == yaml.ScalarNode && (val.Tag == "!!null" || val.Value == "")
+		if emptyScalar {
+			args = map[string]any{}
+		} else if val.Kind == yaml.MappingNode {
+			var m map[string]any
+			if err := val.Decode(&m); err != nil {
+				return PreflightItem{}, fmt.Errorf("%s: %w", typ, err)
+			}
+			if m == nil {
+				m = map[string]any{}
+			}
+			args = m
+		} else {
+			return PreflightItem{}, fmt.Errorf("%s must be a mapping or empty, got %s node", typ, yamlKindName(val.Kind))
+		}
 	default:
 		return PreflightItem{}, fmt.Errorf("unknown preflight type %q", typ)
 	}

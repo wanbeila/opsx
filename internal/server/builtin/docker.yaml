@@ -13,6 +13,8 @@ provides: [docker, container-runtime]
 params:
   type: object
   properties:
+    install_mode:     { type: string, default: online, enum: [online, offline] }
+    mirror:           { type: string, default: huaweicloud, enum: [huaweicloud, aliyun, tencent, official] }
     data_root:        { type: string, default: /data/docker }
     registry_mirrors: { type: array, items: { type: string }, default: [] }
     log_max_size:     { type: string, default: 100m }

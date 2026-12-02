@@ -180,6 +180,7 @@ func bootstrapSSHTunnelHandler(
 			ServerURL          string `json:"server_url"`
 			EnablePortForward  bool   `json:"enable_port_forward"`
 			EnableTerminal     bool   `json:"enable_terminal"`
+			EnableManage       bool   `json:"enable_manage"`
 			ArtifactSHA256     string `json:"artifact_sha256"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -281,6 +282,7 @@ func bootstrapSSHTunnelHandler(
 			CAPin:              caPin,
 			EnablePortForward:  req.EnablePortForward,
 			EnableTerminal:     req.EnableTerminal,
+			EnableManage:       req.EnableManage,
 			BinaryProvider:     provider,
 		})
 		if err != nil {

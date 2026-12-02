@@ -160,6 +160,8 @@ func TestDockerPackageValid(t *testing.T) {
 	props, ok := params["properties"].(map[string]any)
 	require.True(t, ok)
 	defaults := map[string]any{
+		"install_mode":     "online",
+		"mirror":           "huaweicloud",
 		"data_root":        "/data/docker",
 		"registry_mirrors": []any{},
 		"log_max_size":     "100m",

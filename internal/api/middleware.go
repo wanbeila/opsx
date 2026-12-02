@@ -231,6 +231,10 @@ var handlerOwnedAuditRoutes = map[string]bool{
 	// must never enter the audit log.
 	"POST /api/v1/ssh-tunnels":           true,
 	"POST /api/v1/ssh-tunnels/bootstrap": true,
+	// container registries carry pull passwords that must never be audited.
+	"POST /api/v1/registries":        true,
+	"PUT /api/v1/registries/{id}":    true,
+	"DELETE /api/v1/registries/{id}": true,
 }
 
 // handlerOwnsAudit reports whether the matched route's handler writes

@@ -32,6 +32,7 @@ func init() {
 	unameFn = linuxUname
 	cgroupExistsFn = linuxCgroupExists
 	packageInstalledFn = linuxPackageInstalled
+	dockerReadyFn = linuxDockerReady
 }
 
 // packageCheckTimeout bounds each rpm/dpkg invocation.
@@ -85,4 +86,31 @@ func linuxPackageInstalled(name string) (bool, error) {
 		return strings.Contains(string(out), "install ok installed"), nil
 	}
 	return false, fmt.Errorf("neither rpm nor dpkg found")
+}
+
+// linuxDockerReady verifies that `docker info` succeeds and checks whether
+// the `docker compose` v2 plugin is installed.
+func linuxDockerReady(ctx context.Context) (string, string, error) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return "", "", fmt.Errorf("未找到 docker 命令")
+	}
+	dctx, cancel := context.WithTimeout(ctx, packageCheckTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(dctx, "docker", "info", "--format", "{{.ServerVersion}}").CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return "", "", fmt.Errorf("docker 服务不可用: %s", msg)
+		}
+		return "", "", fmt.Errorf("docker 服务不可用: %w", err)
+	}
+	dockerVer := strings.TrimSpace(string(out))
+	cctx, ccancel := context.WithTimeout(ctx, packageCheckTimeout)
+	defer ccancel()
+	cout, cerr := exec.CommandContext(cctx, "docker", "compose", "version", "--short").Output()
+	composeVer := ""
+	if cerr == nil {
+		composeVer = strings.TrimSpace(string(cout))
+	}
+	return dockerVer, composeVer, nil
 }

@@ -301,6 +301,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	cfgSvc := config.NewService(st)
 	extSvc := external.NewService(st, secrets)
 	s.deployments = deployment.NewService(st, s.tasks, taskSessionLookup{srv: s}, secrets, cfgSvc, extSvc, o.Logger)
+	s.deployments.SetOnlinePull(true, key)
 	// The gateway route registry backs the deployment route-conflict
 	// precheck (D-32) and the custom-route API; the product service
 	// orchestrates installed bundles over the deployment service.

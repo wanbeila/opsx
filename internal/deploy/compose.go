@@ -101,39 +101,64 @@ func BuildComposeSteps(pkg *pkgformat.Package, lock *pkgformat.Lock, templates m
 	}
 	sb := &stepSet{}
 
-	// 1. Images: fetch the tar, then import it with docker load. The ref
-	// is rendered for validation only — steps address images by artifact
-	// path, and the compose file template carries the image references.
+	// 1. Images: prefer offline artifact.fetch + docker.load when the image
+	// tarball is present in lock; otherwise, when AllowOnlinePull is enabled,
+	// emit docker.pull with longest-prefix-matched registry credentials.
 	var entries map[string]pkgformat.LockEntry
 	if lock != nil {
 		entries = lock.Artifacts
 	}
 	for i, img := range rt.Images {
-		if _, err := render.Render(img.Ref, ctx); err != nil {
+		ref, err := render.Render(img.Ref, ctx)
+		if err != nil {
 			return nil, nil, fmt.Errorf("deploy: images[%d].ref: %w", i, err)
 		}
-		artifact, err := render.Render(img.Artifact, ctx)
-		if err != nil {
-			return nil, nil, fmt.Errorf("deploy: images[%d].artifact: %w", i, err)
+		var artifact string
+		if strings.TrimSpace(img.Artifact) != "" {
+			artifact, err = render.Render(img.Artifact, ctx)
+			if err != nil {
+				return nil, nil, fmt.Errorf("deploy: images[%d].artifact: %w", i, err)
+			}
 		}
-		entry, ok := entries[artifact]
-		if !ok {
-			entry, ok = entries[img.Artifact] // lock may key the raw template string
+		var (
+			entry pkgformat.LockEntry
+			ok    bool
+		)
+		if artifact != "" {
+			entry, ok = entries[artifact]
+			if !ok {
+				entry, ok = entries[img.Artifact] // lock may key the raw template string
+			}
 		}
-		if !ok {
-			return nil, nil, fmt.Errorf("deploy: artifact %q not found in lock", artifact)
+		if ok && artifact != "" {
+			dest := path.Join(layout.Release, "images", path.Base(artifact))
+			if err := sb.add("artifact.fetch:"+artifact, "artifact.fetch", map[string]any{
+				"sha256": entry.SHA256, "size": entry.Size, "dest": dest,
+			}); err != nil {
+				return nil, nil, err
+			}
+			if err := sb.add("docker.load:"+artifact, "docker.load", map[string]any{
+				"path": dest,
+			}); err != nil {
+				return nil, nil, err
+			}
+			continue
 		}
-		dest := path.Join(layout.Release, "images", path.Base(artifact))
-		if err := sb.add("artifact.fetch:"+artifact, "artifact.fetch", map[string]any{
-			"sha256": entry.SHA256, "size": entry.Size, "dest": dest,
-		}); err != nil {
-			return nil, nil, err
+		if opts.AllowOnlinePull && strings.TrimSpace(ref) != "" {
+			pullArgs := map[string]any{"image": strings.TrimSpace(ref)}
+			if cred, matched := matchRegistryCredential(ref, opts.Registries); matched {
+				pullArgs["registry_server"] = cred.Server
+				if cred.Username != "" {
+					pullArgs["username"] = cred.Username
+					pullArgs["password"] = cred.Password
+				}
+			}
+			if err := sb.add("docker.pull:"+strings.TrimSpace(ref), "docker.pull", pullArgs); err != nil {
+				return nil, nil, err
+			}
+			continue
 		}
-		if err := sb.add("docker.load:"+artifact, "docker.load", map[string]any{
-			"path": dest,
-		}); err != nil {
-			return nil, nil, err
-		}
+		return nil, nil, fmt.Errorf("deploy: artifact %q not found in lock", artifact)
 	}
 
 	// 2. Rendered files; the compose file carries the resource limits.
@@ -218,6 +243,44 @@ func injectComposeLimits(content string, res resourcesSpec) (string, error) {
 		return "", fmt.Errorf("deploy: serialize compose file: %w", err)
 	}
 	return string(out), nil
+}
+
+// matchRegistryCredential picks the credential whose normalized Prefix (or
+// Server when Prefix is empty) is the longest boundary-aligned prefix of ref.
+func matchRegistryCredential(ref string, creds []RegistryCredential) (RegistryCredential, bool) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" || len(creds) == 0 {
+		return RegistryCredential{}, false
+	}
+	var (
+		best    RegistryCredential
+		bestLen int
+		found   bool
+	)
+	for _, c := range creds {
+		p := normalizeRegistryMatch(c.Prefix)
+		if p == "" {
+			p = normalizeRegistryMatch(c.Server)
+		}
+		if p == "" {
+			continue
+		}
+		if ref == p || strings.HasPrefix(ref, p+"/") {
+			if len(p) > bestLen {
+				best = c
+				bestLen = len(p)
+				found = true
+			}
+		}
+	}
+	return best, found
+}
+
+func normalizeRegistryMatch(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	return strings.TrimRight(s, "/")
 }
 
 // composeMappingValue returns the value node for key in a mapping node,

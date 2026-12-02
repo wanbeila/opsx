@@ -718,12 +718,12 @@ func TestDeployValidation(t *testing.T) {
 	})
 	require.Equal(t, http.StatusBadRequest, w.Code)
 
-	// The baseline package has no systemd runtime: not deployable.
+	// The baseline package has neither systemd nor compose runtime: not deployable.
 	w = postTask(t, h, sess, "/api/v1/packages/deploy", map[string]any{
 		"package_id": builtin.BaselinePackageID, "node_ids": []string{"node-1"},
 	})
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	require.Contains(t, w.Body.String(), "no systemd runtime")
+	require.Contains(t, w.Body.String(), "no systemd or compose runtime")
 
 	// scope:instance requires an explicit instance name.
 	w = postTask(t, h, sess, "/api/v1/packages/deploy", map[string]any{

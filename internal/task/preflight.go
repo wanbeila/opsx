@@ -54,28 +54,33 @@ func WithClockSkewThreshold(d time.Duration) Option {
 	return WithPreflightOptions(PreflightOptions{ClockSkewThreshold: d})
 }
 
-// RunPreflight renders and executes the package's preflight checks on the
-// node's live agent. Every item's args JSON is rendered once through
-// render.Render (templates live inside string values) and re-validated as
-// JSON before probing. The clock item is judged by the absolute difference
-// between ProbeResult.AgentTime and the server's receive time against the
-// configured threshold; every other item fails when its outcome is not ok.
-// An offline node is an error: preflight requires a live agent. Any failed
-// item aborts with an error naming the item id and message.
-func (s *Service) RunPreflight(ctx context.Context, nodeID string, items []pkgformat.PreflightItem, ctxData any) error {
+// PreflightOutcome is the evaluated result of one preflight check item
+// executed against a live agent.
+type PreflightOutcome struct {
+	ID      string          `json:"id"`
+	Type    string          `json:"type"`
+	Args    json.RawMessage `json:"args"`
+	OK      bool            `json:"ok"`
+	Message string          `json:"message"`
+}
+
+// EvaluatePreflight renders and executes the package's preflight checks on the
+// node's live agent, returning per-item outcomes. It returns a non-nil error
+// only when the node is offline, args fail to render, or the Probe RPC fails.
+func (s *Service) EvaluatePreflight(ctx context.Context, nodeID string, items []pkgformat.PreflightItem, ctxData any) ([]PreflightOutcome, error) {
 	if len(items) == 0 {
-		return nil
+		return nil, nil
 	}
 	sess, ok := s.sessions.Session(nodeID)
 	if !ok {
-		return fmt.Errorf("task: preflight: node %s is offline", nodeID)
+		return nil, fmt.Errorf("task: preflight: node %s is offline", nodeID)
 	}
 
 	req := &agentv1.ProbeRequest{Items: make([]*agentv1.ProbeItem, 0, len(items))}
 	for i, item := range items {
 		args, err := renderPreflightArgs(item.Args, ctxData)
 		if err != nil {
-			return fmt.Errorf("task: preflight[%d] (%s): %w", i, item.Type, err)
+			return nil, fmt.Errorf("task: preflight[%d] (%s): %w", i, item.Type, err)
 		}
 		req.Items = append(req.Items, &agentv1.ProbeItem{
 			Id:   fmt.Sprintf("%s-%d", item.Type, i),
@@ -86,7 +91,7 @@ func (s *Service) RunPreflight(ctx context.Context, nodeID string, items []pkgfo
 
 	res, err := sess.AgentClient().Probe(ctx, req)
 	if err != nil {
-		return fmt.Errorf("task: preflight probe on node %s: %w", nodeID, err)
+		return nil, fmt.Errorf("task: preflight probe on node %s: %w", nodeID, err)
 	}
 	now := time.Now()
 
@@ -95,24 +100,52 @@ func (s *Service) RunPreflight(ctx context.Context, nodeID string, items []pkgfo
 		outcomes[o.GetId()] = o
 	}
 
-	var failures []string
+	results := make([]PreflightOutcome, 0, len(req.GetItems()))
 	for _, item := range req.GetItems() {
+		out := PreflightOutcome{
+			ID:   item.GetId(),
+			Type: item.GetType(),
+			Args: json.RawMessage(item.GetArgs()),
+		}
 		if item.GetType() == "clock" {
-			// The clock check uses the reported agent time, not outcome.Ok.
 			skew := time.UnixMilli(res.GetAgentTime()).Sub(now)
 			if skew > s.clockSkewThreshold || skew < -s.clockSkewThreshold {
-				failures = append(failures, fmt.Sprintf("%s: clock skew %s exceeds threshold %s",
-					item.GetId(), skew.Truncate(time.Millisecond), s.clockSkewThreshold))
+				out.OK = false
+				out.Message = fmt.Sprintf("clock skew %s exceeds threshold %s",
+					skew.Truncate(time.Millisecond), s.clockSkewThreshold)
+			} else {
+				out.OK = true
+				out.Message = fmt.Sprintf("clock skew %s within threshold %s",
+					skew.Truncate(time.Millisecond), s.clockSkewThreshold)
 			}
+			results = append(results, out)
 			continue
 		}
 		o, ok := outcomes[item.GetId()]
 		if !ok {
-			failures = append(failures, fmt.Sprintf("%s: no probe outcome reported", item.GetId()))
-			continue
+			out.OK = false
+			out.Message = "no probe outcome reported"
+		} else {
+			out.OK = o.GetOk()
+			out.Message = o.GetMessage()
 		}
-		if !o.GetOk() {
-			failures = append(failures, fmt.Sprintf("%s: %s", item.GetId(), o.GetMessage()))
+		results = append(results, out)
+	}
+	return results, nil
+}
+
+// RunPreflight renders and executes the package's preflight checks on the
+// node's live agent. Any failed item aborts with an error naming the item id
+// and message.
+func (s *Service) RunPreflight(ctx context.Context, nodeID string, items []pkgformat.PreflightItem, ctxData any) error {
+	results, err := s.EvaluatePreflight(ctx, nodeID, items, ctxData)
+	if err != nil {
+		return err
+	}
+	var failures []string
+	for _, r := range results {
+		if !r.OK {
+			failures = append(failures, fmt.Sprintf("%s: %s", r.ID, r.Message))
 		}
 	}
 	if len(failures) > 0 {

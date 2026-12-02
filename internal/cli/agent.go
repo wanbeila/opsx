@@ -146,6 +146,7 @@ func newAgentJoinCommand() *cobra.Command {
 		policyPath        string
 		enableTerminal    bool
 		enablePortForward bool
+		enableManage      bool
 	)
 	cmd := &cobra.Command{
 		Use:   "join",
@@ -187,6 +188,12 @@ func newAgentJoinCommand() *cobra.Command {
 				}
 				fmt.Fprintf(out, "已在 %s 打开端口转发（port_forward: true，默认仅限本机回环地址）。请重启 opsx-agent 后生效。\n", policyPath)
 			}
+			if enableManage {
+				if err := agent.EnableManagePolicy(policyPath); err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "已在 %s 启用部署管理模式（mode: manage）。请重启 opsx-agent 后生效。\n", policyPath)
+			}
 			return nil
 		},
 	}
@@ -199,6 +206,7 @@ func newAgentJoinCommand() *cobra.Command {
 	cmd.Flags().StringVar(&policyPath, "policy", agent.DefaultPolicyFile, "本机策略文件路径")
 	cmd.Flags().BoolVar(&enableTerminal, "enable-terminal", false, "在本机策略中打开 Web 终端（terminal: true）")
 	cmd.Flags().BoolVar(&enablePortForward, "enable-port-forward", false, "在本机策略中打开端口转发（port_forward: true）")
+	cmd.Flags().BoolVar(&enableManage, "enable-manage", false, "在本机策略中启用部署管理模式（mode: manage，允许平台下发安装与运维任务）")
 	_ = cmd.MarkFlagRequired("server")
 	_ = cmd.MarkFlagRequired("token")
 	_ = cmd.MarkFlagRequired("ca-pin")

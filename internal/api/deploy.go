@@ -29,6 +29,8 @@ import (
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/approval"
+	"github.com/suaniao-tech/opsx/internal/catalog"
+	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/deploy"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
@@ -52,6 +54,7 @@ type deployRequest struct {
 	Group     string         `json:"group"`
 	Params    map[string]any `json:"params"`
 	Instance  string         `json:"instance"`
+	Runtime   string         `json:"runtime"`
 }
 
 // deployNodeResult is one node's outcome of a batch deploy. TaskID and
@@ -72,6 +75,8 @@ type deployPreviewRequest struct {
 	NodeID    string         `json:"node_id"`
 	Params    map[string]any `json:"params"`
 	Instance  string         `json:"instance"`
+	Runtime   string         `json:"runtime"`
+	CheckEnv  bool           `json:"check_env"`
 }
 
 // deployStepView is one rendered step of a preview response; Args is the
@@ -130,7 +135,7 @@ type deployPackage struct {
 //
 // The AuditLog middleware already records package.deploy for this route;
 // the handler must not write an audit entry itself.
-func deployHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
+func deployHandler(svc *task.Service, st *store.Store, key seal.Key) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -179,27 +184,25 @@ func deployHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 				return
 			}
 		}
+		creds, secrets := loadDeployRegistries(r.Context(), st, key, false)
 		results := make([]deployNodeResult, 0, len(targets))
 		for _, tgt := range targets {
 			if tgt.node == nil {
 				results = append(results, deployNodeResult{NodeID: tgt.id, Error: "node not found"})
 				continue
 			}
-			results = append(results, deployToNode(r.Context(), svc, st, dp, *tgt.node, req.Params, instance))
+			results = append(results, deployToNode(r.Context(), svc, st, dp, *tgt.node, req.Params, instance, req.Runtime, creds, secrets))
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"tasks": results})
 	}
 }
 
 // deployPreviewHandler serves POST /api/v1/packages/deploy/preview: it
-// renders the package's systemd step sequence, file contents and
-// preflight checks for one node without creating a task or writing any
-// state (spec 06 section 6.6). The response is
-// {"steps": [{id, module, args}], "files": [{path, content, mode}],
-// "preflight": [{type, args}]}; a note records the platform fallback when
-// the node's architecture was unknown. Unknown packages or nodes yield
-// 404, invalid input or an unsupported platform 400.
-func deployPreviewHandler(st *store.Store) http.HandlerFunc {
+// renders the package's step sequence, file contents and preflight checks
+// for one node without creating a task or writing any state. When check_env
+// is true, it additionally runs the live preflight probes on the target node
+// and returns preflight_results and preflight_ok.
+func deployPreviewHandler(svc *task.Service, st *store.Store, key seal.Key) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req deployPreviewRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -246,16 +249,28 @@ func deployPreviewHandler(st *store.Store) http.HandlerFunc {
 			return
 		}
 		arch := platformArch(platform)
+		rt, err := resolveDeployRuntime(dp.pkg, arch, req.Runtime)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		merged := mergeDeployParams(dp.pkg, arch, req.Params)
-		steps, files, err := deploy.BuildSystemdSteps(dp.pkg, dp.lock, dp.templates,
-			deploy.BuildOptions{Arch: arch, Params: merged})
+		creds, _ := loadDeployRegistries(r.Context(), st, key, true)
+		steps, files, err := buildDeploySteps(dp.pkg, dp.lock, dp.templates, rt, deploy.BuildOptions{
+			Arch:            arch,
+			Instance:        instance,
+			Params:          merged,
+			AllowOnlinePull: true,
+			Registries:      creds,
+		})
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		ctxData := deployRenderContext(dp.pkg, arch, merged, instance)
-		preflight := make([]deployPreflightView, 0, len(dp.preflight))
-		for _, item := range dp.preflight {
+		preflightItems := effectivePreflightItems(dp.preflight, rt, steps, false)
+		preflight := make([]deployPreflightView, 0, len(preflightItems))
+		for _, item := range preflightItems {
 			args, err := renderDeployPreflightArgs(item.Args, ctxData)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
@@ -276,12 +291,36 @@ func deployPreviewHandler(st *store.Store) http.HandlerFunc {
 			fileViews = append(fileViews, deployFileView{Path: f.Path, Content: f.Content, Mode: f.Mode})
 		}
 		body := map[string]any{
+			"runtime":   rt,
 			"steps":     stepViews,
 			"files":     fileViews,
 			"preflight": preflight,
 		}
 		if fallback {
 			body["note"] = "node platform unknown; defaulted to " + platform
+		}
+		if req.CheckEnv {
+			if svc == nil {
+				body["preflight_ok"] = false
+				body["preflight_error"] = "task service not configured"
+			} else {
+				checkItems := effectivePreflightItems(dp.preflight, rt, steps, true)
+				outcomes, perr := svc.EvaluatePreflight(r.Context(), req.NodeID, checkItems, ctxData)
+				if perr != nil {
+					body["preflight_ok"] = false
+					body["preflight_error"] = perr.Error()
+				} else {
+					allOK := true
+					for _, o := range outcomes {
+						if !o.OK {
+							allOK = false
+							break
+						}
+					}
+					body["preflight_ok"] = allOK
+					body["preflight_results"] = outcomes
+				}
+			}
 		}
 		writeJSON(w, http.StatusOK, body)
 	}
@@ -413,8 +452,10 @@ func loadDeployPackage(ctx context.Context, st *store.Store, id string) (*deploy
 		slog.Error("api: parse package lock for deploy", "id", id, "error", err)
 		return nil, http.StatusInternalServerError, errors.New("internal error")
 	}
-	if _, ok := p.Runtimes["systemd"]; !ok {
-		return nil, http.StatusBadRequest, fmt.Errorf("package %s has no systemd runtime", id)
+	_, hasSystemd := p.Runtimes["systemd"]
+	_, hasCompose := p.Runtimes["compose"]
+	if !hasSystemd && !hasCompose {
+		return nil, http.StatusBadRequest, fmt.Errorf("package %s has no systemd or compose runtime", id)
 	}
 	templates, err := packageTemplates(rec)
 	if err != nil {
@@ -528,11 +569,89 @@ func renderDeployPreflightArgs(args json.RawMessage, ctxData any) (json.RawMessa
 	return json.RawMessage(rendered), nil
 }
 
+func resolveDeployRuntime(pkg *pkgformat.Package, arch, requested string) (string, error) {
+	requested = strings.TrimSpace(requested)
+	if requested != "" {
+		if requested != "systemd" && requested != "compose" {
+			return "", fmt.Errorf("unsupported runtime %q (want systemd or compose)", requested)
+		}
+		if _, ok := pkg.Runtimes[requested]; !ok {
+			return "", fmt.Errorf("package %s has no %s runtime", pkg.ID(), requested)
+		}
+		return requested, nil
+	}
+	runtimes := make([]string, 0, 2)
+	if _, ok := pkg.Runtimes["compose"]; ok {
+		runtimes = append(runtimes, "compose")
+	}
+	if _, ok := pkg.Runtimes["systemd"]; ok {
+		runtimes = append(runtimes, "systemd")
+	}
+	rec, ok := catalog.Recommend(pkg.Metadata.Name, arch, runtimes)
+	if !ok {
+		return "", fmt.Errorf("package %s has no systemd or compose runtime", pkg.ID())
+	}
+	return rec, nil
+}
+
+func buildDeploySteps(pkg *pkgformat.Package, lock *pkgformat.Lock, templates map[string]string, runtime string, opts deploy.BuildOptions) ([]*agentv1.Step, []deploy.RenderedFile, error) {
+	switch runtime {
+	case "compose":
+		return deploy.BuildComposeSteps(pkg, lock, templates, opts)
+	case "systemd":
+		return deploy.BuildSystemdSteps(pkg, lock, templates, opts)
+	default:
+		return nil, nil, fmt.Errorf("unsupported runtime %q", runtime)
+	}
+}
+
+func effectivePreflightItems(declared []pkgformat.PreflightItem, runtime string, steps []*agentv1.Step, includePolicyCheck bool) []pkgformat.PreflightItem {
+	out := make([]pkgformat.PreflightItem, 0, len(declared)+2)
+	if includePolicyCheck {
+		seenMod := make(map[string]struct{}, len(steps))
+		mods := make([]string, 0, len(steps))
+		for _, s := range steps {
+			m := s.GetModule()
+			if m == "" {
+				continue
+			}
+			if _, ok := seenMod[m]; !ok {
+				seenMod[m] = struct{}{}
+				mods = append(mods, m)
+			}
+		}
+		args, _ := json.Marshal(map[string]any{"modules": mods})
+		out = append(out, pkgformat.PreflightItem{Type: "policy_manage", Args: args})
+	}
+	hasDockerReady := false
+	for _, it := range declared {
+		if it.Type == "docker_ready" {
+			hasDockerReady = true
+		}
+		out = append(out, it)
+	}
+	if runtime == "compose" && !hasDockerReady {
+		out = append(out, pkgformat.PreflightItem{Type: "docker_ready", Args: json.RawMessage(`{}`)})
+	}
+	return out
+}
+
 // deployToNode builds and creates the deployment task of one node. Every
 // failure is captured in the returned result so the batch continues:
 // unsupported platform, step build error, missing artifact, instance lock
 // conflict and failed preflight (an offline node fails its preflight).
-func deployToNode(ctx context.Context, svc *task.Service, st *store.Store, dp *deployPackage, node store.Node, params map[string]any, instance string) deployNodeResult {
+func deployToNode(
+	ctx context.Context,
+	svc *task.Service,
+	st *store.Store,
+	dp *deployPackage,
+	node store.Node,
+	params map[string]any,
+	instance string,
+	requestedRuntime string,
+	creds []deploy.RegistryCredential,
+	secrets []string,
+) deployNodeResult {
 	res := deployNodeResult{NodeID: node.ID}
 	platform, fallback := nodePlatform(ctx, st, node.ID)
 	if fallback {
@@ -544,9 +663,19 @@ func deployToNode(ctx context.Context, svc *task.Service, st *store.Store, dp *d
 		return res
 	}
 	arch := platformArch(platform)
+	rt, err := resolveDeployRuntime(dp.pkg, arch, requestedRuntime)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
 	merged := mergeDeployParams(dp.pkg, arch, params)
-	steps, _, err := deploy.BuildSystemdSteps(dp.pkg, dp.lock, dp.templates,
-		deploy.BuildOptions{Arch: arch, Params: merged})
+	steps, _, err := buildDeploySteps(dp.pkg, dp.lock, dp.templates, rt, deploy.BuildOptions{
+		Arch:            arch,
+		Instance:        instance,
+		Params:          merged,
+		AllowOnlinePull: true,
+		Registries:      creds,
+	})
 	if err != nil {
 		res.Error = err.Error()
 		return res
@@ -556,7 +685,8 @@ func deployToNode(ctx context.Context, svc *task.Service, st *store.Store, dp *d
 		return res
 	}
 	ctxData := deployRenderContext(dp.pkg, arch, merged, instance)
-	t, err := svc.CreateWithPreflight(ctx, node.ID, instance, steps, dp.preflight, ctxData)
+	items := effectivePreflightItems(dp.preflight, rt, steps, false)
+	t, err := svc.CreateWithPreflightSecrets(ctx, node.ID, instance, steps, items, ctxData, secrets)
 	if err != nil {
 		res.Error = err.Error()
 	}

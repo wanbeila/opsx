@@ -24,10 +24,18 @@ import (
 	"time"
 )
 
-// composeCmdFn runs docker with the given arguments. It is a package
-// variable so tests can mock the docker invocation.
+// composeCmdFn runs docker with the given arguments and returns its combined
+// output together with any error. It is a package variable so tests can mock
+// the docker invocation.
 var composeCmdFn = func(ctx context.Context, args ...string) error {
-	return exec.CommandContext(ctx, "docker", args...).Run()
+	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	if err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
 }
 
 // composeProjectRe allows alphanumerics, '-' and '_', and requires a

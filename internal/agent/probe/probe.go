@@ -51,6 +51,9 @@ var (
 	// packageInstalledFn reports whether an OS package is installed
 	// (rpm -q / dpkg -s on Linux).
 	packageInstalledFn func(name string) (installed bool, err error)
+	// dockerReadyFn checks whether Docker daemon and docker compose v2
+	// are reachable on the host.
+	dockerReadyFn func(ctx context.Context) (dockerVersion string, composeVersion string, err error)
 )
 
 // httpTimeout bounds the http probe's GET request.
@@ -60,13 +63,20 @@ const httpTimeout = 5 * time.Second
 // order. AgentTime is the agent's wall clock in Unix milliseconds; the
 // control plane uses it to compute clock skew. Run never returns nil.
 func Run(ctx context.Context, req *agentv1.ProbeRequest) *agentv1.ProbeResult {
+	return RunWithPolicy(ctx, req, "", nil)
+}
+
+// RunWithPolicy is like Run, additionally supplying the agent's current
+// policy mode and module allowlist so policy_manage preflight checks can
+// verify that the host is authorized to execute deployment steps.
+func RunWithPolicy(ctx context.Context, req *agentv1.ProbeRequest, policyMode string, allowedModules []string) *agentv1.ProbeResult {
 	res := &agentv1.ProbeResult{AgentTime: time.Now().UnixMilli()}
 	for _, item := range req.GetItems() {
 		ok, msg := false, ""
 		if err := ctx.Err(); err != nil {
 			msg = err.Error()
 		} else {
-			ok, msg = runItem(ctx, item)
+			ok, msg = runItem(ctx, item, policyMode, allowedModules)
 		}
 		res.Outcomes = append(res.Outcomes, &agentv1.ProbeOutcome{
 			Id:      item.GetId(),
@@ -79,7 +89,7 @@ func Run(ctx context.Context, req *agentv1.ProbeRequest) *agentv1.ProbeResult {
 
 // runItem dispatches one probe item. Parse and execution errors are
 // reported as a failed outcome, never propagated to the caller.
-func runItem(ctx context.Context, item *agentv1.ProbeItem) (bool, string) {
+func runItem(ctx context.Context, item *agentv1.ProbeItem, policyMode string, allowedModules []string) (bool, string) {
 	switch item.GetType() {
 	case "port_free":
 		return probePortFree(item.GetArgs())
@@ -96,6 +106,10 @@ func runItem(ctx context.Context, item *agentv1.ProbeItem) (bool, string) {
 		return true, "agent time reported"
 	case "http":
 		return probeHTTP(ctx, item.GetArgs())
+	case "docker_ready":
+		return probeDockerReady(ctx, item.GetArgs())
+	case "policy_manage":
+		return probePolicyManage(item.GetArgs(), policyMode, allowedModules)
 	default:
 		return false, fmt.Sprintf("unknown probe type %q", item.GetType())
 	}
@@ -404,4 +418,80 @@ func probeHTTP(ctx context.Context, raw json.RawMessage) (bool, string) {
 		return false, fmt.Sprintf("http: GET %s: status %d", a.URL, resp.StatusCode)
 	}
 	return true, fmt.Sprintf("http: GET %s: status %d", a.URL, resp.StatusCode)
+}
+
+// probeDockerReady verifies that Docker daemon is running and, unless
+// require_compose is explicitly false, that `docker compose` v2 is available.
+func probeDockerReady(ctx context.Context, raw json.RawMessage) (bool, string) {
+	var a struct {
+		RequireCompose *bool `json:"require_compose"`
+	}
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return false, fmt.Sprintf("docker_ready: parse args: %v", err)
+		}
+	}
+	requireCompose := true
+	if a.RequireCompose != nil {
+		requireCompose = *a.RequireCompose
+	}
+	dockerVer, composeVer, err := dockerReadyFn(ctx)
+	if errors.Is(err, errUnsupportedPlatform) {
+		return true, errUnsupportedPlatform.Error()
+	}
+	if err != nil {
+		return false, fmt.Sprintf("Docker 运行环境未就绪（请先从软件目录安装 Docker 引擎或启动 docker 服务）: %v", err)
+	}
+	if requireCompose && strings.TrimSpace(composeVer) == "" {
+		return false, fmt.Sprintf("已检测到 Docker %s，但缺少 docker compose v2 插件（请安装 docker-compose-plugin）", dockerVer)
+	}
+	if strings.TrimSpace(composeVer) != "" {
+		return true, fmt.Sprintf("Docker %s / Compose %s 已就绪", dockerVer, composeVer)
+	}
+	return true, fmt.Sprintf("Docker %s 已就绪", dockerVer)
+}
+
+// probePolicyManage checks that the agent's local policy permits task
+// execution (mode == "manage") and includes every requested module.
+func probePolicyManage(raw json.RawMessage, policyMode string, allowedModules []string) (bool, string) {
+	var a struct {
+		Modules []string `json:"modules"`
+	}
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return false, fmt.Sprintf("policy_manage: parse args: %v", err)
+		}
+	}
+	if policyMode == "" {
+		// Probe called without policy context (e.g. direct unit test): skip.
+		return true, "policy context not provided"
+	}
+	if policyMode != "manage" {
+		return false, fmt.Sprintf("节点当前为 %s（只读）模式，无法执行部署任务；请在主机启用 manage 模式（或在 SSH 纳管时勾选启用部署管理）", policyMode)
+	}
+	if len(a.Modules) == 0 || len(allowedModules) == 0 {
+		return true, "节点已启用 manage 管理模式"
+	}
+	var missing []string
+	for _, want := range a.Modules {
+		if !moduleAllowed(want, allowedModules) {
+			missing = append(missing, want)
+		}
+	}
+	if len(missing) > 0 {
+		return false, fmt.Sprintf("节点本地策略未放行模块: %s", strings.Join(missing, ", "))
+	}
+	return true, "节点已启用 manage 管理模式且所需模块均已放行"
+}
+
+func moduleAllowed(module string, allow []string) bool {
+	for _, a := range allow {
+		if a == "*" || a == module {
+			return true
+		}
+		if strings.HasPrefix(module, a+".") {
+			return true
+		}
+	}
+	return false
 }

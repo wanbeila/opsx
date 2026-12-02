@@ -3738,6 +3738,61 @@ const openAPISpec = `{
           "400": { "description": "连接、上传或安装步骤失败" }
         }
       }
+    },
+    "/api/v1/registries": {
+      "get": {
+        "tags": ["registries"],
+        "summary": "列出已配置的外部容器镜像仓库（如华为云 SWR / Harbor）",
+        "operationId": "listRegistries",
+        "security": [{ "sessionCookie": [] }],
+        "responses": {
+          "200": { "description": "镜像仓库列表（不含明文密码）" }
+        }
+      },
+      "post": {
+        "tags": ["registries"],
+        "summary": "新增外部容器镜像仓库凭证（主密钥加密保存）",
+        "operationId": "createRegistry",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "201": { "description": "已创建" },
+          "400": { "$ref": "#/components/responses/BadRequest" }
+        }
+      }
+    },
+    "/api/v1/registries/{id}": {
+      "put": {
+        "tags": ["registries"],
+        "summary": "更新外部容器镜像仓库配置",
+        "operationId": "updateRegistry",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "200": { "description": "已更新" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "delete": {
+        "tags": ["registries"],
+        "summary": "删除外部容器镜像仓库配置",
+        "operationId": "deleteRegistry",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "204": { "description": "已删除" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/registries/{id}/test": {
+      "post": {
+        "tags": ["registries"],
+        "summary": "测试外部容器镜像仓库连通性与认证",
+        "operationId": "testRegistry",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "200": { "description": "测试结果" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
     }
   },
   "components": {

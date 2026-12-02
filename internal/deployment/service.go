@@ -49,6 +49,7 @@ import (
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/change"
 	"github.com/suaniao-tech/opsx/internal/config"
+	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/deploy"
 	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/gateway"
@@ -98,6 +99,65 @@ type Service struct {
 	// changeGate, when set, rejects Deploy/Upgrade/Rollback. Nil keeps
 	// the previous behavior so existing callers and tests are unchanged.
 	changeGate func(context.Context) error
+
+	// allowOnlinePull enables online docker.pull / docker.install fallback
+	// and automatic docker_ready preflight for compose deployments.
+	allowOnlinePull bool
+	masterKey       seal.Key
+}
+
+// SetOnlinePull configures online image pull (using configured external
+// container registries decrypted with key) and automatic docker_ready
+// preflight checks on compose deployments.
+func (s *Service) SetOnlinePull(enabled bool, key seal.Key) {
+	s.allowOnlinePull = enabled
+	s.masterKey = key
+}
+
+func (s *Service) loadRegistries(ctx context.Context, redact bool) ([]deploy.RegistryCredential, []string) {
+	if !s.allowOnlinePull || s.store == nil {
+		return nil, nil
+	}
+	rows, err := s.store.ListContainerRegistries(ctx)
+	if err != nil || len(rows) == 0 {
+		return nil, nil
+	}
+	creds := make([]deploy.RegistryCredential, 0, len(rows))
+	secrets := make([]string, 0, len(rows))
+	for _, r := range rows {
+		c := deploy.RegistryCredential{
+			Server:   r.Server,
+			Prefix:   r.Prefix,
+			Username: r.Username,
+		}
+		if len(r.SecretSealed) > 0 {
+			if redact {
+				c.Password = "***"
+			} else if s.masterKey != (seal.Key{}) {
+				if plain, err := seal.Open(s.masterKey, r.SecretSealed, []byte("container-registry:"+r.ID)); err == nil && len(plain) > 0 {
+					c.Password = string(plain)
+					secrets = append(secrets, c.Password)
+				}
+			}
+		}
+		creds = append(creds, c)
+	}
+	return creds, secrets
+}
+
+func (s *Service) preflightForRuntime(declared []pkgformat.PreflightItem, runtime string) []pkgformat.PreflightItem {
+	if !s.allowOnlinePull || runtime != "compose" {
+		return declared
+	}
+	for _, it := range declared {
+		if it.Type == "docker_ready" {
+			return declared
+		}
+	}
+	out := make([]pkgformat.PreflightItem, 0, len(declared)+1)
+	out = append(out, declared...)
+	out = append(out, pkgformat.PreflightItem{Type: "docker_ready", Args: json.RawMessage(`{}`)})
+	return out
 }
 
 // SetGateway injects the gateway route service used by the deploy/upgrade
@@ -412,7 +472,15 @@ func (s *Service) buildNode(ctx context.Context, rec store.DeploymentRecord, dp 
 		return nil, err
 	}
 
-	opts := deploy.BuildOptions{Arch: rctx.Arch, Instance: rec.Name, Context: &rctx}
+	regCreds, regSecrets := s.loadRegistries(ctx, false)
+	secrets = append(secrets, regSecrets...)
+	opts := deploy.BuildOptions{
+		Arch:            rctx.Arch,
+		Instance:        rec.Name,
+		Context:         &rctx,
+		AllowOnlinePull: s.allowOnlinePull,
+		Registries:      regCreds,
+	}
 	var steps []*agentv1.Step
 	switch rec.Runtime {
 	case "compose":
@@ -607,7 +675,7 @@ func (s *Service) deployNode(ctx context.Context, rec store.DeploymentRecord, dp
 		return err
 	}
 
-	t, err := s.tasks.CreateWithPreflightSecrets(ctx, nodeID, rec.Name, nb.steps, dp.preflight, nb.ctxData, nb.secrets)
+	t, err := s.tasks.CreateWithPreflightSecrets(ctx, nodeID, rec.Name, nb.steps, s.preflightForRuntime(dp.preflight, rec.Runtime), nb.ctxData, nb.secrets)
 	if err != nil {
 		// A failed preflight still creates a failed task; a lock conflict does
 		// not. Either way the node is failed.
@@ -808,7 +876,7 @@ func (s *Service) upgradeNode(ctx context.Context, rec store.DeploymentRecord, n
 		return err
 	}
 
-	t, err := s.tasks.CreateWithPreflightSecrets(ctx, nodeID, rec.Name, nb.steps, newDP.preflight, nb.ctxData, nb.secrets)
+	t, err := s.tasks.CreateWithPreflightSecrets(ctx, nodeID, rec.Name, nb.steps, s.preflightForRuntime(newDP.preflight, rec.Runtime), nb.ctxData, nb.secrets)
 	if err != nil {
 		// Preflight failed before dispatch: the node is untouched.
 		if uerr := settleUndispatched(); uerr != nil {
@@ -1099,7 +1167,14 @@ func (s *Service) Preview(ctx context.Context, depID, packageID string) (*Deploy
 		}
 		rctx = renderContext(dp.pkg, arch, mergeParams(dp.pkg, arch, values), rec.Name)
 	}
-	opts := deploy.BuildOptions{Arch: arch, Instance: rec.Name, Context: &rctx}
+	regCreds, _ := s.loadRegistries(ctx, true)
+	opts := deploy.BuildOptions{
+		Arch:            arch,
+		Instance:        rec.Name,
+		Context:         &rctx,
+		AllowOnlinePull: s.allowOnlinePull,
+		Registries:      regCreds,
+	}
 
 	var steps []*agentv1.Step
 	var files []deploy.RenderedFile

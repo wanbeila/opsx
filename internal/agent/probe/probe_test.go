@@ -454,3 +454,58 @@ func TestNonLinuxSystemProbesSkip(t *testing.T) {
 		t.Errorf("conflicts on %s: ok=false, want true (message %q)", runtime.GOOS, out.Message)
 	}
 }
+
+func TestDockerReady(t *testing.T) {
+	orig := dockerReadyFn
+	t.Cleanup(func() { dockerReadyFn = orig })
+
+	t.Run("docker and compose ready", func(t *testing.T) {
+		dockerReadyFn = func(context.Context) (string, string, error) { return "27.4.1", "2.31.0", nil }
+		out := runProbe(t, "docker_ready", `{}`)
+		if !out.Ok || !strings.Contains(out.Message, "27.4.1") || !strings.Contains(out.Message, "2.31.0") {
+			t.Fatalf("unexpected outcome: ok=%v msg=%q", out.Ok, out.Message)
+		}
+	})
+
+	t.Run("missing compose fails by default", func(t *testing.T) {
+		dockerReadyFn = func(context.Context) (string, string, error) { return "27.4.1", "", nil }
+		out := runProbe(t, "docker_ready", `{}`)
+		if out.Ok || !strings.Contains(out.Message, "docker compose") {
+			t.Fatalf("expected failure when compose missing, got ok=%v msg=%q", out.Ok, out.Message)
+		}
+		out2 := runProbe(t, "docker_ready", `{"require_compose":false}`)
+		if !out2.Ok {
+			t.Fatalf("expected ok when require_compose=false, got msg=%q", out2.Message)
+		}
+	})
+
+	t.Run("docker daemon unavailable fails", func(t *testing.T) {
+		dockerReadyFn = func(context.Context) (string, string, error) { return "", "", errors.New("未找到 docker 命令") }
+		out := runProbe(t, "docker_ready", `{}`)
+		if out.Ok || !strings.Contains(out.Message, "Docker") {
+			t.Fatalf("expected docker failure, got ok=%v msg=%q", out.Ok, out.Message)
+		}
+	})
+}
+
+func TestPolicyManage(t *testing.T) {
+	req := &agentv1.ProbeRequest{
+		Items: []*agentv1.ProbeItem{
+			{Id: "pm-0", Type: "policy_manage", Args: []byte(`{"modules":["docker.pull","compose.up","file.write"]}`)},
+		},
+	}
+	res := RunWithPolicy(context.Background(), req, "monitor", nil)
+	if len(res.Outcomes) != 1 || res.Outcomes[0].Ok {
+		t.Fatalf("expected monitor mode to fail, got %+v", res.Outcomes)
+	}
+
+	res2 := RunWithPolicy(context.Background(), req, "manage", []string{"docker", "file"})
+	if len(res2.Outcomes) != 1 || res2.Outcomes[0].Ok || !strings.Contains(res2.Outcomes[0].Message, "compose.up") {
+		t.Fatalf("expected missing compose.up failure, got %+v", res2.Outcomes)
+	}
+
+	res3 := RunWithPolicy(context.Background(), req, "manage", []string{"docker", "compose", "file"})
+	if len(res3.Outcomes) != 1 || !res3.Outcomes[0].Ok {
+		t.Fatalf("expected manage mode with allowed modules to pass, got %+v", res3.Outcomes)
+	}
+}

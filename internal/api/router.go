@@ -324,8 +324,15 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/packages/sign", requireAction(st, "package.upload", signPackageHandler(st, opts.MasterKey)).ServeHTTP)
 		// Batch deployment creates one preflighted task per node; the
 		// preview renders steps/files/preflight without side effects.
-		r.Post("/packages/deploy", requireAction(st, "deployment.apply", deployHandler(opts.Tasks, st)).ServeHTTP)
-		r.Post("/packages/deploy/preview", requireAction(st, "deployment.apply", deployPreviewHandler(st)).ServeHTTP)
+		r.Post("/packages/deploy", requireAction(st, "deployment.apply", deployHandler(opts.Tasks, st, opts.MasterKey)).ServeHTTP)
+		r.Post("/packages/deploy/preview", requireAction(st, "deployment.apply", deployPreviewHandler(opts.Tasks, st, opts.MasterKey)).ServeHTTP)
+		// External OCI container registries (Huawei SWR, Harbor, etc.) for
+		// online docker.pull; opsx never stores images as a registry itself.
+		r.Get("/registries", requireAction(st, "deployment.read", listRegistriesHandler(st)).ServeHTTP)
+		r.Post("/registries", requireAction(st, "deployment.apply", createRegistryHandler(st, opts.MasterKey)).ServeHTTP)
+		r.Put("/registries/{id}", requireAction(st, "deployment.apply", updateRegistryHandler(st, opts.MasterKey)).ServeHTTP)
+		r.Delete("/registries/{id}", requireAction(st, "deployment.apply", deleteRegistryHandler(st)).ServeHTTP)
+		r.Post("/registries/{id}/test", requireAction(st, "deployment.apply", testRegistryHandler(st, opts.MasterKey)).ServeHTTP)
 		// Deployment instances bind one package to a set of targets;
 		// deploy/upgrade/rollback run asynchronously (202) and the UI
 		// polls the per-node state. Preview projects the plan read-only.

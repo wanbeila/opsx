@@ -309,6 +309,7 @@ export interface DeployRequest {
   group?: string
   params?: Record<string, unknown>
   instance?: string
+  runtime?: string
 }
 
 export function deployPackage(req: DeployRequest, approvalId?: string) {
@@ -321,17 +322,37 @@ export interface PreviewFile {
   mode: string
 }
 
+export interface PreflightOutcomeView {
+  id: string
+  type: string
+  args: Record<string, unknown>
+  ok: boolean
+  message: string
+}
+
 export interface DeployPreview {
+  runtime?: string
   steps: { id: string; module: string; args: Record<string, unknown> }[]
   files: PreviewFile[]
   preflight: { type: string; args: Record<string, unknown> }[]
+  preflight_ok?: boolean
+  preflight_error?: string
+  preflight_results?: PreflightOutcomeView[]
 }
 
-export function deployPreview(packageID: string, nodeID: string, params?: Record<string, unknown>) {
+export function deployPreview(
+  packageID: string,
+  nodeID: string,
+  params?: Record<string, unknown>,
+  opts?: { instance?: string; runtime?: string; checkEnv?: boolean },
+) {
   return client.post<DeployPreview>('/packages/deploy/preview', {
     package_id: packageID,
     node_id: nodeID,
     params: params ?? {},
+    ...(opts?.instance ? { instance: opts.instance } : {}),
+    ...(opts?.runtime ? { runtime: opts.runtime } : {}),
+    ...(opts?.checkEnv ? { check_env: true } : {}),
   })
 }
 
@@ -1929,6 +1950,7 @@ export interface BootstrapSSHAgentRequest {
   server_url?: string
   enable_port_forward: boolean
   enable_terminal: boolean
+  enable_manage?: boolean
   artifact_sha256?: string
 }
 
@@ -1938,6 +1960,56 @@ export function bootstrapSSHAgent(req: BootstrapSSHAgentRequest) {
     req,
     { timeout: 180_000 },
   )
+}
+
+// ---- External Container Registries (Huawei SWR / Harbor / OCI) ----
+
+export interface ContainerRegistryView {
+  id: string
+  name: string
+  server: string
+  prefix: string
+  username: string
+  has_secret: boolean
+  description: string
+  created_at: string
+  updated_at: string
+}
+
+export interface UpsertRegistryRequest {
+  name: string
+  server: string
+  prefix?: string
+  username?: string
+  password?: string
+  clear_password?: boolean
+  description?: string
+}
+
+export interface RegistryTestResult {
+  ok: boolean
+  status_code?: number
+  message: string
+}
+
+export function listRegistries() {
+  return client.get<{ registries: ContainerRegistryView[] }>('/registries')
+}
+
+export function createRegistry(req: UpsertRegistryRequest) {
+  return client.post<{ registry: ContainerRegistryView }>('/registries', req)
+}
+
+export function updateRegistry(id: string, req: UpsertRegistryRequest) {
+  return client.put<{ registry: ContainerRegistryView }>(`/registries/${encodeURIComponent(id)}`, req)
+}
+
+export function deleteRegistry(id: string) {
+  return client.delete(`/registries/${encodeURIComponent(id)}`)
+}
+
+export function testRegistry(id: string) {
+  return client.post<RegistryTestResult>(`/registries/${encodeURIComponent(id)}/test`)
 }
 
 export default client

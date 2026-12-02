@@ -10,7 +10,7 @@ const runtimeLabel: Record<string, string> = {
 }
 
 export default function Catalog() {
-  const [arch, setArch] = useState('loong64')
+  const [arch, setArch] = useState('amd64')
   const [items, setItems] = useState<CatalogItem[]>([])
   const [loading, setLoading] = useState(false)
   const [install, setInstall] = useState<CatalogItem | null>(null)
@@ -28,7 +28,7 @@ export default function Catalog() {
   }
 
   useEffect(() => {
-    refresh('loong64')
+    refresh('amd64')
   }, [])
 
   return (
@@ -82,6 +82,7 @@ export default function Catalog() {
       <DeployPackageModal
         packageID={install?.package_id ?? null}
         initialRuntime={install?.recommended}
+        availableRuntimes={install?.runtimes}
         onClose={() => setInstall(null)}
       />
     </div>

@@ -16,6 +16,8 @@
 
 package probe
 
+import "context"
+
 // Non-Linux stubs: system probes pass with a skip notice (the hooks
 // return errUnsupportedPlatform, which the probe handlers translate to
 // ok=true), and package checks report nothing installed. port_free,
@@ -25,4 +27,5 @@ func init() {
 	unameFn = func() (string, error) { return "", errUnsupportedPlatform }
 	cgroupExistsFn = func(string) (bool, error) { return false, errUnsupportedPlatform }
 	packageInstalledFn = func(string) (bool, error) { return false, nil }
+	dockerReadyFn = func(context.Context) (string, string, error) { return "", "", errUnsupportedPlatform }
 }

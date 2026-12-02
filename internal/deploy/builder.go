@@ -74,6 +74,15 @@ func NewLayout(pkg *pkgformat.Package, instance string) Layout {
 	}
 }
 
+// RegistryCredential holds decrypted pull credentials for an external OCI
+// container registry (e.g. Huawei Cloud SWR or Harbor).
+type RegistryCredential struct {
+	Server   string
+	Prefix   string
+	Username string
+	Password string
+}
+
 // BuildOptions carries the per-node inputs of a build.
 type BuildOptions struct {
 	Arch     string         // target architecture, e.g. amd64 (from linux/amd64)
@@ -86,6 +95,16 @@ type BuildOptions struct {
 	// needs). Instance still drives the on-node layout. A nil Context keeps
 	// the legacy behavior of building a context from Arch/Params/Instance.
 	Context *render.ValidateContext
+
+	// AllowOnlinePull permits online image pulls (docker.pull) when a compose
+	// image artifact is absent from the offline lock, and permits online
+	// docker.install for the built-in docker-engine package when no offline
+	// static tarball is locked.
+	AllowOnlinePull bool
+
+	// Registries provides external OCI registry credentials matched by longest
+	// image reference prefix during online docker.pull.
+	Registries []RegistryCredential
 }
 
 // buildContext resolves the template rendering context of a build: the
@@ -205,6 +224,27 @@ func BuildSystemdSteps(pkg *pkgformat.Package, lock *pkgformat.Lock, templates m
 
 	layout := NewLayout(pkg, opts.Instance)
 	ctx := buildContext(pkg, layout, opts)
+
+	// Built-in docker-engine supports online mirror installation when no
+	// offline static tarball is present in lock (and install_mode != "offline").
+	if pkg.Metadata.Name == "docker-engine" && opts.AllowOnlinePull {
+		installMode, _ := ctx.Params["install_mode"].(string)
+		hasOfflineLock := lock != nil && len(lock.Artifacts) > 0
+		if strings.ToLower(strings.TrimSpace(installMode)) != "offline" && !hasOfflineLock {
+			sb := &stepSet{}
+			installArgs := map[string]any{
+				"mirror":           ctx.Params["mirror"],
+				"data_root":        ctx.Params["data_root"],
+				"registry_mirrors": ctx.Params["registry_mirrors"],
+				"log_max_size":     ctx.Params["log_max_size"],
+				"log_max_file":     ctx.Params["log_max_file"],
+			}
+			if err := sb.add("docker.install", "docker.install", installArgs); err != nil {
+				return nil, nil, err
+			}
+			return sb.steps, nil, nil
+		}
+	}
 
 	rendered, err := renderTemplates(templates, ctx)
 	if err != nil {

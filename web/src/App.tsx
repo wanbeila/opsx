@@ -25,6 +25,7 @@ import Catalog from './pages/Catalog'
 import PackageJobs from './pages/PackageJobs'
 import Packages from './pages/Packages'
 import Products from './pages/Products'
+import Registries from './pages/Registries'
 import Settings from './pages/Settings'
 import SiteSecrets from './pages/SiteSecrets'
 import Tasks from './pages/Tasks'
@@ -60,6 +61,7 @@ export default function App() {
         <Route path="/gateway-routes" element={<GatewayRoutes />} />
         <Route path="/config-groups" element={<ConfigGroups />} />
         <Route path="/external-services" element={<ExternalServices />} />
+        <Route path="/registries" element={<Registries />} />
         <Route path="/adoptions" element={<Adoption />} />
         <Route path="/site-secrets" element={<SiteSecrets />} />
         <Route path="/audit" element={<Audit />} />

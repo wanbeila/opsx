@@ -44,6 +44,7 @@ interface BootstrapFormValues {
   server_url?: string
   enable_port_forward: boolean
   enable_terminal: boolean
+  enable_manage: boolean
   artifact_sha256?: string
 }
 
@@ -87,6 +88,7 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
       server_url: window.location.origin,
       enable_port_forward: true,
       enable_terminal: true,
+      enable_manage: true,
       artifact_sha256: '',
     })
     listArtifacts()
@@ -122,6 +124,7 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
         server_url: values.connect_mode === 'direct' ? values.server_url?.trim() : undefined,
         enable_port_forward: Boolean(values.enable_port_forward),
         enable_terminal: Boolean(values.enable_terminal),
+        enable_manage: Boolean(values.enable_manage),
         artifact_sha256: values.artifact_sha256?.trim() || undefined,
       })
       setResult(res.data.result)
@@ -314,6 +317,9 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
         )}
 
         <Space size={24} wrap>
+          <Form.Item name="enable_manage" valuePropName="checked" style={{ marginBottom: 8 }}>
+            <Checkbox>开启部署管理模式（--enable-manage，允许下发 Docker/应用部署任务）</Checkbox>
+          </Form.Item>
           <Form.Item name="enable_port_forward" valuePropName="checked" style={{ marginBottom: 8 }}>
             <Checkbox>同时开启端口转发（--enable-port-forward）</Checkbox>
           </Form.Item>
