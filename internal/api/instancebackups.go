@@ -1,0 +1,277 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/suaniao-tech/opsx/internal/instancebackup"
+	"github.com/suaniao-tech/opsx/internal/store"
+)
+
+type instanceBackupScheduleView struct {
+	ID           string `json:"id"`
+	Deployment   string `json:"deployment"`
+	EverySeconds int64  `json:"every_seconds"`
+	Keep         int    `json:"keep"`
+	DestKind     string `json:"dest_kind"`
+	DestPath     string `json:"dest_path"`
+	DestEndpoint string `json:"dest_endpoint"`
+	Verify       bool   `json:"verify"`
+	SameDiskAck  bool   `json:"same_disk_ack"`
+}
+
+type instanceBackupView struct {
+	ID         string `json:"id"`
+	ScheduleID string `json:"schedule_id"`
+	Path       string `json:"path"`
+	SHA256     string `json:"sha256"`
+	CreatedAt  string `json:"created_at"`
+}
+
+func toScheduleView(s instancebackup.Schedule) instanceBackupScheduleView {
+	return instanceBackupScheduleView{
+		ID:           s.ID,
+		Deployment:   s.Deployment,
+		EverySeconds: int64(s.Every / time.Second),
+		Keep:         s.Keep,
+		DestKind:     s.Dest.Kind,
+		DestPath:     s.Dest.Path,
+		DestEndpoint: s.Dest.Endpoint,
+		Verify:       s.Verify,
+		SameDiskAck:  s.SameDiskAck,
+	}
+}
+
+func toBackupView(b instancebackup.Backup) instanceBackupView {
+	created := ""
+	if !b.CreatedAt.IsZero() {
+		created = b.CreatedAt.UTC().Format(time.RFC3339)
+	}
+	return instanceBackupView{
+		ID:         b.ID,
+		ScheduleID: b.ScheduleID,
+		Path:       b.Path,
+		SHA256:     b.SHA256,
+		CreatedAt:  created,
+	}
+}
+
+func listInstanceBackupSchedulesHandler(svc *instancebackup.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "instance backup service not configured")
+			return
+		}
+		rows, err := svc.ListSchedules(r.Context())
+		if err != nil {
+			slog.Error("api: list instance backup schedules", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		out := make([]instanceBackupScheduleView, 0, len(rows))
+		for _, s := range rows {
+			out = append(out, toScheduleView(s))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"schedules": out})
+	}
+}
+
+func saveInstanceBackupScheduleHandler(svc *instancebackup.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "instance backup service not configured")
+			return
+		}
+		var req struct {
+			ID           string `json:"id"`
+			Deployment   string `json:"deployment"`
+			EverySeconds int64  `json:"every_seconds"`
+			Keep         int    `json:"keep"`
+			DestKind     string `json:"dest_kind"`
+			DestPath     string `json:"dest_path"`
+			DestEndpoint string `json:"dest_endpoint"`
+			Verify       bool   `json:"verify"`
+			SameDiskAck  bool   `json:"same_disk_ack"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		sch := instancebackup.Schedule{
+			ID:          strings.TrimSpace(req.ID),
+			Deployment:  strings.TrimSpace(req.Deployment),
+			Every:       time.Duration(req.EverySeconds) * time.Second,
+			Keep:        req.Keep,
+			Dest:        instancebackup.Dest{Kind: strings.TrimSpace(req.DestKind), Path: strings.TrimSpace(req.DestPath), Endpoint: strings.TrimSpace(req.DestEndpoint)},
+			Verify:      req.Verify,
+			SameDiskAck: req.SameDiskAck,
+		}
+		if sch.Dest.Kind == "" {
+			sch.Dest.Kind = "local"
+		}
+		if err := svc.SaveSchedule(r.Context(), sch, req.SameDiskAck); err != nil {
+			if errors.Is(err, instancebackup.ErrSameDiskAckRequired) {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error": err.Error(),
+					"code":  "same_disk_ack_required",
+				})
+				return
+			}
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		saved, err := svc.GetSchedule(r.Context(), sch.ID)
+		if err != nil {
+			slog.Error("api: get saved instance backup schedule", "id", sch.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"schedule": toScheduleView(saved)})
+	}
+}
+
+func deleteInstanceBackupScheduleHandler(svc *instancebackup.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "instance backup service not configured")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		if err := svc.DeleteSchedule(r.Context(), id); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "schedule not found")
+				return
+			}
+			slog.Error("api: delete instance backup schedule", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func runInstanceBackupScheduleHandler(svc *instancebackup.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "instance backup service not configured")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		b, err := svc.Run(r.Context(), id, time.Now())
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "schedule not found")
+				return
+			}
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"backup": toBackupView(b)})
+	}
+}
+
+func listInstanceBackupsHandler(svc *instancebackup.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "instance backup service not configured")
+			return
+		}
+		scheduleID := strings.TrimSpace(r.URL.Query().Get("schedule_id"))
+		rows, err := svc.ListAll(r.Context(), scheduleID)
+		if err != nil {
+			slog.Error("api: list instance backups", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		out := make([]instanceBackupView, 0, len(rows))
+		for _, b := range rows {
+			out = append(out, toBackupView(b))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"backups": out})
+	}
+}
+
+func verifyInstanceBackupHandler(svc *instancebackup.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "instance backup service not configured")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		if err := svc.Verify(r.Context(), id); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "backup not found")
+				return
+			}
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": id, "verified": true})
+	}
+}
+
+// restoreInstanceBackupHandler serves POST /api/v1/instance-backups/{id}/restore.
+// Instance restore always requires an approved instance.restore approval
+// bound to the backup id; without X-Approval-Id it creates/reuses an open
+// approval request and responds 202 so the UI can retry once approved.
+func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "instance backup service not configured")
+			return
+		}
+		sess := SessionFromContext(r.Context())
+		if sess == nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		id := chi.URLParam(r, "id")
+		if _, err := svc.GetBackup(r.Context(), id); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "backup not found")
+				return
+			}
+			slog.Error("api: get instance backup before restore", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		approvalID := strings.TrimSpace(r.Header.Get("X-Approval-Id"))
+		if approvalID == "" {
+			writePendingApproval(w, r, st, sess.Username, "instance.restore", id, time.Now())
+			return
+		}
+		if err := svc.Restore(r.Context(), id, approvalID, sess.Username); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "backup not found")
+				return
+			}
+			if strings.Contains(err.Error(), "批准") {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": id, "restored": true})
+	}
+}

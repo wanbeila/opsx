@@ -3525,6 +3525,125 @@ const openAPISpec = `{
           }
         }
       }
+    },
+    "/api/v1/instance-backups/schedules": {
+      "get": {
+        "tags": ["instance-backups"],
+        "summary": "列出实例备份计划",
+        "operationId": "listInstanceBackupSchedules",
+        "responses": {
+          "200": { "description": "实例备份计划列表" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "501": { "description": "未配置实例备份服务" }
+        }
+      },
+      "post": {
+        "tags": ["instance-backups"],
+        "summary": "创建或更新实例备份计划",
+        "operationId": "saveInstanceBackupSchedule",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "201": { "description": "已保存备份计划" },
+          "400": { "description": "参数无效" },
+          "409": { "description": "备份位置与业务数据同盘，需要确认" },
+          "501": { "description": "未配置实例备份服务" }
+        }
+      }
+    },
+    "/api/v1/instance-backups/schedules/{id}": {
+      "delete": {
+        "tags": ["instance-backups"],
+        "summary": "删除实例备份计划",
+        "operationId": "deleteInstanceBackupSchedule",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "204": { "description": "已删除" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/instance-backups/schedules/{id}/run": {
+      "post": {
+        "tags": ["instance-backups"],
+        "summary": "立即执行一次实例备份",
+        "operationId": "runInstanceBackupSchedule",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "201": { "description": "备份完成" },
+          "400": { "description": "备份失败" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/instance-backups": {
+      "get": {
+        "tags": ["instance-backups"],
+        "summary": "列出实例备份记录",
+        "operationId": "listInstanceBackups",
+        "responses": {
+          "200": { "description": "备份记录列表" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/v1/instance-backups/{id}/verify": {
+      "post": {
+        "tags": ["instance-backups"],
+        "summary": "在临时目录校验实例备份",
+        "operationId": "verifyInstanceBackup",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "200": { "description": "校验通过" },
+          "400": { "description": "校验失败" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/instance-backups/{id}/restore": {
+      "post": {
+        "tags": ["instance-backups"],
+        "summary": "批准后恢复实例备份（恢复前先自动再备一份）",
+        "operationId": "restoreInstanceBackup",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "200": { "description": "恢复完成" },
+          "202": { "description": "等待两人批准" },
+          "409": { "description": "批准不可用" }
+        }
+      }
+    },
+    "/api/v1/separation": {
+      "get": {
+        "tags": ["security"],
+        "summary": "查询三权分立状态",
+        "operationId": "getSeparationStatus",
+        "responses": {
+          "200": { "description": "三权分立开关状态" }
+        }
+      }
+    },
+    "/api/v1/license/import": {
+      "post": {
+        "tags": ["license"],
+        "summary": "导入签名授权文件",
+        "operationId": "importLicense",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "201": { "description": "导入成功" },
+          "400": { "description": "签名或授权文件无效" }
+        }
+      }
+    },
+    "/api/v1/license/activation-request": {
+      "get": {
+        "tags": ["license"],
+        "summary": "导出站点签名激活请求",
+        "operationId": "exportLicenseActivationRequest",
+        "responses": {
+          "200": { "description": "激活请求 JSON" },
+          "501": { "description": "未配置站点 CA" }
+        }
+      }
     }
   },
   "components": {

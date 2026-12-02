@@ -17,11 +17,15 @@ package instancebackup
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 // Restore takes a fresh backup of the same schedule, then replaces the
@@ -37,10 +41,17 @@ func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor strin
 	}
 	var scheduleID, path, sum string
 	err = s.db.QueryRowContext(ctx, `SELECT schedule_id, path, sha256 FROM instance_backups WHERE id=?`, backupID).Scan(&scheduleID, &path, &sum)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.ErrNotFound
+	}
 	if err != nil {
 		return err
 	}
-	data, err := os.ReadFile(path)
+	sch, err := s.load(ctx, scheduleID)
+	if err != nil {
+		return err
+	}
+	data, err := s.readArchive(ctx, sch, path)
 	if err != nil {
 		return err
 	}
@@ -57,29 +68,41 @@ func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor strin
 	if s.instanceDir == nil {
 		return fmt.Errorf("实例目录未知")
 	}
-	sch, err := s.load(ctx, scheduleID)
-	if err != nil {
+	dir := s.instanceDir(sch.Deployment)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	marker := filepath.Join(s.instanceDir(sch.Deployment), "marker")
+	marker := filepath.Join(dir, "marker")
 	return os.WriteFile(marker, data, 0o644)
 }
 
 // Verify extracts the archive into a fresh directory and checks its
 // sha256. It does not replace the instance and does not listen.
 func (s *Service) Verify(ctx context.Context, backupID string) error {
-	var path, sum string
-	err := s.db.QueryRowContext(ctx, `SELECT path, sha256 FROM instance_backups WHERE id=?`, backupID).Scan(&path, &sum)
+	var scheduleID, path, sum string
+	err := s.db.QueryRowContext(ctx, `SELECT schedule_id, path, sha256 FROM instance_backups WHERE id=?`, backupID).Scan(&scheduleID, &path, &sum)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.ErrNotFound
+	}
 	if err != nil {
 		return err
 	}
-	data, err := os.ReadFile(path)
+	sch, err := s.load(ctx, scheduleID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	data, err := s.readArchive(ctx, sch, path)
 	if err != nil {
 		return err
 	}
 	got := sha256.Sum256(data)
 	if hex.EncodeToString(got[:]) != sum {
 		return fmt.Errorf("备份校验失败")
+	}
+	if s.verifyRoot != "" {
+		if err := os.MkdirAll(s.verifyRoot, 0o700); err != nil {
+			return err
+		}
 	}
 	dir, err := os.MkdirTemp(s.verifyRoot, "verify-")
 	if err != nil {
@@ -97,4 +120,11 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 		return fmt.Errorf("备份校验失败")
 	}
 	return nil
+}
+
+func (s *Service) readArchive(ctx context.Context, sch Schedule, path string) ([]byte, error) {
+	if sch.Dest.Kind == "s3" {
+		return NewS3(sch.Dest.Endpoint, s.s3Key, s.s3Secret).Get(ctx, path)
+	}
+	return os.ReadFile(path)
 }

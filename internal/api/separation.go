@@ -24,6 +24,22 @@ import (
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
+func getSeparationHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		on, err := separationOn(r, st)
+		if err != nil {
+			slog.Error("api: read separation setting", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		state := "off"
+		if on {
+			state = "on"
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"separation": state})
+	}
+}
+
 func enableSeparationHandler(st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

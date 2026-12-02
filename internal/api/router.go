@@ -31,12 +31,14 @@ import (
 	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/config"
+	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/drift"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/gateway"
+	"github.com/suaniao-tech/opsx/internal/instancebackup"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
 	"github.com/suaniao-tech/opsx/internal/product"
 	"github.com/suaniao-tech/opsx/internal/sitesecret"
@@ -144,6 +146,13 @@ type RouterOptions struct {
 	// endpoint returns 501. Nothing stages a binary until the endpoint
 	// is called.
 	AgentUpgrade *AgentUpgrader
+	// InstanceBackups backs /api/v1/instance-backups/* endpoints. When nil,
+	// those endpoints return 501 until the service is wired in.
+	InstanceBackups *instancebackup.Service
+	// CA signs offline license activation requests on
+	// GET /api/v1/license/activation-request. When nil, that endpoint
+	// returns 501.
+	CA *pki.CA
 }
 
 // NewRouter assembles the management REST API. The middleware chain is
@@ -236,6 +245,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/relay-groups", requireAction(st, "user.manage", listRelayGroupsHandler(st)).ServeHTTP)
 		r.Delete("/relay-groups/{name}", requireAction(st, "user.manage", deleteRelayGroupHandler(st)).ServeHTTP)
 
+		r.Get("/separation", requireAction(st, "node.read", getSeparationHandler(st)).ServeHTTP)
 		r.Post("/separation/enable", requireAction(st, "user.manage", enableSeparationHandler(st)).ServeHTTP)
 		r.Post("/separation/disable", requireAction(st, "user.manage", disableSeparationHandler(st)).ServeHTTP)
 
@@ -254,6 +264,8 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Delete("/api-tokens/{id}", requireAction(st, "user.manage", deleteAPITokenHandler(st)).ServeHTTP)
 
 		r.Get("/license", requireAction(st, "node.read", getLicenseHandler(st)).ServeHTTP)
+		r.Post("/license/import", requireAction(st, "user.manage", importLicenseHandler(st)).ServeHTTP)
+		r.Get("/license/activation-request", requireAction(st, "user.manage", exportActivationHandler(st, opts.CA)).ServeHTTP)
 		r.Get("/alerts", requireAction(st, "node.read", listAlertsHandler(st)).ServeHTTP)
 		r.Get("/maintenance", requireAction(st, "node.read", listMaintenanceHandler(st)).ServeHTTP)
 		r.Post("/alert-channels", requireAction(st, "alert.write", createAlertChannelHandler(st)).ServeHTTP)
@@ -389,6 +401,14 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/backups", requireAction(st, "user.manage", listBackupsHandler(opts.DataDir)).ServeHTTP)
 		r.Get("/backups/{name}/download", requireAction(st, "user.manage", downloadBackupHandler(opts.DataDir)).ServeHTTP)
 		r.Get("/key-escrow/status", requireAction(st, "user.manage", keyEscrowStatusHandler(opts.MasterKeyFile)).ServeHTTP)
+
+		r.Get("/instance-backups/schedules", requireAction(st, "deployment.read", listInstanceBackupSchedulesHandler(opts.InstanceBackups)).ServeHTTP)
+		r.Post("/instance-backups/schedules", requireAction(st, "deployment.apply", saveInstanceBackupScheduleHandler(opts.InstanceBackups)).ServeHTTP)
+		r.Delete("/instance-backups/schedules/{id}", requireAction(st, "deployment.delete", deleteInstanceBackupScheduleHandler(opts.InstanceBackups)).ServeHTTP)
+		r.Post("/instance-backups/schedules/{id}/run", requireAction(st, "deployment.apply", runInstanceBackupScheduleHandler(opts.InstanceBackups)).ServeHTTP)
+		r.Get("/instance-backups", requireAction(st, "deployment.read", listInstanceBackupsHandler(opts.InstanceBackups)).ServeHTTP)
+		r.Post("/instance-backups/{id}/verify", requireAction(st, "deployment.apply", verifyInstanceBackupHandler(opts.InstanceBackups)).ServeHTTP)
+		r.Post("/instance-backups/{id}/restore", requireAction(st, "deployment.apply", restoreInstanceBackupHandler(opts.InstanceBackups, st)).ServeHTTP)
 
 		r.Get("/settings", requireAction(st, "node.read", getSettingsHandler(st)).ServeHTTP)
 		r.Put("/settings", requireAction(st, "user.manage", putSettingsHandler(st, opts.MasterKey)).ServeHTTP)

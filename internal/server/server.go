@@ -372,6 +372,8 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	if o.AgentStage != nil {
 		agentUpgrade = api.NewAgentUpgrader(time.Now, o.AgentStage)
 	}
+	instBackups := s.newInstanceBackupService()
+	go s.runInstanceBackups(instBackups)
 
 	apiRouter := api.NewRouter(st, api.RouterOptions{
 		CSRFEnabled:      true,
@@ -399,7 +401,9 @@ func New(ctx context.Context, o Options) (*Server, error) {
 				s.OnSeriesDrop(nodeID, target, dropped)
 			}
 		},
-		AgentUpgrade: agentUpgrade,
+		AgentUpgrade:    agentUpgrade,
+		InstanceBackups: instBackups,
+		CA:              ca,
 	})
 
 	// Content-addressed artifact downloads (mTLS + Range). GET and HEAD
