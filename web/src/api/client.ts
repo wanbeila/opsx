@@ -1813,4 +1813,43 @@ export function enableSeparation(assignments: Record<string, string>) {
   return client.post<{ separation: string }>('/separation/enable', { assignments })
 }
 
+// ---- Port forwarding (internal/api/portforward.go) ----
+
+export interface PortForwardView {
+  id: string
+  node_id: string
+  node_hostname: string
+  node_group: string
+  listen_addr: string
+  target_host: string
+  target_port: number
+  note: string
+  created_by: string
+  created_at: string
+  active_conns: number
+  total_conns: number
+  bytes_in: number
+  bytes_out: number
+  last_error?: string
+}
+
+export function listPortForwards() {
+  return client.get<{ tunnels: PortForwardView[]; node_policies: Record<string, boolean> }>('/port-forwards')
+}
+
+export function createPortForward(req: {
+  node_id: string
+  listen_host?: string
+  listen_port?: number
+  target_host?: string
+  target_port: number
+  note?: string
+}) {
+  return client.post<{ tunnel: PortForwardView }>('/port-forwards', req)
+}
+
+export function deletePortForward(id: string) {
+  return client.delete(`/port-forwards/${encodeURIComponent(id)}`)
+}
+
 export default client
