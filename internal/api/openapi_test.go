@@ -120,6 +120,7 @@ func TestOpenAPISpecCoversAllRoutes(t *testing.T) {
 		{http.MethodGet, "/api/v1/nodes/{id}/port-forward/ws"},
 		{http.MethodGet, "/api/v1/ssh-tunnels"},
 		{http.MethodPost, "/api/v1/ssh-tunnels"},
+		{http.MethodPost, "/api/v1/ssh-tunnels/bootstrap"},
 		{http.MethodDelete, "/api/v1/ssh-tunnels/{id}"},
 	}
 	for _, rt := range routes {

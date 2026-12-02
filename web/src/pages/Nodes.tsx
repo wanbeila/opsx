@@ -447,6 +447,9 @@ export default function Nodes() {
               <Button onClick={() => void load()} loading={loading}>
                 刷新
               </Button>
+              <Button onClick={() => navigate('/port-forwards?tab=ssh&bootstrap=1')}>
+                SSH 一键纳管
+              </Button>
               <Button type="primary" onClick={() => navigate('/tokens')}>
                 + 创建令牌
               </Button>

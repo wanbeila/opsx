@@ -229,7 +229,8 @@ var handlerOwnedAuditRoutes = map[string]bool{
 	"POST /api/v1/files": true,
 	// ssh-tunnels records host/user/port only; passwords and private keys
 	// must never enter the audit log.
-	"POST /api/v1/ssh-tunnels": true,
+	"POST /api/v1/ssh-tunnels":           true,
+	"POST /api/v1/ssh-tunnels/bootstrap": true,
 }
 
 // handlerOwnsAudit reports whether the matched route's handler writes

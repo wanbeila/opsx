@@ -39,6 +39,7 @@ import {
   type SSHTunnelView,
 } from '../api/client'
 import { TABLE_SCROLL_Y } from '../layout'
+import SSHBootstrapModal from '../components/SSHBootstrapModal'
 
 const PORT_PRESETS = [
   { label: 'PostgreSQL (5432)', port: 5432, local: 15432 },
@@ -140,6 +141,7 @@ export default function PortForwards() {
   const [sshTunnels, setSSHTunnels] = useState<SSHTunnelView[]>([])
   const [sshCreating, setSSHCreating] = useState(false)
   const [sshStoppingID, setSSHStoppingID] = useState<string | null>(null)
+  const [bootstrapOpen, setBootstrapOpen] = useState(searchParams.get('bootstrap') === '1')
 
   const [joinTunnel, setJoinTunnel] = useState<SSHTunnelView | null>(null)
   const [joinGroup, setJoinGroup] = useState('cloud')
@@ -581,9 +583,14 @@ export default function PortForwards() {
         }}
       >
         <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>端口转发与穿透隧道</h1>
-        <Button onClick={() => void load()} loading={loading}>
-          刷新
-        </Button>
+        <Space>
+          <Button type="primary" onClick={() => setBootstrapOpen(true)}>
+            SSH 一键安装并纳管 Agent
+          </Button>
+          <Button onClick={() => void load()} loading={loading}>
+            刷新
+          </Button>
+        </Space>
       </div>
 
       <Tabs
@@ -993,6 +1000,12 @@ export default function PortForwards() {
           </Space>
         ) : null}
       </Modal>
+
+      <SSHBootstrapModal
+        open={bootstrapOpen}
+        onClose={() => setBootstrapOpen(false)}
+        onCompleted={() => void load()}
+      />
     </div>
   )
 }

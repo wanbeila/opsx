@@ -3726,6 +3726,18 @@ const openAPISpec = `{
           "404": { "$ref": "#/components/responses/NotFound" }
         }
       }
+    },
+    "/api/v1/ssh-tunnels/bootstrap": {
+      "post": {
+        "tags": ["ssh-tunnels"],
+        "summary": "通过 SSH 一键上传、安装并纳管 opsx-agent（可选自动挂载反向隧道）",
+        "operationId": "bootstrapSSHAgent",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "200": { "description": "安装并启动完成" },
+          "400": { "description": "连接、上传或安装步骤失败" }
+        }
+      }
     }
   },
   "components": {

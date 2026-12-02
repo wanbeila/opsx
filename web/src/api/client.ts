@@ -1899,4 +1899,45 @@ export function deleteSSHTunnel(id: string) {
   return client.delete(`/ssh-tunnels/${encodeURIComponent(id)}`)
 }
 
+export interface BootstrapStep {
+  name: string
+  ok: boolean
+  output?: string
+}
+
+export interface BootstrapResult {
+  arch: string
+  node_id?: string
+  host_key_fingerprint: string
+  binary_source?: string
+  steps: BootstrapStep[]
+}
+
+export interface BootstrapSSHAgentRequest {
+  name?: string
+  ssh_host: string
+  ssh_port?: number
+  ssh_user: string
+  auth_type: 'password' | 'key'
+  password?: string
+  private_key_pem?: string
+  passphrase?: string
+  host_key_fingerprint?: string
+  group?: string
+  use_reverse_tunnel: boolean
+  remote_bind_port?: number
+  server_url?: string
+  enable_port_forward: boolean
+  enable_terminal: boolean
+  artifact_sha256?: string
+}
+
+export function bootstrapSSHAgent(req: BootstrapSSHAgentRequest) {
+  return client.post<{ result: BootstrapResult; tunnel?: SSHTunnelView | null }>(
+    '/ssh-tunnels/bootstrap',
+    req,
+    { timeout: 180_000 },
+  )
+}
+
 export default client

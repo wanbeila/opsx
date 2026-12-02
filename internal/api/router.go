@@ -255,6 +255,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Delete("/port-forwards/{id}", requireAction(st, "terminal.open", deletePortForwardHandler(st, opts.PortForwards)).ServeHTTP)
 		r.Get("/ssh-tunnels", requireAction(st, "terminal.open", listSSHTunnelsHandler(opts.SSHTunnels)).ServeHTTP)
 		r.Post("/ssh-tunnels", requireAction(st, "terminal.open", createSSHTunnelHandler(st, opts.SSHTunnels)).ServeHTTP)
+		r.Post("/ssh-tunnels/bootstrap", requireAction(st, "terminal.open", bootstrapSSHTunnelHandler(st, opts.SSHTunnels, opts.Enroll, opts.Artifacts, opts.DataDir)).ServeHTTP)
 		r.Delete("/ssh-tunnels/{id}", requireAction(st, "terminal.open", deleteSSHTunnelHandler(opts.SSHTunnels)).ServeHTTP)
 
 		r.Post("/relay-groups", requireAction(st, "user.manage", createRelayGroupHandler(st, opts.PushRelays)).ServeHTTP)
