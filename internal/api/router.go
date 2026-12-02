@@ -42,6 +42,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
 	"github.com/suaniao-tech/opsx/internal/product"
 	"github.com/suaniao-tech/opsx/internal/sitesecret"
+	"github.com/suaniao-tech/opsx/internal/sshtunnel"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
@@ -156,6 +157,9 @@ type RouterOptions struct {
 	// PortForwards manages control-plane TCP listeners forwarding to remote
 	// agents. When nil, /api/v1/port-forwards endpoints return 501.
 	PortForwards *PortForwardManager
+	// SSHTunnels manages outbound SSH reverse tunnels so remote cloud hosts
+	// can reach a local control plane over 127.0.0.1:<port>.
+	SSHTunnels *sshtunnel.Manager
 }
 
 // NewRouter assembles the management REST API. The middleware chain is
@@ -249,6 +253,9 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/port-forwards", requireAction(st, "terminal.open", listPortForwardsHandler(st, opts.PortForwards)).ServeHTTP)
 		r.Post("/port-forwards", requireAction(st, "terminal.open", createPortForwardHandler(st, opts.PortForwards)).ServeHTTP)
 		r.Delete("/port-forwards/{id}", requireAction(st, "terminal.open", deletePortForwardHandler(st, opts.PortForwards)).ServeHTTP)
+		r.Get("/ssh-tunnels", requireAction(st, "terminal.open", listSSHTunnelsHandler(opts.SSHTunnels)).ServeHTTP)
+		r.Post("/ssh-tunnels", requireAction(st, "terminal.open", createSSHTunnelHandler(st, opts.SSHTunnels)).ServeHTTP)
+		r.Delete("/ssh-tunnels/{id}", requireAction(st, "terminal.open", deleteSSHTunnelHandler(opts.SSHTunnels)).ServeHTTP)
 
 		r.Post("/relay-groups", requireAction(st, "user.manage", createRelayGroupHandler(st, opts.PushRelays)).ServeHTTP)
 		r.Get("/relay-groups", requireAction(st, "user.manage", listRelayGroupsHandler(st)).ServeHTTP)

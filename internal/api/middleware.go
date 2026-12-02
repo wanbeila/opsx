@@ -195,6 +195,7 @@ var auditActions = map[string]string{
 	"DELETE /api/v1/api-tokens/{id}":                               "apitoken.delete",
 	"POST /api/v1/port-forwards":                                   "portforward.create",
 	"DELETE /api/v1/port-forwards/{id}":                            "portforward.delete",
+	"DELETE /api/v1/ssh-tunnels/{id}":                              "sshtunnel.delete",
 	"PUT /api/v1/settings":                                         "settings.update",
 	"POST /api/v1/separation/enable":                               "separation.enable",
 	"POST /api/v1/adoptions":                                       "adoption.create",
@@ -226,6 +227,9 @@ var handlerOwnedAuditRoutes = map[string]bool{
 	// file.distribute records path and sha256 only; the request body
 	// also carries the file bytes, which must not be audited.
 	"POST /api/v1/files": true,
+	// ssh-tunnels records host/user/port only; passwords and private keys
+	// must never enter the audit log.
+	"POST /api/v1/ssh-tunnels": true,
 }
 
 // handlerOwnsAudit reports whether the matched route's handler writes

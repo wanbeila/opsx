@@ -60,6 +60,8 @@ const actionOptions = [
   { value: 'portforward.create', label: 'portforward.create · 开启端口转发' },
   { value: 'portforward.delete', label: 'portforward.delete · 停止端口转发' },
   { value: 'portforward.ws', label: 'portforward.ws · CLI 端口穿透' },
+  { value: 'sshtunnel.create', label: 'sshtunnel.create · 建立 SSH 反向隧道' },
+  { value: 'sshtunnel.delete', label: 'sshtunnel.delete · 关闭 SSH 反向隧道' },
   { value: 'separation.enable', label: 'separation.enable · 开启三权分立' },
   { value: 'system.init', label: 'system.init · 系统初始化' },
   { value: 'policy.denial', label: 'policy.denial · 策略拒绝' },

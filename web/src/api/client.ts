@@ -1852,4 +1852,51 @@ export function deletePortForward(id: string) {
   return client.delete(`/port-forwards/${encodeURIComponent(id)}`)
 }
 
+// ---- Outbound SSH reverse tunnels (internal/api/sshtunnels.go) ----
+
+export interface SSHTunnelView {
+  id: string
+  name: string
+  ssh_host: string
+  ssh_port: number
+  ssh_user: string
+  auth_type: 'password' | 'key'
+  remote_bind_addr: string
+  remote_server_url: string
+  local_target_addr: string
+  host_key_fingerprint: string
+  status: 'connected' | 'reconnecting' | 'stopped'
+  reconnects: number
+  active_conns: number
+  total_conns: number
+  bytes_in: number
+  bytes_out: number
+  last_error?: string
+  created_by: string
+  created_at: string
+}
+
+export function listSSHTunnels() {
+  return client.get<{ tunnels: SSHTunnelView[] }>('/ssh-tunnels')
+}
+
+export function createSSHTunnel(req: {
+  name?: string
+  ssh_host: string
+  ssh_port?: number
+  ssh_user: string
+  auth_type: 'password' | 'key'
+  password?: string
+  private_key_pem?: string
+  passphrase?: string
+  host_key_fingerprint?: string
+  remote_bind_port?: number
+}) {
+  return client.post<{ tunnel: SSHTunnelView }>('/ssh-tunnels', req)
+}
+
+export function deleteSSHTunnel(id: string) {
+  return client.delete(`/ssh-tunnels/${encodeURIComponent(id)}`)
+}
+
 export default client

@@ -58,6 +58,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/product"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
 	"github.com/suaniao-tech/opsx/internal/sitesecret"
+	"github.com/suaniao-tech/opsx/internal/sshtunnel"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
@@ -183,6 +184,7 @@ type Server struct {
 	artifacts    *artifact.Service
 	importer     *pkgimport.Importer
 	portForwards *api.PortForwardManager
+	sshTunnels   *sshtunnel.Manager
 	tsdb         *tsdb.DB
 	limiter     *tsdb.SeriesLimiter
 	initToken   string // pending initialization token, empty once initialized
@@ -376,6 +378,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	instBackups := s.newInstanceBackupService()
 	go s.runInstanceBackups(instBackups)
 	s.portForwards = api.NewPortForwardManager(taskSessionLookup{srv: s})
+	s.sshTunnels = sshtunnel.NewManager(s.localDialAddr)
 
 	apiRouter := api.NewRouter(st, api.RouterOptions{
 		CSRFEnabled:      true,
@@ -407,6 +410,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		InstanceBackups: instBackups,
 		CA:              ca,
 		PortForwards:    s.portForwards,
+		SSHTunnels:      s.sshTunnels,
 	})
 
 	// Content-addressed artifact downloads (mTLS + Range). GET and HEAD
@@ -783,6 +787,9 @@ func (s *Server) Close() error {
 	if s.portForwards != nil {
 		s.portForwards.Close()
 	}
+	if s.sshTunnels != nil {
+		s.sshTunnels.Close()
+	}
 	s.sessions.closeAll()
 	if httpSrv != nil {
 		httpSrv.Close()
@@ -798,6 +805,24 @@ func (s *Server) Close() error {
 // TSDB returns the embedded metrics storage, for querying and tests.
 func (s *Server) TSDB() *tsdb.DB {
 	return s.tsdb
+}
+
+// localDialAddr returns a loopback host:port pointing at this server's
+// bound HTTPS listener, normalizing wildcard addresses like ":8443" or
+// "[::]:8443" to "127.0.0.1:<port>".
+func (s *Server) localDialAddr() string {
+	addr := s.Addr()
+	if addr == "" {
+		addr = s.opts.Listen
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // WALBacklog is the agent-side offline WAL backlog last reported by a node

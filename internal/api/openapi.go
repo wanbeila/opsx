@@ -3692,6 +3692,40 @@ const openAPISpec = `{
           "503": { "description": "目标节点离线" }
         }
       }
+    },
+    "/api/v1/ssh-tunnels": {
+      "get": {
+        "tags": ["ssh-tunnels"],
+        "summary": "列出活跃的 SSH 反向接入隧道",
+        "operationId": "listSSHTunnels",
+        "responses": {
+          "200": { "description": "隧道列表" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      },
+      "post": {
+        "tags": ["ssh-tunnels"],
+        "summary": "建立一条到远端云主机的 SSH 反向隧道（映射本机控制面到远端 127.0.0.1）",
+        "operationId": "createSSHTunnel",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "201": { "description": "隧道已连接" },
+          "400": { "description": "SSH 连接或认证失败" }
+        }
+      }
+    },
+    "/api/v1/ssh-tunnels/{id}": {
+      "delete": {
+        "tags": ["ssh-tunnels"],
+        "summary": "关闭并移除一条 SSH 反向隧道",
+        "operationId": "deleteSSHTunnel",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "204": { "description": "已关闭" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
     }
   },
   "components": {

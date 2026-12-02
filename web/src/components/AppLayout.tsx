@@ -83,7 +83,7 @@ const menuGroups: { key: string; label: string; icon: JSX.Element; children: Men
       { key: '/package-jobs', label: '定时任务', icon: <Clock size={16} /> },
       { key: '/logs', label: '实时日志', icon: <ScrollText size={16} /> },
       { key: '/terminal', label: 'Web 终端', icon: <Terminal size={16} /> },
-      { key: '/port-forwards', label: '端口转发', icon: <Network size={16} /> },
+      { key: '/port-forwards', label: '端口转发与隧道', icon: <Network size={16} /> },
     ],
   },
   {
@@ -128,7 +128,7 @@ const pageTitles: Record<string, string> = {
   '/package-jobs': '定时任务',
   '/logs': '实时日志',
   '/terminal': 'Web 终端',
-  '/port-forwards': '端口转发',
+  '/port-forwards': '端口转发与隧道',
   '/packages': '安装包管理',
   '/catalog': '软件目录',
   '/instances': '实例管理',
