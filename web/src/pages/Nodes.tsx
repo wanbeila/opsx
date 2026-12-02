@@ -370,7 +370,7 @@ export default function Nodes() {
       render: (_, node) => (
         <Popconfirm
           title="删除服务器"
-          description="删除后该节点将被加入黑名单，无法重新加入。确定删除？"
+          description="删除后将立即吊销该节点 ID 的旧证书并断开连接；如需再次纳管该主机，使用新令牌或 SSH 引导重新加入即可。确定删除？"
           okText="删除"
           okButtonProps={{ danger: true }}
           cancelText="取消"

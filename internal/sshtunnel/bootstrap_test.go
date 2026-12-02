@@ -152,6 +152,7 @@ func TestBootstrapAgentOverSSH(t *testing.T) {
 	port, err := strconv.Atoi(portStr)
 	require.NoError(t, err)
 
+	var streamed []BootstrapEvent
 	res, err := BootstrapAgent(context.Background(), BootstrapOptions{
 		SSHHost:           host,
 		SSHPort:           port,
@@ -167,13 +168,18 @@ func TestBootstrapAgentOverSSH(t *testing.T) {
 			require.Equal(t, "amd64", arch)
 			return io.NopCloser(bytes.NewReader(fakeBinary)), "test-binary", nil
 		},
+		OnEvent: func(ev BootstrapEvent) {
+			streamed = append(streamed, ev)
+		},
 	})
 	require.NoError(t, err)
 	require.Equal(t, "amd64", res.Arch)
 	require.Equal(t, "node-tx-999", res.NodeID)
 	require.Equal(t, ssh.FingerprintSHA256(hostSigner.PublicKey()), res.HostKeyFingerprint)
-	require.Len(t, res.Steps, 5)
-	require.Contains(t, res.Steps[1].Output, wantHex[:12])
+	require.Len(t, res.Steps, 6)
+	require.Contains(t, res.Steps[2].Output, wantHex[:12])
 	// Join token must be redacted from returned output.
-	require.NotContains(t, res.Steps[3].Output, "secret-join-tok")
+	require.NotContains(t, res.Steps[4].Output, "secret-join-tok")
+	// Real-time progress events must include both running and ok transitions.
+	require.GreaterOrEqual(t, len(streamed), 12)
 }

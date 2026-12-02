@@ -56,13 +56,25 @@ type BootstrapOptions struct {
 	// BinaryProvider returns a stream for the opsx-agent Linux binary
 	// matching arch ("amd64"|"arm64"|"loong64") plus a display label.
 	BinaryProvider func(arch string) (io.ReadCloser, string, error)
+
+	// OnEvent optionally receives live step progress events during execution.
+	OnEvent func(BootstrapEvent)
 }
 
 // BootstrapStep records the outcome of one stage of remote installation.
 type BootstrapStep struct {
 	Name   string `json:"name"`
+	Status string `json:"status,omitempty"` // "running" | "ok" | "error"
 	OK     bool   `json:"ok"`
 	Output string `json:"output,omitempty"`
+}
+
+// BootstrapEvent is emitted via BootstrapOptions.OnEvent for live UI streaming.
+type BootstrapEvent struct {
+	Type   string         `json:"type"` // "step"
+	Step   *BootstrapStep `json:"step,omitempty"`
+	Arch   string         `json:"arch,omitempty"`
+	NodeID string         `json:"node_id,omitempty"`
 }
 
 // BootstrapResult is returned by BootstrapAgent.
@@ -120,10 +132,38 @@ func BootstrapAgent(ctx context.Context, opts BootstrapOptions) (BootstrapResult
 		return nil
 	}
 
+	emit := func(ev BootstrapEvent) {
+		if opts.OnEvent != nil {
+			opts.OnEvent(ev)
+		}
+	}
+	stepStart := func(name, output string) {
+		emit(BootstrapEvent{
+			Type: "step",
+			Step: &BootstrapStep{Name: name, Status: "running", OK: false, Output: output},
+		})
+	}
+	stepDone := func(name string, ok bool, output string) {
+		st := "error"
+		if ok {
+			st = "ok"
+		}
+		s := BootstrapStep{Name: name, Status: st, OK: ok, Output: output}
+		res.Steps = append(res.Steps, s)
+		emit(BootstrapEvent{
+			Type:   "step",
+			Step:   &s,
+			Arch:   res.Arch,
+			NodeID: res.NodeID,
+		})
+	}
+
 	addr := net.JoinHostPort(sshHost, strconv.Itoa(sshPort))
+	stepStart("连接目标主机 SSH", fmt.Sprintf("正在连接 %s@%s…", sshUser, addr))
 	dialer := net.Dialer{Timeout: dialTimeout}
 	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
+		stepDone("连接目标主机 SSH", false, err.Error())
 		return res, fmt.Errorf("连接 SSH %s 失败: %w", addr, err)
 	}
 	sshCfg := &ssh.ClientConfig{
@@ -135,44 +175,55 @@ func BootstrapAgent(ctx context.Context, opts BootstrapOptions) (BootstrapResult
 	cc, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
 	if err != nil {
 		_ = rawConn.Close()
+		stepDone("连接目标主机 SSH", false, err.Error())
 		return res, fmt.Errorf("SSH 握手/认证失败: %w", err)
 	}
 	client := ssh.NewClient(cc, chans, reqs)
 	defer client.Close()
 	res.HostKeyFingerprint = observedFP
+	stepDone("连接目标主机 SSH", true, fmt.Sprintf("%s@%s（已认证）", sshUser, addr))
 
 	// Step 1: Detect Linux OS & CPU architecture.
+	stepStart("探测系统与架构", "正在执行 uname 探测…")
 	unameOut, err := sshExec(ctx, client, "uname -s && uname -m", nil)
 	if err != nil {
-		res.Steps = append(res.Steps, BootstrapStep{Name: "探测系统与架构", OK: false, Output: unameOut})
+		stepDone("探测系统与架构", false, unameOut)
 		return res, fmt.Errorf("探测远端系统失败: %w", err)
 	}
 	lines := strings.Split(strings.TrimSpace(unameOut), "\n")
 	if len(lines) < 2 {
-		res.Steps = append(res.Steps, BootstrapStep{Name: "探测系统与架构", OK: false, Output: unameOut})
+		stepDone("探测系统与架构", false, unameOut)
 		return res, fmt.Errorf("无法解析远端 uname 输出: %q", unameOut)
 	}
 	osName := strings.TrimSpace(lines[0])
 	if !strings.EqualFold(osName, "Linux") {
-		res.Steps = append(res.Steps, BootstrapStep{Name: "探测系统与架构", OK: false, Output: unameOut})
+		stepDone("探测系统与架构", false, unameOut)
 		return res, fmt.Errorf("仅支持 Linux 主机，检测到 %s", osName)
 	}
 	arch, err := mapLinuxArch(strings.TrimSpace(lines[1]))
 	if err != nil {
-		res.Steps = append(res.Steps, BootstrapStep{Name: "探测系统与架构", OK: false, Output: unameOut})
+		stepDone("探测系统与架构", false, unameOut)
 		return res, err
 	}
 	res.Arch = arch
-	res.Steps = append(res.Steps, BootstrapStep{Name: "探测系统与架构", OK: true, Output: fmt.Sprintf("Linux / %s", arch)})
+	stepDone("探测系统与架构", true, fmt.Sprintf("Linux / %s", arch))
 
 	// Step 2: Open matching opsx-agent binary and stream it over SSH stdin.
+	stepStart("上传 opsx-agent 二进制", fmt.Sprintf("正在匹配 linux/%s 二进制…", arch))
 	binReader, binSource, err := opts.BinaryProvider(arch)
 	if err != nil {
-		res.Steps = append(res.Steps, BootstrapStep{Name: "准备 opsx-agent 二进制", OK: false, Output: err.Error()})
+		stepDone("上传 opsx-agent 二进制", false, err.Error())
 		return res, err
 	}
 	defer binReader.Close()
 	res.BinarySource = binSource
+
+	var totalSize int64
+	if f, ok := binReader.(*os.File); ok {
+		if fi, serr := f.Stat(); serr == nil {
+			totalSize = fi.Size()
+		}
+	}
 
 	var tmpRand [6]byte
 	_, _ = rand.Read(tmpRand[:])
@@ -184,25 +235,37 @@ func BootstrapAgent(ctx context.Context, opts BootstrapOptions) (BootstrapResult
 	}()
 
 	hasher := sha256.New()
-	tee := io.TeeReader(binReader, hasher)
+	var uploadBody io.Reader = io.TeeReader(binReader, hasher)
+	if opts.OnEvent != nil {
+		uploadBody = &progressReader{
+			r:     uploadBody,
+			total: totalSize,
+			onUpdate: func(sent, total int64) {
+				if total > 0 {
+					pct := int(sent * 100 / total)
+					stepStart("上传 opsx-agent 二进制", fmt.Sprintf("来源：%s · 已上传 %.1f / %.1f MB（%d%%）",
+						binSource, float64(sent)/(1024*1024), float64(total)/(1024*1024), pct))
+				} else {
+					stepStart("上传 opsx-agent 二进制", fmt.Sprintf("来源：%s · 已上传 %.1f MB…",
+						binSource, float64(sent)/(1024*1024)))
+				}
+			},
+		}
+	}
 	uploadCmd := fmt.Sprintf("cat > %s && chmod 755 %s && (sha256sum %s 2>/dev/null || shasum -a 256 %s)",
 		shellQuote(tmpRemote), shellQuote(tmpRemote), shellQuote(tmpRemote), shellQuote(tmpRemote))
-	uploadOut, err := sshExec(ctx, client, uploadCmd, tee)
+	uploadOut, err := sshExec(ctx, client, uploadCmd, uploadBody)
 	if err != nil {
-		res.Steps = append(res.Steps, BootstrapStep{Name: "上传 opsx-agent 二进制", OK: false, Output: uploadOut})
+		stepDone("上传 opsx-agent 二进制", false, uploadOut)
 		return res, fmt.Errorf("上传 opsx-agent 失败: %w", err)
 	}
 	wantSHA := hex.EncodeToString(hasher.Sum(nil))
 	gotFields := strings.Fields(strings.TrimSpace(uploadOut))
 	if len(gotFields) == 0 || !strings.EqualFold(gotFields[0], wantSHA) {
-		res.Steps = append(res.Steps, BootstrapStep{Name: "上传 opsx-agent 二进制", OK: false, Output: uploadOut})
+		stepDone("上传 opsx-agent 二进制", false, uploadOut)
 		return res, fmt.Errorf("远端二进制 SHA-256 校验失败（期望 %s，实际 %q）", wantSHA, uploadOut)
 	}
-	res.Steps = append(res.Steps, BootstrapStep{
-		Name:   "上传 opsx-agent 二进制",
-		OK:     true,
-		Output: fmt.Sprintf("来源：%s（sha256: %s…）", binSource, wantSHA[:12]),
-	})
+	stepDone("上传 opsx-agent 二进制", true, fmt.Sprintf("来源：%s（sha256: %s…）", binSource, wantSHA[:12]))
 
 	isRoot := sshUser == "root"
 	runPriv := func(innerCmd string) (string, error) {
@@ -220,14 +283,16 @@ func BootstrapAgent(ctx context.Context, opts BootstrapOptions) (BootstrapResult
 	// Step 3: stop any running opsx-agent before replacing the installed
 	// binary (guards against Linux ETXTBSY even with older agent binaries),
 	// then run opsx-agent install.
+	stepStart("安装 systemd 服务", "正在停止旧服务并写入 /opt/opsx/bin/opsx-agent 与 systemd 单元…")
 	installOut, err := runPriv("(systemctl stop opsx-agent 2>/dev/null || true) && " + shellQuote(tmpRemote) + " install")
 	if err != nil {
-		res.Steps = append(res.Steps, BootstrapStep{Name: "安装 systemd 服务", OK: false, Output: installOut})
+		stepDone("安装 systemd 服务", false, installOut)
 		return res, fmt.Errorf("执行 opsx-agent install 失败: %w", err)
 	}
-	res.Steps = append(res.Steps, BootstrapStep{Name: "安装 systemd 服务", OK: true, Output: strings.TrimSpace(installOut)})
+	stepDone("安装 systemd 服务", true, strings.TrimSpace(installOut))
 
 	// Step 4: opsx-agent join (redact token from any returned output).
+	stepStart("加入控制面", fmt.Sprintf("正在向 %s 申请节点 mTLS 证书…", opts.ServerURL))
 	joinParts := []string{
 		"/opt/opsx/bin/opsx-agent", "join",
 		"--server", shellQuote(opts.ServerURL),
@@ -246,19 +311,20 @@ func BootstrapAgent(ctx context.Context, opts BootstrapOptions) (BootstrapResult
 	joinOut, err := runPriv(strings.Join(joinParts, " "))
 	safeJoinOut := strings.ReplaceAll(strings.TrimSpace(joinOut), opts.Token, "***")
 	if err != nil {
-		res.Steps = append(res.Steps, BootstrapStep{Name: "加入控制面", OK: false, Output: safeJoinOut})
+		stepDone("加入控制面", false, safeJoinOut)
 		return res, fmt.Errorf("执行 opsx-agent join 失败: %w", err)
 	}
 	res.NodeID = parseJoinedNodeID(safeJoinOut)
-	res.Steps = append(res.Steps, BootstrapStep{Name: "加入控制面", OK: true, Output: safeJoinOut})
+	stepDone("加入控制面", true, safeJoinOut)
 
 	// Step 5: Start / restart opsx-agent service.
+	stepStart("启动 opsx-agent 服务", "正在执行 systemctl daemon-reload / enable / restart…")
 	startOut, err := runPriv("systemctl daemon-reload && systemctl enable opsx-agent && systemctl restart opsx-agent && systemctl is-active opsx-agent")
 	if err != nil {
-		res.Steps = append(res.Steps, BootstrapStep{Name: "启动 opsx-agent 服务", OK: false, Output: strings.TrimSpace(startOut)})
+		stepDone("启动 opsx-agent 服务", false, strings.TrimSpace(startOut))
 		return res, fmt.Errorf("启动 opsx-agent 服务失败: %w", err)
 	}
-	res.Steps = append(res.Steps, BootstrapStep{Name: "启动 opsx-agent 服务", OK: true, Output: strings.TrimSpace(startOut)})
+	stepDone("启动 opsx-agent 服务", true, strings.TrimSpace(startOut))
 
 	return res, nil
 }
@@ -349,6 +415,31 @@ func (b *lockedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+type progressReader struct {
+	r        io.Reader
+	total    int64
+	sent     int64
+	lastSent int64
+	lastTime time.Time
+	onUpdate func(sent, total int64)
+}
+
+func (p *progressReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		p.sent += int64(n)
+		now := time.Now()
+		if p.lastTime.IsZero() || p.sent-p.lastSent >= 1<<20 || now.Sub(p.lastTime) >= 500*time.Millisecond || (p.total > 0 && p.sent >= p.total) {
+			p.lastSent = p.sent
+			p.lastTime = now
+			if p.onUpdate != nil {
+				p.onUpdate(p.sent, p.total)
+			}
+		}
+	}
+	return n, err
 }
 
 func sshExec(ctx context.Context, client *ssh.Client, command string, stdin io.Reader) (string, error) {

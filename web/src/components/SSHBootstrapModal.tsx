@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   Alert,
@@ -14,19 +14,20 @@ import {
   Segmented,
   Select,
   Space,
+  Spin,
   Tag,
   Timeline,
   Typography,
   Upload,
   message,
 } from 'antd'
-import axios from 'axios'
 import {
   apiErrorMessage,
-  bootstrapSSHAgent,
+  bootstrapSSHAgentStream,
   listArtifacts,
   type ArtifactView,
   type BootstrapResult,
+  type BootstrapStep,
   type SSHTunnelView,
 } from '../api/client'
 
@@ -63,8 +64,12 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
   const [artifacts, setArtifacts] = useState<ArtifactView[]>([])
   const [running, setRunning] = useState(false)
   const [result, setResult] = useState<BootstrapResult | null>(null)
+  const [liveSteps, setLiveSteps] = useState<BootstrapStep[]>([])
+  const [liveArch, setLiveArch] = useState('')
+  const [liveNodeID, setLiveNodeID] = useState('')
   const [tunnel, setTunnel] = useState<SSHTunnelView | null>(null)
   const [errorMsg, setErrorMsg] = useState('')
+  const progressRef = useRef<HTMLDivElement | null>(null)
 
   const authType = Form.useWatch('auth_type', form) ?? 'key'
   const connectMode = Form.useWatch('connect_mode', form) ?? 'tunnel'
@@ -72,6 +77,9 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
   useEffect(() => {
     if (!open) return
     setResult(null)
+    setLiveSteps([])
+    setLiveArch('')
+    setLiveNodeID('')
     setTunnel(null)
     setErrorMsg('')
     form.setFieldsValue({
@@ -107,42 +115,79 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
     }
     setRunning(true)
     setResult(null)
+    setLiveSteps([])
+    setLiveArch('')
+    setLiveNodeID('')
     setTunnel(null)
     setErrorMsg('')
-    try {
-      const res = await bootstrapSSHAgent({
-        name: values.name?.trim() || undefined,
-        ssh_host: values.ssh_host.trim(),
-        ssh_port: values.ssh_port || 22,
-        ssh_user: values.ssh_user.trim(),
-        auth_type: values.auth_type,
-        password: values.auth_type === 'password' ? values.password : undefined,
-        private_key_pem: values.auth_type === 'key' ? values.private_key_pem : undefined,
-        passphrase: values.auth_type === 'key' ? values.passphrase : undefined,
-        host_key_fingerprint: values.host_key_fingerprint?.trim() || undefined,
-        group: values.group.trim() || 'cloud',
-        use_reverse_tunnel: values.connect_mode === 'tunnel',
-        remote_bind_port: values.remote_bind_port || 18443,
-        server_url: values.connect_mode === 'direct' ? values.server_url?.trim() : undefined,
-        enable_port_forward: Boolean(values.enable_port_forward),
-        enable_terminal: Boolean(values.enable_terminal),
-        enable_manage: Boolean(values.enable_manage),
-        artifact_sha256: values.artifact_sha256?.trim() || undefined,
+
+    const scrollToProgress = () => {
+      window.requestAnimationFrame(() => {
+        progressRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
       })
-      setResult(res.data.result)
-      setTunnel(res.data.tunnel ?? null)
-      messageApi.success('opsx-agent 已通过 SSH 自动安装并启动')
-      onCompleted()
-    } catch (err) {
-      if (axios.isAxiosError(err) && err.response?.data && typeof err.response.data === 'object') {
-        const data = err.response.data as { error?: string; result?: BootstrapResult; tunnel?: SSHTunnelView }
-        if (data.result) setResult(data.result)
-        if (data.tunnel) setTunnel(data.tunnel)
-        setErrorMsg(data.error || apiErrorMessage(err, '自动部署 Agent 失败'))
-        if (data.tunnel) onCompleted()
+    }
+
+    try {
+      const outcome = await bootstrapSSHAgentStream(
+        {
+          name: values.name?.trim() || undefined,
+          ssh_host: values.ssh_host.trim(),
+          ssh_port: values.ssh_port || 22,
+          ssh_user: values.ssh_user.trim(),
+          auth_type: values.auth_type,
+          password: values.auth_type === 'password' ? values.password : undefined,
+          private_key_pem: values.auth_type === 'key' ? values.private_key_pem : undefined,
+          passphrase: values.auth_type === 'key' ? values.passphrase : undefined,
+          host_key_fingerprint: values.host_key_fingerprint?.trim() || undefined,
+          group: values.group.trim() || 'cloud',
+          use_reverse_tunnel: values.connect_mode === 'tunnel',
+          remote_bind_port: values.remote_bind_port || 18443,
+          server_url: values.connect_mode === 'direct' ? values.server_url?.trim() : undefined,
+          enable_port_forward: Boolean(values.enable_port_forward),
+          enable_terminal: Boolean(values.enable_terminal),
+          enable_manage: Boolean(values.enable_manage),
+          artifact_sha256: values.artifact_sha256?.trim() || undefined,
+        },
+        (ev) => {
+          if (ev.tunnel) setTunnel(ev.tunnel)
+          if (ev.arch) setLiveArch(ev.arch)
+          if (ev.node_id) setLiveNodeID(ev.node_id)
+          if (ev.type === 'step' && ev.step) {
+            const incoming = ev.step
+            setLiveSteps((prev) => {
+              const idx = prev.findIndex((s) => s.name === incoming.name)
+              if (idx >= 0) {
+                const copy = prev.slice()
+                copy[idx] = incoming
+                return copy
+              }
+              return [...prev, incoming]
+            })
+            scrollToProgress()
+          }
+          if (ev.result) {
+            setResult(ev.result)
+            if (ev.result.arch) setLiveArch(ev.result.arch)
+            if (ev.result.node_id) setLiveNodeID(ev.result.node_id)
+          }
+          if (ev.type === 'error' && ev.error) {
+            setErrorMsg(ev.error)
+            scrollToProgress()
+          }
+        },
+      )
+
+      if (outcome.error) {
+        setErrorMsg(outcome.error)
+        if (outcome.tunnel) onCompleted()
       } else {
-        setErrorMsg(apiErrorMessage(err, '自动部署 Agent 失败'))
+        if (outcome.result) setResult(outcome.result)
+        if (outcome.tunnel) setTunnel(outcome.tunnel)
+        messageApi.success('opsx-agent 已通过 SSH 自动安装并启动')
+        onCompleted()
       }
+    } catch (err) {
+      setErrorMsg(apiErrorMessage(err, '自动部署 Agent 失败'))
     } finally {
       setRunning(false)
     }
@@ -365,44 +410,56 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
         <Alert type="error" showIcon message={errorMsg} style={{ marginTop: 12, marginBottom: 12 }} />
       )}
 
-      {result && (
+      {(liveSteps.length > 0 || result) && (
         <div
+          ref={progressRef}
           style={{
             marginTop: 12,
             padding: 12,
-            borderRadius: 6,
+            borderRadius: 8,
             border: '1px solid #e5e7eb',
             background: '#fafafa',
           }}
         >
           <Space wrap style={{ marginBottom: 12 }}>
-            {result.arch && <Tag color="blue">架构: linux/{result.arch}</Tag>}
-            {result.node_id && <Tag color="success">节点 ID: {result.node_id}</Tag>}
+            {running && <Tag color="processing">实时执行中…</Tag>}
+            {(liveArch || result?.arch) && <Tag color="blue">架构: linux/{liveArch || result?.arch}</Tag>}
+            {(liveNodeID || result?.node_id) && (
+              <Tag color="success">节点 ID: {liveNodeID || result?.node_id}</Tag>
+            )}
             {tunnel && <Tag color="purple">反向隧道: {tunnel.remote_server_url}</Tag>}
           </Space>
           <Timeline
-            items={(result.steps ?? []).map((st) => ({
-              color: st.ok ? 'green' : 'red',
-              children: (
-                <div>
-                  <Typography.Text strong>{st.name}</Typography.Text>{' '}
-                  <Tag color={st.ok ? 'success' : 'error'}>{st.ok ? '成功' : '失败'}</Tag>
-                  {st.output && (
-                    <pre
-                      style={{
-                        margin: '4px 0 0',
-                        fontSize: 12,
-                        whiteSpace: 'pre-wrap',
-                        wordBreak: 'break-all',
-                        color: st.ok ? '#374151' : '#dc2626',
-                      }}
-                    >
-                      {st.output}
-                    </pre>
-                  )}
-                </div>
-              ),
-            }))}
+            items={(liveSteps.length > 0 ? liveSteps : (result?.steps ?? [])).map((st) => {
+              const isRunning = st.status === 'running'
+              return {
+                color: isRunning ? 'blue' : st.ok ? 'green' : 'red',
+                dot: isRunning ? <Spin size="small" /> : undefined,
+                children: (
+                  <div>
+                    <Space size={6} wrap>
+                      <Typography.Text strong>{st.name}</Typography.Text>
+                      <Tag color={isRunning ? 'processing' : st.ok ? 'success' : 'error'}>
+                        {isRunning ? '执行中' : st.ok ? '成功' : '失败'}
+                      </Tag>
+                    </Space>
+                    {st.output && (
+                      <pre
+                        style={{
+                          margin: '4px 0 0',
+                          fontSize: 12,
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-all',
+                          color: isRunning ? '#4b5563' : st.ok ? '#374151' : '#dc2626',
+                        }}
+                      >
+                        {st.output}
+                      </pre>
+                    )}
+                  </div>
+                ),
+              }
+            })}
           />
         </div>
       )}

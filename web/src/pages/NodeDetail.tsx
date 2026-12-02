@@ -1007,7 +1007,7 @@ export default function NodeDetail() {
           </Button>
           <Popconfirm
             title="删除节点"
-            description="删除后证书立即吊销，agent 停止上报，节点无法重新加入。确定删除？"
+            description="删除后将立即吊销该节点 ID 的旧证书并断开连接；如需再次纳管该主机，使用新令牌或 SSH 引导重新加入即可。确定删除？"
             okText="删除"
             okButtonProps={{ danger: true, loading: deleting }}
             cancelText="取消"

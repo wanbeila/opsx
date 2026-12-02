@@ -1960,6 +1960,7 @@ export function deleteSSHTunnel(id: string) {
 
 export interface BootstrapStep {
   name: string
+  status?: 'running' | 'ok' | 'error'
   ok: boolean
   output?: string
 }
@@ -1970,6 +1971,16 @@ export interface BootstrapResult {
   host_key_fingerprint: string
   binary_source?: string
   steps: BootstrapStep[]
+}
+
+export interface BootstrapStreamEvent {
+  type: 'step' | 'done' | 'error'
+  step?: BootstrapStep
+  arch?: string
+  node_id?: string
+  tunnel?: SSHTunnelView | null
+  result?: BootstrapResult | null
+  error?: string
 }
 
 export interface BootstrapSSHAgentRequest {
@@ -1998,6 +2009,70 @@ export function bootstrapSSHAgent(req: BootstrapSSHAgentRequest) {
     req,
     { timeout: 180_000 },
   )
+}
+
+export async function bootstrapSSHAgentStream(
+  req: BootstrapSSHAgentRequest,
+  onEvent: (ev: BootstrapStreamEvent) => void,
+): Promise<{ result: BootstrapResult | null; tunnel: SSHTunnelView | null; error?: string }> {
+  const csrf = readCookie(CSRF_COOKIE)
+  const resp = await fetch('/api/v1/ssh-tunnels/bootstrap?stream=1', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/x-ndjson',
+      ...(csrf ? { [CSRF_HEADER]: csrf } : {}),
+    },
+    body: JSON.stringify(req),
+  })
+  if (!resp.ok) {
+    let errMsg = `请求失败 (${resp.status})`
+    try {
+      const data = (await resp.json()) as { error?: string }
+      if (data?.error) errMsg = data.error
+    } catch {
+      // ignore non-JSON body
+    }
+    throw new Error(errMsg)
+  }
+  const reader = resp.body?.getReader()
+  if (!reader) {
+    throw new Error('浏览器不支持流式响应读取')
+  }
+  const decoder = new TextDecoder()
+  let buf = ''
+  let finalResult: BootstrapResult | null = null
+  let finalTunnel: SSHTunnelView | null = null
+  let finalError: string | undefined
+
+  const processLine = (line: string) => {
+    const trimmed = line.trim()
+    if (!trimmed) return
+    const ev = JSON.parse(trimmed) as BootstrapStreamEvent
+    onEvent(ev)
+    if (ev.tunnel) finalTunnel = ev.tunnel
+    if (ev.result) finalResult = ev.result
+    if (ev.type === 'error') finalError = ev.error || '自动部署 Agent 失败'
+  }
+
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (value) {
+      buf += decoder.decode(value, { stream: !done })
+      let idx = buf.indexOf('\n')
+      while (idx >= 0) {
+        processLine(buf.slice(0, idx))
+        buf = buf.slice(idx + 1)
+        idx = buf.indexOf('\n')
+      }
+    }
+    if (done) break
+  }
+  if (buf.trim()) {
+    processLine(buf)
+  }
+  return { result: finalResult, tunnel: finalTunnel, error: finalError }
 }
 
 // ---- External Container Registries (Huawei SWR / Harbor / OCI) ----

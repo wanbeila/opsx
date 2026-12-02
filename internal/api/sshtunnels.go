@@ -17,6 +17,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -197,13 +198,64 @@ func bootstrapSSHTunnelHandler(
 		}
 		serverURL := strings.TrimSpace(req.ServerURL)
 		hostKeyFP := strings.TrimSpace(req.HostKeyFingerprint)
+		stream := r.URL.Query().Get("stream") == "1" || strings.Contains(r.Header.Get("Accept"), "application/x-ndjson")
+
+		rc := http.NewResponseController(w)
+		streamStarted := false
+		emitNDJSON := func(payload map[string]any) {
+			if !stream {
+				return
+			}
+			if !streamStarted {
+				w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("X-Accel-Buffering", "no")
+				w.WriteHeader(http.StatusOK)
+				streamStarted = true
+			}
+			b, err := json.Marshal(payload)
+			if err != nil {
+				return
+			}
+			_, _ = w.Write(append(b, '\n'))
+			_ = rc.Flush()
+		}
+
+		failResp := func(status int, errMsg string, res *sshtunnel.BootstrapResult, tun *sshtunnel.TunnelView) {
+			if stream {
+				emitNDJSON(map[string]any{
+					"type":   "error",
+					"error":  errMsg,
+					"result": res,
+					"tunnel": tun,
+				})
+				return
+			}
+			if res != nil || tun != nil {
+				writeJSON(w, status, map[string]any{
+					"error":  errMsg,
+					"result": res,
+					"tunnel": tun,
+				})
+				return
+			}
+			writeError(w, status, errMsg)
+		}
 
 		var createdTunnel *sshtunnel.TunnelView
 		if req.UseReverseTunnel {
 			if mgr == nil {
-				writeError(w, http.StatusNotImplemented, "ssh tunnel manager not configured")
+				failResp(http.StatusNotImplemented, "ssh tunnel manager not configured", nil, nil)
 				return
 			}
+			emitNDJSON(map[string]any{
+				"type": "step",
+				"step": sshtunnel.BootstrapStep{
+					Name:   "建立 SSH 反向隧道",
+					Status: "running",
+					Output: fmt.Sprintf("正在连接 %s 并监听远端 127.0.0.1:%d…", req.SSHHost, req.RemoteBindPort),
+				},
+			})
 			tView, err := mgr.Start(r.Context(), sshtunnel.StartOptions{
 				Name:               req.Name,
 				SSHHost:            req.SSHHost,
@@ -219,7 +271,11 @@ func bootstrapSSHTunnelHandler(
 			})
 			if err != nil {
 				writeSSHBootstrapAudit(r, st, actor, req.SSHHost, req.SSHPort, req.SSHUser, group, req.UseReverseTunnel, "", "", "failure")
-				writeError(w, http.StatusBadRequest, err.Error())
+				emitNDJSON(map[string]any{
+					"type": "step",
+					"step": sshtunnel.BootstrapStep{Name: "建立 SSH 反向隧道", Status: "error", OK: false, Output: err.Error()},
+				})
+				failResp(http.StatusBadRequest, err.Error(), nil, nil)
 				return
 			}
 			createdTunnel = &tView
@@ -227,16 +283,21 @@ func bootstrapSSHTunnelHandler(
 			if hostKeyFP == "" {
 				hostKeyFP = tView.HostKeyFingerprint
 			}
+			emitNDJSON(map[string]any{
+				"type":   "step",
+				"step":   sshtunnel.BootstrapStep{Name: "建立 SSH 反向隧道", Status: "ok", OK: true, Output: tView.RemoteServerURL},
+				"tunnel": createdTunnel,
+			})
 		}
 		if serverURL == "" {
-			writeError(w, http.StatusBadRequest, "未开启 SSH 反向隧道时必须填写控制面接入地址（server_url）")
+			failResp(http.StatusBadRequest, "未开启 SSH 反向隧道时必须填写控制面接入地址（server_url）", nil, createdTunnel)
 			return
 		}
 
 		token, err := enrollSvc.CreateToken(r.Context(), group, 15*time.Minute)
 		if err != nil {
 			slog.Error("api: create token for ssh bootstrap", "error", err)
-			writeError(w, http.StatusInternalServerError, "创建加入令牌失败")
+			failResp(http.StatusInternalServerError, "创建加入令牌失败", nil, createdTunnel)
 			return
 		}
 		caPin := pki.Fingerprint(enrollSvc.CA.Cert)
@@ -268,6 +329,18 @@ func bootstrapSSHTunnelHandler(
 			return f, binPath, nil
 		}
 
+		var onEv func(sshtunnel.BootstrapEvent)
+		if stream {
+			onEv = func(ev sshtunnel.BootstrapEvent) {
+				emitNDJSON(map[string]any{
+					"type":    ev.Type,
+					"step":    ev.Step,
+					"arch":    ev.Arch,
+					"node_id": ev.NodeID,
+				})
+			}
+		}
+
 		res, err := sshtunnel.BootstrapAgent(r.Context(), sshtunnel.BootstrapOptions{
 			SSHHost:            req.SSHHost,
 			SSHPort:            req.SSHPort,
@@ -284,17 +357,22 @@ func bootstrapSSHTunnelHandler(
 			EnableTerminal:     req.EnableTerminal,
 			EnableManage:       req.EnableManage,
 			BinaryProvider:     provider,
+			OnEvent:            onEv,
 		})
 		if err != nil {
 			writeSSHBootstrapAudit(r, st, actor, req.SSHHost, req.SSHPort, req.SSHUser, group, req.UseReverseTunnel, serverURL, res.NodeID, "failure")
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error":  err.Error(),
+			failResp(http.StatusBadRequest, err.Error(), &res, createdTunnel)
+			return
+		}
+		writeSSHBootstrapAudit(r, st, actor, req.SSHHost, req.SSHPort, req.SSHUser, group, req.UseReverseTunnel, serverURL, res.NodeID, "success")
+		if stream {
+			emitNDJSON(map[string]any{
+				"type":   "done",
 				"result": res,
 				"tunnel": createdTunnel,
 			})
 			return
 		}
-		writeSSHBootstrapAudit(r, st, actor, req.SSHHost, req.SSHPort, req.SSHUser, group, req.UseReverseTunnel, serverURL, res.NodeID, "success")
 		writeJSON(w, http.StatusOK, map[string]any{
 			"result": res,
 			"tunnel": createdTunnel,
