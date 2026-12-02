@@ -15,22 +15,30 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/catalog"
 	"github.com/suaniao-tech/opsx/internal/deploy"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
+	"github.com/suaniao-tech/opsx/internal/server/builtin"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -536,4 +544,508 @@ func buildDefaultComposeTemplate(name string, hostPort, containerPort int, dataD
 		b.WriteString(fmt.Sprintf("      - \"{{ .Params.data_dir }}:%s\"\n", strings.TrimSpace(containerData)))
 	}
 	return b.String()
+}
+
+// editablePreflightItem is the structured view of one package preflight check
+// returned by GET /api/v1/catalog/apps/{id} and accepted by PUT /api/v1/catalog/apps/{id}.
+type editablePreflightItem struct {
+	Type       string   `json:"type"`
+	Path       string   `json:"path,omitempty"`
+	Min        string   `json:"min,omitempty"`
+	Port       string   `json:"port,omitempty"`
+	Constraint string   `json:"constraint,omitempty"`
+	Mode       string   `json:"mode,omitempty"`
+	Packages   []string `json:"packages,omitempty"`
+	URL        string   `json:"url,omitempty"`
+}
+
+type catalogAppDetail struct {
+	PackageID    string                  `json:"package_id"`
+	Name         string                  `json:"name"`
+	Version      string                  `json:"version"`
+	Revision     int                     `json:"revision"`
+	Trust        string                  `json:"trust"`
+	SignerKeyID  string                  `json:"signer_key_id"`
+	Title        string                  `json:"title"`
+	Category     string                  `json:"category"`
+	Description  string                  `json:"description"`
+	Readme       string                  `json:"readme"`
+	ManifestYAML string                  `json:"manifest_yaml"`
+	Templates    map[string]string       `json:"templates"`
+	Preflight    []editablePreflightItem `json:"preflight"`
+}
+
+type updateCatalogAppRequest struct {
+	Title          *string                 `json:"title,omitempty"`
+	Category       *string                 `json:"category,omitempty"`
+	Description    *string                 `json:"description,omitempty"`
+	Readme         *string                 `json:"readme,omitempty"`
+	ManifestYAML   *string                 `json:"manifest_yaml,omitempty"`
+	Templates      map[string]string       `json:"templates,omitempty"`
+	Preflight      []editablePreflightItem `json:"preflight,omitempty"`
+	ApplyPreflight bool                    `json:"apply_preflight,omitempty"`
+}
+
+func latestApprovedMetaForPackage(ctx context.Context, st *store.Store, pkg *pkgformat.Package, packageID string) (title, category, description, readme string) {
+	meta := resolveCatalogMeta(pkg)
+	title = meta.Title
+	category = meta.Category
+	description = meta.Description
+	if subs, err := st.ListStoreSubmissions(ctx, store.SubmissionStatusApproved); err == nil {
+		for _, sub := range subs {
+			if sub.PackageID != packageID {
+				continue
+			}
+			if sub.Title != "" {
+				title = sub.Title
+			}
+			if sub.Category != "" {
+				category = sub.Category
+			}
+			if sub.Description != "" {
+				description = sub.Description
+			}
+			readme = sub.Readme
+			break
+		}
+	}
+	return title, category, description, readme
+}
+
+func toEditablePreflightItems(items []pkgformat.PreflightItem) []editablePreflightItem {
+	out := make([]editablePreflightItem, 0, len(items))
+	for _, it := range items {
+		ed := editablePreflightItem{Type: it.Type}
+		var m map[string]any
+		if len(it.Args) > 0 {
+			_ = json.Unmarshal(it.Args, &m)
+		}
+		switch it.Type {
+		case "disk_free":
+			if v, ok := m["path"]; ok && v != nil {
+				ed.Path = fmt.Sprint(v)
+			}
+			if v, ok := m["min"]; ok && v != nil {
+				ed.Min = fmt.Sprint(v)
+			}
+		case "port_free":
+			if v, ok := m["port"]; ok && v != nil {
+				switch n := v.(type) {
+				case float64:
+					ed.Port = strconv.Itoa(int(n))
+				default:
+					ed.Port = fmt.Sprint(v)
+				}
+			}
+		case "kernel":
+			if v, ok := m["constraint"]; ok && v != nil {
+				ed.Constraint = fmt.Sprint(v)
+			}
+		case "cgroup":
+			if v, ok := m["mode"]; ok && v != nil {
+				ed.Mode = fmt.Sprint(v)
+			}
+		case "conflicts":
+			if raw, ok := m["packages"].([]any); ok {
+				pkgs := make([]string, 0, len(raw))
+				for _, p := range raw {
+					if s := strings.TrimSpace(fmt.Sprint(p)); s != "" {
+						pkgs = append(pkgs, s)
+					}
+				}
+				ed.Packages = pkgs
+			}
+		case "http":
+			if v, ok := m["url"]; ok && v != nil {
+				ed.URL = fmt.Sprint(v)
+			}
+		}
+		out = append(out, ed)
+	}
+	return out
+}
+
+func editablePreflightToYAMLNode(items []editablePreflightItem) (*yaml.Node, error) {
+	entries := make([]map[string]any, 0, len(items))
+	for i, it := range items {
+		typ := strings.TrimSpace(it.Type)
+		switch typ {
+		case "disk_free":
+			path := strings.TrimSpace(it.Path)
+			minVal := strings.TrimSpace(it.Min)
+			if path == "" || minVal == "" {
+				return nil, fmt.Errorf("第 %d 项 disk_free 必须填写路径和最小空间（如 /data/docker 与 5Gi）", i+1)
+			}
+			entries = append(entries, map[string]any{
+				"disk_free": map[string]any{
+					"path": path,
+					"min":  minVal,
+				},
+			})
+		case "port_free":
+			p := strings.TrimSpace(it.Port)
+			if p == "" {
+				return nil, fmt.Errorf("第 %d 项 port_free 必须填写端口号或模板表达式", i+1)
+			}
+			if n, err := strconv.Atoi(p); err == nil {
+				entries = append(entries, map[string]any{"port_free": n})
+			} else {
+				entries = append(entries, map[string]any{"port_free": p})
+			}
+		case "kernel":
+			c := strings.TrimSpace(it.Constraint)
+			if c == "" {
+				return nil, fmt.Errorf("第 %d 项 kernel 必须填写版本约束（如 >=4.18）", i+1)
+			}
+			entries = append(entries, map[string]any{"kernel": c})
+		case "cgroup":
+			m := strings.TrimSpace(it.Mode)
+			if m == "" {
+				m = "v2_or_v1"
+			}
+			entries = append(entries, map[string]any{"cgroup": m})
+		case "conflicts":
+			pkgs := make([]string, 0, len(it.Packages))
+			for _, p := range it.Packages {
+				if s := strings.TrimSpace(p); s != "" {
+					pkgs = append(pkgs, s)
+				}
+			}
+			entries = append(entries, map[string]any{"conflicts": pkgs})
+		case "http":
+			u := strings.TrimSpace(it.URL)
+			if u == "" {
+				return nil, fmt.Errorf("第 %d 项 http 必须填写检查 URL", i+1)
+			}
+			entries = append(entries, map[string]any{"http": map[string]any{"url": u}})
+		case "clock", "docker_ready", "policy_manage":
+			entries = append(entries, map[string]any{typ: map[string]any{}})
+		default:
+			return nil, fmt.Errorf("第 %d 项包含不支持的预检类型 %q", i+1, typ)
+		}
+	}
+	var node yaml.Node
+	if err := node.Encode(entries); err != nil {
+		return nil, err
+	}
+	return &node, nil
+}
+
+// patchManifestPreflight replaces or removes the top-level `preflight` field
+// in a YAML manifest while preserving all other fields and comments.
+func patchManifestPreflight(manifest []byte, items []editablePreflightItem) ([]byte, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(manifest, &doc); err != nil {
+		return nil, fmt.Errorf("解析 package.yaml 失败: %w", err)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, errors.New("package.yaml 根节点必须是 YAML 映射对象")
+	}
+	root := doc.Content[0]
+	foundIdx := -1
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "preflight" {
+			foundIdx = i
+			break
+		}
+	}
+	if len(items) == 0 {
+		if foundIdx >= 0 {
+			root.Content = append(root.Content[:foundIdx], root.Content[foundIdx+2:]...)
+		}
+	} else {
+		seqNode, err := editablePreflightToYAMLNode(items)
+		if err != nil {
+			return nil, err
+		}
+		if foundIdx >= 0 {
+			root.Content[foundIdx+1] = seqNode
+		} else {
+			keyNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "preflight"}
+			root.Content = append(root.Content, keyNode, seqNode)
+		}
+	}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		return nil, fmt.Errorf("编码 package.yaml 失败: %w", err)
+	}
+	_ = enc.Close()
+	return buf.Bytes(), nil
+}
+
+func buildCatalogAppDetail(ctx context.Context, st *store.Store, rec store.PackageRecord) (catalogAppDetail, error) {
+	pkg, err := pkgformat.ParsePackage(rec.Manifest)
+	if err != nil {
+		return catalogAppDetail{}, err
+	}
+	preflightItems, err := pkgformat.ParsePreflight(pkg.Preflight)
+	if err != nil {
+		preflightItems = nil
+	}
+	tmpls, err := packageTemplates(rec)
+	if err != nil {
+		return catalogAppDetail{}, err
+	}
+	title, category, description, readme := latestApprovedMetaForPackage(ctx, st, pkg, rec.ID)
+	return catalogAppDetail{
+		PackageID:    rec.ID,
+		Name:         rec.Name,
+		Version:      rec.Version,
+		Revision:     rec.Revision,
+		Trust:        rec.Trust,
+		SignerKeyID:  rec.SignerKeyID,
+		Title:        title,
+		Category:     category,
+		Description:  description,
+		Readme:       readme,
+		ManifestYAML: string(rec.Manifest),
+		Templates:    tmpls,
+		Preflight:    toEditablePreflightItems(preflightItems),
+	}, nil
+}
+
+// getCatalogAppHandler serves GET /api/v1/catalog/apps/{id}.
+func getCatalogAppHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		rec, err := st.GetPackage(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "package not found")
+			return
+		}
+		if err != nil {
+			slog.Error("api: get catalog app", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		detail, err := buildCatalogAppDetail(r.Context(), st, rec)
+		if err != nil {
+			slog.Error("api: build catalog app detail", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, detail)
+	}
+}
+
+// updateCatalogAppHandler serves PUT /api/v1/catalog/apps/{id}.
+// It validates package.yaml, preflight rules and templates end-to-end before
+// persisting, marks built-in edits as local-edit so restarts preserve them,
+// downgrades modified signed packages to unsigned (never keeping stale
+// signature claims), and records a structured catalog.app_update audit log.
+func updateCatalogAppHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		rec, err := st.GetPackage(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "package not found")
+			return
+		}
+		if err != nil {
+			slog.Error("api: get catalog app for update", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+
+		var req updateCatalogAppRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+
+		manifestBytes := rec.Manifest
+		if req.ManifestYAML != nil && strings.TrimSpace(*req.ManifestYAML) != "" {
+			manifestBytes = []byte(*req.ManifestYAML)
+		}
+		if req.ApplyPreflight {
+			patched, err := patchManifestPreflight(manifestBytes, req.Preflight)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			manifestBytes = patched
+		}
+
+		parsedPkg, err := pkgformat.ParsePackage(manifestBytes)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("package.yaml 解析失败: %v", err))
+			return
+		}
+		if parsedPkg.ID() != rec.ID {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("不允许通过编辑修改应用标识/版本号（原 ID 为 %s，提交为 %s）", rec.ID, parsedPkg.ID()))
+			return
+		}
+		parsedLock, err := pkgformat.ParseLock(rec.Lock)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if err := pkgformat.Validate(parsedPkg, parsedLock); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("应用清单校验失败: %v", err))
+			return
+		}
+		if _, err := pkgformat.ParsePreflight(parsedPkg.Preflight); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("预检配置校验失败: %v", err))
+			return
+		}
+
+		existingTmpls, err := packageTemplates(rec)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		nextTmpls := existingTmpls
+		if req.Templates != nil {
+			nextTmpls = req.Templates
+		}
+		if err := render.ValidateTemplates(parsedPkg, nextTmpls); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("模板校验失败: %v", err))
+			return
+		}
+
+		manifestChanged := !bytes.Equal(manifestBytes, rec.Manifest)
+		templatesChanged := !stringMapsEqual(nextTmpls, existingTmpls)
+
+		trust := rec.Trust
+		signerKeyID := rec.SignerKeyID
+		if manifestChanged || templatesChanged {
+			if rec.Trust == builtin.TrustBuiltin {
+				// Keep TrustBuiltin provenance while moving SignerKeyID off
+				// "builtin" so builtin.Register preserves local edits across restarts.
+				trust = builtin.TrustBuiltin
+				signerKeyID = "local-edit"
+			} else if rec.Trust == "signed" {
+				// Never keep stale Ed25519 signature trust after modifying bytes.
+				trust = "unsigned"
+				signerKeyID = "local-edit"
+			} else if signerKeyID == "" {
+				signerKeyID = "local-edit"
+			}
+		}
+
+		tmplsJSON := rec.Templates
+		if templatesChanged || (req.Templates != nil && len(nextTmpls) > 0) {
+			encoded, err := json.Marshal(nextTmpls)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "encode templates failed")
+				return
+			}
+			tmplsJSON = encoded
+		}
+
+		updatedRec := rec
+		updatedRec.Manifest = manifestBytes
+		updatedRec.Templates = tmplsJSON
+		updatedRec.Trust = trust
+		updatedRec.SignerKeyID = signerKeyID
+
+		if manifestChanged || templatesChanged {
+			if err := st.PutPackage(r.Context(), updatedRec); err != nil {
+				slog.Error("api: update catalog app package", "id", id, "error", err)
+				writeError(w, http.StatusInternalServerError, "保存应用修改失败")
+				return
+			}
+		}
+
+		actor := "admin"
+		if sess := SessionFromContext(r.Context()); sess != nil {
+			actor = sess.Username
+		}
+		now := time.Now()
+
+		// Update catalog display metadata (title/category/description/readme) if any field changed.
+		curTitle, curCat, curDesc, curReadme := latestApprovedMetaForPackage(r.Context(), st, parsedPkg, rec.ID)
+		newTitle, newCat, newDesc, newReadme := curTitle, curCat, curDesc, curReadme
+		if req.Title != nil {
+			if s := strings.TrimSpace(*req.Title); s != "" {
+				newTitle = s
+			}
+		}
+		if req.Category != nil {
+			if s := strings.TrimSpace(*req.Category); s != "" {
+				newCat = s
+			}
+		}
+		if req.Description != nil {
+			newDesc = strings.TrimSpace(*req.Description)
+		}
+		if req.Readme != nil {
+			newReadme = *req.Readme
+		}
+		metaChanged := newTitle != curTitle || newCat != curCat || newDesc != curDesc || newReadme != curReadme
+		if metaChanged {
+			if err := st.PutStoreSubmission(r.Context(), store.StoreSubmission{
+				ID:            newCatalogEditSubID(),
+				PackageID:     updatedRec.ID,
+				Name:          updatedRec.Name,
+				Version:       updatedRec.Version,
+				Title:         newTitle,
+				Category:      newCat,
+				Description:   newDesc,
+				Readme:        newReadme,
+				Manifest:      updatedRec.Manifest,
+				Lock:          updatedRec.Lock,
+				Templates:     updatedRec.Templates,
+				Status:        store.SubmissionStatusApproved,
+				SubmittedBy:   actor,
+				Source:        "web_edit",
+				ReviewedBy:    actor,
+				ReviewComment: "控制台编辑更新",
+				ReviewedAt:    now,
+				CreatedAt:     now,
+			}); err != nil {
+				slog.Error("api: save catalog app metadata edit", "id", id, "error", err)
+				writeError(w, http.StatusInternalServerError, "保存展示信息失败")
+				return
+			}
+		}
+
+		auditParams, _ := json.Marshal(map[string]any{
+			"package_id":        updatedRec.ID,
+			"manifest_changed":  manifestChanged,
+			"templates_changed": templatesChanged,
+			"meta_changed":      metaChanged,
+			"apply_preflight":   req.ApplyPreflight,
+			"trust_before":      rec.Trust,
+			"trust_after":       updatedRec.Trust,
+		})
+		_ = audit.Log(r.Context(), st, audit.Entry{
+			Timestamp:  now,
+			Actor:      actor,
+			SourceIP:   sourceIP(r),
+			Action:     "catalog.app_update",
+			TargetType: "package",
+			TargetID:   updatedRec.ID,
+			Params:     string(auditParams),
+			Result:     "success",
+		})
+
+		detail, err := buildCatalogAppDetail(r.Context(), st, updatedRec)
+		if err != nil {
+			slog.Error("api: build updated catalog app detail", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, detail)
+	}
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func newCatalogEditSubID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "sub-edit-" + hex.EncodeToString(b[:])
 }

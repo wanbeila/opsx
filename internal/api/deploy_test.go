@@ -836,6 +836,8 @@ func TestScriptedDeployNeedsApproval(t *testing.T) {
 // TestDeployOpenAPICoverage keeps the hand-maintained spec in sync with
 // the two deploy routes.
 func TestDeployOpenAPICoverage(t *testing.T) {
+	// TestDeployOpenAPICoverage keeps the hand-maintained spec in sync with
+	// the two deploy routes.
 	var doc struct {
 		Paths map[string]map[string]json.RawMessage `json:"paths"`
 	}
@@ -854,4 +856,40 @@ func TestDeployOpenAPICoverage(t *testing.T) {
 		require.NoError(t, json.Unmarshal(opRaw, &op))
 		require.NotEmpty(t, op.Responses)
 	}
+}
+
+func TestDeployIgnoreSoftPreflightSkipsOnlySoftProbes(t *testing.T) {
+	st := openTestStore(t)
+	require.NoError(t, builtin.Register(context.Background(), st))
+	putDockerArtifacts(t, st)
+	c := &baselineAgentClient{}
+	svc := task.NewService(st, baselineSessions{"node-1": {client: c}}, nil)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Tasks: svc})
+	sess := newSession(t, st)
+
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "prod"))
+	saveNodeFacts(t, st, "node-1", "linux", "amd64")
+
+	w := postTask(t, h, sess, "/api/v1/packages/deploy", map[string]any{
+		"package_id":            builtin.DockerPackageID,
+		"node_ids":              []string{"node-1"},
+		"ignore_soft_preflight": true,
+	})
+	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
+	results := decodeDeployResults(t, w)
+	require.Len(t, results, 1)
+	require.Empty(t, results[0].Error)
+
+	// Confirm soft probes (disk_free, kernel) were skipped while hard blockers
+	// (cgroup, conflicts) were still executed on the agent.
+	seen := map[string]bool{}
+	for _, req := range c.probes() {
+		for _, item := range req.Items {
+			seen[item.Type] = true
+		}
+	}
+	require.False(t, seen["disk_free"], "soft preflight disk_free should be skipped")
+	require.False(t, seen["kernel"], "soft preflight kernel should be skipped")
+	require.True(t, seen["cgroup"], "hard preflight cgroup must still run")
+	require.True(t, seen["conflicts"], "hard preflight conflicts must still run")
 }

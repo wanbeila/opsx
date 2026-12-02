@@ -3807,6 +3807,29 @@ const openAPISpec = `{
         }
       }
     },
+    "/api/v1/catalog/apps/{id}": {
+      "get": {
+        "tags": ["catalog"],
+        "summary": "获取应用商店应用的编辑详情（含预检条件、package.yaml 与模板）",
+        "operationId": "getCatalogApp",
+        "security": [{ "sessionCookie": [] }],
+        "responses": {
+          "200": { "description": "应用编辑详情" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      },
+      "put": {
+        "tags": ["catalog"],
+        "summary": "在线编辑应用商店应用的展示信息、预检条件、package.yaml 或模板",
+        "operationId": "updateCatalogApp",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "responses": {
+          "200": { "description": "更新后的应用编辑详情" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
     "/mcp": {
       "post": {
         "tags": ["store"],

@@ -329,6 +329,52 @@ export function createCatalogApp(req: CreateCatalogAppRequest) {
   return client.post<{ package_id: string; name: string; version: string }>('/catalog/apps', req)
 }
 
+export interface EditablePreflightItem {
+  type: string
+  path?: string
+  min?: string
+  port?: string
+  constraint?: string
+  mode?: string
+  packages?: string[]
+  url?: string
+}
+
+export interface CatalogAppDetail {
+  package_id: string
+  name: string
+  version: string
+  revision: number
+  trust: string
+  signer_key_id: string
+  title: string
+  category: string
+  description: string
+  readme: string
+  manifest_yaml: string
+  templates: Record<string, string>
+  preflight: EditablePreflightItem[]
+}
+
+export interface UpdateCatalogAppRequest {
+  title?: string
+  category?: string
+  description?: string
+  readme?: string
+  manifest_yaml?: string
+  templates?: Record<string, string>
+  preflight?: EditablePreflightItem[]
+  apply_preflight?: boolean
+}
+
+export function getCatalogApp(id: string) {
+  return client.get<CatalogAppDetail>(`/catalog/apps/${encodeURIComponent(id)}`)
+}
+
+export function updateCatalogApp(id: string, req: UpdateCatalogAppRequest) {
+  return client.put<CatalogAppDetail>(`/catalog/apps/${encodeURIComponent(id)}`, req)
+}
+
 export interface DeployTargetResult {
   node_id: string
   task_id: string
@@ -344,6 +390,7 @@ export interface DeployRequest {
   params?: Record<string, unknown>
   instance?: string
   runtime?: string
+  ignore_soft_preflight?: boolean
 }
 
 export function deployPackage(req: DeployRequest, approvalId?: string) {

@@ -67,6 +67,7 @@ const actionOptions = [
   { value: 'registry.update', label: 'registry.update · 更新外部镜像仓库' },
   { value: 'registry.delete', label: 'registry.delete · 删除外部镜像仓库' },
   { value: 'catalog.app_create', label: 'catalog.app_create · 新建商店应用' },
+  { value: 'catalog.app_update', label: 'catalog.app_update · 编辑商店应用配置' },
   { value: 'store.submit', label: 'store.submit · 提交商店应用待审' },
   { value: 'store.approve', label: 'store.approve · 批准应用上架' },
   { value: 'store.reject', label: 'store.reject · 驳回应用提交' },

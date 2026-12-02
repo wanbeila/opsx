@@ -3,6 +3,7 @@ import {
   Alert,
   App,
   Button,
+  Checkbox,
   Col,
   Collapse,
   Input,
@@ -159,6 +160,7 @@ export default function DeployPackageModal({
   const [checkingEnv, setCheckingEnv] = useState(false)
   const [previewing, setPreviewing] = useState(false)
   const [deploying, setDeploying] = useState(false)
+  const [ignoreSoftPreflight, setIgnoreSoftPreflight] = useState(false)
 
   const nodeNameById = useMemo(() => {
     const map: Record<string, string> = {}
@@ -181,6 +183,7 @@ export default function DeployPackageModal({
     setInstance(scope === 'instance' && packageName ? packageName : '')
     setPreview(null)
     setResults(null)
+    setIgnoreSoftPreflight(false)
     listNodes()
       .then((res) => {
         const list = res.data.nodes ?? []
@@ -293,6 +296,7 @@ export default function DeployPackageModal({
             params,
             ...(instance.trim() ? { instance: instance.trim() } : {}),
             ...(runtime ? { runtime } : {}),
+            ...(ignoreSoftPreflight ? { ignore_soft_preflight: true } : {}),
           },
           id,
         ),
@@ -318,8 +322,15 @@ export default function DeployPackageModal({
     preview?.preflight_results?.some((r) => r.type === 'docker_ready' && !r.ok),
   )
   const failedPreflights = (preview?.preflight_results ?? []).filter((r) => !r.ok)
+  const softTypes = new Set(['disk_free', 'clock', 'kernel'])
+  const hardFails = failedPreflights.filter((r) => !softTypes.has(r.type))
+  const onlySoftFails = failedPreflights.length > 0 && hardFails.length === 0
   const preflightBlocked = Boolean(
-    preview && preview.preflight_results && preview.preflight_results.length > 0 && !preview.preflight_ok,
+    preview &&
+      preview.preflight_results &&
+      preview.preflight_results.length > 0 &&
+      !preview.preflight_ok &&
+      !(onlySoftFails && ignoreSoftPreflight),
   )
   const hasPolicyIssue = failedPreflights.some((r) => r.type === 'policy_manage')
   const hasHostFixIssue = failedPreflights.some(
@@ -364,7 +375,11 @@ export default function DeployPackageModal({
           disabled={activeReadiness?.ready === false || preflightBlocked || checkingEnv || previewing}
           title={preflightBlocked ? '环境预检存在未通过项，请先修复后重新预检' : undefined}
         >
-          {preflightBlocked ? '预检未通过（待修复）' : '立即部署'}
+          {preflightBlocked
+            ? '预检未通过（待修复）'
+            : onlySoftFails && ignoreSoftPreflight
+              ? '忽略建议项并部署'
+              : '立即部署'}
         </Button>,
         <Button key="close" onClick={onClose} disabled={anyBusy}>
           关闭
@@ -588,6 +603,17 @@ export default function DeployPackageModal({
                     )}
                   </div>
                 ))}
+                {onlySoftFails && (
+                  <Checkbox
+                    checked={ignoreSoftPreflight}
+                    onChange={(e) => setIgnoreSoftPreflight(e.target.checked)}
+                    style={{ marginTop: 2 }}
+                  >
+                    <Typography.Text style={{ fontSize: 12 }}>
+                      我已了解风险，忽略磁盘 / 建议项警告并强制部署（本次忽略将记入审计日志）
+                    </Typography.Text>
+                  </Checkbox>
+                )}
                 {failedPreflights.length > 0 && (
                   <Space wrap style={{ marginTop: 4 }}>
                     {missingDocker && (

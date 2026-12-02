@@ -335,6 +335,8 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 
 		r.Get("/catalog", requireAction(st, "package.read", catalogHandler(st)).ServeHTTP)
 		r.Post("/catalog/apps", requireAction(st, "package.upload", createCatalogAppHandler(st)).ServeHTTP)
+		r.Get("/catalog/apps/{id}", requireAction(st, "package.read", getCatalogAppHandler(st)).ServeHTTP)
+		r.Put("/catalog/apps/{id}", requireAction(st, "package.upload", updateCatalogAppHandler(st)).ServeHTTP)
 		r.Post("/store/submissions/{id}/approve", requireAction(st, "package.upload", approveStoreSubmissionHandler(st, opts.MasterKey)).ServeHTTP)
 		r.Post("/store/submissions/{id}/reject", requireAction(st, "package.upload", rejectStoreSubmissionHandler(st)).ServeHTTP)
 		r.Post("/store/offline/export", requireAction(st, "package.read", exportOfflineStoreHandler(st, opts.Artifacts, opts.MasterKey, opts.StoreBundlePuller, opts.StoreBundleBinDir)).ServeHTTP)

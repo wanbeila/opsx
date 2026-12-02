@@ -1382,17 +1382,21 @@ func (s *Service) loadPackage(ctx context.Context, packageID, runtime string) (*
 }
 
 // packageTemplates resolves the template contents of a package record:
-// built-in packages use the control-plane embedded templates, imported
-// packages use the JSON map stored at import time.
+// stored templates take precedence when present (including locally edited
+// built-in packages), falling back to the embedded templates for built-in
+// packages.
 func packageTemplates(rec store.PackageRecord) (map[string]string, error) {
-	if rec.Trust == builtin.TrustBuiltin {
-		return builtin.TemplatesFor(rec.ID), nil
-	}
 	templates := make(map[string]string)
 	if len(rec.Templates) > 0 {
 		if err := json.Unmarshal(rec.Templates, &templates); err != nil {
 			return nil, fmt.Errorf("deployment: parse stored templates of %s: %w", rec.ID, err)
 		}
+		if len(templates) > 0 {
+			return templates, nil
+		}
+	}
+	if rec.Trust == builtin.TrustBuiltin {
+		return builtin.TemplatesFor(rec.ID), nil
 	}
 	return templates, nil
 }

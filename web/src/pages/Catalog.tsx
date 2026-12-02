@@ -42,6 +42,7 @@ import {
   type StoreSubmissionView,
 } from '../api/client'
 import DeployPackageModal from '../components/DeployPackageModal'
+import EditCatalogAppModal from '../components/EditCatalogAppModal'
 import StoreReviewDrawer from '../components/StoreReviewDrawer'
 import { TABLE_SCROLL_Y } from '../layout'
 
@@ -134,6 +135,7 @@ export default function Catalog() {
   const [allExportItems, setAllExportItems] = useState<CatalogItem[]>([])
   const [loading, setLoading] = useState(false)
   const [install, setInstall] = useState<CatalogItem | null>(null)
+  const [editPackageId, setEditPackageId] = useState<string | null>(null)
   const [detailApp, setDetailApp] = useState<CatalogItem | null>(null)
 
   const [submissions, setSubmissions] = useState<StoreSubmissionView[]>([])
@@ -652,6 +654,9 @@ opsx store status`
                                     说明
                                   </Button>
                                 )}
+                                <Button size="small" onClick={() => setEditPackageId(item.package_id)}>
+                                  编辑
+                                </Button>
                                 <Button
                                   type="primary"
                                   size="small"
@@ -1071,6 +1076,12 @@ opsx store status`
         runtimeStatus={install?.runtime_status}
         onInstallDocker={handleInstallDocker}
         onClose={() => setInstall(null)}
+      />
+
+      <EditCatalogAppModal
+        packageId={editPackageId}
+        onClose={() => setEditPackageId(null)}
+        onSaved={() => void refresh(arch)}
       />
 
       <StoreReviewDrawer

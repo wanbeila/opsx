@@ -60,11 +60,27 @@ func (s *Store) PutStoreSubmission(ctx context.Context, sub StoreSubmission) err
 	if !sub.ReviewedAt.IsZero() {
 		reviewedAt = sub.ReviewedAt.UnixMilli()
 	}
+	manifest := sub.Manifest
+	if manifest == nil {
+		manifest = []byte{}
+	}
+	lock := sub.Lock
+	if lock == nil {
+		lock = []byte("artifacts: {}\n")
+	}
+	templates := sub.Templates
+	if templates == nil {
+		templates = []byte("{}")
+	}
+	lintReport := sub.LintReport
+	if lintReport == "" {
+		lintReport = "[]"
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO store_submissions (`+storeSubmissionColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sub.ID, sub.PackageID, sub.Name, sub.Version, sub.Title, sub.Category, sub.Description,
-		sub.Readme, sub.ReleaseNotes, sub.Manifest, sub.Lock, sub.Templates,
-		sub.Status, sub.LintReport, sub.SubmittedBy, sub.Source,
+		sub.Readme, sub.ReleaseNotes, manifest, lock, templates,
+		sub.Status, lintReport, sub.SubmittedBy, sub.Source,
 		sub.ReviewedBy, sub.ReviewComment, reviewedAt, sub.CreatedAt.UnixMilli())
 	if err != nil {
 		return fmt.Errorf("store: put store submission %q: %w", sub.ID, err)

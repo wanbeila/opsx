@@ -49,12 +49,26 @@ const defaultDeployPlatform = "linux/amd64"
 // parameter defaults; Instance names the task instance (required for
 // scope:instance packages, defaults to the package name otherwise).
 type deployRequest struct {
-	PackageID string         `json:"package_id"`
-	NodeIDs   []string       `json:"node_ids"`
-	Group     string         `json:"group"`
-	Params    map[string]any `json:"params"`
-	Instance  string         `json:"instance"`
-	Runtime   string         `json:"runtime"`
+	PackageID           string         `json:"package_id"`
+	NodeIDs             []string       `json:"node_ids"`
+	Group               string         `json:"group"`
+	Params              map[string]any `json:"params"`
+	Instance            string         `json:"instance"`
+	Runtime             string         `json:"runtime"`
+	IgnoreSoftPreflight bool           `json:"ignore_soft_preflight"`
+}
+
+// isSoftPreflightType reports whether a preflight check is an advisory
+// threshold (disk_free / clock / kernel) that an operator may explicitly
+// waive at deploy time. Hard blockers (docker_ready, policy_manage,
+// port_free, conflicts, cgroup) are never skippable.
+func isSoftPreflightType(typ string) bool {
+	switch typ {
+	case "disk_free", "clock", "kernel":
+		return true
+	default:
+		return false
+	}
 }
 
 // deployNodeResult is one node's outcome of a batch deploy. TaskID and
@@ -191,7 +205,7 @@ func deployHandler(svc *task.Service, st *store.Store, key seal.Key) http.Handle
 				results = append(results, deployNodeResult{NodeID: tgt.id, Error: "node not found"})
 				continue
 			}
-			results = append(results, deployToNode(r.Context(), svc, st, dp, *tgt.node, req.Params, instance, req.Runtime, creds, secrets))
+			results = append(results, deployToNode(r.Context(), svc, st, dp, *tgt.node, req.Params, instance, req.Runtime, creds, secrets, req.IgnoreSoftPreflight))
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"tasks": results})
 	}
@@ -470,18 +484,21 @@ func loadDeployPackage(ctx context.Context, st *store.Store, id string) (*deploy
 }
 
 // packageTemplates resolves the template contents of a package record:
-// built-in packages use the templates embedded in the control plane
-// (docker-engine; the baseline ships none), imported packages use the
-// JSON map stored at import time.
+// stored templates take precedence when present (including locally edited
+// built-in packages), falling back to the embedded templates for built-in
+// packages.
 func packageTemplates(rec store.PackageRecord) (map[string]string, error) {
-	if rec.Trust == builtin.TrustBuiltin {
-		return builtin.TemplatesFor(rec.ID), nil
-	}
 	templates := make(map[string]string)
 	if len(rec.Templates) > 0 {
 		if err := json.Unmarshal(rec.Templates, &templates); err != nil {
 			return nil, fmt.Errorf("api: parse stored templates of %s: %w", rec.ID, err)
 		}
+		if len(templates) > 0 {
+			return templates, nil
+		}
+	}
+	if rec.Trust == builtin.TrustBuiltin {
+		return builtin.TemplatesFor(rec.ID), nil
 	}
 	return templates, nil
 }
@@ -651,6 +668,7 @@ func deployToNode(
 	requestedRuntime string,
 	creds []deploy.RegistryCredential,
 	secrets []string,
+	ignoreSoftPreflight bool,
 ) deployNodeResult {
 	res := deployNodeResult{NodeID: node.ID}
 	platform, fallback := nodePlatform(ctx, st, node.ID)
@@ -686,6 +704,16 @@ func deployToNode(
 	}
 	ctxData := deployRenderContext(dp.pkg, arch, merged, instance)
 	items := effectivePreflightItems(dp.preflight, rt, steps, false)
+	if ignoreSoftPreflight {
+		filtered := make([]pkgformat.PreflightItem, 0, len(items))
+		for _, it := range items {
+			if isSoftPreflightType(it.Type) {
+				continue
+			}
+			filtered = append(filtered, it)
+		}
+		items = filtered
+	}
 	t, err := svc.CreateWithPreflightSecrets(ctx, node.ID, instance, steps, items, ctxData, secrets)
 	if err != nil {
 		res.Error = err.Error()
