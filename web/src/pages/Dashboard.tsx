@@ -1,39 +1,92 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Alert, Button, Card, Col, Progress, Row, Segmented, Space, Statistic, message } from 'antd'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Alert, Button, Card, Col, Progress, Row, Segmented, Select, Space, Statistic, message } from 'antd'
 import ReactECharts from 'echarts-for-react'
 import axios from 'axios'
 import {
   listNodes,
   queryMetrics,
   queryMetricsRange,
+  type NodeView,
   type QueryResponse,
   type RangeQueryResponse,
 } from '../api/client'
 
 const REFRESH_INTERVAL_MS = 15_000
 
-// PromQL fleet aggregates over the agent-reported series
-// (internal/agent/metrics/collector*.go).
-const QUERIES = {
-  cpu: '100 - avg(cpu_usage_idle)',
-  mem: '100 * (1 - sum(mem_available_bytes) / sum(mem_total_bytes))',
-  disk: 'avg(100 * disk_used_bytes / disk_total_bytes)',
-} as const
+const ALL_HOSTS = ''
 
-// Trend chart definitions: each panel runs one or more range queries.
-const TRENDS = [
-  { title: 'CPU 使用率趋势', unit: '%', max: 100, series: [{ name: 'CPU', query: QUERIES.cpu, color: '#5e6ad2' }] },
-  { title: '内存使用率趋势', unit: '%', max: 100, series: [{ name: '内存', query: QUERIES.mem, color: '#7c3aed' }] },
-  { title: '磁盘使用率趋势', unit: '%', max: 100, series: [{ name: '磁盘', query: QUERIES.disk, color: '#0891b2' }] },
-  {
-    title: '网络流量趋势',
-    unit: 'B/s',
-    series: [
-      { name: '入站', query: 'sum(rate(net_bytes_recv_total[5m]))', color: '#5e6ad2' },
-      { name: '出站', query: 'sum(rate(net_bytes_sent_total[5m]))', color: '#16a34a' },
-    ],
-  },
-] as const
+// promLabelValue escapes a string for use inside a PromQL label matcher.
+function promLabelValue(v: string): string {
+  return v.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')
+}
+
+interface HostQueries {
+  cpu: string
+  mem: string
+  disk: string
+  netIn: string
+  netOut: string
+}
+
+// hostQueries scopes the agent host series to one node_id. An empty id keeps
+// the fleet aggregate. Both forms match internal/agent/metrics/collector*.go.
+function hostQueries(nodeId: string): HostQueries {
+  if (!nodeId) {
+    return {
+      cpu: '100 - avg(cpu_usage_idle)',
+      mem: '100 * (1 - sum(mem_available_bytes) / sum(mem_total_bytes))',
+      disk: 'avg(100 * disk_used_bytes / disk_total_bytes)',
+      netIn: 'sum(rate(net_bytes_recv_total[5m]))',
+      netOut: 'sum(rate(net_bytes_sent_total[5m]))',
+    }
+  }
+  const sel = `{node_id="${promLabelValue(nodeId)}"}`
+  return {
+    cpu: `100 - avg(cpu_usage_idle${sel})`,
+    mem: `100 * (1 - sum(mem_available_bytes${sel}) / sum(mem_total_bytes${sel}))`,
+    disk: `avg(100 * disk_used_bytes${sel} / disk_total_bytes${sel})`,
+    netIn: `sum(rate(net_bytes_recv_total${sel}[5m]))`,
+    netOut: `sum(rate(net_bytes_sent_total${sel}[5m]))`,
+  }
+}
+
+function hostTrends(q: HostQueries) {
+  return [
+    { title: 'CPU 使用率趋势', unit: '%', max: 100, series: [{ name: 'CPU', query: q.cpu, color: '#5e6ad2' }] },
+    { title: '内存使用率趋势', unit: '%', max: 100, series: [{ name: '内存', query: q.mem, color: '#7c3aed' }] },
+    { title: '磁盘使用率趋势', unit: '%', max: 100, series: [{ name: '磁盘', query: q.disk, color: '#0891b2' }] },
+    {
+      title: '网络流量趋势',
+      unit: 'B/s',
+      series: [
+        { name: '入站', query: q.netIn, color: '#5e6ad2' },
+        { name: '出站', query: q.netOut, color: '#16a34a' },
+      ],
+    },
+  ]
+}
+
+function statusLabel(status: string): string {
+  switch (status) {
+    case 'online':
+      return '在线'
+    case 'offline':
+      return '离线'
+    case 'stopped':
+      return '已停止'
+    case 'pending':
+      return '待接入'
+    default:
+      return status || '未知'
+  }
+}
+
+function hostScopeText(nodes: NodeView[], hostId: string): string {
+  if (!hostId) return '全部主机平均值'
+  const node = nodes.find((n) => n.id === hostId)
+  if (!node) return hostId
+  return `${node.hostname || node.id}（${statusLabel(node.status)}）`
+}
 
 const BOARD_OPTIONS = ['主机', 'JVM', 'Postgres', 'Redis', 'Nginx'] as const
 type Board = (typeof BOARD_OPTIONS)[number]
@@ -214,15 +267,19 @@ export default function Dashboard() {
   const [metricsDisabled, setMetricsDisabled] = useState(false)
   const [rangeIdx, setRangeIdx] = useState(0)
   const [board, setBoard] = useState<Board>('主机')
+  const [nodes, setNodes] = useState<NodeView[]>([])
+  const [hostId, setHostId] = useState(ALL_HOSTS)
   const warnedRef = useRef(false)
+  const queries = useMemo(() => hostQueries(hostId), [hostId])
+  const trends = useMemo(() => hostTrends(queries), [queries])
 
   const load = useCallback(async () => {
     setLoading(true)
     const [nodesRes, cpuRes, memRes, diskRes] = await Promise.allSettled([
       listNodes(),
-      queryMetrics(QUERIES.cpu),
-      queryMetrics(QUERIES.mem),
-      queryMetrics(QUERIES.disk),
+      queryMetrics(queries.cpu),
+      queryMetrics(queries.mem),
+      queryMetrics(queries.disk),
     ])
 
     let anyFailed = false
@@ -230,9 +287,13 @@ export default function Dashboard() {
     const next: Stats = { ...EMPTY_STATS }
 
     if (nodesRes.status === 'fulfilled') {
-      const nodes = nodesRes.value.data.nodes
-      next.total = nodes.length
-      next.online = nodes.filter((n) => n.status === 'online').length
+      const listed = nodesRes.value.data.nodes ?? []
+      setNodes(listed)
+      next.total = listed.length
+      next.online = listed.filter((n) => n.status === 'online').length
+      if (hostId && !listed.some((n) => n.id === hostId)) {
+        setHostId(ALL_HOSTS)
+      }
     } else {
       anyFailed = true
     }
@@ -263,7 +324,7 @@ export default function Dashboard() {
       warnedRef.current = false
     }
     setLoading(false)
-  }, [messageApi])
+  }, [hostId, messageApi, queries])
 
   useEffect(() => {
     void load()
@@ -272,6 +333,16 @@ export default function Dashboard() {
   }, [load])
 
   const range = RANGES[rangeIdx]
+  const scopeText = hostScopeText(nodes, hostId)
+  const hostOptions = [
+    { value: ALL_HOSTS, label: '全部主机（平均值）' },
+    ...[...nodes]
+      .sort((a, b) => (a.hostname || a.id).localeCompare(b.hostname || b.id, 'zh-CN'))
+      .map((n) => ({
+        value: n.id,
+        label: `${n.hostname || n.id}（${statusLabel(n.status)}）`,
+      })),
+  ]
 
   return (
     <div>
@@ -286,9 +357,25 @@ export default function Dashboard() {
           flexWrap: 'wrap',
         }}
       >
-        <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>系统概览</h1>
+        <div>
+          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>监控看板</h1>
+          {board === '主机' ? (
+            <div style={{ marginTop: 4, fontSize: 13, color: '#6b7280' }}>当前显示：{scopeText}</div>
+          ) : null}
+        </div>
         <Space wrap>
           <Segmented options={[...BOARD_OPTIONS]} value={board} onChange={(v) => setBoard(v as Board)} />
+          {board === '主机' ? (
+            <Select
+              showSearch
+              optionFilterProp="label"
+              value={hostId}
+              onChange={setHostId}
+              options={hostOptions}
+              style={{ minWidth: 260 }}
+              aria-label="选择主机"
+            />
+          ) : null}
           <Segmented
             options={RANGES.map((r) => r.label)}
             value={RANGES[rangeIdx].label}
@@ -344,21 +431,21 @@ export default function Dashboard() {
           </Card>
         </Col>
         <Col xs={24} sm={12} lg={6}>
-          <UsageCard title="CPU 使用率" value={stats.cpu} />
+          <UsageCard title={`CPU 使用率 · ${scopeText}`} value={stats.cpu} />
         </Col>
         <Col xs={24} sm={12} lg={6}>
-          <UsageCard title="内存使用率" value={stats.mem} />
+          <UsageCard title={`内存使用率 · ${scopeText}`} value={stats.mem} />
         </Col>
         <Col xs={24} sm={12} lg={6}>
-          <UsageCard title="磁盘使用率" value={stats.disk} />
+          <UsageCard title={`磁盘使用率 · ${scopeText}`} value={stats.disk} />
         </Col>
       </Row>
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
-        {TRENDS.map((t) => (
+        {trends.map((t) => (
           <Col xs={24} lg={12} key={t.title}>
             <TrendChart
-              title={t.title}
+              title={`${t.title} · ${scopeText}`}
               unit={t.unit}
               max={'max' in t ? t.max : undefined}
               series={t.series}
