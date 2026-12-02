@@ -1653,4 +1653,164 @@ export function getLicense() {
   return client.get<{ current: LicenseView | null; reminders: LicenseReminder[] }>('/license')
 }
 
+export function importLicense(req: { license_json: string; signature: string; vendor_pub?: string }) {
+  return client.post<{ current: LicenseView | null; reminders: LicenseReminder[] }>('/license/import', req)
+}
+
+export function licenseActivationRequestURL() {
+  return '/api/v1/license/activation-request'
+}
+
+// ---- Instance backups (internal/api/instancebackups.go, M4-P7) ----
+
+export interface InstanceBackupScheduleView {
+  id: string
+  deployment: string
+  every_seconds: number
+  keep: number
+  dest_kind: 'local' | 's3'
+  dest_path: string
+  dest_endpoint: string
+  verify: boolean
+  same_disk_ack: boolean
+}
+
+export interface SaveInstanceBackupScheduleRequest {
+  id: string
+  deployment: string
+  every_seconds: number
+  keep: number
+  dest_kind: 'local' | 's3'
+  dest_path: string
+  dest_endpoint?: string
+  verify: boolean
+  same_disk_ack: boolean
+}
+
+export interface InstanceBackupView {
+  id: string
+  schedule_id: string
+  path: string
+  sha256: string
+  created_at: string
+}
+
+export function listInstanceBackupSchedules() {
+  return client.get<{ schedules: InstanceBackupScheduleView[] }>('/instance-backups/schedules')
+}
+
+export function saveInstanceBackupSchedule(req: SaveInstanceBackupScheduleRequest) {
+  return client.post<{ schedule: InstanceBackupScheduleView }>('/instance-backups/schedules', req)
+}
+
+export function deleteInstanceBackupSchedule(id: string) {
+  return client.delete(`/instance-backups/schedules/${encodeURIComponent(id)}`)
+}
+
+export function runInstanceBackupSchedule(id: string) {
+  return client.post<{ backup: InstanceBackupView }>(
+    `/instance-backups/schedules/${encodeURIComponent(id)}/run`,
+  )
+}
+
+export function listInstanceBackups(scheduleID?: string) {
+  return client.get<{ backups: InstanceBackupView[] }>('/instance-backups', {
+    params: scheduleID ? { schedule_id: scheduleID } : undefined,
+  })
+}
+
+export function verifyInstanceBackup(id: string) {
+  return client.post<{ id: string; verified: boolean }>(
+    `/instance-backups/${encodeURIComponent(id)}/verify`,
+  )
+}
+
+export function restoreInstanceBackup(id: string, approvalId?: string) {
+  return client.post<{ id?: string; restored?: boolean; approval_required?: boolean; operation?: string; status?: string }>(
+    `/instance-backups/${encodeURIComponent(id)}/restore`,
+    null,
+    approvalConfig(approvalId),
+  )
+}
+
+// ---- API tokens (internal/api/apitokens.go) ----
+
+export interface APITokenView {
+  id: string
+  name: string
+  scope: 'metrics.read' | 'metrics.write'
+  expires_at: string
+}
+
+export interface CreateAPITokenResponse extends APITokenView {
+  token: string
+}
+
+export function listAPITokens() {
+  return client.get<APITokenView[]>('/api-tokens')
+}
+
+export function createAPIToken(req: { name: string; scope: 'metrics.read' | 'metrics.write'; expires_at: string }) {
+  return client.post<CreateAPITokenResponse>('/api-tokens', req)
+}
+
+export function deleteAPIToken(id: string) {
+  return client.delete(`/api-tokens/${encodeURIComponent(id)}`)
+}
+
+// ---- Relay groups (internal/api/relays.go) ----
+
+export interface RelayGroupView {
+  name: string
+  addresses: string[]
+}
+
+export function listRelayGroups() {
+  return client.get<{ groups: RelayGroupView[] }>('/relay-groups')
+}
+
+export function upsertRelayGroup(name: string, addresses: string[]) {
+  return client.post<RelayGroupView>('/relay-groups', { name, addresses })
+}
+
+export function deleteRelayGroup(name: string) {
+  return client.delete(`/relay-groups/${encodeURIComponent(name)}`)
+}
+
+// ---- Agent upgrade (internal/api/agentupgrade.go) ----
+
+export interface AgentUpgradeResponse {
+  status: string
+  stopped: boolean
+  failed: number
+}
+
+export function upgradeAgents(req: { artifact_id: string; batch: number; max_failures: number }) {
+  return client.post<AgentUpgradeResponse>('/agents/upgrade', req)
+}
+
+// ---- Ad-hoc command & file distribute (internal/api/commands.go, distribute.go) ----
+
+export function runAdhocCommand(req: { node_id: string; argv: string[] }, approvalId?: string) {
+  return client.post<{ task?: TaskView; approval_required?: boolean; id?: string; operation?: string; status?: string }>(
+    '/commands',
+    req,
+    approvalConfig(approvalId),
+  )
+}
+
+export function distributeFile(req: { node_id: string; path: string; sha256: string; content: string }) {
+  return client.post<{ task: TaskView }>('/files', req)
+}
+
+// ---- Separation of duties (internal/api/separation.go) ----
+
+export function getSeparationStatus() {
+  return client.get<{ separation: 'on' | 'off' }>('/separation')
+}
+
+export function enableSeparation(assignments: Record<string, string>) {
+  return client.post<{ separation: string }>('/separation/enable', { assignments })
+}
+
 export default client

@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Alert, Card, Descriptions, Typography } from 'antd'
-import { apiErrorMessage, getLicense, type LicenseReminder, type LicenseView } from '../api/client'
+import { Alert, Button, Card, Descriptions, Form, Input, Modal, Space, Typography, message } from 'antd'
+import {
+  apiErrorMessage,
+  getLicense,
+  importLicense,
+  licenseActivationRequestURL,
+  notifyError,
+  type LicenseReminder,
+  type LicenseView,
+} from '../api/client'
 
 const TYPE_NAMES: Record<string, string> = {
   standard: '正式授权',
@@ -14,15 +22,27 @@ function typeName(kind: string): string {
 function when(value: string): string {
   const parsed = new Date(value)
   if (Number.isNaN(parsed.getTime())) return value
-  return parsed.toLocaleString()
+  return parsed.toLocaleString('zh-CN', { hour12: false })
+}
+
+interface ImportLicenseForm {
+  license_json: string
+  signature: string
+  vendor_pub?: string
 }
 
 export default function License() {
+  const [messageApi, contextHolder] = message.useMessage()
+  const [form] = Form.useForm<ImportLicenseForm>()
   const [current, setCurrent] = useState<LicenseView | null>(null)
   const [reminders, setReminders] = useState<LicenseReminder[]>([])
   const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
+  const [importing, setImporting] = useState(false)
 
   const load = useCallback(async () => {
+    setLoading(true)
     try {
       const res = await getLicense()
       setCurrent(res.data.current)
@@ -30,6 +50,8 @@ export default function License() {
       setError('')
     } catch (err) {
       setError(apiErrorMessage(err, '加载授权失败'))
+    } finally {
+      setLoading(false)
     }
   }, [])
 
@@ -37,8 +59,51 @@ export default function License() {
     void load()
   }, [load])
 
+  const handleImport = async () => {
+    let values: ImportLicenseForm
+    try {
+      values = await form.validateFields()
+    } catch {
+      return
+    }
+    setImporting(true)
+    try {
+      const res = await importLicense({
+        license_json: values.license_json,
+        signature: values.signature.trim(),
+        vendor_pub: values.vendor_pub?.trim() || undefined,
+      })
+      setCurrent(res.data.current)
+      setReminders(res.data.reminders ?? [])
+      setError('')
+      setImportOpen(false)
+      form.resetFields()
+      messageApi.success('授权导入成功')
+    } catch (err) {
+      notifyError(messageApi, err, '导入授权失败')
+    } finally {
+      setImporting(false)
+    }
+  }
+
   return (
     <div style={{ display: 'grid', gap: 16 }}>
+      {contextHolder}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
+        <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>产品授权</h1>
+        <Space>
+          <Button onClick={() => void load()} loading={loading}>
+            刷新
+          </Button>
+          <Button href={licenseActivationRequestURL()} download="opsx-activation-request.json">
+            导出激活请求
+          </Button>
+          <Button type="primary" onClick={() => setImportOpen(true)}>
+            导入授权
+          </Button>
+        </Space>
+      </div>
+
       {error ? <Alert type="error" message={error} /> : null}
       <Card title="当前授权">
         {current ? (
@@ -71,6 +136,58 @@ export default function License() {
           到期后平台继续接受部署。授权限制由业务系统自己执行。
         </Typography.Paragraph>
       </Card>
+
+      <Modal
+        title="导入签名授权文件"
+        open={importOpen}
+        onCancel={() => setImportOpen(false)}
+        onOk={() => void handleImport()}
+        confirmLoading={importing}
+        okText="验证并导入"
+        cancelText="取消"
+        width={640}
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="请保留授权 JSON 原文（勿格式化重排），以保证 Ed25519 分离签名校验通过。"
+        />
+        <Form form={form} layout="vertical">
+          <Form.Item
+            name="license_json"
+            label="授权 JSON 原文"
+            rules={[{ required: true, message: '请粘贴授权 JSON 内容' }]}
+          >
+            <Input.TextArea
+              rows={6}
+              style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
+              placeholder='{"license_id":"LIC-2026-001","type":"standard","customer":"...","not_before":"...","not_after":"...","grace_days":15}'
+            />
+          </Form.Item>
+          <Form.Item
+            name="signature"
+            label="分离签名（Base64）"
+            rules={[{ required: true, whitespace: true, message: '请输入 Base64 编码的 Ed25519 签名' }]}
+          >
+            <Input.TextArea
+              rows={2}
+              style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
+              placeholder="Base64 签名字符串"
+            />
+          </Form.Item>
+          <Form.Item
+            name="vendor_pub"
+            label="厂商公钥（Base64 或 PEM，首次导入必填；已配置时可留空复用）"
+          >
+            <Input.TextArea
+              rows={3}
+              style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
+              placeholder="32 字节 Base64 公钥或 -----BEGIN PUBLIC KEY-----"
+            />
+          </Form.Item>
+        </Form>
+      </Modal>
     </div>
   )
 }

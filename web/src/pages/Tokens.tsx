@@ -10,16 +10,23 @@ import {
   Select,
   Space,
   Table,
+  Tabs,
   Tag,
+  Typography,
   message,
 } from 'antd'
 import type { TableProps } from 'antd'
 import axios from 'axios'
 import {
-  notifyError,
+  createAPIToken,
   createToken,
+  deleteAPIToken,
   deleteToken,
+  listAPITokens,
   listTokens,
+  notifyError,
+  type APITokenView,
+  type CreateAPITokenResponse,
   type CreateTokenResponse,
   type TokenView,
 } from '../api/client'
@@ -34,6 +41,14 @@ const TTL_OPTIONS = [
   { value: '168h', label: '7 天' },
 ]
 
+const API_TOKEN_TTL_DAYS = [
+  { value: 7, label: '7 天' },
+  { value: 30, label: '30 天' },
+  { value: 90, label: '90 天' },
+  { value: 180, label: '180 天' },
+  { value: 365, label: '1 年' },
+]
+
 function formatDateTime(iso: string): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return '-'
@@ -41,8 +56,6 @@ function formatDateTime(iso: string): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-// copyText prefers the async Clipboard API and falls back to the legacy
-// execCommand path for non-secure contexts (e.g. plain-http dev servers).
 async function copyText(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard?.writeText) {
@@ -92,15 +105,29 @@ interface CreateForm {
   ttl: string
 }
 
+interface CreateAPITokenForm {
+  name: string
+  scope: 'metrics.read' | 'metrics.write'
+  ttl_days: number
+}
+
 export default function Tokens() {
   const [messageApi, contextHolder] = message.useMessage()
   const [form] = Form.useForm<CreateForm>()
+  const [apiForm] = Form.useForm<CreateAPITokenForm>()
+  const [activeTab, setActiveTab] = useState('join')
+
   const [tokens, setTokens] = useState<TokenView[]>([])
   const [loading, setLoading] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
   const [creating, setCreating] = useState(false)
-  // result holds the one-time secret; it is discarded when the modal closes.
   const [result, setResult] = useState<CreateTokenResponse | null>(null)
+
+  const [apiTokens, setApiTokens] = useState<APITokenView[]>([])
+  const [apiLoading, setApiLoading] = useState(false)
+  const [apiModalOpen, setApiModalOpen] = useState(false)
+  const [apiCreating, setApiCreating] = useState(false)
+  const [apiResult, setApiResult] = useState<CreateAPITokenResponse | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -114,9 +141,22 @@ export default function Tokens() {
     }
   }, [messageApi])
 
+  const loadAPITokens = useCallback(async () => {
+    setApiLoading(true)
+    try {
+      const res = await listAPITokens()
+      setApiTokens(res.data ?? [])
+    } catch (err) {
+      notifyError(messageApi, err, '加载 API Token 列表失败')
+    } finally {
+      setApiLoading(false)
+    }
+  }, [messageApi])
+
   useEffect(() => {
     void load()
-  }, [load])
+    void loadAPITokens()
+  }, [load, loadAPITokens])
 
   const joinCommand = result
     ? `opsx-agent join --server ${window.location.origin} --token ${result.token} --ca-pin ${result.ca_fingerprint}`
@@ -140,7 +180,7 @@ export default function Tokens() {
 
   const closeModal = () => {
     setModalOpen(false)
-    setResult(null) // token is shown only once; never keep it around
+    setResult(null)
   }
 
   const handleCreate = async () => {
@@ -148,7 +188,7 @@ export default function Tokens() {
     try {
       values = await form.validateFields()
     } catch {
-      return // validation errors are rendered inline by the Form
+      return
     }
     setCreating(true)
     try {
@@ -173,6 +213,51 @@ export default function Tokens() {
       } else {
         notifyError(messageApi, err, '删除令牌失败')
       }
+    }
+  }
+
+  const openCreateAPIToken = () => {
+    apiForm.setFieldsValue({ name: '', scope: 'metrics.write', ttl_days: 90 })
+    setApiResult(null)
+    setApiModalOpen(true)
+  }
+
+  const closeAPIModal = () => {
+    setApiModalOpen(false)
+    setApiResult(null)
+  }
+
+  const handleCreateAPIToken = async () => {
+    let values: CreateAPITokenForm
+    try {
+      values = await apiForm.validateFields()
+    } catch {
+      return
+    }
+    setApiCreating(true)
+    try {
+      const expiresAt = new Date(Date.now() + values.ttl_days * 24 * 60 * 60 * 1000).toISOString()
+      const res = await createAPIToken({
+        name: values.name.trim(),
+        scope: values.scope,
+        expires_at: expiresAt,
+      })
+      setApiResult(res.data)
+      void loadAPITokens()
+    } catch (err) {
+      notifyError(messageApi, err, '创建 API Token 失败')
+    } finally {
+      setApiCreating(false)
+    }
+  }
+
+  const handleDeleteAPIToken = async (id: string) => {
+    try {
+      await deleteAPIToken(id)
+      messageApi.success('API Token 已吊销')
+      void loadAPITokens()
+    } catch (err) {
+      notifyError(messageApi, err, '吊销 API Token 失败')
     }
   }
 
@@ -232,6 +317,60 @@ export default function Tokens() {
     },
   ]
 
+  const apiTokenColumns: TableProps<APITokenView>['columns'] = [
+    {
+      title: 'ID',
+      dataIndex: 'id',
+      width: 180,
+      render: (id: string) => (
+        <Typography.Text code style={{ fontSize: 12 }}>
+          {id.slice(0, 12)}…
+        </Typography.Text>
+      ),
+    },
+    { title: '名称', dataIndex: 'name', width: 180 },
+    {
+      title: '权限范围',
+      dataIndex: 'scope',
+      width: 150,
+      render: (scope: string) => (
+        <Tag color={scope === 'metrics.write' ? 'blue' : 'green'}>
+          {scope === 'metrics.write' ? '指标写入 (metrics.write)' : '指标查询 (metrics.read)'}
+        </Tag>
+      ),
+    },
+    {
+      title: '过期时间',
+      dataIndex: 'expires_at',
+      width: 210,
+      render: (expiresAt: string) => (
+        <Space size={8}>
+          <span>{formatDateTime(expiresAt)}</span>
+          {new Date(expiresAt).getTime() < Date.now() && <Tag color="error">已过期</Tag>}
+        </Space>
+      ),
+    },
+    {
+      title: '操作',
+      key: 'actions',
+      width: 90,
+      render: (_, row) => (
+        <Popconfirm
+          title="吊销该 API Token？"
+          description="吊销后使用该 Bearer Token 的采集或查询客户端将立即失效。"
+          okText="吊销"
+          okButtonProps={{ danger: true }}
+          cancelText="取消"
+          onConfirm={() => void handleDeleteAPIToken(row.id)}
+        >
+          <Button type="link" size="small" danger>
+            吊销
+          </Button>
+        </Popconfirm>
+      ),
+    },
+  ]
+
   return (
     <div>
       {contextHolder}
@@ -240,33 +379,79 @@ export default function Tokens() {
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
-          marginBottom: 20,
+          marginBottom: 16,
         }}
       >
-        <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>加入令牌</h1>
+        <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>令牌管理</h1>
         <Space>
-          <Button onClick={() => void load()} loading={loading}>
+          <Button
+            onClick={() => {
+              void load()
+              void loadAPITokens()
+            }}
+            loading={loading || apiLoading}
+          >
             刷新
           </Button>
-          <Button type="primary" onClick={openCreate}>
-            + 创建令牌
-          </Button>
+          {activeTab === 'join' ? (
+            <Button type="primary" onClick={openCreate}>
+              + 创建加入令牌
+            </Button>
+          ) : (
+            <Button type="primary" onClick={openCreateAPIToken}>
+              + 创建 API Token
+            </Button>
+          )}
         </Space>
       </div>
-      <Table<TokenView>
-        rowKey="id"
-        columns={columns}
-        dataSource={tokens}
-        loading={loading}
-        pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 个` }}
-        scroll={{ x: 730, y: TABLE_SCROLL_Y }}
+
+      <Tabs
+        activeKey={activeTab}
+        onChange={setActiveTab}
+        items={[
+          {
+            key: 'join',
+            label: `节点加入令牌（${tokens.length}）`,
+            children: (
+              <Table<TokenView>
+                rowKey="id"
+                columns={columns}
+                dataSource={tokens}
+                loading={loading}
+                pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 个` }}
+                scroll={{ x: 730, y: TABLE_SCROLL_Y }}
+              />
+            ),
+          },
+          {
+            key: 'api',
+            label: `指标 API Token（${apiTokens.length}）`,
+            children: (
+              <div>
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 12 }}
+                  message="用于业务系统/采集器调用 /api/v1/remote_write、/api/v1/otlp/v1/metrics（需 metrics.write）或 Prometheus 兼容查询 /api/v1/prom/api/v1/*（需 metrics.read）。"
+                />
+                <Table<APITokenView>
+                  rowKey="id"
+                  columns={apiTokenColumns}
+                  dataSource={apiTokens}
+                  loading={apiLoading}
+                  pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 个` }}
+                  scroll={{ x: 760, y: TABLE_SCROLL_Y }}
+                />
+              </div>
+            ),
+          },
+        ]}
       />
 
       <Modal
         open={modalOpen}
-        title={result ? '令牌已创建' : '创建令牌'}
+        title={result ? '令牌已创建' : '创建加入令牌'}
         onCancel={closeModal}
-        // Once the secret is on screen, accidental dismissal must not lose it.
         maskClosable={!result}
         keyboard={!result}
         footer={
@@ -342,6 +527,90 @@ export default function Tokens() {
             </Form.Item>
             <Form.Item label="有效期（TTL）" name="ttl" rules={[{ required: true }]}>
               <Select options={TTL_OPTIONS} />
+            </Form.Item>
+          </Form>
+        )}
+      </Modal>
+
+      <Modal
+        open={apiModalOpen}
+        title={apiResult ? 'API Token 已创建' : '创建指标 API Token'}
+        onCancel={closeAPIModal}
+        maskClosable={!apiResult}
+        keyboard={!apiResult}
+        footer={
+          apiResult ? (
+            <Space>
+              <Button onClick={closeAPIModal}>关闭</Button>
+              <Button
+                type="primary"
+                onClick={async () => {
+                  await copy(apiResult.token)
+                  closeAPIModal()
+                }}
+              >
+                复制并关闭
+              </Button>
+            </Space>
+          ) : (
+            <Space>
+              <Button onClick={closeAPIModal}>取消</Button>
+              <Button type="primary" loading={apiCreating} onClick={() => void handleCreateAPIToken()}>
+                创建
+              </Button>
+            </Space>
+          )
+        }
+      >
+        {apiResult ? (
+          <div>
+            <Alert
+              type="warning"
+              showIcon
+              message="明文 Token 仅在创建时显示一次，关闭后无法再次查看。"
+              style={{ marginBottom: 16 }}
+            />
+            <div style={{ marginBottom: 16 }}>
+              <label style={sectionLabelStyle}>Bearer Token</label>
+              <div style={monoBlockStyle}>{apiResult.token}</div>
+              <Button size="small" onClick={() => void copy(apiResult.token)}>
+                复制 Token
+              </Button>
+            </div>
+            <div>
+              <label style={sectionLabelStyle}>请求头示例</label>
+              <div style={{ ...monoBlockStyle, fontSize: 12 }}>
+                Authorization: Bearer {apiResult.token}
+              </div>
+              <Button size="small" onClick={() => void copy(`Authorization: Bearer ${apiResult.token}`)}>
+                复制请求头
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <Form<CreateAPITokenForm>
+            form={apiForm}
+            layout="vertical"
+            requiredMark={false}
+            initialValues={{ scope: 'metrics.write', ttl_days: 90 }}
+          >
+            <Form.Item
+              label="名称"
+              name="name"
+              rules={[{ required: true, whitespace: true, message: '请输入名称' }]}
+            >
+              <Input placeholder="如 prometheus-remote-write、grafana-reader" autoFocus />
+            </Form.Item>
+            <Form.Item label="权限范围" name="scope" rules={[{ required: true }]}>
+              <Select
+                options={[
+                  { value: 'metrics.write', label: 'metrics.write（remote_write / OTLP 指标上报）' },
+                  { value: 'metrics.read', label: 'metrics.read（PromQL 兼容接口查询）' },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item label="有效期" name="ttl_days" rules={[{ required: true }]}>
+              <Select options={API_TOKEN_TTL_DAYS} />
             </Form.Item>
           </Form>
         )}

@@ -1,17 +1,25 @@
 import { useEffect, useState } from 'react'
-import { Button, Form, Input, Modal, Result, Select, Space, Table, message } from 'antd'
+import { Alert, Button, Form, Input, Modal, Result, Select, Space, Table, Tag, message } from 'antd'
 import {
-  notifyError,
   createUser,
   createVendorAccount,
   currentUser,
+  enableSeparation,
+  getSeparationStatus,
   listUsers,
+  notifyError,
   resetUserTotp,
   updateUser,
   type AccountUser,
   type UserScope,
 } from '../api/client'
 import { TABLE_SCROLL_Y } from '../layout'
+
+const SEPARATION_ROLES = [
+  { value: 'sysadmin', label: '系统管理员 (sysadmin)' },
+  { value: 'secadmin', label: '安全管理员 (secadmin)' },
+  { value: 'auditadmin', label: '审计管理员 (auditadmin)' },
+]
 
 const ROLE_LABEL: Record<string, string> = {
   admin: '管理员',
@@ -53,6 +61,10 @@ export default function Users() {
   const [users, setUsers] = useState<AccountUser[]>([])
   const [loading, setLoading] = useState(false)
   const [editing, setEditing] = useState<AccountUser | null>(null)
+  const [separation, setSeparation] = useState<'on' | 'off'>('off')
+  const [sepOpen, setSepOpen] = useState(false)
+  const [sepSaving, setSepSaving] = useState(false)
+  const [sepAssignments, setSepAssignments] = useState<Record<string, string>>({})
   const [createForm] = Form.useForm()
   const [vendorForm] = Form.useForm()
   const [editForm] = Form.useForm()
@@ -60,12 +72,58 @@ export default function Users() {
   const refresh = async () => {
     setLoading(true)
     try {
-      const res = await listUsers()
-      setUsers(res.data.users ?? [])
-    } catch (err) {
-      notifyError(message, err, '加载用户失败')
+      const [usersRes, sepRes] = await Promise.allSettled([listUsers(), getSeparationStatus()])
+      if (usersRes.status === 'fulfilled') {
+        setUsers(usersRes.value.data.users ?? [])
+      } else {
+        notifyError(message, usersRes.reason, '加载用户失败')
+      }
+      if (sepRes.status === 'fulfilled') {
+        setSeparation(sepRes.value.data.separation === 'on' ? 'on' : 'off')
+      }
     } finally {
       setLoading(false)
+    }
+  }
+
+  const openSeparationWizard = () => {
+    const init: Record<string, string> = {}
+    users.forEach((u, idx) => {
+      if (u.role === 'sysadmin' || u.role === 'secadmin' || u.role === 'auditadmin') {
+        init[u.username] = u.role
+      } else if (u.username === meName || idx === 0) {
+        init[u.username] = 'secadmin'
+      } else if (u.role === 'auditor') {
+        init[u.username] = 'auditadmin'
+      } else {
+        init[u.username] = 'sysadmin'
+      }
+    })
+    setSepAssignments(init)
+    setSepOpen(true)
+  }
+
+  const handleEnableSeparation = async () => {
+    const missing = users.some((u) => !sepAssignments[u.username])
+    if (missing) {
+      message.error('必须为每位现有用户分配一个三权角色')
+      return
+    }
+    const hasSecAdmin = Object.values(sepAssignments).includes('secadmin')
+    if (!hasSecAdmin) {
+      message.error('至少需要保留一名安全管理员 (secadmin)')
+      return
+    }
+    setSepSaving(true)
+    try {
+      await enableSeparation(sepAssignments)
+      message.success('已开启三权分立')
+      setSepOpen(false)
+      await refresh()
+    } catch (err) {
+      notifyError(message, err, '开启三权分立失败')
+    } finally {
+      setSepSaving(false)
     }
   }
 
@@ -95,6 +153,30 @@ export default function Users() {
 
   return (
     <div>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          marginBottom: 16,
+          flexWrap: 'wrap',
+          gap: 12,
+        }}
+      >
+        <Space>
+          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 600 }}>用户与角色</h1>
+          <Tag color={separation === 'on' ? 'success' : 'default'}>
+            三权分立：{separation === 'on' ? '已开启' : '未开启'}
+          </Tag>
+        </Space>
+        <Space>
+          {separation === 'off' ? (
+            <Button onClick={openSeparationWizard}>开启三权分立</Button>
+          ) : (
+            <Tag color="blue">关闭三权分立需在控制面本机执行 opsx separation disable</Tag>
+          )}
+        </Space>
+      </div>
       <Space style={{ marginBottom: 16 }} align="start">
         <Form
           form={createForm}
@@ -295,6 +377,52 @@ export default function Users() {
             <Input placeholder="用于 OIDC，留空表示没有外部邮箱" />
           </Form.Item>
         </Form>
+      </Modal>
+      <Modal
+        title="开启三权分立"
+        open={sepOpen}
+        onCancel={() => setSepOpen(false)}
+        onOk={() => void handleEnableSeparation()}
+        confirmLoading={sepSaving}
+        okText="确认开启"
+        cancelText="取消"
+        width={560}
+      >
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="开启后所有日常角色（admin/ops/release/readonly/auditor）将被替换为三权角色，且无法通过 Web/API 关闭（仅能在控制面本机通过 opsx separation disable 关闭）。"
+        />
+        <Table<AccountUser>
+          rowKey="username"
+          size="small"
+          pagination={false}
+          dataSource={users}
+          columns={[
+            { title: '用户名', dataIndex: 'username', width: 160 },
+            {
+              title: '当前角色',
+              dataIndex: 'role',
+              width: 120,
+              render: (v: string) => roleLabel(v),
+            },
+            {
+              title: '分配三权角色',
+              key: 'assign',
+              render: (_, u) => (
+                <Select
+                  style={{ width: 220 }}
+                  value={sepAssignments[u.username]}
+                  onChange={(val) =>
+                    setSepAssignments((prev) => ({ ...prev, [u.username]: val }))
+                  }
+                  options={SEPARATION_ROLES}
+                />
+              ),
+            },
+          ]}
+        />
       </Modal>
     </div>
   )
