@@ -100,11 +100,21 @@ func orDefault(dir, def string) string {
 }
 
 // copyExecutable copies the running binary to dst with mode 0755 so the
-// installed service can execute it.
+// installed service can execute it. It stages into a sibling temp file and
+// renames atomically so replacing a currently running Linux binary never
+// fails with ETXTBSY ("text file busy").
 func copyExecutable(dst string) error {
 	src, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("install: locate running executable: %w", err)
+	}
+	if srcInfo, err := os.Stat(src); err == nil {
+		if dstInfo, err := os.Stat(dst); err == nil && os.SameFile(srcInfo, dstInfo) {
+			if err := os.Chmod(dst, 0o755); err != nil {
+				return fmt.Errorf("install: chmod %s: %w", dst, err)
+			}
+			return nil
+		}
 	}
 	in, err := os.Open(src)
 	if err != nil {
@@ -112,21 +122,27 @@ func copyExecutable(dst string) error {
 	}
 	defer in.Close()
 
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	dir := filepath.Dir(dst)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".tmp-*")
 	if err != nil {
-		return fmt.Errorf("install: create %s: %w", dst, err)
+		return fmt.Errorf("install: create temp in %s: %w", dir, err)
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
 		return fmt.Errorf("install: copy binary to %s: %w", dst, err)
 	}
-	if err := out.Close(); err != nil {
+	if err := tmp.Chmod(0o755); err != nil {
+		tmp.Close()
+		return fmt.Errorf("install: chmod %s: %w", dst, err)
+	}
+	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("install: close %s: %w", dst, err)
 	}
-	// Chmod explicitly: OpenFile's mode only applies to newly created
-	// files, and a previous install may have left different permissions.
-	if err := os.Chmod(dst, 0o755); err != nil {
-		return fmt.Errorf("install: chmod %s: %w", dst, err)
+	if err := os.Rename(tmpName, dst); err != nil {
+		return fmt.Errorf("install: replace %s: %w", dst, err)
 	}
 	return nil
 }

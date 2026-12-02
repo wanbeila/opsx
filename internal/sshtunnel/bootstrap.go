@@ -217,8 +217,10 @@ func BootstrapAgent(ctx context.Context, opts BootstrapOptions) (BootstrapResult
 		return sshExec(ctx, client, "sudo -S -p '' sh -c "+shellQuote(innerCmd), strings.NewReader(opts.Password+"\n"))
 	}
 
-	// Step 3: opsx-agent install.
-	installOut, err := runPriv(shellQuote(tmpRemote) + " install")
+	// Step 3: stop any running opsx-agent before replacing the installed
+	// binary (guards against Linux ETXTBSY even with older agent binaries),
+	// then run opsx-agent install.
+	installOut, err := runPriv("(systemctl stop opsx-agent 2>/dev/null || true) && " + shellQuote(tmpRemote) + " install")
 	if err != nil {
 		res.Steps = append(res.Steps, BootstrapStep{Name: "安装 systemd 服务", OK: false, Output: installOut})
 		return res, fmt.Errorf("执行 opsx-agent install 失败: %w", err)
