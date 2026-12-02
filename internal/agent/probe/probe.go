@@ -161,9 +161,31 @@ func probeDiskFree(raw json.RawMessage) (bool, string) {
 		return false, fmt.Sprintf("disk_free: %v", err)
 	}
 	if avail < minBytes {
-		return false, fmt.Sprintf("%s: %d bytes available, need %d (%s)", a.Path, avail, minBytes, a.Min)
+		return false, fmt.Sprintf("%s: 剩余可用 %s，低于最低要求 %s", a.Path, formatHumanBytes(avail), a.Min)
 	}
-	return true, fmt.Sprintf("%s: %d bytes available (>= %s)", a.Path, avail, a.Min)
+	return true, fmt.Sprintf("%s: 剩余可用 %s（>= %s）", a.Path, formatHumanBytes(avail), a.Min)
+}
+
+func formatHumanBytes(b uint64) string {
+	const (
+		ki = 1024.0
+		mi = ki * 1024
+		gi = mi * 1024
+		ti = gi * 1024
+	)
+	fb := float64(b)
+	switch {
+	case fb >= ti:
+		return fmt.Sprintf("%.1f TiB", fb/ti)
+	case fb >= gi:
+		return fmt.Sprintf("%.1f GiB", fb/gi)
+	case fb >= mi:
+		return fmt.Sprintf("%.1f MiB", fb/mi)
+	case fb >= ki:
+		return fmt.Sprintf("%.1f KiB", fb/ki)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
 }
 
 // parseSize parses a byte size with an optional Ki/Mi/Gi/Ti suffix

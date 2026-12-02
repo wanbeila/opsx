@@ -92,6 +92,27 @@ function buildDefaultParams(props: [string, SchemaProperty][]): Record<string, u
   return out
 }
 
+function preflightRemediation(type: string): string {
+  switch (type) {
+    case 'docker_ready':
+      return '目标主机未安装 Docker 或服务未运行。请先从应用商店安装「Docker 引擎」。'
+    case 'policy_manage':
+      return '目标节点未开启部署管理模式（mode: manage），请通过 SSH 一键纳管重新启用或手动编辑 /etc/opsx/policy.yaml。'
+    case 'disk_free':
+      return '目标挂载分区剩余磁盘空间不足。可尝试修改上方数据目录到空闲磁盘，或进入节点终端清理空间后重新预检。'
+    case 'port_free':
+      return '目标端口已被占用。请直接修改上方监听端口参数后点击「环境预检」重新校验。'
+    case 'conflicts':
+      return '检测到冲突的系统软件包，建议打开节点 Web 终端卸载冲突旧包后重试。'
+    case 'kernel':
+      return '主机 Linux 内核版本低于应用最低要求，请升级系统内核或更换目标主机。'
+    case 'cgroup':
+      return '主机未检测到兼容的 cgroup 挂载环境，请检查系统容器运行时配置。'
+    default:
+      return '请根据上述错误信息在目标主机或上方参数中修正后重新预检。'
+  }
+}
+
 function isSecretKey(key: string): boolean {
   const low = key.toLowerCase()
   return low.includes('password') || low.includes('secret') || low.includes('token')
@@ -178,6 +199,7 @@ export default function DeployPackageModal({
       setParamsText(JSON.stringify(next, null, 2))
       return next
     })
+    setPreview(null)
   }
 
   const handleEditModeChange = (nextMode: 'form' | 'json') => {
@@ -295,6 +317,15 @@ export default function DeployPackageModal({
   const missingDocker = Boolean(
     preview?.preflight_results?.some((r) => r.type === 'docker_ready' && !r.ok),
   )
+  const failedPreflights = (preview?.preflight_results ?? []).filter((r) => !r.ok)
+  const preflightBlocked = Boolean(
+    preview && preview.preflight_results && preview.preflight_results.length > 0 && !preview.preflight_ok,
+  )
+  const hasPolicyIssue = failedPreflights.some((r) => r.type === 'policy_manage')
+  const hasHostFixIssue = failedPreflights.some(
+    (r) => r.type === 'disk_free' || r.type === 'conflicts' || r.type === 'port_free',
+  )
+  const primaryNodeID = targetMode === 'nodes' ? selectedNodes[0] : onlineNodes[0]?.id
   const firstTaskID = results?.find((r) => r.task_id)?.task_id
 
   const jumpToTask = (taskID: string) => {
@@ -330,9 +361,10 @@ export default function DeployPackageModal({
           type="primary"
           onClick={doDeploy}
           loading={deploying}
-          disabled={activeReadiness?.ready === false || checkingEnv || previewing}
+          disabled={activeReadiness?.ready === false || preflightBlocked || checkingEnv || previewing}
+          title={preflightBlocked ? '环境预检存在未通过项，请先修复后重新预检' : undefined}
         >
-          立即部署
+          {preflightBlocked ? '预检未通过（待修复）' : '立即部署'}
         </Button>,
         <Button key="close" onClick={onClose} disabled={anyBusy}>
           关闭
@@ -422,7 +454,10 @@ export default function DeployPackageModal({
                 }
                 style={{ width: '100%' }}
                 value={selectedNodes}
-                onChange={setSelectedNodes}
+                onChange={(vals) => {
+                  setSelectedNodes(vals)
+                  setPreview(null)
+                }}
                 options={nodes.map((n) => ({
                   value: n.id,
                   disabled: n.status !== 'online',
@@ -532,33 +567,72 @@ export default function DeployPackageModal({
           <Alert
             type={preview.preflight_ok ? 'success' : 'warning'}
             showIcon
-            message={preview.preflight_ok ? '环境预检全部通过，可以部署' : '环境预检存在未通过项'}
+            message={
+              preview.preflight_ok
+                ? '环境预检全部通过，可以立即部署'
+                : `环境预检存在 ${failedPreflights.length} 项阻塞问题，修复后方可部署`
+            }
             description={
-              <Space direction="vertical" size={6} style={{ width: '100%', marginTop: 4 }}>
+              <Space direction="vertical" size={8} style={{ width: '100%', marginTop: 4 }}>
                 {preview.preflight_results.map((item) => (
                   <div key={item.id} style={{ fontSize: 12 }}>
-                    <Tag color={item.ok ? 'success' : 'error'}>{item.ok ? '通过' : '未通过'}</Tag>
-                    <Typography.Text code>{item.type}</Typography.Text>{' '}
-                    <span>{item.message}</span>
+                    <div>
+                      <Tag color={item.ok ? 'success' : 'error'}>{item.ok ? '通过' : '未通过'}</Tag>
+                      <Typography.Text code>{item.type}</Typography.Text>{' '}
+                      <span>{item.message}</span>
+                    </div>
+                    {!item.ok && (
+                      <div style={{ color: '#b45309', marginTop: 2, paddingLeft: 52 }}>
+                        建议：{preflightRemediation(item.type)}
+                      </div>
+                    )}
                   </div>
                 ))}
-                {missingDocker && (
-                  <div style={{ marginTop: 4 }}>
-                    <Button
-                      size="small"
-                      type="primary"
-                      onClick={() => {
-                        if (onInstallDocker) {
-                          onInstallDocker()
-                        } else {
+                {failedPreflights.length > 0 && (
+                  <Space wrap style={{ marginTop: 4 }}>
+                    {missingDocker && (
+                      <Button
+                        size="small"
+                        type="primary"
+                        onClick={() => {
+                          if (onInstallDocker) {
+                            onInstallDocker()
+                          } else {
+                            onClose()
+                            navigate('/catalog')
+                          }
+                        }}
+                      >
+                        一键安装 Docker 引擎
+                      </Button>
+                    )}
+                    {hasPolicyIssue && (
+                      <Button
+                        size="small"
+                        type="primary"
+                        onClick={() => {
                           onClose()
-                          navigate('/catalog')
-                        }
-                      }}
-                    >
-                      立即安装 Docker 引擎
+                          navigate('/port-forwards?tab=ssh&bootstrap=1')
+                        }}
+                      >
+                        前往 SSH 开启管理模式
+                      </Button>
+                    )}
+                    {hasHostFixIssue && primaryNodeID && (
+                      <Button
+                        size="small"
+                        onClick={() => {
+                          onClose()
+                          navigate(`/terminal?node_id=${encodeURIComponent(primaryNodeID)}`)
+                        }}
+                      >
+                        打开节点 Web 终端排查
+                      </Button>
+                    )}
+                    <Button size="small" loading={checkingEnv} onClick={() => void doPreview(true)}>
+                      重新预检
                     </Button>
-                  </div>
+                  </Space>
                 )}
               </Space>
             }

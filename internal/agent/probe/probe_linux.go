@@ -18,9 +18,11 @@ package probe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -39,13 +41,27 @@ func init() {
 const packageCheckTimeout = 5 * time.Second
 
 // linuxStatfs reports the bytes available to unprivileged users
-// (Bavail, not Bfree) on the filesystem containing path.
+// (Bavail, not Bfree) on the filesystem containing path. When path does
+// not exist yet (e.g. /data/docker before initial installation), it walks
+// up to the nearest existing ancestor directory so preflight checks the
+// actual target mount point instead of failing with ENOENT.
 func linuxStatfs(path string) (uint64, error) {
+	cur := filepath.Clean(path)
 	var st unix.Statfs_t
-	if err := unix.Statfs(path, &st); err != nil {
-		return 0, fmt.Errorf("statfs %s: %w", path, err)
+	for {
+		err := unix.Statfs(cur, &st)
+		if err == nil {
+			return st.Bavail * uint64(st.Bsize), nil
+		}
+		if !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR) {
+			return 0, fmt.Errorf("statfs %s: %w", cur, err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return 0, fmt.Errorf("statfs %s: %w", path, err)
+		}
+		cur = parent
 	}
-	return st.Bavail * uint64(st.Bsize), nil
 }
 
 // linuxUname returns the kernel release string.
