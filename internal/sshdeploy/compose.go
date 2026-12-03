@@ -414,11 +414,15 @@ func (c *Client) ComposeStatus(ctx context.Context, instanceDir string) ([]Conta
 		return nil, err
 	}
 	cmd := fmt.Sprintf("cd %s && docker compose ps -a --format json", shellQuote(instanceDir))
-	out, err := c.RunPriv(ctx, cmd)
+	stdout, stderr, err := c.runPrivSplit(ctx, cmd)
 	if err != nil {
-		return nil, fmt.Errorf("sshdeploy: compose ps %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
+		detail := strings.TrimSpace(stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(stdout)
+		}
+		return nil, fmt.Errorf("sshdeploy: compose ps %s: %w (%s)", instanceDir, err, detail)
 	}
-	return parseComposePSJSON(out)
+	return parseComposePSJSON(stdout)
 }
 
 func parseComposePSJSON(out string) ([]ContainerStatus, error) {

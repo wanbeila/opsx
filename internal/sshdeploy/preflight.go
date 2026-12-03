@@ -323,7 +323,7 @@ func (c *Client) probeConflicts(ctx context.Context, raw json.RawMessage) (bool,
 		quoted = append(quoted, shellQuote(pkg))
 	}
 	cmd := fmt.Sprintf(
-		`for pkg in %s; do if command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q "install ok installed" && echo "$pkg"; elif command -v rpm >/dev/null 2>&1; then rpm -q "$pkg" >/dev/null 2>&1 && echo "$pkg"; fi; done`,
+		`for pkg in %s; do if command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q "install ok installed" && echo "$pkg" || true; elif command -v rpm >/dev/null 2>&1; then rpm -q "$pkg" >/dev/null 2>&1 && echo "$pkg" || true; fi; done; true`,
 		strings.Join(quoted, " "),
 	)
 	out, err := c.Exec(ctx, cmd, nil)

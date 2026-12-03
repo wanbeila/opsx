@@ -45,17 +45,27 @@ type execCall struct {
 
 type execHandler func(cmd string, stdin []byte) (stdout string, exitCode uint32)
 
+type execSplitHandler func(cmd string, stdin []byte) (stdout, stderr string, exitCode uint32)
+
 type mockSSHServer struct {
-	host    string
-	port    int
-	hostFP  string
-	ln      net.Listener
-	mu      sync.Mutex
-	calls   []execCall
-	handler execHandler
+	host         string
+	port         int
+	hostFP       string
+	ln           net.Listener
+	mu           sync.Mutex
+	calls        []execCall
+	splitHandler execSplitHandler
 }
 
 func startMockSSHServer(t *testing.T, wantUser, wantPass string, handler execHandler) *mockSSHServer {
+	t.Helper()
+	return startMockSSHServerSplit(t, wantUser, wantPass, func(cmd string, stdin []byte) (string, string, uint32) {
+		out, code := handler(cmd, stdin)
+		return out, "", code
+	})
+}
+
+func startMockSSHServerSplit(t *testing.T, wantUser, wantPass string, handler execSplitHandler) *mockSSHServer {
 	t.Helper()
 	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
@@ -82,11 +92,11 @@ func startMockSSHServer(t *testing.T, wantUser, wantPass string, handler execHan
 	require.NoError(t, err)
 
 	srv := &mockSSHServer{
-		host:    host,
-		port:    port,
-		hostFP:  ssh.FingerprintSHA256(hostSigner.PublicKey()),
-		ln:      ln,
-		handler: handler,
+		host:         host,
+		port:         port,
+		hostFP:       ssh.FingerprintSHA256(hostSigner.PublicKey()),
+		ln:           ln,
+		splitHandler: handler,
 	}
 
 	go func() {
@@ -132,10 +142,13 @@ func startMockSSHServer(t *testing.T, wantUser, wantPass string, handler execHan
 
 							srv.mu.Lock()
 							srv.calls = append(srv.calls, execCall{Cmd: p.Cmd, Stdin: stdinBytes})
-							h := srv.handler
+							h := srv.splitHandler
 							srv.mu.Unlock()
 
-							out, code := h(p.Cmd, stdinBytes)
+							out, errOut, code := h(p.Cmd, stdinBytes)
+							if errOut != "" {
+								_, _ = channel.Stderr().Write([]byte(errOut))
+							}
 							if out != "" {
 								_, _ = channel.Write([]byte(out))
 							}
@@ -229,33 +242,64 @@ func TestSSHDialHandshakeTimeoutAndHostKeyPin(t *testing.T) {
 }
 
 func TestSSHRunPrivRootAndSudoFallback(t *testing.T) {
-	srv := startMockSSHServer(t, "ops", "sudo-secret-pw", func(cmd string, stdin []byte) (string, uint32) {
-		if strings.HasPrefix(cmd, "sudo -n ") {
-			return "sudo: a password is required\n", 1
-		}
-		if strings.HasPrefix(cmd, "sudo -S ") {
-			if strings.HasPrefix(string(stdin), "sudo-secret-pw\n") {
-				return "priv-ok\n", 0
+	t.Run("falls back to sudo -k -S when sudo -n true fails", func(t *testing.T) {
+		srv := startMockSSHServer(t, "ops", "sudo-secret-pw", func(cmd string, stdin []byte) (string, uint32) {
+			if cmd == "sudo -n true" {
+				return "sudo: a password is required\n", 1
 			}
-			return "wrong password\n", 1
-		}
-		return "unexpected\n", 1
+			if strings.HasPrefix(cmd, "sudo -k -S ") {
+				if strings.HasPrefix(string(stdin), "sudo-secret-pw\n") {
+					return "priv-ok\n", 0
+				}
+				return "wrong password\n", 1
+			}
+			return "unexpected: " + cmd + "\n", 1
+		})
+
+		client, _, err := Dial(context.Background(), ConnParams{
+			Host:     srv.host,
+			Port:     srv.port,
+			User:     "ops",
+			AuthType: "password",
+			Password: "sudo-secret-pw",
+		})
+		require.NoError(t, err)
+		defer client.Close()
+
+		out, err := client.RunPriv(context.Background(), "id -u")
+		require.NoError(t, err)
+		require.Equal(t, "priv-ok\n", out)
+		require.NotContains(t, out, "sudo-secret-pw")
 	})
 
-	client, _, err := Dial(context.Background(), ConnParams{
-		Host:     srv.host,
-		Port:     srv.port,
-		User:     "ops",
-		AuthType: "password",
-		Password: "sudo-secret-pw",
-	})
-	require.NoError(t, err)
-	defer client.Close()
+	t.Run("does not re-run failing command or send password under NOPASSWD", func(t *testing.T) {
+		var innerRuns int
+		srv := startMockSSHServer(t, "ops", "sudo-secret-pw", func(cmd string, stdin []byte) (string, uint32) {
+			if cmd == "sudo -n true" {
+				return "", 0
+			}
+			if strings.Contains(cmd, "deploy-step") {
+				innerRuns++
+				require.NotContains(t, string(stdin), "sudo-secret-pw", "password must never be sent to failing command stdin")
+				return "command failed\n", 1
+			}
+			return "", 1
+		})
 
-	out, err := client.RunPriv(context.Background(), "id -u")
-	require.NoError(t, err)
-	require.Equal(t, "priv-ok\n", out)
-	require.NotContains(t, out, "sudo-secret-pw")
+		client, _, err := Dial(context.Background(), ConnParams{
+			Host:     srv.host,
+			Port:     srv.port,
+			User:     "ops",
+			AuthType: "password",
+			Password: "sudo-secret-pw",
+		})
+		require.NoError(t, err)
+		defer client.Close()
+
+		_, err = client.RunPriv(context.Background(), "deploy-step")
+		require.Error(t, err)
+		require.Equal(t, 1, innerRuns, "failing command under NOPASSWD must execute exactly once")
+	})
 }
 
 func TestSSHUploadSkipsMatchingSHA256AndCleansPartOnFailure(t *testing.T) {
@@ -376,15 +420,16 @@ func TestSSHUploadSkipsMatchingSHA256AndCleansPartOnFailure(t *testing.T) {
 		require.False(t, sawMv, "must not mv -f corrupted .part file into final destination")
 	})
 
-	t.Run("non-root sudo -n and sudo -S upload paths", func(t *testing.T) {
+	t.Run("non-root sudo -n and sudo -S direct sibling part upload paths", func(t *testing.T) {
 		for _, passwordless := range []bool{true, false} {
-			name := "sudo-S-staged"
+			name := "sudo-S-direct-part"
 			if passwordless {
-				name = "sudo-n-direct"
+				name = "sudo-n-direct-part"
 			}
 			t.Run(name, func(t *testing.T) {
 				var gotBytes []byte
 				srv := startMockSSHServer(t, "ops", "ops-pass-secret", func(cmd string, stdin []byte) (string, uint32) {
+					require.NotContains(t, cmd, "/tmp/", "upload must never stage multi-GB files in /tmp")
 					switch {
 					case cmd == "test -w '/opt/opsx/apps/demo/images'":
 						return "", 1
@@ -397,16 +442,18 @@ func TestSSHUploadSkipsMatchingSHA256AndCleansPartOnFailure(t *testing.T) {
 						gotBytes = append([]byte(nil), stdin...)
 						h := sha256.Sum256(stdin)
 						return hex.EncodeToString(h[:]) + "  /opt/opsx/apps/demo/images/app.tar.part-x\n", 0
-					case strings.Contains(cmd, "umask 077 && cat >"):
-						gotBytes = append([]byte(nil), stdin...)
-						h := sha256.Sum256(stdin)
-						return hex.EncodeToString(h[:]) + "  /tmp/.opsx-upload-x\n", 0
+					case strings.HasPrefix(cmd, "sudo -k -S ") && strings.Contains(cmd, "cat >"):
+						require.True(t, strings.HasPrefix(string(stdin), "ops-pass-secret\n"), "sudo -k -S must receive password line first")
+						bodyBytes := stdin[len("ops-pass-secret\n"):]
+						gotBytes = append([]byte(nil), bodyBytes...)
+						h := sha256.Sum256(bodyBytes)
+						return hex.EncodeToString(h[:]) + "  /opt/opsx/apps/demo/images/app.tar.part-x\n", 0
 					case strings.HasPrefix(cmd, "sudo -n "):
 						if passwordless {
 							return "", 0
 						}
 						return "sudo: a password is required\n", 1
-					case strings.HasPrefix(cmd, "sudo -S "):
+					case strings.HasPrefix(cmd, "sudo -k -S "):
 						if strings.HasPrefix(string(stdin), "ops-pass-secret\n") {
 							return "", 0
 						}
@@ -431,6 +478,30 @@ func TestSSHUploadSkipsMatchingSHA256AndCleansPartOnFailure(t *testing.T) {
 				require.Equal(t, payload, gotBytes)
 			})
 		}
+
+		t.Run("fails fast without reading body when password sudo unavailable", func(t *testing.T) {
+			srv := startMockSSHServer(t, "ops", "unused-login", func(cmd string, _ []byte) (string, uint32) {
+				if cmd == "sudo -n true" || strings.HasPrefix(cmd, "test -w ") {
+					return "", 1
+				}
+				return "", 0
+			})
+			client, _, err := Dial(context.Background(), ConnParams{
+				Host:     srv.host,
+				Port:     srv.port,
+				User:     "ops",
+				AuthType: "password",
+				Password: "unused-login",
+			})
+			require.NoError(t, err)
+			defer client.Close()
+			// Simulate key-based non-root login where sudo password is empty.
+			client.password = ""
+
+			_, err = client.UploadFile(context.Background(), "/opt/opsx/apps/demo/images/app.tar", failOnReadReader{}, "", 0o644)
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "body must not be read", "must fail fast before reading body")
+		})
 	})
 
 	t.Run("rejects unsafe paths", func(t *testing.T) {
@@ -481,6 +552,10 @@ func TestSSHProbeChecksDockerDiskAndPort(t *testing.T) {
 		case strings.Contains(cmd, "/sys/fs/cgroup/cgroup.controllers"):
 			return "v2\n", 0
 		case strings.Contains(cmd, "dpkg-query") || strings.Contains(cmd, "rpm -q"):
+			// POSIX sh: loop must guarantee exit 0 when no conflicting packages exist.
+			if !strings.HasSuffix(strings.TrimSpace(cmd), "; true") {
+				return "", 1
+			}
 			if strings.Contains(cmd, "bad-pkg") {
 				return "bad-pkg\n", 0
 			}
@@ -763,6 +838,33 @@ func TestSSHComposeStatusAndLogs(t *testing.T) {
 			Status:  "Exited (0) 3 minutes ago",
 			Ports:   "",
 		}, statuses[0])
+	})
+
+	t.Run("ignores stderr warnings while parsing JSON stdout", func(t *testing.T) {
+		ndjsonOut := `{"Name":"demo-web-1","Service":"web","State":"running","Status":"Up 5m","Ports":"0.0.0.0:8080->80/tcp"}` + "\n"
+		stderrWarn := `time="2026-12-03T12:00:00Z" level=warning msg="/opt/opsx/apps/demo/docker-compose.yml: the attribute ` + "`version`" + ` is obsolete, it will be ignored"` + "\n"
+		srv := startMockSSHServerSplit(t, "root", "pass123", func(cmd string, _ []byte) (string, string, uint32) {
+			if strings.Contains(cmd, "docker compose ps") && strings.Contains(cmd, "--format json") {
+				return ndjsonOut, stderrWarn, 0
+			}
+			return "", "unexpected", 1
+		})
+
+		client, _, err := Dial(context.Background(), ConnParams{
+			Host:     srv.host,
+			Port:     srv.port,
+			User:     "root",
+			AuthType: "password",
+			Password: "pass123",
+		})
+		require.NoError(t, err)
+		defer client.Close()
+
+		statuses, err := client.ComposeStatus(context.Background(), "/opt/opsx/apps/demo")
+		require.NoError(t, err)
+		require.Len(t, statuses, 1)
+		require.Equal(t, "demo-web-1", statuses[0].Name)
+		require.Equal(t, "running", statuses[0].State)
 	})
 }
 

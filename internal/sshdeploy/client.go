@@ -194,8 +194,51 @@ func (c *Client) Exec(ctx context.Context, cmd string, stdin io.Reader) (string,
 	}
 }
 
-// RunPriv runs innerCmd directly when connected as root, or via `sudo -n` with
-// `sudo -S` password fallback for non-root users.
+// execSplit runs cmd in a fresh SSH session with optional stdin and returns
+// stdout and stderr separately so structured JSON callers are unaffected by
+// stderr warnings.
+func (c *Client) execSplit(ctx context.Context, cmd string, stdin io.Reader) (stdout, stderr string, err error) {
+	if c == nil || c.ssh == nil {
+		return "", "", errors.New("sshdeploy: client is not connected")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
+
+	sess, err := c.ssh.NewSession()
+	if err != nil {
+		return "", "", redactError(err, c.password)
+	}
+	defer sess.Close()
+
+	var outBuf, errBuf lockedBuffer
+	sess.Stdout = &outBuf
+	sess.Stderr = &errBuf
+	if stdin != nil {
+		sess.Stdin = stdin
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sess.Run(cmd)
+	}()
+
+	select {
+	case <-ctx.Done():
+		_ = sess.Close()
+		return redactText(outBuf.String(), c.password), redactText(errBuf.String(), c.password), ctx.Err()
+	case err := <-done:
+		return redactText(outBuf.String(), c.password), redactText(errBuf.String(), c.password), redactError(err, c.password)
+	}
+}
+
+// RunPriv runs innerCmd directly when connected as root, or via `sudo -n` when
+// passwordless sudo is available, falling back to `sudo -k -S` with password
+// stdin only when password elevation is required. A failing innerCmd is never
+// re-executed.
 func (c *Client) RunPriv(ctx context.Context, innerCmd string) (string, error) {
 	if c == nil || c.ssh == nil {
 		return "", errors.New("sshdeploy: client is not connected")
@@ -203,11 +246,28 @@ func (c *Client) RunPriv(ctx context.Context, innerCmd string) (string, error) {
 	if c.user == "root" {
 		return c.Exec(ctx, innerCmd, nil)
 	}
-	out, err := c.Exec(ctx, "sudo -n sh -c "+shellQuote(innerCmd), nil)
-	if err == nil || c.password == "" {
-		return out, err
+	if _, err := c.Exec(ctx, "sudo -n true", nil); err == nil {
+		return c.Exec(ctx, "sudo -n sh -c "+shellQuote(innerCmd), nil)
+	} else if c.password == "" {
+		return "", redactError(fmt.Errorf("sshdeploy: passwordless sudo failed and no password supplied: %w", err), c.password)
 	}
-	return c.Exec(ctx, "sudo -S -p '' sh -c "+shellQuote(innerCmd), strings.NewReader(c.password+"\n"))
+	return c.Exec(ctx, "sudo -k -S -p '' sh -c "+shellQuote(innerCmd), strings.NewReader(c.password+"\n"))
+}
+
+// runPrivSplit is like RunPriv but keeps stdout and stderr separated.
+func (c *Client) runPrivSplit(ctx context.Context, innerCmd string) (stdout, stderr string, err error) {
+	if c == nil || c.ssh == nil {
+		return "", "", errors.New("sshdeploy: client is not connected")
+	}
+	if c.user == "root" {
+		return c.execSplit(ctx, innerCmd, nil)
+	}
+	if _, _, err := c.execSplit(ctx, "sudo -n true", nil); err == nil {
+		return c.execSplit(ctx, "sudo -n sh -c "+shellQuote(innerCmd), nil)
+	} else if c.password == "" {
+		return "", "", redactError(fmt.Errorf("sshdeploy: passwordless sudo failed and no password supplied: %w", err), c.password)
+	}
+	return c.execSplit(ctx, "sudo -k -S -p '' sh -c "+shellQuote(innerCmd), strings.NewReader(c.password+"\n"))
 }
 
 // runPrivWithStdin runs innerCmd with privileged permissions while streaming
@@ -304,46 +364,33 @@ func (c *Client) UploadFile(ctx context.Context, remotePath string, body io.Read
 		}
 
 		// Prefer direct write if target dir is writable by the SSH user;
-		// otherwise try passwordless sudo, or stage in /tmp for password sudo.
+		// otherwise stream directly into the sibling partPath via sudo without
+		// ever staging large files in /tmp.
+		inner := fmt.Sprintf(
+			"cat > %s && (sha256sum %s 2>/dev/null || shasum -a 256 %s)",
+			shellQuote(partPath), shellQuote(partPath), shellQuote(partPath),
+		)
 		if _, wErr := c.Exec(ctx, "test -w "+shellQuote(remoteDir), nil); wErr == nil {
-			uploadCmd := fmt.Sprintf(
-				"cat > %s && (sha256sum %s 2>/dev/null || shasum -a 256 %s)",
-				shellQuote(partPath), shellQuote(partPath), shellQuote(partPath),
-			)
-			uploadOut, err = c.Exec(ctx, uploadCmd, tee)
+			uploadOut, err = c.Exec(ctx, inner, tee)
 			if err != nil {
 				cleanupPath(partPath)
 				return false, fmt.Errorf("sshdeploy: stream %s: %w", remotePath, err)
 			}
 		} else if _, sudoErr := c.Exec(ctx, "sudo -n true", nil); sudoErr == nil {
-			inner := fmt.Sprintf(
-				"cat > %s && (sha256sum %s 2>/dev/null || shasum -a 256 %s)",
-				shellQuote(partPath), shellQuote(partPath), shellQuote(partPath),
-			)
 			uploadOut, err = c.Exec(ctx, "sudo -n sh -c "+shellQuote(inner), tee)
 			if err != nil {
 				cleanupPath(partPath)
 				return false, fmt.Errorf("sshdeploy: stream %s via sudo: %w", remotePath, err)
 			}
 		} else {
-			stagePath := "/tmp/.opsx-upload-" + randSuffix
-			uploadCmd := fmt.Sprintf(
-				"umask 077 && cat > %s && (sha256sum %s 2>/dev/null || shasum -a 256 %s)",
-				shellQuote(stagePath), shellQuote(stagePath), shellQuote(stagePath),
-			)
-			uploadOut, err = c.Exec(ctx, uploadCmd, tee)
-			if err != nil {
-				cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				_, _ = c.Exec(cleanCtx, "rm -f "+shellQuote(stagePath), nil)
-				cancel()
-				return false, fmt.Errorf("sshdeploy: stage %s: %w", remotePath, err)
+			if c.password == "" {
+				return false, fmt.Errorf("sshdeploy: stream %s: passwordless sudo unavailable and no password supplied", remotePath)
 			}
-			if _, mvErr := c.RunPriv(ctx, fmt.Sprintf("mv -f %s %s", shellQuote(stagePath), shellQuote(partPath))); mvErr != nil {
-				cleanCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				_, _ = c.Exec(cleanCtx, "rm -f "+shellQuote(stagePath), nil)
-				cancel()
+			privStdin := io.MultiReader(strings.NewReader(c.password+"\n"), tee)
+			uploadOut, err = c.Exec(ctx, "sudo -k -S -p '' sh -c "+shellQuote(inner), privStdin)
+			if err != nil {
 				cleanupPath(partPath)
-				return false, fmt.Errorf("sshdeploy: move staged %s: %w", remotePath, mvErr)
+				return false, fmt.Errorf("sshdeploy: stream %s via sudo: %w", remotePath, err)
 			}
 		}
 	}
