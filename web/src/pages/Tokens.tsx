@@ -499,11 +499,6 @@ export default function Tokens() {
               <Button size="small" onClick={() => void copy(joinCommand)}>
                 复制命令
               </Button>
-              <div style={{ marginTop: 12, fontSize: 12, color: '#6b7280', lineHeight: 1.6 }}>
-                如需在平台里打开 Web 终端，加入后在本机执行
-                <span style={{ fontFamily: "'Courier New', monospace" }}> opsx-agent join --enable-terminal</span>
-                ，或手动把 /etc/opsx/policy.yaml 的 terminal 设为 true 并重启 opsx-agent。
-              </div>
             </div>
           </div>
         ) : (

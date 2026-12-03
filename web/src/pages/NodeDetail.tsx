@@ -982,14 +982,9 @@ export default function NodeDetail() {
           />
           <Button onClick={() => navigate(`/logs?node_id=${encodeURIComponent(node.id)}`)}>查看日志</Button>
           {canOpenTerminal(role) && (
-            <>
-              <Button onClick={() => navigate(`/terminal?node_id=${encodeURIComponent(node.id)}`)}>
-                打开终端
-              </Button>
-              <Button onClick={() => navigate(`/port-forwards?node_id=${encodeURIComponent(node.id)}`)}>
-                端口转发
-              </Button>
-            </>
+            <Button onClick={() => navigate(`/port-forwards?node_id=${encodeURIComponent(node.id)}`)}>
+              端口转发
+            </Button>
           )}
           <Button onClick={() => navigate('/baseline')}>应用基线</Button>
           <Button

@@ -354,7 +354,7 @@ func bootstrapSSHTunnelHandler(
 			Token:              token,
 			CAPin:              caPin,
 			EnablePortForward:  req.EnablePortForward,
-			EnableTerminal:     req.EnableTerminal,
+			EnableTerminal:     false,
 			EnableManage:       req.EnableManage,
 			BinaryProvider:     provider,
 			OnEvent:            onEv,

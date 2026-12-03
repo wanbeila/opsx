@@ -21,7 +21,6 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Store,
-  Terminal,
 } from 'lucide-react'
 
 const { Sider, Header, Content } = Layout
@@ -69,7 +68,6 @@ const menuGroups: { key: string; label: string; icon: JSX.Element; children: Men
     children: [
       { key: '/tasks', label: '任务中心', icon: <ListChecks size={16} /> },
       { key: '/logs', label: '实时日志', icon: <ScrollText size={16} /> },
-      { key: '/terminal', label: 'Web 终端', icon: <Terminal size={16} /> },
       { key: '/port-forwards', label: '端口转发与隧道', icon: <Network size={16} /> },
     ],
   },
@@ -152,7 +150,6 @@ const pageTitles: Record<string, string> = {
   '/tasks': '任务中心',
   '/package-jobs': '任务中心 · 定时任务',
   '/logs': '实时日志',
-  '/terminal': 'Web 终端',
   '/port-forwards': '端口转发与隧道',
   '/audit': '审批与审计 · 审计日志',
   '/approvals': '审批与审计 · 操作审批',
@@ -278,7 +275,7 @@ export default function AppLayout() {
           children: group.children
             .filter((item) => {
               if (gate === 'enroll') return false
-              if (item.key === '/terminal' || item.key === '/port-forwards') return canOpenTerminal(role)
+              if (item.key === '/port-forwards') return canOpenTerminal(role)
               return true
             })
             .map((item) =>

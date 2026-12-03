@@ -17,7 +17,6 @@ import License from './pages/License'
 import Login from './pages/Login'
 import Overview from './pages/Overview'
 import Logs from './pages/Logs'
-import Terminal from './pages/Terminal'
 import PortForwards from './pages/PortForwards'
 import NodeDetail from './pages/NodeDetail'
 import Nodes from './pages/Nodes'
@@ -51,7 +50,6 @@ export default function App() {
         <Route path="/tasks" element={<Tasks />} />
         <Route path="/package-jobs" element={<PackageJobs />} />
         <Route path="/logs" element={<Logs />} />
-        <Route path="/terminal" element={<Terminal />} />
         <Route path="/port-forwards" element={<PortForwards />} />
         <Route path="/packages" element={<Packages />} />
         <Route path="/catalog" element={<Catalog />} />

@@ -100,11 +100,11 @@ function preflightRemediation(type: string): string {
     case 'policy_manage':
       return '目标节点未开启部署管理模式（mode: manage），请通过 SSH 纳管重新启用或手动编辑 /etc/opsx/policy.yaml。'
     case 'disk_free':
-      return '目标挂载分区剩余磁盘空间不足。可尝试修改上方数据目录到空闲磁盘，或进入节点终端清理空间后重新预检。'
+      return '目标挂载分区剩余磁盘空间不足。可尝试修改上方数据目录到空闲磁盘，或在目标主机清理空间后重新预检。'
     case 'port_free':
       return '目标端口已被占用。请直接修改上方监听端口参数后点击「环境预检」重新校验。'
     case 'conflicts':
-      return '检测到冲突的系统软件包，建议打开节点 Web 终端卸载冲突旧包后重试。'
+      return '检测到冲突的系统软件包，请在目标主机卸载冲突旧包后重试。'
     case 'kernel':
       return '主机 Linux 内核版本低于应用最低要求，请升级系统内核或更换目标主机。'
     case 'cgroup':
@@ -333,10 +333,6 @@ export default function DeployPackageModal({
       !(onlySoftFails && ignoreSoftPreflight),
   )
   const hasPolicyIssue = failedPreflights.some((r) => r.type === 'policy_manage')
-  const hasHostFixIssue = failedPreflights.some(
-    (r) => r.type === 'disk_free' || r.type === 'conflicts' || r.type === 'port_free',
-  )
-  const primaryNodeID = targetMode === 'nodes' ? selectedNodes[0] : onlineNodes[0]?.id
   const firstTaskID = results?.find((r) => r.task_id)?.task_id
 
   const jumpToTask = (taskID: string) => {
@@ -642,17 +638,6 @@ export default function DeployPackageModal({
                         }}
                       >
                         前往 SSH 开启管理模式
-                      </Button>
-                    )}
-                    {hasHostFixIssue && primaryNodeID && (
-                      <Button
-                        size="small"
-                        onClick={() => {
-                          onClose()
-                          navigate(`/terminal?node_id=${encodeURIComponent(primaryNodeID)}`)
-                        }}
-                      >
-                        打开节点 Web 终端排查
                       </Button>
                     )}
                     <Button size="small" loading={checkingEnv} onClick={() => void doPreview(true)}>

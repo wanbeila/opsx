@@ -24,7 +24,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math/rand"
 	"net"
@@ -890,9 +889,8 @@ func (r *runner) renewIfDue(ctx context.Context, control agentv1.ControlServiceC
 
 // agentService implements the control-plane-facing AgentService.
 // RunTask and CancelTask are delegated to the task engine, GetFacts
-// keeps the facts collector, Probe runs the preflight probes,
-// TailLogs streams host logs and OpenTerminal attaches a PTY when
-// local policy allows it.
+// keeps the facts collector, Probe runs the preflight probes, and
+// TailLogs streams host logs.
 type agentService struct {
 	*task.Service
 	collector   facts.Collector
@@ -900,9 +898,6 @@ type agentService struct {
 	configPath  string
 	applyRelays func([]string)
 	policy      Policy
-	// openPTY allocates the session PTY. Nil uses the system PTY.
-	// Tests inject a pipe stand-in.
-	openPTY func() (io.ReadWriteCloser, error)
 	// deny reports a policy refusal to the control plane.
 	deny func(*agentv1.PolicyDenial)
 }

@@ -263,9 +263,6 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		// SSE log stream: GET is CSRF-exempt; the handler forwards the
 		// node's TailLogs stream and stores nothing.
 		r.Get("/nodes/{id}/logs", requireAction(st, "node.read", requireNodeScope(st, logsHandler(opts.Sessions))).ServeHTTP)
-		// Web terminal. GET is CSRF-exempt. Every open consumes a
-		// terminal.open approval; the handler does not guess an environment.
-		r.Get("/terminal/ws", requireAction(st, "terminal.open", terminalHandler(st, opts.Sessions, opts.DataDir)).ServeHTTP)
 		// Port forwarding: WebSocket bridge for CLI ("opsx port-forward") and
 		// control-plane managed TCP listeners for the Web console.
 		r.Get("/nodes/{id}/port-forward/ws", requireAction(st, "terminal.open", portForwardWSHandler(st, opts.Sessions)).ServeHTTP)

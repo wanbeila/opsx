@@ -15,173 +15,17 @@
 package agent
 
 import (
-	"context"
-	"errors"
-	"io"
-	"sync"
-	"time"
-
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
-	"github.com/suaniao-tech/opsx/internal/terminal"
 )
 
-// errTerminalClosed is the refusal returned when policy.yaml has
-// terminal off or the field is absent. It is also the policy-denial
-// reason reported to the control plane.
-var errTerminalClosed = errors.New("终端已关闭")
-
-// terminalStream is the control-plane half of OpenTerminal.
-type terminalStream interface {
-	Context() context.Context
-	Recv() (*agentv1.TerminalInput, error)
-	Send(*agentv1.TerminalOutput) error
-}
-
-// OpenTerminal attaches a PTY when the local policy allows it and
-// copies bytes in both directions. terminal: false, or a missing
-// field, allocates nothing and reports a policy denial.
-func (s *agentService) OpenTerminal(stream agentv1.AgentService_OpenTerminalServer) error {
-	err := serveTerminal(s.policy, s.openPTY, stream, s.deny)
-	if errors.Is(err, errTerminalClosed) {
-		return status.Error(codes.PermissionDenied, errTerminalClosed.Error())
+// OpenTerminal is intentionally disabled so opsx-agent never allocates a PTY
+// or spawns interactive host shells.
+func (s *agentService) OpenTerminal(_ agentv1.AgentService_OpenTerminalServer) error {
+	if s.deny != nil {
+		s.deny(&agentv1.PolicyDenial{Module: "terminal", Reason: "Web 终端已移除"})
 	}
-	return err
-}
-
-// serveTerminal is OpenTerminal without the gRPC status mapping, so
-// tests can tell a policy refusal from a transport error.
-func serveTerminal(policy Policy, open func() (io.ReadWriteCloser, error), stream terminalStream, deny func(*agentv1.PolicyDenial)) error {
-	if !policy.Terminal {
-		if deny != nil {
-			deny(&agentv1.PolicyDenial{Module: "terminal", Reason: errTerminalClosed.Error()})
-		}
-		return errTerminalClosed
-	}
-	if open == nil {
-		open = openSystemPTY
-	}
-	pty, err := open()
-	if err != nil {
-		return err
-	}
-	// The bidi RPC returns a stream before this handler finishes. One
-	// empty output tells the control plane the PTY is actually open.
-	if serr := stream.Send(&agentv1.TerminalOutput{}); serr != nil {
-		_ = pty.Close()
-		return serr
-	}
-
-	ctx := stream.Context()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	var sessionMu sync.Mutex
-	sessionID := ""
-	setSession := func(id string) {
-		if id == "" {
-			return
-		}
-		sessionMu.Lock()
-		sessionID = id
-		sessionMu.Unlock()
-	}
-	currentSession := func() string {
-		sessionMu.Lock()
-		defer sessionMu.Unlock()
-		return sessionID
-	}
-
-	errCh := make(chan error, 1)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		buf := make([]byte, 32*1024)
-		for {
-			n, rerr := pty.Read(buf)
-			if n > 0 {
-				chunk := append([]byte(nil), buf[:n]...)
-				if serr := stream.Send(&agentv1.TerminalOutput{
-					SessionId:   currentSession(),
-					Data:        chunk,
-					TimestampMs: time.Now().UnixMilli(),
-				}); serr != nil {
-					select {
-					case errCh <- serr:
-					default:
-					}
-					return
-				}
-			}
-			if rerr != nil {
-				if !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrClosedPipe) {
-					select {
-					case errCh <- rerr:
-					default:
-					}
-				}
-				return
-			}
-		}
-	}()
-
-	var closeOnce sync.Once
-	closePTY := func() { closeOnce.Do(func() { _ = pty.Close() }) }
-	defer func() {
-		closePTY()
-		wg.Wait()
-	}()
-
-	for {
-		in, rerr := stream.Recv()
-		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				return nil
-			}
-			return rerr
-		}
-		setSession(in.GetSessionId())
-		if cols, rows, ok := terminal.ParseResize(in.GetData()); ok {
-			if resizer, isResizer := pty.(interface {
-				Resize(cols, rows uint16) error
-			}); isResizer {
-				if werr := resizer.Resize(cols, rows); werr != nil {
-					return werr
-				}
-			}
-			continue
-		}
-		if len(in.GetData()) > 0 {
-			if _, werr := pty.Write(in.GetData()); werr != nil {
-				return werr
-			}
-		}
-		if in.GetClose() {
-			closePTY()
-			wg.Wait()
-			select {
-			case pumpErr := <-errCh:
-				if pumpErr != nil {
-					return pumpErr
-				}
-			default:
-			}
-			return stream.Send(&agentv1.TerminalOutput{
-				SessionId:   currentSession(),
-				TimestampMs: time.Now().UnixMilli(),
-				Closed:      true,
-			})
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case pumpErr := <-errCh:
-			return pumpErr
-		default:
-		}
-	}
+	return status.Error(codes.Unimplemented, "web terminal is disabled")
 }

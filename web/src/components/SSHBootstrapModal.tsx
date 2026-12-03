@@ -46,7 +46,6 @@ interface BootstrapFormValues {
   remote_bind_port: number
   server_url?: string
   enable_port_forward: boolean
-  enable_terminal: boolean
   enable_manage: boolean
   artifact_sha256?: string
 }
@@ -97,7 +96,6 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
       remote_bind_port: 18443,
       server_url: window.location.origin,
       enable_port_forward: true,
-      enable_terminal: true,
       enable_manage: true,
       artifact_sha256: '',
     })
@@ -144,7 +142,7 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
           remote_bind_port: values.remote_bind_port || 18443,
           server_url: values.connect_mode === 'direct' ? values.server_url?.trim() : undefined,
           enable_port_forward: Boolean(values.enable_port_forward),
-          enable_terminal: Boolean(values.enable_terminal),
+          enable_terminal: false,
           enable_manage: Boolean(values.enable_manage),
           artifact_sha256: values.artifact_sha256?.trim() || undefined,
         },
@@ -394,9 +392,6 @@ export default function SSHBootstrapModal({ open, onClose, onCompleted }: SSHBoo
                     </Form.Item>
                     <Form.Item name="enable_port_forward" valuePropName="checked" style={{ marginBottom: 0 }}>
                       <Checkbox>开启端口转发能力（--enable-port-forward）</Checkbox>
-                    </Form.Item>
-                    <Form.Item name="enable_terminal" valuePropName="checked" style={{ marginBottom: 0 }}>
-                      <Checkbox>开启 Web 终端能力（--enable-terminal）</Checkbox>
                     </Form.Item>
                   </Space>
                 </div>

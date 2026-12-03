@@ -150,7 +150,6 @@ export default function PortForwards() {
   const [joinTunnel, setJoinTunnel] = useState<SSHTunnelView | null>(null)
   const [joinGroup, setJoinGroup] = useState('cloud')
   const [joinEnablePF, setJoinEnablePF] = useState(true)
-  const [joinEnableTerm, setJoinEnableTerm] = useState(true)
   const [joinToken, setJoinToken] = useState<CreateTokenResponse | null>(null)
   const [joinGenerating, setJoinGenerating] = useState(false)
 
@@ -317,7 +316,6 @@ export default function PortForwards() {
     setJoinToken(null)
     setJoinGroup('cloud')
     setJoinEnablePF(true)
-    setJoinEnableTerm(true)
   }
 
   const handleGenerateJoinCommand = async () => {
@@ -344,9 +342,8 @@ export default function PortForwards() {
       `--ca-pin ${joinToken.ca_fingerprint}`,
     ]
     if (joinEnablePF) flags.push('--enable-port-forward')
-    if (joinEnableTerm) flags.push('--enable-terminal')
     return `opsx-agent join ${flags.join(' ')}`
-  }, [joinTunnel, joinToken, joinEnablePF, joinEnableTerm])
+  }, [joinTunnel, joinToken, joinEnablePF])
 
   const columns: TableProps<PortForwardView>['columns'] = [
     {
@@ -1022,9 +1019,6 @@ export default function PortForwards() {
             </div>
             <Checkbox checked={joinEnablePF} onChange={(e) => setJoinEnablePF(e.target.checked)}>
               顺便开启端口转发（--enable-port-forward）
-            </Checkbox>
-            <Checkbox checked={joinEnableTerm} onChange={(e) => setJoinEnableTerm(e.target.checked)}>
-              顺便开启 Web 终端（--enable-terminal）
             </Checkbox>
           </Space>
         ) : null}
