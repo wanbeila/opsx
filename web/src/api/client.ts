@@ -2492,4 +2492,92 @@ export function importOfflineStoreBundle(file: File) {
   })
 }
 
+// ---- Multi-mode Application Delivery (internal/api/deliver.go) ----
+
+export type DeliveryMode = 'direct' | 'push_bundle' | 'export_bundle'
+
+export interface ExportDeliveryBundleRequest {
+  instance?: string
+  arch?: string
+  params?: Record<string, unknown>
+  include_images?: boolean
+}
+
+export interface PushBundleRequest {
+  package_id: string
+  node_ids?: string[]
+  group?: string
+  instance?: string
+  arch?: string
+  params?: Record<string, unknown>
+  include_images?: boolean
+  target_dir?: string
+  ssh_credentials?: Record<string, SSHOneShotCredentials>
+}
+
+export interface PushBundleNodeResult {
+  node_id: string
+  hostname: string
+  remote_dir: string
+  uploaded_files: string[]
+  skipped_files: string[]
+  run_command?: string
+  error?: string
+}
+
+export async function exportDeliveryBundle(
+  packageID: string,
+  req: ExportDeliveryBundleRequest,
+): Promise<{
+  blob: Blob
+  filename: string
+  filesCount: number
+  imagesCount: number
+}> {
+  try {
+    const res = await client.post<Blob>(
+      `/catalog/apps/${encodeURIComponent(packageID)}/delivery-bundle`,
+      req,
+      {
+        responseType: 'blob',
+        timeout: 0,
+      },
+    )
+    const cd = String(res.headers['content-disposition'] ?? '')
+    const parsedName = cd ? filenameFromContentDisposition(cd) : null
+    const baseToken = (req.instance || packageID).replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'bundle'
+    const fallback = `${baseToken}-${req.arch || 'amd64'}-delivery.tar.gz`
+    return {
+      blob: res.data,
+      filename: parsedName || fallback,
+      filesCount: Number(res.headers['x-opsx-bundle-files'] ?? 0),
+      imagesCount: Number(res.headers['x-opsx-bundle-images'] ?? 0),
+    }
+  } catch (err: unknown) {
+    // Axios with responseType:'blob' delivers JSON error bodies as a Blob.
+    if (axios.isAxiosError(err) && err.response?.data instanceof Blob) {
+      try {
+        const text = await err.response.data.text()
+        const parsed = JSON.parse(text) as { error?: string }
+        if (parsed?.error) {
+          err.response.data = parsed
+          if (err.response.status === 401 && parsed.error === 'unauthorized') {
+            markSilent(err)
+            redirectToLogin()
+          }
+        }
+      } catch {
+        // leave original error intact
+      }
+    }
+    throw err
+  }
+}
+
+export function pushDeliveryBundle(req: PushBundleRequest) {
+  return client.post<{ results: PushBundleNodeResult[] }>('/packages/push-bundle', req, {
+    timeout: 0,
+  })
+}
+
 export default client
