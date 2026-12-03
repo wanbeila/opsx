@@ -1,0 +1,1008 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package deliver builds self-contained single-application delivery bundles
+// (docker-compose.yml, rendered configs, optional offline OCI image tarballs,
+// idempotent lifecycle shell scripts, README.txt, and SHA256SUMS) and
+// distributes them to remote SSH hosts in push-only mode without executing any
+// installation or Docker commands remotely.
+package deliver
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/deploy"
+	"github.com/suaniao-tech/opsx/internal/pkgformat"
+	"github.com/suaniao-tech/opsx/internal/render"
+	"github.com/suaniao-tech/opsx/internal/storebundle"
+)
+
+// ImagePuller fetches an OCI/Docker image for a target Linux architecture and
+// writes a `docker load`-compatible tarball to destPath. *storebundle.OCIPuller
+// satisfies this interface directly.
+type ImagePuller interface {
+	PullToDockerTar(
+		ctx context.Context,
+		imageRef string,
+		targetArch string,
+		creds []deploy.RegistryCredential,
+		destPath string,
+	) (shaHex string, size int64, err error)
+}
+
+var _ ImagePuller = (*storebundle.OCIPuller)(nil)
+
+// BundleOptions configures standalone delivery bundle generation.
+type BundleOptions struct {
+	Package        *pkgformat.Package
+	Lock           *pkgformat.Lock
+	Templates      map[string]string
+	Instance       string
+	Arch           string
+	Params         map[string]any
+	IncludeImages  bool
+	Registries     []deploy.RegistryCredential
+	Puller         ImagePuller
+	ArtifactOpener func(sha256 string) (io.ReadCloser, error)
+}
+
+// BundleFile describes one file generated inside a delivery bundle.
+type BundleFile struct {
+	RelPath string      `json:"rel_path"`
+	Mode    os.FileMode `json:"mode"`
+	SHA256  string      `json:"sha256"`
+	Size    int64       `json:"size"`
+}
+
+// BundleSummary summarizes the contents of a generated delivery bundle.
+type BundleSummary struct {
+	Instance  string       `json:"instance"`
+	PackageID string       `json:"package_id"`
+	Arch      string       `json:"arch"`
+	Files     []BundleFile `json:"files"`
+	Images    []string     `json:"images"`
+}
+
+var reservedBundlePaths = map[string]bool{
+	"install.sh":  true,
+	"upgrade.sh":  true,
+	"rollback.sh": true,
+	"status.sh":   true,
+	"README.txt":  true,
+	"SHA256SUMS":  true,
+}
+
+var composeFileNames = map[string]bool{
+	"docker-compose.yml":  true,
+	"docker-compose.yaml": true,
+	"compose.yml":         true,
+	"compose.yaml":        true,
+}
+
+type readinessProbe struct {
+	Type     string // "http" or "tcp"
+	URL      string
+	Addr     string
+	Failures int
+}
+
+// BuildDeliveryBundle builds a self-contained single-app delivery bundle and
+// streams it as a deterministic .tar.gz archive to w.
+func BuildDeliveryBundle(ctx context.Context, opts BundleOptions, w io.Writer) (BundleSummary, error) {
+	if w == nil {
+		return BundleSummary{}, errors.New("deliver: output writer is nil")
+	}
+	tmpDir, err := os.MkdirTemp("", "opsx-deliver-bundle-*")
+	if err != nil {
+		return BundleSummary{}, fmt.Errorf("deliver: create staging dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	summary, err := BuildDeliveryDir(ctx, opts, tmpDir)
+	if err != nil {
+		return BundleSummary{}, err
+	}
+
+	gz := gzip.NewWriter(w)
+	tw := tar.NewWriter(gz)
+	now := time.Now().UTC()
+
+	for _, bf := range summary.Files {
+		srcPath := filepath.Join(tmpDir, filepath.FromSlash(bf.RelPath))
+		f, err := os.Open(srcPath)
+		if err != nil {
+			_ = tw.Close()
+			_ = gz.Close()
+			return BundleSummary{}, fmt.Errorf("deliver: open staged file %s: %w", bf.RelPath, err)
+		}
+		hdr := &tar.Header{
+			Name:     bf.RelPath,
+			Mode:     int64(bf.Mode.Perm()),
+			Size:     bf.Size,
+			ModTime:  now,
+			Typeflag: tar.TypeReg,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			f.Close()
+			_ = tw.Close()
+			_ = gz.Close()
+			return BundleSummary{}, fmt.Errorf("deliver: write tar header %s: %w", bf.RelPath, err)
+		}
+		n, copyErr := io.Copy(tw, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			_ = tw.Close()
+			_ = gz.Close()
+			return BundleSummary{}, fmt.Errorf("deliver: stream %s into tar: %w", bf.RelPath, copyErr)
+		}
+		if closeErr != nil {
+			_ = tw.Close()
+			_ = gz.Close()
+			return BundleSummary{}, fmt.Errorf("deliver: close staged file %s: %w", bf.RelPath, closeErr)
+		}
+		if n != bf.Size {
+			_ = tw.Close()
+			_ = gz.Close()
+			return BundleSummary{}, fmt.Errorf("deliver: size mismatch streaming %s (%d != %d)", bf.RelPath, n, bf.Size)
+		}
+	}
+
+	if err := tw.Close(); err != nil {
+		_ = gz.Close()
+		return BundleSummary{}, fmt.Errorf("deliver: close tar writer: %w", err)
+	}
+	if err := gz.Close(); err != nil {
+		return BundleSummary{}, fmt.Errorf("deliver: close gzip writer: %w", err)
+	}
+	return summary, nil
+}
+
+// BuildDeliveryDir writes the complete self-contained single-app delivery
+// bundle (compose file, rendered configs, optional offline image tarballs,
+// lifecycle shell scripts, README.txt, and SHA256SUMS) into dir.
+func BuildDeliveryDir(ctx context.Context, opts BundleOptions, dir string) (BundleSummary, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return BundleSummary{}, err
+	}
+	if opts.Package == nil {
+		return BundleSummary{}, errors.New("deliver: package is required")
+	}
+	if strings.TrimSpace(dir) == "" {
+		return BundleSummary{}, errors.New("deliver: staging dir is required")
+	}
+	arch := normalizeArch(opts.Arch)
+	if arch == "" {
+		return BundleSummary{}, fmt.Errorf("deliver: unsupported target arch %q (want amd64, arm64, or loong64)", opts.Arch)
+	}
+
+	composeNode, hasCompose := opts.Package.Runtimes["compose"]
+	if !hasCompose {
+		return BundleSummary{}, fmt.Errorf("deliver: package %s has no compose runtime", opts.Package.ID())
+	}
+	crt, err := pkgformat.ParseCompose(composeNode)
+	if err != nil {
+		return BundleSummary{}, fmt.Errorf("deliver: parse runtimes.compose: %w", err)
+	}
+
+	layout := deploy.NewLayout(opts.Package, opts.Instance)
+	if err := validateInstanceName(layout.Instance); err != nil {
+		return BundleSummary{}, err
+	}
+
+	// Render with portable bundle-relative instance directories so the resulting
+	// docker-compose.yml works in any directory the operator chooses.
+	rctx := render.NewValidateContext(opts.Package, arch)
+	for k, v := range opts.Params {
+		rctx.Params[k] = v
+	}
+	rctx.Instance = render.InstanceInfo{
+		Name:    layout.Instance,
+		Release: ".",
+		Shared:  "./shared",
+		Current: ".",
+	}
+
+	// Intentionally pass Registries: nil so credentials are never threaded into
+	// rendered compose steps or files.
+	steps, renderedFiles, err := deploy.BuildComposeSteps(opts.Package, opts.Lock, opts.Templates, deploy.BuildOptions{
+		Arch:            arch,
+		Instance:        layout.Instance,
+		Params:          opts.Params,
+		Context:         &rctx,
+		AllowOnlinePull: true,
+	})
+	if err != nil {
+		return BundleSummary{}, fmt.Errorf("deliver: render compose files: %w", err)
+	}
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return BundleSummary{}, fmt.Errorf("deliver: create dir %s: %w", dir, err)
+	}
+
+	filesByRel := make(map[string]BundleFile)
+	composeFile := "docker-compose.yml"
+
+	for _, rf := range renderedFiles {
+		relPath, err := toBundleRelPath(layout, rf.Path)
+		if err != nil {
+			return BundleSummary{}, err
+		}
+		if reservedBundlePaths[relPath] || strings.HasPrefix(relPath, "images/") {
+			return BundleSummary{}, fmt.Errorf("deliver: rendered file %q conflicts with reserved bundle path", relPath)
+		}
+		if composeFileNames[path.Base(relPath)] {
+			composeFile = relPath
+		}
+		mode := parseFileMode(rf.Mode, 0o644)
+		bf, err := writeBundleBytes(dir, relPath, []byte(rf.Content), mode)
+		if err != nil {
+			return BundleSummary{}, err
+		}
+		filesByRel[relPath] = bf
+	}
+
+	bundledImages := make([]string, 0)
+	if opts.IncludeImages {
+		puller := opts.Puller
+		if puller == nil {
+			puller = &storebundle.OCIPuller{}
+		}
+		var lockEntries map[string]pkgformat.LockEntry
+		if opts.Lock != nil {
+			lockEntries = opts.Lock.Artifacts
+		}
+		usedImagePaths := map[string]bool{}
+
+		for i, img := range crt.Images {
+			if err := ctx.Err(); err != nil {
+				return BundleSummary{}, err
+			}
+			ref, err := render.Render(img.Ref, rctx)
+			if err != nil {
+				return BundleSummary{}, fmt.Errorf("deliver: render images[%d].ref: %w", i, err)
+			}
+			ref = strings.TrimSpace(ref)
+
+			var artKey string
+			if strings.TrimSpace(img.Artifact) != "" {
+				artKey, err = render.Render(img.Artifact, rctx)
+				if err != nil {
+					return BundleSummary{}, fmt.Errorf("deliver: render images[%d].artifact: %w", i, err)
+				}
+				artKey = strings.TrimSpace(artKey)
+			}
+
+			baseName := ""
+			if artKey != "" {
+				baseName = path.Base(strings.ReplaceAll(artKey, "\\", "/"))
+			}
+			if baseName == "" || baseName == "." || baseName == "/" {
+				baseName = fmt.Sprintf("%s-%s.tar", sanitizeArtifactName(ref), arch)
+			}
+			relPath := uniqueImageRelPath(baseName, usedImagePaths)
+			destPath := filepath.Join(dir, filepath.FromSlash(relPath))
+			if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+				return BundleSummary{}, fmt.Errorf("deliver: create images dir: %w", err)
+			}
+
+			// Prefer offline locked artifact when present and readable.
+			var (
+				entry  pkgformat.LockEntry
+				locked bool
+			)
+			if artKey != "" {
+				entry, locked = lockEntries[artKey]
+				if !locked && img.Artifact != "" {
+					entry, locked = lockEntries[img.Artifact]
+				}
+			}
+
+			loadedOffline := false
+			if locked && entry.SHA256 != "" && opts.ArtifactOpener != nil {
+				rc, openErr := opts.ArtifactOpener(entry.SHA256)
+				if openErr == nil {
+					gotSHA, size, copyErr := copyStreamToFile(destPath, rc, 0o644)
+					closeErr := rc.Close()
+					if copyErr != nil {
+						_ = os.Remove(destPath)
+						return BundleSummary{}, fmt.Errorf("deliver: copy offline image %s: %w", relPath, copyErr)
+					}
+					if closeErr != nil {
+						_ = os.Remove(destPath)
+						return BundleSummary{}, fmt.Errorf("deliver: close offline image %s: %w", relPath, closeErr)
+					}
+					if !strings.EqualFold(gotSHA, entry.SHA256) {
+						_ = os.Remove(destPath)
+						return BundleSummary{}, fmt.Errorf("deliver: offline image %s sha256 mismatch (want %s, got %s)", relPath, entry.SHA256, gotSHA)
+					}
+					filesByRel[relPath] = BundleFile{
+						RelPath: relPath,
+						Mode:    0o644,
+						SHA256:  strings.ToLower(gotSHA),
+						Size:    size,
+					}
+					if ref != "" {
+						bundledImages = append(bundledImages, ref)
+					}
+					loadedOffline = true
+				}
+			}
+			if loadedOffline {
+				continue
+			}
+
+			if ref == "" {
+				return BundleSummary{}, fmt.Errorf("deliver: images[%d] has neither an available offline artifact nor an image ref", i)
+			}
+
+			pulledSHA, _, pullErr := puller.PullToDockerTar(ctx, ref, arch, opts.Registries, destPath)
+			if pullErr != nil {
+				_ = os.Remove(destPath)
+				return BundleSummary{}, redactRegistryError(fmt.Errorf("deliver: pull image %s (%s): %w", ref, arch, pullErr), opts.Registries)
+			}
+			actualSHA, actualSize, hashErr := hashAndStatFile(destPath)
+			if hashErr != nil {
+				_ = os.Remove(destPath)
+				return BundleSummary{}, fmt.Errorf("deliver: verify pulled image %s: %w", relPath, hashErr)
+			}
+			if pulledSHA != "" && !strings.EqualFold(pulledSHA, actualSHA) {
+				_ = os.Remove(destPath)
+				return BundleSummary{}, fmt.Errorf("deliver: pulled image %s sha256 mismatch (reported %s, actual %s)", relPath, pulledSHA, actualSHA)
+			}
+
+			filesByRel[relPath] = BundleFile{
+				RelPath: relPath,
+				Mode:    0o644,
+				SHA256:  actualSHA,
+				Size:    actualSize,
+			}
+			bundledImages = append(bundledImages, ref)
+		}
+	}
+
+	probe := extractReadinessProbe(steps)
+
+	scripts := []struct {
+		name    string
+		content string
+		mode    os.FileMode
+	}{
+		{
+			name:    "install.sh",
+			content: renderInstallScript(layout.Instance, opts.Package.ID(), arch, composeFile, probe),
+			mode:    0o755,
+		},
+		{
+			name:    "upgrade.sh",
+			content: renderUpgradeScript(layout.Instance, opts.Package.ID(), arch, composeFile, probe),
+			mode:    0o755,
+		},
+		{
+			name:    "rollback.sh",
+			content: renderRollbackScript(layout.Instance, opts.Package.ID(), composeFile),
+			mode:    0o755,
+		},
+		{
+			name:    "status.sh",
+			content: renderStatusScript(layout.Instance, opts.Package.ID(), composeFile),
+			mode:    0o755,
+		},
+		{
+			name:    "README.txt",
+			content: renderDeliveryReadme(opts.Package, layout.Instance, arch, composeFile, opts.IncludeImages, bundledImages),
+			mode:    0o644,
+		},
+	}
+
+	for _, sc := range scripts {
+		bf, err := writeBundleBytes(dir, sc.name, []byte(sc.content), sc.mode)
+		if err != nil {
+			return BundleSummary{}, err
+		}
+		filesByRel[sc.name] = bf
+	}
+
+	// Build SHA256SUMS covering every other file in deterministic sorted order.
+	sumPaths := make([]string, 0, len(filesByRel))
+	for rel := range filesByRel {
+		sumPaths = append(sumPaths, rel)
+	}
+	sort.Strings(sumPaths)
+
+	var sumBuf bytes.Buffer
+	for _, rel := range sumPaths {
+		fmt.Fprintf(&sumBuf, "%s  %s\n", filesByRel[rel].SHA256, rel)
+	}
+	sumsFile, err := writeBundleBytes(dir, "SHA256SUMS", sumBuf.Bytes(), 0o644)
+	if err != nil {
+		return BundleSummary{}, err
+	}
+	filesByRel["SHA256SUMS"] = sumsFile
+
+	allPaths := make([]string, 0, len(filesByRel))
+	for rel := range filesByRel {
+		allPaths = append(allPaths, rel)
+	}
+	sort.Strings(allPaths)
+
+	fileList := make([]BundleFile, 0, len(allPaths))
+	for _, rel := range allPaths {
+		fileList = append(fileList, filesByRel[rel])
+	}
+
+	return BundleSummary{
+		Instance:  layout.Instance,
+		PackageID: opts.Package.ID(),
+		Arch:      arch,
+		Files:     fileList,
+		Images:    bundledImages,
+	}, nil
+}
+
+func toBundleRelPath(layout deploy.Layout, renderedPath string) (string, error) {
+	p := strings.ReplaceAll(strings.TrimSpace(renderedPath), "\\", "/")
+	var rel string
+	switch {
+	case strings.HasPrefix(p, layout.Shared+"/"):
+		rel = "shared/" + strings.TrimPrefix(p, layout.Shared+"/")
+	case strings.HasPrefix(p, layout.Release+"/"):
+		rel = strings.TrimPrefix(p, layout.Release+"/")
+	case strings.HasPrefix(p, layout.Base+"/"):
+		rel = strings.TrimPrefix(p, layout.Base+"/")
+	default:
+		rel = strings.TrimPrefix(p, "./")
+	}
+	rel = path.Clean(rel)
+	rel = strings.TrimPrefix(rel, "./")
+	if rel == "" || rel == "." || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "../") || strings.Contains(rel, "/../") {
+		return "", fmt.Errorf("deliver: invalid bundle relative path %q (from %q)", rel, renderedPath)
+	}
+	return rel, nil
+}
+
+func validateInstanceName(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New("deliver: instance name must not be empty")
+	}
+	if strings.ContainsAny(name, "/\\\r\n\x00") || strings.Contains(name, "..") {
+		return fmt.Errorf("deliver: invalid instance name %q", name)
+	}
+	return nil
+}
+
+func parseFileMode(modeStr string, fallback os.FileMode) os.FileMode {
+	s := strings.TrimSpace(modeStr)
+	if s == "" {
+		return fallback
+	}
+	v, err := strconv.ParseUint(s, 8, 32)
+	if err != nil || v == 0 {
+		return fallback
+	}
+	return os.FileMode(v).Perm()
+}
+
+func writeBundleBytes(rootDir, relPath string, data []byte, mode os.FileMode) (BundleFile, error) {
+	target := filepath.Join(rootDir, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return BundleFile{}, fmt.Errorf("deliver: mkdir for %s: %w", relPath, err)
+	}
+	if err := os.WriteFile(target, data, mode); err != nil {
+		return BundleFile{}, fmt.Errorf("deliver: write %s: %w", relPath, err)
+	}
+	sum := sha256.Sum256(data)
+	return BundleFile{
+		RelPath: relPath,
+		Mode:    mode.Perm(),
+		SHA256:  hex.EncodeToString(sum[:]),
+		Size:    int64(len(data)),
+	}, nil
+}
+
+func copyStreamToFile(destPath string, r io.Reader, mode os.FileMode) (string, int64, error) {
+	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return "", 0, err
+	}
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(f, h), r)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return "", 0, copyErr
+	}
+	if closeErr != nil {
+		return "", 0, closeErr
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func hashAndStatFile(p string) (string, int64, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func uniqueImageRelPath(baseName string, used map[string]bool) string {
+	clean := path.Base(strings.ReplaceAll(strings.TrimSpace(baseName), "\\", "/"))
+	if clean == "" || clean == "." || clean == "/" {
+		clean = "image.tar"
+	}
+	if !strings.HasSuffix(clean, ".tar") {
+		clean += ".tar"
+	}
+	candidate := path.Join("images", clean)
+	if !used[candidate] {
+		used[candidate] = true
+		return candidate
+	}
+	stem := strings.TrimSuffix(clean, ".tar")
+	for idx := 2; ; idx++ {
+		candidate = path.Join("images", fmt.Sprintf("%s-%d.tar", stem, idx))
+		if !used[candidate] {
+			used[candidate] = true
+			return candidate
+		}
+	}
+}
+
+func extractReadinessProbe(steps []*agentv1.Step) *readinessProbe {
+	for _, s := range steps {
+		if s.GetModule() != "health.wait" {
+			continue
+		}
+		var args struct {
+			Type     string `json:"type"`
+			URL      string `json:"url"`
+			Addr     string `json:"addr"`
+			Failures int    `json:"failures"`
+		}
+		if err := json.Unmarshal(s.GetArgs(), &args); err != nil {
+			return nil
+		}
+		failures := args.Failures
+		if failures <= 0 {
+			failures = 12
+		}
+		switch args.Type {
+		case "http":
+			if strings.TrimSpace(args.URL) != "" {
+				return &readinessProbe{Type: "http", URL: strings.TrimSpace(args.URL), Failures: failures}
+			}
+		case "tcp":
+			if strings.TrimSpace(args.Addr) != "" {
+				return &readinessProbe{Type: "tcp", Addr: strings.TrimSpace(args.Addr), Failures: failures}
+			}
+		}
+	}
+	return nil
+}
+
+func renderHealthCheckFunc(probe *readinessProbe) string {
+	if probe == nil {
+		return `check_health() {
+  "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps
+}
+`
+	}
+	switch probe.Type {
+	case "http":
+		return fmt.Sprintf(`check_health() {
+  local url=%s
+  local retries=%d
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "==> curl not available; skipping HTTP readiness probe (${url})."
+    "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps
+    return 0
+  fi
+  echo "==> Waiting for HTTP readiness: ${url}"
+  for ((i=1; i<=retries; i++)); do
+    if curl -fsS --max-time 3 "${url}" >/dev/null 2>&1; then
+      echo "==> Readiness check passed."
+      return 0
+    fi
+    sleep 2
+  done
+  echo "WARNING: HTTP readiness check timed out for ${url}; inspect with ./status.sh" >&2
+  return 0
+}
+`, shellQuote(probe.URL), probe.Failures)
+	case "tcp":
+		host, port, err := net.SplitHostPort(probe.Addr)
+		if err != nil || host == "" || port == "" {
+			return `check_health() {
+  "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps
+}
+`
+		}
+		return fmt.Sprintf(`check_health() {
+  local host=%s
+  local port=%s
+  local retries=%d
+  echo "==> Waiting for TCP readiness: ${host}:${port}"
+  for ((i=1; i<=retries; i++)); do
+    if (exec 3<>"/dev/tcp/${host}/${port}") >/dev/null 2>&1; then
+      exec 3>&- 2>/dev/null || true
+      echo "==> Readiness check passed."
+      return 0
+    fi
+    sleep 2
+  done
+  echo "WARNING: TCP readiness check timed out for ${host}:${port}; inspect with ./status.sh" >&2
+  return 0
+}
+`, shellQuote(host), shellQuote(port), probe.Failures)
+	default:
+		return `check_health() {
+  "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps
+}
+`
+	}
+}
+
+const commonScriptHelpers = `require_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "ERROR: docker is not installed or not in PATH." >&2
+    exit 1
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    echo "ERROR: docker daemon is not reachable (try running with sudo)." >&2
+    exit 1
+  fi
+}
+
+detect_compose() {
+  if docker compose version >/dev/null 2>&1; then
+    COMPOSE_CMD=(docker compose)
+  elif command -v docker-compose >/dev/null 2>&1; then
+    COMPOSE_CMD=(docker-compose)
+  else
+    echo "ERROR: neither 'docker compose' plugin nor 'docker-compose' was found." >&2
+    exit 1
+  fi
+}
+
+verify_checksums() {
+  if [ ! -f "${SCRIPT_DIR}/SHA256SUMS" ]; then
+    echo "ERROR: SHA256SUMS not found in ${SCRIPT_DIR}." >&2
+    exit 1
+  fi
+  echo "==> Verifying SHA256SUMS / 校验文件完整性..."
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "${SCRIPT_DIR}" && sha256sum -c SHA256SUMS)
+  elif command -v shasum >/dev/null 2>&1; then
+    (cd "${SCRIPT_DIR}" && shasum -a 256 -c SHA256SUMS)
+  else
+    echo "ERROR: neither sha256sum nor shasum is installed." >&2
+    exit 1
+  fi
+}
+
+load_images() {
+  local loaded=0
+  if [ -d "${SCRIPT_DIR}/images" ]; then
+    shopt -s nullglob
+    for tarfile in "${SCRIPT_DIR}/images"/*.tar; do
+      echo "==> Loading offline image / 导入离线镜像: $(basename "${tarfile}")"
+      docker load -i "${tarfile}"
+      loaded=$((loaded + 1))
+    done
+    shopt -u nullglob
+  fi
+  if [ "${loaded}" -eq 0 ]; then
+    echo "==> No offline image tarballs in ./images; skipping docker load."
+  fi
+}
+
+snapshot_backup() {
+  local src="${SCRIPT_DIR}/${COMPOSE_FILE}"
+  if [ -f "${SCRIPT_DIR}/.opsx-active-compose.yml" ]; then
+    src="${SCRIPT_DIR}/.opsx-active-compose.yml"
+  fi
+  if [ ! -f "${src}" ]; then
+    return 0
+  fi
+  local ts backup_dir
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  backup_dir="${SCRIPT_DIR}/.opsx-backup/${ts}"
+  if [ -e "${backup_dir}" ]; then
+    backup_dir="${backup_dir}-$$"
+  fi
+  mkdir -p "${backup_dir}"
+  cp -p "${src}" "${backup_dir}/${COMPOSE_FILE}"
+  "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${src}" images > "${backup_dir}/images.txt" 2>/dev/null || true
+  echo "==> Snapshot saved to / 已备份当前配置至: ${backup_dir}"
+}
+
+record_active_compose() {
+  if [ -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ]; then
+    cp -p "${SCRIPT_DIR}/${COMPOSE_FILE}" "${SCRIPT_DIR}/.opsx-active-compose.yml"
+  fi
+}
+`
+
+func renderInstallScript(instance, pkgID, arch, composeFile string, probe *readinessProbe) string {
+	return fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTANCE_NAME=%s
+PACKAGE_ID=%s
+TARGET_ARCH=%s
+COMPOSE_FILE=%s
+
+%s
+%s
+echo "==> Installing ${PACKAGE_ID} (instance: ${INSTANCE_NAME}, arch: ${TARGET_ARCH})"
+require_docker
+detect_compose
+verify_checksums
+
+# If containers already exist for this instance, snapshot compose before re-applying.
+if [ -n "$("${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps -q 2>/dev/null || true)" ]; then
+  snapshot_backup
+fi
+
+load_images
+
+mkdir -p "${SCRIPT_DIR}/shared"
+cd "${SCRIPT_DIR}"
+echo "==> Starting containers / 启动容器服务..."
+"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" up -d
+record_active_compose
+check_health
+
+echo ""
+echo "==> Install complete / 安装完成 (instance: ${INSTANCE_NAME})."
+echo "    Check status: ./status.sh"
+`, shellQuote(instance), shellQuote(pkgID), shellQuote(arch), shellQuote(composeFile), commonScriptHelpers, renderHealthCheckFunc(probe))
+}
+
+func renderUpgradeScript(instance, pkgID, arch, composeFile string, probe *readinessProbe) string {
+	return fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTANCE_NAME=%s
+PACKAGE_ID=%s
+TARGET_ARCH=%s
+COMPOSE_FILE=%s
+
+%s
+%s
+echo "==> Upgrading ${PACKAGE_ID} (instance: ${INSTANCE_NAME}, arch: ${TARGET_ARCH})"
+require_docker
+detect_compose
+verify_checksums
+snapshot_backup
+load_images
+
+mkdir -p "${SCRIPT_DIR}/shared"
+cd "${SCRIPT_DIR}"
+echo "==> Applying updated compose stack / 应用更新..."
+"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" up -d --remove-orphans
+record_active_compose
+check_health
+
+echo ""
+echo "==> Upgrade complete / 升级完成 (instance: ${INSTANCE_NAME})."
+echo "    Rollback if needed: ./rollback.sh"
+`, shellQuote(instance), shellQuote(pkgID), shellQuote(arch), shellQuote(composeFile), commonScriptHelpers, renderHealthCheckFunc(probe))
+}
+
+func renderRollbackScript(instance, pkgID, composeFile string) string {
+	return fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTANCE_NAME=%s
+PACKAGE_ID=%s
+COMPOSE_FILE=%s
+BACKUP_ROOT="${SCRIPT_DIR}/.opsx-backup"
+
+require_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "ERROR: docker is not installed or not in PATH." >&2
+    exit 1
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    echo "ERROR: docker daemon is not reachable (try running with sudo)." >&2
+    exit 1
+  fi
+}
+
+detect_compose() {
+  if docker compose version >/dev/null 2>&1; then
+    COMPOSE_CMD=(docker compose)
+  elif command -v docker-compose >/dev/null 2>&1; then
+    COMPOSE_CMD=(docker-compose)
+  else
+    echo "ERROR: neither 'docker compose' plugin nor 'docker-compose' was found." >&2
+    exit 1
+  fi
+}
+
+echo "==> Rolling back ${PACKAGE_ID} (instance: ${INSTANCE_NAME})"
+require_docker
+detect_compose
+
+if [ ! -d "${BACKUP_ROOT}" ]; then
+  echo "ERROR: backup directory ${BACKUP_ROOT} not found; nothing to roll back." >&2
+  exit 1
+fi
+
+LATEST_BACKUP="$(find "${BACKUP_ROOT}" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort -r | head -n 1 || true)"
+if [ -z "${LATEST_BACKUP}" ] || [ ! -f "${LATEST_BACKUP}/${COMPOSE_FILE}" ]; then
+  echo "ERROR: no valid snapshot containing ${COMPOSE_FILE} found under ${BACKUP_ROOT}." >&2
+  exit 1
+fi
+
+echo "==> Restoring snapshot / 恢复快照: ${LATEST_BACKUP}"
+cp -p "${LATEST_BACKUP}/${COMPOSE_FILE}" "${SCRIPT_DIR}/${COMPOSE_FILE}"
+cp -p "${SCRIPT_DIR}/${COMPOSE_FILE}" "${SCRIPT_DIR}/.opsx-active-compose.yml"
+
+cd "${SCRIPT_DIR}"
+"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" up -d
+"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps
+echo "==> Rollback complete / 回滚完成."
+`, shellQuote(instance), shellQuote(pkgID), shellQuote(composeFile))
+}
+
+func renderStatusScript(instance, pkgID, composeFile string) string {
+	return fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTANCE_NAME=%s
+PACKAGE_ID=%s
+COMPOSE_FILE=%s
+
+detect_compose() {
+  if docker compose version >/dev/null 2>&1; then
+    COMPOSE_CMD=(docker compose)
+  elif command -v docker-compose >/dev/null 2>&1; then
+    COMPOSE_CMD=(docker-compose)
+  else
+    echo "ERROR: neither 'docker compose' plugin nor 'docker-compose' was found." >&2
+    exit 1
+  fi
+}
+
+detect_compose
+
+echo "=== OPSX Delivery Status ==="
+echo "Instance: ${INSTANCE_NAME}"
+echo "Package:  ${PACKAGE_ID}"
+echo "Compose:  ${SCRIPT_DIR}/${COMPOSE_FILE}"
+echo ""
+cd "${SCRIPT_DIR}"
+"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps
+echo ""
+echo "=== Recent Logs (tail 50) ==="
+"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" logs --tail=50 --no-color || true
+`, shellQuote(instance), shellQuote(pkgID), shellQuote(composeFile))
+}
+
+func renderDeliveryReadme(pkg *pkgformat.Package, instance, arch, composeFile string, includeImages bool, images []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "OPSX Standalone Application Delivery Bundle / 应用离线交付包\n")
+	fmt.Fprintf(&b, "===========================================================\n")
+	fmt.Fprintf(&b, "Package:  %s\n", pkg.ID())
+	fmt.Fprintf(&b, "Instance: %s\n", instance)
+	fmt.Fprintf(&b, "Arch:     linux/%s\n", arch)
+	fmt.Fprintf(&b, "Compose:  %s\n", composeFile)
+	fmt.Fprintf(&b, "Images:   %v\n", includeImages)
+	if len(images) > 0 {
+		b.WriteString("\nBundled Images / 随包容器镜像:\n")
+		for _, img := range images {
+			fmt.Fprintf(&b, "  - %s\n", img)
+		}
+	}
+	b.WriteString("\nContents / 包含文件:\n")
+	fmt.Fprintf(&b, "  - %s : Portable Docker Compose definition\n", composeFile)
+	b.WriteString("  - install.sh  : Verify SHA256SUMS, load offline images, start stack\n")
+	b.WriteString("  - upgrade.sh  : Verify SHA256SUMS, snapshot .opsx-backup/, load images, upgrade stack\n")
+	b.WriteString("  - rollback.sh : Restore latest .opsx-backup/ snapshot and restart stack\n")
+	b.WriteString("  - status.sh   : Show container status and recent logs\n")
+	b.WriteString("  - SHA256SUMS  : SHA-256 integrity manifest\n")
+	b.WriteString("\nUsage / 使用说明:\n")
+	b.WriteString("  1. Install / 安装启动:\n")
+	b.WriteString("       sudo ./install.sh\n")
+	b.WriteString("  2. Upgrade / 备份并升级:\n")
+	b.WriteString("       sudo ./upgrade.sh\n")
+	b.WriteString("  3. Rollback / 回滚上一版本:\n")
+	b.WriteString("       sudo ./rollback.sh\n")
+	b.WriteString("  4. Status & Logs / 查看状态与日志:\n")
+	b.WriteString("       ./status.sh\n")
+	return b.String()
+}
+
+var nonSafeNameRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+func sanitizeArtifactName(ref string) string {
+	s := strings.ToLower(strings.TrimSpace(ref))
+	s = nonSafeNameRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-.")
+	if len(s) > 80 {
+		h := sha256.Sum256([]byte(ref))
+		s = s[:64] + "-" + hex.EncodeToString(h[:6])
+	}
+	if s == "" {
+		return "image"
+	}
+	return s
+}
+
+func normalizeArch(a string) string {
+	switch strings.ToLower(strings.TrimSpace(a)) {
+	case "", "amd64", "x86_64":
+		return "amd64"
+	case "arm64", "aarch64":
+		return "arm64"
+	case "loong64", "loongarch64":
+		return "loong64"
+	default:
+		return ""
+	}
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func redactRegistryError(err error, creds []deploy.RegistryCredential) error {
+	if err == nil || len(creds) == 0 {
+		return err
+	}
+	msg := err.Error()
+	redacted := msg
+	for _, c := range creds {
+		if c.Password != "" {
+			redacted = strings.ReplaceAll(redacted, c.Password, "***")
+		}
+	}
+	if redacted == msg {
+		return err
+	}
+	return errors.New(redacted)
+}
