@@ -18,6 +18,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -107,4 +110,127 @@ func TestAgentUninstallModulePropagatesSchedulerError(t *testing.T) {
 func TestBuildUninstallCommandArgs(t *testing.T) {
 	require.Equal(t, []string{"/opt/opsx/bin/opsx-agent", "uninstall"}, buildUninstallCommandArgs("/opt/opsx/bin/opsx-agent", false))
 	require.Equal(t, []string{"/opt/opsx/bin/opsx-agent", "uninstall", "--purge-data", "--yes"}, buildUninstallCommandArgs("/opt/opsx/bin/opsx-agent", true))
+}
+
+func TestAgentUninstallModuleRejectsInvalidBinPath(t *testing.T) {
+	called := false
+	mod := NewAgentUninstallModule(func(_ context.Context, _ string, _ bool, _ time.Duration) error {
+		called = true
+		return nil
+	})
+
+	badPaths := []string{
+		"opsx-agent",
+		"./opsx-agent",
+		"sh",
+		"/bin/bash",
+		"/data/payload",
+		"/opt/opsx/../bin/opsx-agent",
+		"/opt/opsx/bin/./opsx-agent",
+		"/opt/opsx/bin//opsx-agent",
+		"   ",
+		"/opt/opsx/bin/opsx-agent --help",
+		"/opt/opsx/bin/opsx-agent\n",
+		`C:\opt\opsx\bin\opsx-agent`,
+	}
+	for _, p := range badPaths {
+		args, err := json.Marshal(map[string]string{"bin_path": p})
+		require.NoError(t, err)
+		_, err = mod.Execute(context.Background(), args, nil)
+		require.Error(t, err, "expected bin_path %q to be rejected", p)
+		require.False(t, called, "scheduler must not be called for invalid bin_path %q", p)
+	}
+}
+
+func TestDefaultScheduleUninstallSystemdRunArgsAndFailure(t *testing.T) {
+	prevLook := lookPathFn
+	prevSystemd := systemdRunFn
+	prevDetached := startDetachedShFn
+	t.Cleanup(func() {
+		lookPathFn = prevLook
+		systemdRunFn = prevSystemd
+		startDetachedShFn = prevDetached
+	})
+
+	lookPathFn = func(file string) (string, error) {
+		require.Equal(t, "systemd-run", file)
+		return "/usr/bin/systemd-run", nil
+	}
+	var calls [][]string
+	systemdRunFn = func(_ context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string(nil), args...))
+		return nil, nil
+	}
+	detachedCalled := false
+	startDetachedShFn = func(_ []string) error {
+		detachedCalled = true
+		return nil
+	}
+
+	require.NoError(t, defaultScheduleUninstall(context.Background(), "/opt/opsx/bin/opsx-agent", true, 3*time.Second))
+	require.NoError(t, defaultScheduleUninstall(context.Background(), "/opt/opsx/bin/opsx-agent", false, 2*time.Second))
+	require.False(t, detachedCalled)
+	require.Len(t, calls, 2)
+
+	first := calls[0]
+	require.Contains(t, first, "--collect")
+	require.Contains(t, first, "--on-active=3s")
+	require.Equal(t, []string{"/opt/opsx/bin/opsx-agent", "uninstall", "--purge-data", "--yes"}, first[len(first)-4:])
+	require.True(t, strings.HasPrefix(first[1], "--unit=opsx-agent-self-uninstall-"))
+	require.NotEqual(t, first[1], calls[1][1], "unit suffix must be unique per invocation")
+
+	// When systemd-run is present and fails, return the error without falling back to sh cgroup.
+	systemdRunFn = func(_ context.Context, _ ...string) ([]byte, error) {
+		return []byte("Failed to start transient service unit"), errors.New("exit status 1")
+	}
+	err := defaultScheduleUninstall(context.Background(), "/opt/opsx/bin/opsx-agent", true, 2*time.Second)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "systemd-run")
+	require.False(t, detachedCalled)
+}
+
+func TestDefaultScheduleUninstallFallbackOnlyOnErrNotFound(t *testing.T) {
+	prevLook := lookPathFn
+	prevSystemd := systemdRunFn
+	prevDetached := startDetachedShFn
+	t.Cleanup(func() {
+		lookPathFn = prevLook
+		systemdRunFn = prevSystemd
+		startDetachedShFn = prevDetached
+	})
+
+	systemdRunFn = func(_ context.Context, _ ...string) ([]byte, error) {
+		t.Fatal("systemd-run should not be invoked when LookPath fails")
+		return nil, nil
+	}
+
+	var gotShArgs []string
+	startDetachedShFn = func(shArgs []string) error {
+		gotShArgs = append([]string(nil), shArgs...)
+		return nil
+	}
+	lookPathFn = func(string) (string, error) {
+		return "", &exec.Error{Name: "systemd-run", Err: exec.ErrNotFound}
+	}
+
+	require.NoError(t, defaultScheduleUninstall(context.Background(), "/opt/opsx/bin/opsx-agent", true, 4*time.Second))
+	require.Equal(t, []string{
+		"-c",
+		`delay=$1; bin=$2; shift 2; sleep "$delay" && exec "$bin" "$@"`,
+		"_",
+		"4",
+		"/opt/opsx/bin/opsx-agent",
+		"uninstall",
+		"--purge-data",
+		"--yes",
+	}, gotShArgs)
+
+	// Non-ErrNotFound LookPath error must NOT silently fall back.
+	gotShArgs = nil
+	lookPathFn = func(string) (string, error) {
+		return "", os.ErrPermission
+	}
+	err := defaultScheduleUninstall(context.Background(), "/opt/opsx/bin/opsx-agent", false, 2*time.Second)
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.Nil(t, gotShArgs)
 }
