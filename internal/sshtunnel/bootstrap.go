@@ -225,13 +225,23 @@ func BootstrapAgent(ctx context.Context, opts BootstrapOptions) (BootstrapResult
 		}
 	}
 
+	isRoot := sshUser == "root"
 	var tmpRand [6]byte
 	_, _ = rand.Read(tmpRand[:])
-	tmpRemote := "/tmp/opsx-agent-bootstrap-" + hex.EncodeToString(tmpRand[:])
+	stageName := ".opsx-agent.stage-" + hex.EncodeToString(tmpRand[:])
+	// Stage directly inside /opt/opsx/bin (for root) or $HOME (for non-root)
+	// without executing from /tmp, which avoids false positives on HIDS/EDR
+	// rules that flag ELF execution from temporary directories.
+	stagePath := "/opt/opsx/bin/" + stageName
+	uploadPrefix := "mkdir -p /opt/opsx/bin && "
+	if !isRoot {
+		stagePath = "./" + stageName
+		uploadPrefix = ""
+	}
 	defer func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, _ = sshExec(cleanCtx, client, "rm -f "+shellQuote(tmpRemote), nil)
+		_, _ = sshExec(cleanCtx, client, "rm -f "+shellQuote(stagePath), nil)
 	}()
 
 	hasher := sha256.New()
@@ -252,8 +262,8 @@ func BootstrapAgent(ctx context.Context, opts BootstrapOptions) (BootstrapResult
 			},
 		}
 	}
-	uploadCmd := fmt.Sprintf("cat > %s && chmod 755 %s && (sha256sum %s 2>/dev/null || shasum -a 256 %s)",
-		shellQuote(tmpRemote), shellQuote(tmpRemote), shellQuote(tmpRemote), shellQuote(tmpRemote))
+	uploadCmd := fmt.Sprintf("%scat > %s && chmod 600 %s && (sha256sum %s 2>/dev/null || shasum -a 256 %s)",
+		uploadPrefix, shellQuote(stagePath), shellQuote(stagePath), shellQuote(stagePath), shellQuote(stagePath))
 	uploadOut, err := sshExec(ctx, client, uploadCmd, uploadBody)
 	if err != nil {
 		stepDone("上传 opsx-agent 二进制", false, uploadOut)
@@ -267,7 +277,6 @@ func BootstrapAgent(ctx context.Context, opts BootstrapOptions) (BootstrapResult
 	}
 	stepDone("上传 opsx-agent 二进制", true, fmt.Sprintf("来源：%s（sha256: %s…）", binSource, wantSHA[:12]))
 
-	isRoot := sshUser == "root"
 	runPriv := func(innerCmd string) (string, error) {
 		if isRoot {
 			return sshExec(ctx, client, innerCmd, nil)
@@ -280,11 +289,14 @@ func BootstrapAgent(ctx context.Context, opts BootstrapOptions) (BootstrapResult
 		return sshExec(ctx, client, "sudo -S -p '' sh -c "+shellQuote(innerCmd), strings.NewReader(opts.Password+"\n"))
 	}
 
-	// Step 3: stop any running opsx-agent before replacing the installed
-	// binary (guards against Linux ETXTBSY even with older agent binaries),
-	// then run opsx-agent install.
+	// Step 3: stop any running opsx-agent, move staged binary atomically into
+	// /opt/opsx/bin/opsx-agent, and execute install from its canonical path.
 	stepStart("安装 systemd 服务", "正在停止旧服务并写入 /opt/opsx/bin/opsx-agent 与 systemd 单元…")
-	installOut, err := runPriv("(systemctl stop opsx-agent 2>/dev/null || true) && " + shellQuote(tmpRemote) + " install")
+	installCmd := fmt.Sprintf(
+		"(systemctl stop opsx-agent 2>/dev/null || true) && mkdir -p /opt/opsx/bin && mv -f %s /opt/opsx/bin/opsx-agent && chmod 755 /opt/opsx/bin/opsx-agent && /opt/opsx/bin/opsx-agent install",
+		shellQuote(stagePath),
+	)
+	installOut, err := runPriv(installCmd)
 	if err != nil {
 		stepDone("安装 systemd 服务", false, installOut)
 		return res, fmt.Errorf("执行 opsx-agent install 失败: %w", err)
