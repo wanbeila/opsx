@@ -31,6 +31,7 @@ import {
   type DeployTargetResult,
   type NodeView,
   type RuntimeReadiness,
+  type SSHOneShotCredentials,
 } from '../api/client'
 
 interface SchemaProperty {
@@ -161,6 +162,7 @@ export default function DeployPackageModal({
   const [previewing, setPreviewing] = useState(false)
   const [deploying, setDeploying] = useState(false)
   const [ignoreSoftPreflight, setIgnoreSoftPreflight] = useState(false)
+  const [sshCreds, setSSHCreds] = useState<Record<string, SSHOneShotCredentials>>({})
 
   const nodeNameById = useMemo(() => {
     const map: Record<string, string> = {}
@@ -168,7 +170,27 @@ export default function DeployPackageModal({
     return map
   }, [nodes])
 
-  const onlineNodes = useMemo(() => nodes.filter((n) => n.status === 'online'), [nodes])
+  const deployableNodes = useMemo(
+    () => nodes.filter((n) => n.access_mode === 'ssh' || n.status === 'online'),
+    [nodes],
+  )
+
+  const needsEphemeralSSH = (n: NodeView): boolean =>
+    n.access_mode === 'ssh' && (n.ssh?.credential_mode === 'ephemeral' || !n.ssh?.has_credential)
+
+  const targetedNodes = useMemo(() => {
+    if (targetMode === 'nodes') {
+      const selected = new Set(selectedNodes)
+      return nodes.filter((n) => selected.has(n.id))
+    }
+    const g = group.trim()
+    return g ? nodes.filter((n) => n.group === g) : []
+  }, [nodes, targetMode, selectedNodes, group])
+
+  const ephemeralTargetNodes = useMemo(
+    () => targetedNodes.filter(needsEphemeralSSH),
+    [targetedNodes],
+  )
 
   useEffect(() => {
     if (!packageID) return
@@ -184,13 +206,14 @@ export default function DeployPackageModal({
     setPreview(null)
     setResults(null)
     setIgnoreSoftPreflight(false)
+    setSSHCreds({})
     listNodes()
       .then((res) => {
         const list = res.data.nodes ?? []
         setNodes(list)
-        const online = list.filter((n) => n.status === 'online')
-        if (online.length === 1) {
-          setSelectedNodes([online[0].id])
+        const ready = list.filter((n) => n.access_mode === 'ssh' || n.status === 'online')
+        if (ready.length === 1) {
+          setSelectedNodes([ready[0].id])
         }
       })
       .catch(() => undefined)
@@ -237,14 +260,66 @@ export default function DeployPackageModal({
     }
   }
 
+  const updateSSHCred = (nodeID: string, patch: Partial<SSHOneShotCredentials>) => {
+    setSSHCreds((prev) => ({
+      ...prev,
+      [nodeID]: { ...(prev[nodeID] ?? {}), ...patch },
+    }))
+  }
+
+  const collectSSHCredentials = (
+    checkNodes: NodeView[],
+  ): { creds: Record<string, SSHOneShotCredentials>; missing: NodeView[] } => {
+    const creds: Record<string, SSHOneShotCredentials> = {}
+    const missing: NodeView[] = []
+    for (const n of checkNodes) {
+      if (!needsEphemeralSSH(n)) continue
+      const entry = sshCreds[n.id] ?? {}
+      const authType = entry.auth_type ?? n.ssh?.auth_type ?? 'key'
+      if (authType === 'password') {
+        if (!entry.password) {
+          missing.push(n)
+          continue
+        }
+        creds[n.id] = { auth_type: 'password', password: entry.password }
+      } else {
+        if (!entry.private_key_pem?.trim()) {
+          missing.push(n)
+          continue
+        }
+        creds[n.id] = {
+          auth_type: 'key',
+          private_key_pem: entry.private_key_pem,
+          ...(entry.passphrase ? { passphrase: entry.passphrase } : {}),
+        }
+      }
+    }
+    return { creds, missing }
+  }
+
   const doPreview = async (checkEnv: boolean) => {
     if (!packageID) return
     const params = parseParams()
     if (!params) return
-    const nodeID = targetMode === 'nodes' ? selectedNodes[0] : onlineNodes[0]?.id ?? nodes[0]?.id
+    const nodeID =
+      targetMode === 'nodes'
+        ? selectedNodes[0]
+        : targetedNodes.find((n) => n.access_mode === 'ssh' || n.status === 'online')?.id ??
+          deployableNodes[0]?.id ??
+          nodes[0]?.id
     if (!nodeID) {
-      message.warning('预检与预览需要至少一个在线节点（请先选择节点）')
+      message.warning('预检与预览需要至少一个可用节点（在线 Agent 或 SSH 节点）')
       return
+    }
+    const targetNode = nodes.find((n) => n.id === nodeID)
+    let sshCredentials: Record<string, SSHOneShotCredentials> | undefined
+    if (checkEnv && targetNode && needsEphemeralSSH(targetNode)) {
+      const { creds, missing } = collectSSHCredentials([targetNode])
+      if (missing.length > 0) {
+        message.warning(`请先填写 SSH 临时凭据：${missing.map((n) => n.hostname).join('、')}`)
+        return
+      }
+      sshCredentials = creds
     }
     if (checkEnv) setCheckingEnv(true)
     else setPreviewing(true)
@@ -253,6 +328,7 @@ export default function DeployPackageModal({
         instance: instance.trim() || undefined,
         runtime: runtime || undefined,
         checkEnv,
+        sshCredentials,
       })
       setPreview(res.data)
       if (checkEnv) {
@@ -286,6 +362,11 @@ export default function DeployPackageModal({
       message.warning('该应用支持多实例部署，请填写实例名')
       return
     }
+    const { creds: sshCredentials, missing } = collectSSHCredentials(ephemeralTargetNodes)
+    if (missing.length > 0) {
+      message.warning(`请先填写 SSH 临时凭据：${missing.map((n) => n.hostname).join('、')}`)
+      return
+    }
     setDeploying(true)
     try {
       const res = await retryWhenApproved((id) =>
@@ -297,6 +378,7 @@ export default function DeployPackageModal({
             ...(instance.trim() ? { instance: instance.trim() } : {}),
             ...(runtime ? { runtime } : {}),
             ...(ignoreSoftPreflight ? { ignore_soft_preflight: true } : {}),
+            ...(Object.keys(sshCredentials).length > 0 ? { ssh_credentials: sshCredentials } : {}),
           },
           id,
         ),
@@ -459,9 +541,9 @@ export default function DeployPackageModal({
               <Select
                 mode="multiple"
                 placeholder={
-                  onlineNodes.length === 0
-                    ? '当前没有在线节点（请先接入并上线服务器）'
-                    : '选择目标在线节点（建议先点「环境预检」）'
+                  deployableNodes.length === 0
+                    ? '当前没有可用节点（请先接入在线 Agent 或登记 SSH 节点）'
+                    : '选择目标节点（支持在线 Agent 与 SSH 无 Agent 节点）'
                 }
                 style={{ width: '100%' }}
                 value={selectedNodes}
@@ -469,17 +551,105 @@ export default function DeployPackageModal({
                   setSelectedNodes(vals)
                   setPreview(null)
                 }}
-                options={nodes.map((n) => ({
-                  value: n.id,
-                  disabled: n.status !== 'online',
-                  label: `${n.hostname} (${n.status === 'online' ? '在线' : '离线 · 不可部署'} · ${n.id.slice(0, 8)})`,
-                }))}
+                options={nodes.map((n) => {
+                  const isSSH = n.access_mode === 'ssh'
+                  const sshCredTag =
+                    n.ssh?.credential_mode === 'stored' && n.ssh?.has_credential
+                      ? '已存凭据'
+                      : '临时凭据'
+                  return {
+                    value: n.id,
+                    disabled: !isSSH && n.status !== 'online',
+                    label: isSSH
+                      ? `${n.hostname} (SSH 无 Agent · ${sshCredTag} · ${n.id.slice(0, 8)})`
+                      : `${n.hostname} (${n.status === 'online' ? '在线' : '离线 · 不可部署'} · ${n.id.slice(0, 8)})`,
+                  }
+                })}
               />
             ) : (
               <Input placeholder="分组名（如 cloud / prod）" value={group} onChange={(e) => setGroup(e.target.value)} />
             )}
           </Col>
         </Row>
+
+        {ephemeralTargetNodes.length > 0 && (
+          <div
+            style={{
+              padding: 12,
+              borderRadius: 8,
+              border: '1px solid #bfdbfe',
+              background: '#eff6ff',
+            }}
+          >
+            <Space direction="vertical" style={{ width: '100%' }} size={10}>
+              <Typography.Text strong style={{ fontSize: 13 }}>
+                SSH 一次性凭据（临时模式节点必填，仅用于本次请求，绝不保存或写入审计日志）
+              </Typography.Text>
+              {ephemeralTargetNodes.map((n) => {
+                const entry = sshCreds[n.id] ?? {}
+                const authType = entry.auth_type ?? n.ssh?.auth_type ?? 'key'
+                return (
+                  <div
+                    key={n.id}
+                    style={{
+                      padding: 10,
+                      borderRadius: 6,
+                      background: '#ffffff',
+                      border: '1px solid #dbeafe',
+                    }}
+                  >
+                    <Space
+                      style={{ width: '100%', justifyContent: 'space-between', marginBottom: 8 }}
+                      wrap
+                    >
+                      <Space size={6}>
+                        <Typography.Text strong>{n.hostname}</Typography.Text>
+                        <Tag color="cyan">SSH 无 Agent</Tag>
+                        {n.ssh && (
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                            {n.ssh.user}@{n.ssh.host}:{n.ssh.port || 22}
+                          </Typography.Text>
+                        )}
+                      </Space>
+                      <Radio.Group
+                        size="small"
+                        optionType="button"
+                        value={authType}
+                        onChange={(e) => updateSSHCred(n.id, { auth_type: e.target.value })}
+                        options={[
+                          { value: 'key', label: '私钥' },
+                          { value: 'password', label: '密码' },
+                        ]}
+                      />
+                    </Space>
+                    {authType === 'password' ? (
+                      <Input.Password
+                        placeholder={`输入 ${n.hostname} 的 SSH 密码`}
+                        value={entry.password ?? ''}
+                        onChange={(e) => updateSSHCred(n.id, { password: e.target.value })}
+                      />
+                    ) : (
+                      <Space direction="vertical" style={{ width: '100%' }} size={6}>
+                        <Input.TextArea
+                          rows={3}
+                          placeholder={`粘贴 ${n.hostname} 的 SSH 私钥 PEM`}
+                          value={entry.private_key_pem ?? ''}
+                          onChange={(e) => updateSSHCred(n.id, { private_key_pem: e.target.value })}
+                          style={{ fontFamily: "'Courier New', monospace", fontSize: 12 }}
+                        />
+                        <Input.Password
+                          placeholder="私钥口令 Passphrase（若无留空）"
+                          value={entry.passphrase ?? ''}
+                          onChange={(e) => updateSSHCred(n.id, { passphrase: e.target.value })}
+                        />
+                      </Space>
+                    )}
+                  </div>
+                )
+              })}
+            </Space>
+          </div>
+        )}
 
         {(scope === 'instance' || !scope) && (
           <Input

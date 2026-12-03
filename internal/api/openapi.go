@@ -590,6 +590,250 @@ const openAPISpec = `{
         }
       }
     },
+    "/api/v1/nodes/{id}/ssh-compose/status": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "节点 ID",
+          "schema": { "type": "string" }
+        }
+      ],
+      "get": {
+        "tags": ["deployments"],
+        "summary": "SSH 无 Agent 节点查询 Compose 容器状态",
+        "description": "通过 SSH 在目标节点的 deploy_root/<instance> 目录执行 docker compose ps -a --format json。使用节点已存储的 SSH 凭据；若节点为 ephemeral 模式且未提供一次性凭据则返回 400。",
+        "operationId": "getNodeSSHComposeStatus",
+        "parameters": [
+          {
+            "name": "instance",
+            "in": "query",
+            "required": true,
+            "description": "实例名",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "容器实时状态列表",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "instance": { "type": "string" },
+                    "instance_dir": { "type": "string" },
+                    "containers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": { "type": "string" },
+                          "service": { "type": "string" },
+                          "state": { "type": "string" },
+                          "status": { "type": "string" },
+                          "ports": { "type": "string" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "502": {
+            "description": "SSH 连接或远端命令执行失败",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": ["deployments"],
+        "summary": "SSH 无 Agent 节点查询 Compose 容器状态（支持一次性凭据）",
+        "description": "通过 POST 请求体传入 instance 及可选一次性 SSH 凭据（避免密钥进入 URL），返回实时 docker compose ps 容器状态。",
+        "operationId": "queryNodeSSHComposeStatus",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["instance"],
+                "properties": {
+                  "instance": { "type": "string" },
+                  "auth_type": { "type": "string", "enum": ["key", "password"] },
+                  "password": { "type": "string", "writeOnly": true },
+                  "private_key_pem": { "type": "string", "writeOnly": true },
+                  "passphrase": { "type": "string", "writeOnly": true },
+                  "host_key_fp": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "容器实时状态列表",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "instance": { "type": "string" },
+                    "instance_dir": { "type": "string" },
+                    "containers": { "type": "array", "items": { "type": "object" } }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "502": {
+            "description": "SSH 连接或远端命令执行失败",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{id}/ssh-compose/logs": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "节点 ID",
+          "schema": { "type": "string" }
+        }
+      ],
+      "get": {
+        "tags": ["deployments"],
+        "summary": "SSH 无 Agent 节点查询 Compose 最近日志",
+        "description": "通过 SSH 在目标节点的 deploy_root/<instance> 目录执行 docker compose logs --no-color --tail <tail>。使用已存储凭据；ephemeral 节点未提供一次性凭据时返回 400。",
+        "operationId": "getNodeSSHComposeLogs",
+        "parameters": [
+          {
+            "name": "instance",
+            "in": "query",
+            "required": true,
+            "description": "实例名",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "required": false,
+            "description": "日志行数（默认 100，最大 2000）",
+            "schema": { "type": "integer", "default": 100 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Compose 日志内容",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "instance": { "type": "string" },
+                    "instance_dir": { "type": "string" },
+                    "logs": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "502": {
+            "description": "SSH 连接或远端命令执行失败",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": ["deployments"],
+        "summary": "SSH 无 Agent 节点查询 Compose 最近日志（支持一次性凭据）",
+        "description": "通过 POST 请求体传入 instance、tail 及可选一次性 SSH 凭据，返回脱敏后的最近 docker compose logs 输出。",
+        "operationId": "queryNodeSSHComposeLogs",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["instance"],
+                "properties": {
+                  "instance": { "type": "string" },
+                  "tail": { "type": "integer", "default": 100 },
+                  "auth_type": { "type": "string", "enum": ["key", "password"] },
+                  "password": { "type": "string", "writeOnly": true },
+                  "private_key_pem": { "type": "string", "writeOnly": true },
+                  "passphrase": { "type": "string", "writeOnly": true },
+                  "host_key_fp": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Compose 日志内容",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "instance": { "type": "string" },
+                    "instance_dir": { "type": "string" },
+                    "logs": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "502": {
+            "description": "SSH 连接或远端命令执行失败",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/nodes/{id}/logs": {
       "get": {
         "tags": ["nodes"],

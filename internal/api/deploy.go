@@ -22,19 +22,26 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"path"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/approval"
+	"github.com/suaniao-tech/opsx/internal/artifact"
+	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/catalog"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/deploy"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
+	"github.com/suaniao-tech/opsx/internal/sshdeploy"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 )
@@ -44,18 +51,58 @@ import (
 // recorded as a note on the node's deploy result.
 const defaultDeployPlatform = "linux/amd64"
 
+// sshOneShotCred carries ephemeral one-shot SSH credentials supplied for a
+// single request. It is never persisted, audited, or returned in responses.
+type sshOneShotCred struct {
+	AuthType           string `json:"auth_type,omitempty"`
+	Password           string `json:"password,omitempty"`
+	PrivateKeyPEM      string `json:"private_key_pem,omitempty"`
+	Passphrase         string `json:"passphrase,omitempty"`
+	HostKeyFP          string `json:"host_key_fp,omitempty"`
+	HostKeyFingerprint string `json:"host_key_fingerprint,omitempty"`
+}
+
+func (c sshOneShotCred) toCreds() sshOneShotCreds {
+	return sshOneShotCreds{
+		AuthType:           c.AuthType,
+		Password:           c.Password,
+		PrivateKeyPEM:      c.PrivateKeyPEM,
+		Passphrase:         c.Passphrase,
+		HostKeyFP:          c.HostKeyFP,
+		HostKeyFingerprint: c.HostKeyFingerprint,
+	}
+}
+
+// sshDeployClient abstracts *sshdeploy.Client so deploy, preview, status and
+// logs handlers can be exercised with fake SSH backends in unit tests.
+type sshDeployClient interface {
+	Close() error
+	Probe(ctx context.Context, items []pkgformat.PreflightItem) ([]sshdeploy.PreflightResult, error)
+	DeployCompose(ctx context.Context, in sshdeploy.DeployInput) error
+	ComposeStatus(ctx context.Context, instanceDir string) ([]sshdeploy.ContainerStatus, error)
+	ComposeLogs(ctx context.Context, instanceDir string, tail int) (string, error)
+	InstallDockerOnline(ctx context.Context, mirror, dataRoot string, emit func(string)) error
+}
+
+// sshDeployDialFn opens an agentless SSH deployment session; overridden in
+// unit tests to avoid real network sockets.
+var sshDeployDialFn = func(ctx context.Context, p sshdeploy.ConnParams) (sshDeployClient, string, error) {
+	return sshdeploy.Dial(ctx, p)
+}
+
 // deployRequest is the body of POST /api/v1/packages/deploy. Exactly one
 // of NodeIDs and Group selects the targets; Params overrides the package
 // parameter defaults; Instance names the task instance (required for
 // scope:instance packages, defaults to the package name otherwise).
 type deployRequest struct {
-	PackageID           string         `json:"package_id"`
-	NodeIDs             []string       `json:"node_ids"`
-	Group               string         `json:"group"`
-	Params              map[string]any `json:"params"`
-	Instance            string         `json:"instance"`
-	Runtime             string         `json:"runtime"`
-	IgnoreSoftPreflight bool           `json:"ignore_soft_preflight"`
+	PackageID           string                    `json:"package_id"`
+	NodeIDs             []string                  `json:"node_ids"`
+	Group               string                    `json:"group"`
+	Params              map[string]any            `json:"params"`
+	Instance            string                    `json:"instance"`
+	Runtime             string                    `json:"runtime"`
+	IgnoreSoftPreflight bool                      `json:"ignore_soft_preflight"`
+	SSHCredentials      map[string]sshOneShotCred `json:"ssh_credentials,omitempty"`
 }
 
 // isSoftPreflightType reports whether a preflight check is an advisory
@@ -85,12 +132,13 @@ type deployNodeResult struct {
 
 // deployPreviewRequest is the body of POST /api/v1/packages/deploy/preview.
 type deployPreviewRequest struct {
-	PackageID string         `json:"package_id"`
-	NodeID    string         `json:"node_id"`
-	Params    map[string]any `json:"params"`
-	Instance  string         `json:"instance"`
-	Runtime   string         `json:"runtime"`
-	CheckEnv  bool           `json:"check_env"`
+	PackageID      string                    `json:"package_id"`
+	NodeID         string                    `json:"node_id"`
+	Params         map[string]any            `json:"params"`
+	Instance       string                    `json:"instance"`
+	Runtime        string                    `json:"runtime"`
+	CheckEnv       bool                      `json:"check_env"`
+	SSHCredentials map[string]sshOneShotCred `json:"ssh_credentials,omitempty"`
 }
 
 // deployStepView is one rendered step of a preview response; Args is the
@@ -136,20 +184,21 @@ type deployPackage struct {
 
 // deployHandler serves POST /api/v1/packages/deploy: it reads the package
 // (manifest, lock and templates), expands the targets (explicit node_ids
-// or every node of a group) and creates one task per node through
-// CreateWithPreflight, building the systemd step sequence for the node's
-// architecture. A single node's failure — unknown node, unsupported
-// platform, missing artifact, instance lock conflict or failed preflight
-// (including an offline node) — is recorded in that node's result and does
-// not stop the remaining nodes. The response is 200 with
-// {"tasks": [{node_id, task_id, status, error, note}]}; request-level
-// problems (invalid body, unknown package, no targets, scope:instance
-// without an instance name) yield 4xx. When no task service is configured
-// the endpoint reports 501.
+// or every node of a group) and creates one task per node — using the agent
+// session for agent nodes or sshdeploy for agentless SSH nodes. A single
+// node's failure — unknown node, unsupported platform, missing artifact,
+// instance lock conflict or failed preflight (including an offline node) —
+// is recorded in that node's result and does not stop the remaining nodes.
+// The response is 200 with {"tasks": [{node_id, task_id, status, error, note}]};
+// request-level problems (invalid body, policy block, missing ephemeral SSH
+// credentials, unknown package, no targets, scope:instance without an
+// instance name) yield 4xx. When no task service is configured the endpoint
+// reports 501.
 //
-// The AuditLog middleware already records package.deploy for this route;
-// the handler must not write an audit entry itself.
-func deployHandler(svc *task.Service, st *store.Store, key seal.Key) http.HandlerFunc {
+// This route is in handlerOwnedAuditRoutes so ssh_credentials and secret
+// params never reach the audit log; deployHandler writes a redacted
+// package.deploy audit entry directly.
+func deployHandler(svc *task.Service, st *store.Store, arts *artifact.Service, key seal.Key) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -159,6 +208,11 @@ func deployHandler(svc *task.Service, st *store.Store, key seal.Key) http.Handle
 		var req deployRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		if !isDeliveryModeAllowed(r.Context(), st, "direct") {
+			writeDeployAudit(r, st, req, "", "denied")
+			writeError(w, http.StatusForbidden, "direct delivery mode is disabled by policy")
 			return
 		}
 		req.PackageID = strings.TrimSpace(req.PackageID)
@@ -188,6 +242,22 @@ func deployHandler(svc *task.Service, st *store.Store, key seal.Key) http.Handle
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// Pre-validate SSH credentials for every SSH-managed target before
+		// creating any task so ephemeral nodes without one-shot credentials
+		// fail fast with a clear 400 error.
+		sshConns := make(map[string]resolvedSSHConn)
+		for _, tgt := range targets {
+			if tgt.node == nil || tgt.node.AccessMode != store.AccessModeSSH {
+				continue
+			}
+			conn, sshSecrets, credStatus, credErr := resolveSSHConnParams(*tgt.node, key, req.SSHCredentials[tgt.node.ID])
+			if credErr != nil {
+				writeDeployAudit(r, st, req, instance, "failure")
+				writeError(w, credStatus, fmt.Sprintf("node %s: %v", tgt.node.ID, credErr))
+				return
+			}
+			sshConns[tgt.node.ID] = resolvedSSHConn{params: conn, secrets: sshSecrets}
+		}
 		if len(dp.pkg.Hooks) > 0 {
 			payload, err := approval.BindPayload("package", req.PackageID, raw)
 			if err != nil {
@@ -205,8 +275,16 @@ func deployHandler(svc *task.Service, st *store.Store, key seal.Key) http.Handle
 				results = append(results, deployNodeResult{NodeID: tgt.id, Error: "node not found"})
 				continue
 			}
+			if tgt.node.AccessMode == store.AccessModeSSH {
+				results = append(results, deployToSSHNode(
+					r.Context(), st, arts, dp, *tgt.node, sshConns[tgt.node.ID],
+					req.Params, instance, req.Runtime, creds, secrets, req.IgnoreSoftPreflight,
+				))
+				continue
+			}
 			results = append(results, deployToNode(r.Context(), svc, st, dp, *tgt.node, req.Params, instance, req.Runtime, creds, secrets, req.IgnoreSoftPreflight))
 		}
+		writeDeployAudit(r, st, req, instance, "success")
 		writeJSON(w, http.StatusOK, map[string]any{"tasks": results})
 	}
 }
@@ -215,7 +293,8 @@ func deployHandler(svc *task.Service, st *store.Store, key seal.Key) http.Handle
 // renders the package's step sequence, file contents and preflight checks
 // for one node without creating a task or writing any state. When check_env
 // is true, it additionally runs the live preflight probes on the target node
-// and returns preflight_results and preflight_ok.
+// (over gRPC for agent nodes or over sshdeploy for SSH nodes) and returns
+// preflight_results and preflight_ok.
 func deployPreviewHandler(svc *task.Service, st *store.Store, key seal.Key) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req deployPreviewRequest
@@ -270,20 +349,31 @@ func deployPreviewHandler(svc *task.Service, st *store.Store, key seal.Key) http
 		}
 		merged := mergeDeployParams(dp.pkg, arch, req.Params)
 		creds, _ := loadDeployRegistries(r.Context(), st, key, true)
-		steps, files, err := buildDeploySteps(dp.pkg, dp.lock, dp.templates, rt, deploy.BuildOptions{
-			Arch:            arch,
-			Instance:        instance,
-			Params:          merged,
-			AllowOnlinePull: true,
-			Registries:      creds,
-		})
+
+		var (
+			steps   []*agentv1.Step
+			files   []deploy.RenderedFile
+			ctxData render.ValidateContext
+		)
+		if n.AccessMode == store.AccessModeSSH && rt == "compose" {
+			steps, files, ctxData, err = buildSSHComposePlan(dp, n, arch, instance, merged, creds)
+		} else {
+			steps, files, err = buildDeploySteps(dp.pkg, dp.lock, dp.templates, rt, deploy.BuildOptions{
+				Arch:            arch,
+				Instance:        instance,
+				Params:          merged,
+				AllowOnlinePull: true,
+				Registries:      creds,
+			})
+			ctxData = deployRenderContext(dp.pkg, arch, merged, instance)
+		}
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		ctxData := deployRenderContext(dp.pkg, arch, merged, instance)
 		preflightItems := effectivePreflightItems(dp.preflight, rt, steps, false)
 		preflight := make([]deployPreflightView, 0, len(preflightItems))
+		renderedPreflight := make([]pkgformat.PreflightItem, 0, len(preflightItems))
 		for _, item := range preflightItems {
 			args, err := renderDeployPreflightArgs(item.Args, ctxData)
 			if err != nil {
@@ -291,6 +381,7 @@ func deployPreviewHandler(svc *task.Service, st *store.Store, key seal.Key) http
 				return
 			}
 			preflight = append(preflight, deployPreflightView{Type: item.Type, Args: args})
+			renderedPreflight = append(renderedPreflight, pkgformat.PreflightItem{Type: item.Type, Args: args})
 		}
 		stepViews := make([]deployStepView, 0, len(steps))
 		for _, s := range steps {
@@ -314,7 +405,31 @@ func deployPreviewHandler(svc *task.Service, st *store.Store, key seal.Key) http
 			body["note"] = "node platform unknown; defaulted to " + platform
 		}
 		if req.CheckEnv {
-			if svc == nil {
+			if n.AccessMode == store.AccessModeSSH {
+				connParams, sshSecrets, credStatus, credErr := resolveSSHConnParams(n, key, req.SSHCredentials[n.ID])
+				if credErr != nil {
+					writeError(w, credStatus, credErr.Error())
+					return
+				}
+				probeCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+				defer cancel()
+				client, _, dialErr := sshDeployDialFn(probeCtx, connParams)
+				if dialErr != nil {
+					body["preflight_ok"] = false
+					body["preflight_error"] = scrubSecretsFromMessage(dialErr.Error(), sshSecrets...)
+				} else {
+					defer client.Close()
+					sshRes, perr := client.Probe(probeCtx, renderedPreflight)
+					if perr != nil {
+						body["preflight_ok"] = false
+						body["preflight_error"] = scrubSecretsFromMessage(perr.Error(), sshSecrets...)
+					} else {
+						outcomes, allOK := convertSSHPreflightOutcomes(sshRes, sshSecrets)
+						body["preflight_ok"] = allOK
+						body["preflight_results"] = outcomes
+					}
+				}
+			} else if svc == nil {
 				body["preflight_ok"] = false
 				body["preflight_error"] = "task service not configured"
 			} else {
@@ -748,4 +863,630 @@ func checkDeployArtifacts(ctx context.Context, st *store.Store, steps []*agentv1
 		}
 	}
 	return nil
+}
+
+type resolvedSSHConn struct {
+	params  sshdeploy.ConnParams
+	secrets []string
+}
+
+func sshNodeDeployRoot(n store.Node) string {
+	if dr := strings.TrimSpace(n.SSH.DeployRoot); dr != "" {
+		return dr
+	}
+	return "/opt/apps"
+}
+
+func resolveSSHConnParams(n store.Node, master seal.Key, oneShot sshOneShotCred) (sshdeploy.ConnParams, []string, int, error) {
+	host := strings.TrimSpace(n.SSH.Host)
+	user := strings.TrimSpace(n.SSH.User)
+	if host == "" || user == "" {
+		return sshdeploy.ConnParams{}, nil, http.StatusBadRequest, errors.New("ssh node is missing host or user configuration")
+	}
+	authType, payload, hostKeyFP, status, err := resolveNodeSSHCreds(n, master, oneShot.toCreds())
+	if err != nil {
+		return sshdeploy.ConnParams{}, nil, status, err
+	}
+	port := n.SSH.Port
+	if port == 0 {
+		port = 22
+	}
+	var secrets []string
+	if payload.Password != "" {
+		secrets = append(secrets, payload.Password)
+	}
+	if payload.PrivateKeyPEM != "" {
+		secrets = append(secrets, payload.PrivateKeyPEM)
+	}
+	if payload.Passphrase != "" {
+		secrets = append(secrets, payload.Passphrase)
+	}
+	return sshdeploy.ConnParams{
+		Host:          host,
+		Port:          port,
+		User:          user,
+		AuthType:      authType,
+		Password:      payload.Password,
+		PrivateKeyPEM: payload.PrivateKeyPEM,
+		Passphrase:    payload.Passphrase,
+		HostKeyFP:     hostKeyFP,
+	}, secrets, http.StatusOK, nil
+}
+
+func convertSSHPreflightOutcomes(res []sshdeploy.PreflightResult, secrets []string) ([]task.PreflightOutcome, bool) {
+	outcomes := make([]task.PreflightOutcome, 0, len(res))
+	allOK := true
+	for _, r := range res {
+		if !r.OK {
+			allOK = false
+		}
+		var rawArgs json.RawMessage
+		if len(r.Args) > 0 {
+			if b, err := json.Marshal(r.Args); err == nil {
+				rawArgs = b
+			}
+		}
+		if len(rawArgs) == 0 {
+			rawArgs = json.RawMessage("{}")
+		}
+		outcomes = append(outcomes, task.PreflightOutcome{
+			ID:      r.ID,
+			Type:    r.Type,
+			Args:    rawArgs,
+			OK:      r.OK,
+			Message: scrubSecretsFromMessage(r.Message, secrets...),
+		})
+	}
+	return outcomes, allOK
+}
+
+// buildSSHComposePlan renders a compose package using the SSH node's
+// deploy_root/<instance> directory layout so rendered docker-compose.yml
+// volumes and uploaded config files align with sshdeploy.DeployCompose.
+func buildSSHComposePlan(
+	dp *deployPackage,
+	node store.Node,
+	arch, instance string,
+	merged map[string]any,
+	creds []deploy.RegistryCredential,
+) ([]*agentv1.Step, []deploy.RenderedFile, render.ValidateContext, error) {
+	deployRoot := sshNodeDeployRoot(node)
+	instanceDir := path.Join(deployRoot, instance)
+	sharedDir := path.Join(instanceDir, "shared")
+
+	sshCtx := render.NewValidateContext(dp.pkg, arch)
+	sshCtx.Params = merged
+	sshCtx.Instance = render.InstanceInfo{
+		Name:    instance,
+		Release: instanceDir,
+		Shared:  sharedDir,
+		Current: instanceDir,
+	}
+
+	steps, files, err := deploy.BuildComposeSteps(dp.pkg, dp.lock, dp.templates, deploy.BuildOptions{
+		Arch:            arch,
+		Instance:        instance,
+		Params:          merged,
+		Context:         &sshCtx,
+		AllowOnlinePull: true,
+		Registries:      creds,
+	})
+	if err != nil {
+		return nil, nil, sshCtx, err
+	}
+
+	layout := deploy.NewLayout(dp.pkg, instance)
+	rebasePath := func(p string) string {
+		if rest, ok := strings.CutPrefix(p, layout.Release+"/"); ok {
+			return path.Join(instanceDir, rest)
+		}
+		if rest, ok := strings.CutPrefix(p, layout.Shared+"/"); ok {
+			return path.Join(sharedDir, rest)
+		}
+		return p
+	}
+
+	rebasedFiles := make([]deploy.RenderedFile, 0, len(files))
+	for _, f := range files {
+		f.Path = rebasePath(f.Path)
+		rebasedFiles = append(rebasedFiles, f)
+	}
+	for _, s := range steps {
+		if s.GetModule() != "file.write" {
+			continue
+		}
+		var args map[string]any
+		if err := json.Unmarshal(s.GetArgs(), &args); err == nil {
+			if p, ok := args["path"].(string); ok {
+				args["path"] = rebasePath(p)
+				if raw, merr := json.Marshal(args); merr == nil {
+					s.Args = raw
+				}
+			}
+		}
+	}
+	return steps, rebasedFiles, sshCtx, nil
+}
+
+func redactStepsForStorage(steps []*agentv1.Step) []*agentv1.Step {
+	out := make([]*agentv1.Step, 0, len(steps))
+	for _, s := range steps {
+		cp := &agentv1.Step{
+			Id:             s.GetId(),
+			IdempotencyKey: s.GetIdempotencyKey(),
+			Module:         s.GetModule(),
+			Args:           s.GetArgs(),
+			TimeoutSeconds: s.GetTimeoutSeconds(),
+		}
+		if len(cp.Args) > 0 {
+			var args map[string]any
+			if err := json.Unmarshal(cp.Args, &args); err == nil {
+				changed := false
+				for k, v := range args {
+					if isSecretKey(k) {
+						if str, ok := v.(string); ok && str != "" {
+							args[k] = "***"
+							changed = true
+						}
+					}
+				}
+				if changed {
+					if raw, err := json.Marshal(args); err == nil {
+						cp.Args = raw
+					}
+				}
+			}
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
+func extractSSHDeployRegistries(steps []*agentv1.Step, allCreds []deploy.RegistryCredential) []deploy.RegistryCredential {
+	if len(allCreds) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []deploy.RegistryCredential
+	for _, s := range steps {
+		if s.GetModule() != "docker.pull" {
+			continue
+		}
+		var args struct {
+			RegistryServer string `json:"registry_server"`
+			Username       string `json:"username"`
+			Password       string `json:"password"`
+		}
+		if err := json.Unmarshal(s.GetArgs(), &args); err != nil {
+			continue
+		}
+		srv := strings.TrimSpace(args.RegistryServer)
+		if srv == "" {
+			continue
+		}
+		key := srv + "\x00" + args.Username
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, deploy.RegistryCredential{
+			Server:   srv,
+			Username: args.Username,
+			Password: args.Password,
+		})
+	}
+	return out
+}
+
+func extractSSHHealthCheck(steps []*agentv1.Step) *sshdeploy.HealthCheck {
+	for _, s := range steps {
+		if s.GetModule() != "health.wait" {
+			continue
+		}
+		var args struct {
+			Type     string   `json:"type"`
+			URL      string   `json:"url"`
+			Addr     string   `json:"addr"`
+			Command  []string `json:"command"`
+			Period   string   `json:"period"`
+			Failures int      `json:"failures"`
+		}
+		if err := json.Unmarshal(s.GetArgs(), &args); err != nil || strings.TrimSpace(args.Type) == "" {
+			continue
+		}
+		hc := &sshdeploy.HealthCheck{
+			Type:     args.Type,
+			URL:      args.URL,
+			Addr:     args.Addr,
+			Command:  args.Command,
+			Failures: args.Failures,
+		}
+		if d, err := time.ParseDuration(strings.TrimSpace(args.Period)); err == nil && d > 0 {
+			hc.Period = d
+		}
+		return hc
+	}
+	return nil
+}
+
+func collectSecretParams(merged map[string]any) []string {
+	var out []string
+	for k, v := range merged {
+		if !isSecretKey(k) {
+			continue
+		}
+		if s, ok := v.(string); ok && s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func writeDeployAudit(r *http.Request, st *store.Store, req deployRequest, instance, result string) {
+	actor := "anonymous"
+	if sess := SessionFromContext(r.Context()); sess != nil {
+		actor = sess.Username
+	}
+	fields := map[string]any{
+		"package_id":            req.PackageID,
+		"instance":              instance,
+		"runtime":               req.Runtime,
+		"node_ids":              req.NodeIDs,
+		"group":                 req.Group,
+		"ignore_soft_preflight": req.IgnoreSoftPreflight,
+		"delivery_mode":         "direct",
+	}
+	params, err := json.Marshal(fields)
+	if err != nil {
+		params = []byte("{}")
+	}
+	entry := audit.Entry{
+		Timestamp:  time.Now(),
+		Actor:      actor,
+		SourceIP:   sourceIP(r),
+		Action:     "package.deploy",
+		TargetType: "package",
+		TargetID:   req.PackageID,
+		Params:     string(params),
+		Result:     result,
+	}
+	if err := audit.Log(r.Context(), st, entry); err != nil {
+		slog.Error("api: write package deploy audit", "package_id", req.PackageID, "error", err)
+	}
+}
+
+type sshDeployJob struct {
+	taskID        string
+	node          store.Node
+	instance      string
+	conn          sshdeploy.ConnParams
+	preflight     []pkgformat.PreflightItem
+	isDockerInstall bool
+	dockerMirror  string
+	dockerDataRoot string
+	composeInput  sshdeploy.DeployInput
+	secrets       []string
+}
+
+// deployToSSHNode validates and creates a tracked store.Task for an agentless
+// SSH node, then executes preflight + deployment asynchronously while
+// streaming redacted task_events so Tasks.tsx renders live progress identically
+// to agent-based tasks.
+func deployToSSHNode(
+	ctx context.Context,
+	st *store.Store,
+	arts *artifact.Service,
+	dp *deployPackage,
+	node store.Node,
+	sshConn resolvedSSHConn,
+	params map[string]any,
+	instance string,
+	requestedRuntime string,
+	creds []deploy.RegistryCredential,
+	regSecrets []string,
+	ignoreSoftPreflight bool,
+) deployNodeResult {
+	res := deployNodeResult{NodeID: node.ID}
+	platform, fallback := nodePlatform(ctx, st, node.ID)
+	if fallback {
+		res.Note = "node platform unknown; defaulted to " + platform
+		slog.Warn("api: ssh deploy platform fallback", "node_id", node.ID, "platform", platform)
+	}
+	if !slices.Contains(dp.pkg.Platforms, platform) {
+		res.Error = fmt.Sprintf("package %s does not support platform %s", dp.pkg.ID(), platform)
+		return res
+	}
+	arch := platformArch(platform)
+	rt, err := resolveDeployRuntime(dp.pkg, arch, requestedRuntime)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	merged := mergeDeployParams(dp.pkg, arch, params)
+
+	var (
+		steps   []*agentv1.Step
+		ctxData render.ValidateContext
+		job     sshDeployJob
+	)
+	job.node = node
+	job.instance = instance
+	job.conn = sshConn.params
+
+	switch {
+	case dp.pkg.Metadata.Name == "docker-engine" && rt == "systemd":
+		installMode, _ := merged["install_mode"].(string)
+		if strings.EqualFold(strings.TrimSpace(installMode), "offline") {
+			res.Error = "SSH 无 Agent 模式暂仅支持在线镜像源安装 Docker（请将 install_mode 设为 online，或安装 Agent 后离线部署）"
+			return res
+		}
+		mirror, _ := merged["mirror"].(string)
+		if strings.TrimSpace(mirror) == "" {
+			mirror = "huaweicloud"
+		}
+		dataRoot, _ := merged["data_root"].(string)
+		if strings.TrimSpace(dataRoot) == "" {
+			dataRoot = "/data/docker"
+		}
+		rawArgs, _ := json.Marshal(map[string]any{
+			"mirror":    mirror,
+			"data_root": dataRoot,
+		})
+		steps = []*agentv1.Step{{
+			Id:     "docker.install",
+			Module: "docker.install",
+			Args:   rawArgs,
+		}}
+		ctxData = deployRenderContext(dp.pkg, arch, merged, instance)
+		job.isDockerInstall = true
+		job.dockerMirror = mirror
+		job.dockerDataRoot = dataRoot
+
+	case rt == "compose":
+		var files []deploy.RenderedFile
+		steps, files, ctxData, err = buildSSHComposePlan(dp, node, arch, instance, merged, creds)
+		if err != nil {
+			res.Error = err.Error()
+			return res
+		}
+		if err := checkDeployArtifacts(ctx, st, steps); err != nil {
+			res.Error = err.Error()
+			return res
+		}
+		var offlineArts []sshdeploy.ArtifactUpload
+		for _, s := range steps {
+			if s.GetModule() != "artifact.fetch" {
+				continue
+			}
+			var fetchArgs struct {
+				SHA256 string `json:"sha256"`
+				Dest   string `json:"dest"`
+			}
+			if err := json.Unmarshal(s.GetArgs(), &fetchArgs); err != nil {
+				res.Error = fmt.Sprintf("decode artifact.fetch args: %v", err)
+				return res
+			}
+			if arts == nil {
+				res.Error = "artifact service not configured; cannot upload offline artifacts over SSH"
+				return res
+			}
+			sha := fetchArgs.SHA256
+			name := path.Base(fetchArgs.Dest)
+			offlineArts = append(offlineArts, sshdeploy.ArtifactUpload{
+				Name:   name,
+				SHA256: sha,
+				Open: func() (io.ReadCloser, error) {
+					f, _, openErr := arts.Open(sha)
+					return f, openErr
+				},
+			})
+		}
+		job.composeInput = sshdeploy.DeployInput{
+			Instance:         instance,
+			DeployRoot:       sshNodeDeployRoot(node),
+			Files:            files,
+			OfflineArtifacts: offlineArts,
+			Registries:       extractSSHDeployRegistries(steps, creds),
+			Health:           extractSSHHealthCheck(steps),
+		}
+
+	default:
+		res.Error = "SSH 无 Agent 模式仅支持 Docker Compose 应用及 Docker 引擎在线安装（systemd 原生应用请先为节点安装 Agent）"
+		return res
+	}
+
+	items := effectivePreflightItems(dp.preflight, rt, steps, false)
+	renderedPreflight := make([]pkgformat.PreflightItem, 0, len(items))
+	for _, it := range items {
+		if ignoreSoftPreflight && isSoftPreflightType(it.Type) {
+			continue
+		}
+		args, rerr := renderDeployPreflightArgs(it.Args, ctxData)
+		if rerr != nil {
+			res.Error = rerr.Error()
+			return res
+		}
+		renderedPreflight = append(renderedPreflight, pkgformat.PreflightItem{Type: it.Type, Args: args})
+	}
+	job.preflight = renderedPreflight
+
+	allSecrets := make([]string, 0, len(sshConn.secrets)+len(regSecrets)+4)
+	allSecrets = append(allSecrets, sshConn.secrets...)
+	allSecrets = append(allSecrets, regSecrets...)
+	allSecrets = append(allSecrets, collectSecretParams(merged)...)
+	job.secrets = allSecrets
+
+	u, err := uuid.NewV7()
+	if err != nil {
+		res.Error = "generate task id failed"
+		return res
+	}
+	specBytes, err := json.Marshal(redactStepsForStorage(steps))
+	if err != nil {
+		res.Error = "encode task spec failed"
+		return res
+	}
+	now := time.Now()
+	t := store.Task{
+		ID:        u.String(),
+		NodeID:    node.ID,
+		Instance:  instance,
+		Status:    store.TaskStatusPending,
+		Spec:      specBytes,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := st.CreateTask(ctx, t); err != nil {
+		res.Error = err.Error()
+		return res
+	}
+
+	job.taskID = t.ID
+	go runSSHDeployTask(st, job)
+
+	res.TaskID = t.ID
+	res.Status = t.Status
+	return res
+}
+
+type sshTaskEventEmitter struct {
+	st      *store.Store
+	taskID  string
+	secrets []string
+	mu      sync.Mutex
+	seq     int64
+}
+
+func (e *sshTaskEventEmitter) emit(ctx context.Context, evType, stepID, msg string, exitCode int32) {
+	e.mu.Lock()
+	e.seq++
+	seq := e.seq
+	e.mu.Unlock()
+
+	rec := store.TaskEventRecord{
+		TaskID:    e.taskID,
+		StepID:    stepID,
+		Seq:       seq,
+		Type:      evType,
+		Timestamp: time.Now(),
+		Message:   scrubSecretsFromMessage(msg, e.secrets...),
+		ExitCode:  exitCode,
+	}
+	if _, err := e.st.AppendTaskEvents(ctx, []store.TaskEventRecord{rec}); err != nil {
+		slog.Error("api: append ssh deploy task event", "task_id", e.taskID, "seq", seq, "error", err)
+	}
+}
+
+func runSSHDeployTask(st *store.Store, job sshDeployJob) {
+	bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+
+	emitter := &sshTaskEventEmitter{st: st, taskID: job.taskID, secrets: job.secrets}
+	failTask := func(stepID, stepErr, summary string) {
+		if stepID != "" {
+			emitter.emit(bgCtx, "step_failed", stepID, stepErr, 1)
+		}
+		if err := st.UpdateTaskStatus(bgCtx, job.taskID, store.TaskStatusFailed, time.Now()); err != nil {
+			slog.Error("api: mark ssh deploy task failed", "task_id", job.taskID, "error", err)
+		}
+		emitter.emit(bgCtx, task.EventTaskFailed, "", summary, 1)
+	}
+
+	if err := st.UpdateTaskStatus(bgCtx, job.taskID, store.TaskStatusRunning, time.Now()); err != nil {
+		slog.Error("api: mark ssh deploy task running", "task_id", job.taskID, "error", err)
+	}
+	emitter.emit(bgCtx, task.EventTaskStarted, "", fmt.Sprintf("开始通过 SSH 在节点 %s 上部署 %s", job.node.Hostname, job.instance), 0)
+
+	emitter.emit(bgCtx, "step_started", "ssh.connect", fmt.Sprintf("连接 SSH 主机 %s:%d (%s)", job.conn.Host, job.conn.Port, job.conn.User), 0)
+	client, observedFP, err := sshDeployDialFn(bgCtx, job.conn)
+	if err != nil {
+		failTask("ssh.connect", err.Error(), "SSH 连接失败: "+err.Error())
+		return
+	}
+	defer client.Close()
+	if observedFP != "" && strings.TrimSpace(job.node.SSH.HostKeyFP) == "" {
+		cfg := job.node.SSH
+		cfg.HostKeyFP = observedFP
+		_ = st.UpdateNodeSSH(bgCtx, job.node.ID, cfg)
+	}
+	emitter.emit(bgCtx, "step_succeeded", "ssh.connect", "SSH 连接成功", 0)
+
+	if len(job.preflight) > 0 {
+		emitter.emit(bgCtx, "step_started", "preflight", fmt.Sprintf("执行 %d 项远端预检", len(job.preflight)), 0)
+		pfRes, pfErr := client.Probe(bgCtx, job.preflight)
+		if pfErr != nil {
+			failTask("preflight", pfErr.Error(), "远端预检执行失败: "+pfErr.Error())
+			return
+		}
+		var failures []string
+		for _, r := range pfRes {
+			statusTag := "OK"
+			if !r.OK {
+				statusTag = "FAIL"
+				failures = append(failures, fmt.Sprintf("%s: %s", r.ID, r.Message))
+			}
+			emitter.emit(bgCtx, "log", "preflight", fmt.Sprintf("[%s] %s: %s", statusTag, r.Type, r.Message), 0)
+		}
+		if len(failures) > 0 {
+			reason := strings.Join(failures, "; ")
+			failTask("preflight", reason, "远端预检未通过: "+reason)
+			return
+		}
+		emitter.emit(bgCtx, "step_succeeded", "preflight", "远端预检全部通过", 0)
+	}
+
+	if job.isDockerInstall {
+		emitter.emit(bgCtx, "step_started", "docker.install", fmt.Sprintf("在线安装 Docker 引擎 (mirror=%s, data_root=%s)", job.dockerMirror, job.dockerDataRoot), 0)
+		if err := client.InstallDockerOnline(bgCtx, job.dockerMirror, job.dockerDataRoot, func(line string) {
+			emitter.emit(bgCtx, "log", "docker.install", line, 0)
+		}); err != nil {
+			failTask("docker.install", err.Error(), "Docker 在线安装失败: "+err.Error())
+			return
+		}
+		emitter.emit(bgCtx, "step_succeeded", "docker.install", "Docker 引擎与 Compose v2 安装完成", 0)
+	} else {
+		var (
+			stepMu      sync.Mutex
+			currentStep string
+		)
+		in := job.composeInput
+		in.Emit = func(stepID, msg string) {
+			stepMu.Lock()
+			prev := currentStep
+			changed := stepID != currentStep
+			if changed {
+				currentStep = stepID
+			}
+			stepMu.Unlock()
+			if changed {
+				if prev != "" {
+					emitter.emit(bgCtx, "step_succeeded", prev, "步骤完成", 0)
+				}
+				emitter.emit(bgCtx, "step_started", stepID, msg, 0)
+			} else {
+				emitter.emit(bgCtx, "log", stepID, msg, 0)
+			}
+		}
+		if err := client.DeployCompose(bgCtx, in); err != nil {
+			stepMu.Lock()
+			failedStep := currentStep
+			stepMu.Unlock()
+			if failedStep == "" {
+				failedStep = "compose.up"
+			}
+			failTask(failedStep, err.Error(), "SSH Compose 部署失败: "+err.Error())
+			return
+		}
+		stepMu.Lock()
+		lastStep := currentStep
+		stepMu.Unlock()
+		if lastStep != "" {
+			emitter.emit(bgCtx, "step_succeeded", lastStep, "步骤完成", 0)
+		}
+	}
+
+	if err := st.UpdateTaskStatus(bgCtx, job.taskID, store.TaskStatusSucceeded, time.Now()); err != nil {
+		slog.Error("api: mark ssh deploy task succeeded", "task_id", job.taskID, "error", err)
+	}
+	emitter.emit(bgCtx, task.EventTaskSucceeded, "", fmt.Sprintf("实例 %s 已通过 SSH 成功部署", job.instance), 0)
 }

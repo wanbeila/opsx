@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,6 +40,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
+	"github.com/suaniao-tech/opsx/internal/sshdeploy"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 )
@@ -892,4 +894,440 @@ func TestDeployIgnoreSoftPreflightSkipsOnlySoftProbes(t *testing.T) {
 	require.False(t, seen["kernel"], "soft preflight kernel should be skipped")
 	require.True(t, seen["cgroup"], "hard preflight cgroup must still run")
 	require.True(t, seen["conflicts"], "hard preflight conflicts must still run")
+}
+
+// fakeSSHDeployClient records SSH deploy operations for unit tests without
+// opening any network sockets.
+type fakeSSHDeployClient struct {
+	mu           sync.Mutex
+	probedItems  []pkgformat.PreflightItem
+	probeResults []sshdeploy.PreflightResult
+	probeErr     error
+
+	deployInputs []sshdeploy.DeployInput
+	deployErr    error
+
+	dockerInstalls []struct {
+		mirror   string
+		dataRoot string
+	}
+	dockerErr error
+
+	statusDir string
+	statusRes []sshdeploy.ContainerStatus
+	statusErr error
+
+	logsDir  string
+	logsTail int
+	logsOut  string
+	logsErr  error
+}
+
+func (f *fakeSSHDeployClient) Close() error { return nil }
+
+func (f *fakeSSHDeployClient) Probe(_ context.Context, items []pkgformat.PreflightItem) ([]sshdeploy.PreflightResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probedItems = append(f.probedItems, items...)
+	if f.probeErr != nil {
+		return nil, f.probeErr
+	}
+	if len(f.probeResults) > 0 {
+		return f.probeResults, nil
+	}
+	res := make([]sshdeploy.PreflightResult, 0, len(items))
+	for i, it := range items {
+		res = append(res, sshdeploy.PreflightResult{
+			ID:      fmt.Sprintf("%s-%d", it.Type, i),
+			Type:    it.Type,
+			OK:      true,
+			Message: "ok",
+		})
+	}
+	return res, nil
+}
+
+func (f *fakeSSHDeployClient) DeployCompose(_ context.Context, in sshdeploy.DeployInput) error {
+	f.mu.Lock()
+	f.deployInputs = append(f.deployInputs, in)
+	err := f.deployErr
+	f.mu.Unlock()
+	if in.Emit != nil {
+		in.Emit("prepare", "准备实例目录 "+in.DeployRoot+"/"+in.Instance)
+		in.Emit("compose.up", "启动 Compose 实例 "+in.Instance)
+		in.Emit("compose.up", "Container "+in.Instance+" Started")
+	}
+	return err
+}
+
+func (f *fakeSSHDeployClient) ComposeStatus(_ context.Context, instanceDir string) ([]sshdeploy.ContainerStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.statusDir = instanceDir
+	return f.statusRes, f.statusErr
+}
+
+func (f *fakeSSHDeployClient) ComposeLogs(_ context.Context, instanceDir string, tail int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.logsDir = instanceDir
+	f.logsTail = tail
+	return f.logsOut, f.logsErr
+}
+
+func (f *fakeSSHDeployClient) InstallDockerOnline(_ context.Context, mirror, dataRoot string, emit func(string)) error {
+	f.mu.Lock()
+	f.dockerInstalls = append(f.dockerInstalls, struct {
+		mirror   string
+		dataRoot string
+	}{mirror: mirror, dataRoot: dataRoot})
+	err := f.dockerErr
+	f.mu.Unlock()
+	if emit != nil {
+		emit("安装 Docker CE (" + mirror + ")")
+		emit("Docker 27.1.0 / Compose 2.29.1 安装并启动完成")
+	}
+	return err
+}
+
+func TestDeployPreviewOnSSHNodeRunsSSHPreflight(t *testing.T) {
+	st := openTestStore(t)
+	mk := testMasterKey(t)
+	require.NoError(t, builtin.Register(context.Background(), st))
+	svc := task.NewService(st, offlineSessions{}, nil)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Tasks: svc, MasterKey: mk})
+	sess := newSession(t, st)
+
+	sshPass := "SSH-Preview-Secret!2026"
+	// Create a stored-credential SSH node.
+	w := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/nodes/ssh", map[string]any{
+		"id":              "ssh-node-1",
+		"hostname":        "edge-ssh-01",
+		"group":           "prod",
+		"host":            "10.20.0.11",
+		"port":            22,
+		"user":            "ops",
+		"auth_type":       "password",
+		"credential_mode": "stored",
+		"password":        sshPass,
+		"deploy_root":     "/srv/apps",
+	})
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+
+	fake := &fakeSSHDeployClient{}
+	var dialedConn sshdeploy.ConnParams
+	origDial := sshDeployDialFn
+	sshDeployDialFn = func(_ context.Context, p sshdeploy.ConnParams) (sshDeployClient, string, error) {
+		dialedConn = p
+		return fake, "SHA256:testfp", nil
+	}
+	t.Cleanup(func() { sshDeployDialFn = origDial })
+
+	w = postTask(t, h, sess, "/api/v1/packages/deploy/preview", map[string]any{
+		"package_id": "nginx-1.27.3-1",
+		"node_id":    "ssh-node-1",
+		"instance":   "web-edge",
+		"runtime":    "compose",
+		"params":     map[string]any{"http_port": 8088},
+		"check_env":  true,
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NotContains(t, w.Body.String(), sshPass)
+
+	var resp struct {
+		Runtime          string `json:"runtime"`
+		PreflightOK      bool   `json:"preflight_ok"`
+		PreflightResults []struct {
+			ID      string `json:"id"`
+			Type    string `json:"type"`
+			OK      bool   `json:"ok"`
+			Message string `json:"message"`
+		} `json:"preflight_results"`
+		Files []struct {
+			Path    string `json:"path"`
+			Content string `json:"content"`
+		} `json:"files"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, "compose", resp.Runtime)
+	require.True(t, resp.PreflightOK)
+	require.Equal(t, "10.20.0.11", dialedConn.Host)
+	require.Equal(t, sshPass, dialedConn.Password)
+
+	probedTypes := map[string]bool{}
+	for _, r := range resp.PreflightResults {
+		probedTypes[r.Type] = true
+		require.True(t, r.OK)
+	}
+	require.True(t, probedTypes["docker_ready"], "compose preview on SSH node must probe docker_ready")
+	require.True(t, probedTypes["port_free"], "nginx preview must probe port_free")
+	require.False(t, probedTypes["policy_manage"], "SSH agentless mode must not probe policy_manage")
+
+	// Rendered compose file must reference the SSH node's deploy_root.
+	foundCompose := false
+	for _, f := range resp.Files {
+		if strings.HasSuffix(f.Path, "/docker-compose.yml") {
+			foundCompose = true
+			require.Equal(t, "/srv/apps/web-edge/docker-compose.yml", f.Path)
+			require.Contains(t, f.Content, "/srv/apps/web-edge/shared/default.conf")
+		}
+	}
+	require.True(t, foundCompose, "expected rebased docker-compose.yml in preview files")
+}
+
+func TestDeployOnSSHNodeCreatesTaskAndStreamsEvents(t *testing.T) {
+	st := openTestStore(t)
+	mk := testMasterKey(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	require.NoError(t, builtin.Register(context.Background(), st))
+	svc := task.NewService(st, offlineSessions{}, nil)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Tasks: svc, Artifacts: arts, MasterKey: mk})
+	sess := newSession(t, st)
+	ctx := context.Background()
+
+	oneShotPass := "OneShot-SSH-TopSecret!9988"
+	regPass := "Registry-Secret-Pass!7766"
+
+	// Configure a container registry matching nginx images to verify secret redaction.
+	wReg := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/registries", map[string]any{
+		"name":     "corp-swr",
+		"server":   "swr.example.com",
+		"prefix":   "swr.example.com",
+		"username": "ci-pull",
+		"password": regPass,
+	})
+	require.Equal(t, http.StatusCreated, wReg.Code, wReg.Body.String())
+
+	// Create an ephemeral SSH node.
+	wNode := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/nodes/ssh", map[string]any{
+		"id":              "ssh-ephem-1",
+		"hostname":        "cloud-ssh-01",
+		"group":           "prod",
+		"host":            "10.30.0.21",
+		"port":            22,
+		"user":            "ubuntu",
+		"auth_type":       "password",
+		"credential_mode": "ephemeral",
+		"deploy_root":     "/opt/apps",
+	})
+	require.Equal(t, http.StatusCreated, wNode.Code, wNode.Body.String())
+
+	fake := &fakeSSHDeployClient{
+		statusRes: []sshdeploy.ContainerStatus{
+			{Name: "web-01-nginx-1", Service: "nginx", State: "running", Status: "Up 2 minutes", Ports: "0.0.0.0:8080->80/tcp"},
+		},
+		logsOut: "nginx ready password=" + oneShotPass + "\n",
+	}
+	origDial := sshDeployDialFn
+	sshDeployDialFn = func(_ context.Context, _ sshdeploy.ConnParams) (sshDeployClient, string, error) {
+		return fake, "SHA256:ephemfp", nil
+	}
+	t.Cleanup(func() { sshDeployDialFn = origDial })
+
+	// 1. Deploy nginx compose package with ignore_soft_preflight=true and one-shot ssh_credentials.
+	w := postTask(t, h, sess, "/api/v1/packages/deploy", map[string]any{
+		"package_id":            "nginx-1.27.3-1",
+		"node_ids":              []string{"ssh-ephem-1"},
+		"instance":              "web-01",
+		"runtime":               "compose",
+		"ignore_soft_preflight": true,
+		"params": map[string]any{
+			"image":     "swr.example.com/ops/nginx:1.27",
+			"http_port": 8080,
+		},
+		"ssh_credentials": map[string]any{
+			"ssh-ephem-1": map[string]any{
+				"auth_type": "password",
+				"password":  oneShotPass,
+			},
+		},
+	})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NotContains(t, w.Body.String(), oneShotPass)
+	require.NotContains(t, w.Body.String(), regPass)
+	results := decodeDeployResults(t, w)
+	require.Len(t, results, 1)
+	require.NotEmpty(t, results[0].TaskID)
+	require.Empty(t, results[0].Error)
+
+	taskID := results[0].TaskID
+	require.Eventually(t, func() bool {
+		got, err := st.GetTask(ctx, taskID)
+		return err == nil && got.Status == store.TaskStatusSucceeded
+	}, 3*time.Second, 20*time.Millisecond)
+
+	// Verify persisted task spec & events contain full lifecycle and ZERO secrets.
+	storedTask, evs, err := svc.Get(ctx, taskID)
+	require.NoError(t, err)
+	require.Equal(t, store.TaskStatusSucceeded, storedTask.Status)
+	require.NotContains(t, string(storedTask.Spec), oneShotPass)
+	require.NotContains(t, string(storedTask.Spec), regPass)
+
+	evTypes := map[string]bool{}
+	for _, ev := range evs {
+		evTypes[ev.Type] = true
+		require.NotContains(t, ev.Message, oneShotPass)
+		require.NotContains(t, ev.Message, regPass)
+	}
+	require.True(t, evTypes[task.EventTaskStarted])
+	require.True(t, evTypes["step_started"])
+	require.True(t, evTypes["step_succeeded"])
+	require.True(t, evTypes[task.EventTaskSucceeded])
+
+	// Verify ignore_soft_preflight skipped disk_free while keeping hard checks.
+	fake.mu.Lock()
+	probed := append([]pkgformat.PreflightItem(nil), fake.probedItems...)
+	deployInputs := append([]sshdeploy.DeployInput(nil), fake.deployInputs...)
+	fake.mu.Unlock()
+	seenProbes := map[string]bool{}
+	for _, p := range probed {
+		seenProbes[p.Type] = true
+	}
+	require.False(t, seenProbes["disk_free"], "soft preflight disk_free must be skipped")
+	require.True(t, seenProbes["docker_ready"], "hard preflight docker_ready must run")
+	require.True(t, seenProbes["port_free"], "hard preflight port_free must run")
+	require.Len(t, deployInputs, 1)
+	require.Equal(t, "web-01", deployInputs[0].Instance)
+	require.Equal(t, "/opt/apps", deployInputs[0].DeployRoot)
+	require.Len(t, deployInputs[0].Registries, 1)
+	require.Equal(t, "swr.example.com", deployInputs[0].Registries[0].Server)
+
+	// Verify handler-owned package.deploy audit entry has zero secrets.
+	entries, err := audit.List(ctx, st, time.Now().Add(-time.Minute), time.Now().Add(time.Minute), 0)
+	require.NoError(t, err)
+	var deployAudit *audit.StoredEntry
+	for i := range entries {
+		require.NotContains(t, entries[i].Params, oneShotPass, "audit must never contain SSH password")
+		require.NotContains(t, entries[i].Params, regPass, "audit must never contain registry password")
+		require.NotContains(t, entries[i].Params, "ssh_credentials")
+		if entries[i].Action == "package.deploy" {
+			e := entries[i]
+			deployAudit = &e
+		}
+	}
+	require.NotNil(t, deployAudit, "expected package.deploy audit entry")
+	require.Equal(t, "success", deployAudit.Result)
+	var auditParams map[string]any
+	require.NoError(t, json.Unmarshal([]byte(deployAudit.Params), &auditParams))
+	require.Equal(t, "nginx-1.27.3-1", auditParams["package_id"])
+	require.Equal(t, "web-01", auditParams["instance"])
+	require.Equal(t, "direct", auditParams["delivery_mode"])
+	require.Equal(t, true, auditParams["ignore_soft_preflight"])
+
+	// 2. Deploy docker-engine online over SSH -> calls InstallDockerOnline.
+	wDocker := postTask(t, h, sess, "/api/v1/packages/deploy", map[string]any{
+		"package_id": builtin.DockerPackageID,
+		"node_ids":   []string{"ssh-ephem-1"},
+		"params": map[string]any{
+			"install_mode": "online",
+			"mirror":       "aliyun",
+			"data_root":    "/srv/docker",
+		},
+		"ssh_credentials": map[string]any{
+			"ssh-ephem-1": map[string]any{
+				"auth_type": "password",
+				"password":  oneShotPass,
+			},
+		},
+	})
+	require.Equal(t, http.StatusOK, wDocker.Code, wDocker.Body.String())
+	dockerResults := decodeDeployResults(t, wDocker)
+	require.Len(t, dockerResults, 1)
+	require.NotEmpty(t, dockerResults[0].TaskID)
+	require.Eventually(t, func() bool {
+		got, err := st.GetTask(ctx, dockerResults[0].TaskID)
+		return err == nil && got.Status == store.TaskStatusSucceeded
+	}, 3*time.Second, 20*time.Millisecond)
+	fake.mu.Lock()
+	require.Len(t, fake.dockerInstalls, 1)
+	require.Equal(t, "aliyun", fake.dockerInstalls[0].mirror)
+	require.Equal(t, "/srv/docker", fake.dockerInstalls[0].dataRoot)
+	fake.mu.Unlock()
+
+	// 3. SSH Compose status & logs endpoints with one-shot credentials.
+	wStatus := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/nodes/ssh-ephem-1/ssh-compose/status", map[string]any{
+		"instance":  "web-01",
+		"auth_type": "password",
+		"password":  oneShotPass,
+	})
+	require.Equal(t, http.StatusOK, wStatus.Code, wStatus.Body.String())
+	require.Contains(t, wStatus.Body.String(), "web-01-nginx-1")
+
+	wLogs := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/nodes/ssh-ephem-1/ssh-compose/logs", map[string]any{
+		"instance":  "web-01",
+		"tail":      50,
+		"auth_type": "password",
+		"password":  oneShotPass,
+	})
+	require.Equal(t, http.StatusOK, wLogs.Code, wLogs.Body.String())
+	require.NotContains(t, wLogs.Body.String(), oneShotPass, "logs must scrub SSH secret")
+	require.Equal(t, 50, fake.logsTail)
+
+	// 4. Disabling direct delivery mode blocks POST /api/v1/packages/deploy with 403.
+	require.NoError(t, st.PutSetting(ctx, SettingAllowedDeliveryModes, "export_bundle"))
+	wBlocked := postTask(t, h, sess, "/api/v1/packages/deploy", map[string]any{
+		"package_id": "nginx-1.27.3-1",
+		"node_ids":   []string{"ssh-ephem-1"},
+		"instance":   "web-02",
+		"ssh_credentials": map[string]any{
+			"ssh-ephem-1": map[string]any{"auth_type": "password", "password": oneShotPass},
+		},
+	})
+	require.Equal(t, http.StatusForbidden, wBlocked.Code, wBlocked.Body.String())
+}
+
+func TestDeployRejectsEphemeralSSHNodeWithoutCredentials(t *testing.T) {
+	st := openTestStore(t)
+	mk := testMasterKey(t)
+	require.NoError(t, builtin.Register(context.Background(), st))
+	svc := task.NewService(st, offlineSessions{}, nil)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Tasks: svc, MasterKey: mk})
+	sess := newSession(t, st)
+	ctx := context.Background()
+
+	wNode := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/nodes/ssh", map[string]any{
+		"id":              "ssh-ephem-nocred",
+		"hostname":        "ephem-host",
+		"group":           "prod",
+		"host":            "10.40.0.10",
+		"port":            22,
+		"user":            "ops",
+		"auth_type":       "password",
+		"credential_mode": "ephemeral",
+	})
+	require.Equal(t, http.StatusCreated, wNode.Code, wNode.Body.String())
+
+	// Deploy without ssh_credentials -> 400 and no task created.
+	w := postTask(t, h, sess, "/api/v1/packages/deploy", map[string]any{
+		"package_id": "nginx-1.27.3-1",
+		"node_ids":   []string{"ssh-ephem-nocred"},
+		"instance":   "web-nocred",
+	})
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	require.Contains(t, strings.ToLower(w.Body.String()), "credential")
+	tasks, err := st.ListTasks(ctx, "ssh-ephem-nocred", "")
+	require.NoError(t, err)
+	require.Empty(t, tasks)
+
+	// Preview with check_env: true without ssh_credentials -> 400.
+	wPrev := postTask(t, h, sess, "/api/v1/packages/deploy/preview", map[string]any{
+		"package_id": "nginx-1.27.3-1",
+		"node_id":    "ssh-ephem-nocred",
+		"instance":   "web-nocred",
+		"check_env":  true,
+	})
+	require.Equal(t, http.StatusBadRequest, wPrev.Code, wPrev.Body.String())
+
+	// Preview without check_env does not need credentials -> 200.
+	wPrevNoCheck := postTask(t, h, sess, "/api/v1/packages/deploy/preview", map[string]any{
+		"package_id": "nginx-1.27.3-1",
+		"node_id":    "ssh-ephem-nocred",
+		"instance":   "web-nocred",
+		"check_env":  false,
+	})
+	require.Equal(t, http.StatusOK, wPrevNoCheck.Code, wPrevNoCheck.Body.String())
+
+	// GET ssh-compose/status on ephemeral node without creds -> 400.
+	wStatus := doAuthedJSON(t, h, sess, http.MethodGet, "/api/v1/nodes/ssh-ephem-nocred/ssh-compose/status?instance=web-nocred", nil)
+	require.Equal(t, http.StatusBadRequest, wStatus.Code, wStatus.Body.String())
 }

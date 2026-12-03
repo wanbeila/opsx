@@ -497,6 +497,7 @@ export interface DeployRequest {
   instance?: string
   runtime?: string
   ignore_soft_preflight?: boolean
+  ssh_credentials?: Record<string, SSHOneShotCredentials>
 }
 
 export function deployPackage(req: DeployRequest, approvalId?: string) {
@@ -531,7 +532,12 @@ export function deployPreview(
   packageID: string,
   nodeID: string,
   params?: Record<string, unknown>,
-  opts?: { instance?: string; runtime?: string; checkEnv?: boolean },
+  opts?: {
+    instance?: string
+    runtime?: string
+    checkEnv?: boolean
+    sshCredentials?: Record<string, SSHOneShotCredentials>
+  },
 ) {
   return client.post<DeployPreview>('/packages/deploy/preview', {
     package_id: packageID,
@@ -540,7 +546,69 @@ export function deployPreview(
     ...(opts?.instance ? { instance: opts.instance } : {}),
     ...(opts?.runtime ? { runtime: opts.runtime } : {}),
     ...(opts?.checkEnv ? { check_env: true } : {}),
+    ...(opts?.sshCredentials && Object.keys(opts.sshCredentials).length > 0
+      ? { ssh_credentials: opts.sshCredentials }
+      : {}),
   })
+}
+
+export interface SSHComposeContainerStatus {
+  name: string
+  service: string
+  state: string
+  status: string
+  ports: string
+}
+
+export interface SSHComposeStatusResponse {
+  instance: string
+  instance_dir: string
+  containers: SSHComposeContainerStatus[]
+}
+
+export interface SSHComposeLogsResponse {
+  instance: string
+  instance_dir: string
+  logs: string
+}
+
+export function getSSHComposeStatus(
+  nodeID: string,
+  instance: string,
+  creds?: SSHOneShotCredentials,
+) {
+  const hasOneShot = Boolean(creds && (creds.password || creds.private_key_pem))
+  if (hasOneShot) {
+    return client.post<SSHComposeStatusResponse>(
+      `/nodes/${encodeURIComponent(nodeID)}/ssh-compose/status`,
+      { instance, ...creds },
+      { timeout: 30_000 },
+    )
+  }
+  return client.get<SSHComposeStatusResponse>(
+    `/nodes/${encodeURIComponent(nodeID)}/ssh-compose/status`,
+    { params: { instance }, timeout: 30_000 },
+  )
+}
+
+export function getSSHComposeLogs(
+  nodeID: string,
+  instance: string,
+  tail = 100,
+  creds?: SSHOneShotCredentials,
+) {
+  const hasOneShot = Boolean(creds && (creds.password || creds.private_key_pem))
+  if (hasOneShot) {
+    return client.post<SSHComposeLogsResponse>(
+      `/nodes/${encodeURIComponent(nodeID)}/ssh-compose/logs`,
+      { instance, tail, ...creds },
+      { timeout: 30_000 },
+    )
+  }
+  return client.get<SSHComposeLogsResponse>(
+    `/nodes/${encodeURIComponent(nodeID)}/ssh-compose/logs`,
+    { params: { instance, tail }, timeout: 30_000 },
+  )
 }
 
 // PackageUsage is the used_by object on GET /api/v1/packages/{id}.

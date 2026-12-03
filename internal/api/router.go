@@ -261,6 +261,10 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/nodes/{id}/test-ssh", requireAction(st, "node.write", testSSHNodeHandler(st, opts.MasterKey)).ServeHTTP)
 		r.Post("/nodes/{id}/install-agent", requireAction(st, "node.write", installAgentHandler(st, opts.MasterKey, opts.SSHTunnels, opts.Enroll, opts.Artifacts, opts.DataDir)).ServeHTTP)
 		r.Post("/nodes/{id}/uninstall-agent", requireAction(st, "node.write", uninstallAgentHandler(st, opts.Tasks)).ServeHTTP)
+		r.Get("/nodes/{id}/ssh-compose/status", requireAction(st, "deployment.read", sshComposeStatusHandler(st, opts.MasterKey)).ServeHTTP)
+		r.Post("/nodes/{id}/ssh-compose/status", requireAction(st, "deployment.read", sshComposeStatusHandler(st, opts.MasterKey)).ServeHTTP)
+		r.Get("/nodes/{id}/ssh-compose/logs", requireAction(st, "deployment.read", sshComposeLogsHandler(st, opts.MasterKey)).ServeHTTP)
+		r.Post("/nodes/{id}/ssh-compose/logs", requireAction(st, "deployment.read", sshComposeLogsHandler(st, opts.MasterKey)).ServeHTTP)
 		r.Delete("/nodes/{id}", requireAction(st, "node.write", deleteNodeHandler(st)).ServeHTTP)
 		r.Post("/agents/upgrade", requireAction(st, "node.write", agentUpgradeHandler(opts.AgentUpgrade)).ServeHTTP)
 		r.Get("/nodes/{id}/facts", requireAction(st, "node.read", requireNodeScope(st, nodeFactsHandler(st))).ServeHTTP)
@@ -350,9 +354,9 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/packages/validate", requireAction(st, "package.read", validatePackageHandler(st)).ServeHTTP)
 		r.Post("/packages/build", requireAction(st, "package.upload", buildPackageHandler(opts.Packages, st, opts.MasterKey)).ServeHTTP)
 		r.Post("/packages/sign", requireAction(st, "package.upload", signPackageHandler(st, opts.MasterKey)).ServeHTTP)
-		// Batch deployment creates one preflighted task per node; the
-		// preview renders steps/files/preflight without side effects.
-		r.Post("/packages/deploy", requireAction(st, "deployment.apply", deployHandler(opts.Tasks, st, opts.MasterKey)).ServeHTTP)
+		// Batch deployment creates one preflighted task per node (agent or SSH);
+		// the preview renders steps/files/preflight without side effects.
+		r.Post("/packages/deploy", requireAction(st, "deployment.apply", deployHandler(opts.Tasks, st, opts.Artifacts, opts.MasterKey)).ServeHTTP)
 		r.Post("/packages/deploy/preview", requireAction(st, "deployment.apply", deployPreviewHandler(opts.Tasks, st, opts.MasterKey)).ServeHTTP)
 		// External OCI container registries (Huawei SWR, Harbor, etc.) for
 		// online docker.pull; opsx never stores images as a registry itself.

@@ -151,7 +151,6 @@ var auditActions = map[string]string{
 	"POST /api/v1/artifacts":                                       "artifact.upload",
 	"DELETE /api/v1/artifacts/{sha256}":                            "artifact.delete",
 	"POST /api/v1/bundles/import":                                  "bundle.import",
-	"POST /api/v1/packages/deploy":                                 "package.deploy",
 	"POST /api/v1/deployments":                                     "deployment.create",
 	"DELETE /api/v1/deployments/{id}":                              "deployment.delete",
 	"POST /api/v1/deployments/{id}/deploy":                         "deployment.deploy",
@@ -239,6 +238,12 @@ var handlerOwnedAuditRoutes = map[string]bool{
 	"POST /api/v1/nodes/{id}/test-ssh":       true,
 	"POST /api/v1/nodes/{id}/install-agent":  true,
 	"POST /api/v1/nodes/{id}/uninstall-agent": true,
+	// Deploy & preview / SSH compose inspection may carry one-shot ssh_credentials
+	// or secret params; deployHandler writes a redacted package.deploy audit entry.
+	"POST /api/v1/packages/deploy":                true,
+	"POST /api/v1/packages/deploy/preview":        true,
+	"POST /api/v1/nodes/{id}/ssh-compose/status":  true,
+	"POST /api/v1/nodes/{id}/ssh-compose/logs":    true,
 	// container registries carry pull passwords that must never be audited.
 	"POST /api/v1/registries":        true,
 	"PUT /api/v1/registries/{id}":    true,

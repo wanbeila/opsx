@@ -33,6 +33,8 @@ import {
   deploymentPreview,
   getDeployment,
   getPackage,
+  getSSHComposeLogs,
+  getSSHComposeStatus,
   listDeployments,
   listExternalServices,
   listMaintenance,
@@ -48,6 +50,8 @@ import {
   type ExternalServiceView,
   type NodeView,
   type PackageView,
+  type SSHComposeContainerStatus,
+  type SSHOneShotCredentials,
 } from '../api/client'
 import { asRecord, asStringList, yamlField } from '../lib/yamlmini'
 import { TABLE_SCROLL_Y } from '../layout'
@@ -514,6 +518,21 @@ export default function Instances() {
   const [pData, setPData] = useState<DeploymentPreview | null>(null)
   const [pLoading, setPLoading] = useState(false)
 
+  // SSH agentless compose status & logs inspector modal.
+  const [sshInspectOpen, setSSHInspectOpen] = useState(false)
+  const [sshInspectNodeId, setSSHInspectNodeId] = useState<string>('')
+  const [sshInspectInstance, setSSHInspectInstance] = useState<string>('')
+  const [sshInspectTail, setSSHInspectTail] = useState<number>(100)
+  const [sshAuthType, setSSHAuthType] = useState<'key' | 'password'>('key')
+  const [sshPassword, setSSHPassword] = useState('')
+  const [sshPrivateKey, setSSHPrivateKey] = useState('')
+  const [sshPassphrase, setSSHPassphrase] = useState('')
+  const [sshContainers, setSSHContainers] = useState<SSHComposeContainerStatus[] | null>(null)
+  const [sshInstanceDir, setSSHInstanceDir] = useState('')
+  const [sshLogs, setSSHLogs] = useState<string | null>(null)
+  const [sshStatusLoading, setSSHStatusLoading] = useState(false)
+  const [sshLogsLoading, setSSHLogsLoading] = useState(false)
+
   const refresh = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true)
     try {
@@ -598,6 +617,102 @@ export default function Instances() {
 
   const pkgById = useMemo(() => new Map(packages.map((p) => [p.id, p])), [packages])
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
+  const sshNodes = useMemo(() => nodes.filter((n) => n.access_mode === 'ssh'), [nodes])
+
+  const openSSHInspector = useCallback(
+    (nodeId: string, instanceName: string) => {
+      const target = nodeById.get(nodeId)
+      setSSHInspectNodeId(nodeId)
+      setSSHInspectInstance(instanceName)
+      setSSHInspectTail(100)
+      setSSHAuthType(target?.ssh?.auth_type ?? 'key')
+      setSSHPassword('')
+      setSSHPrivateKey('')
+      setSSHPassphrase('')
+      setSSHContainers(null)
+      setSSHInstanceDir('')
+      setSSHLogs(null)
+      setSSHInspectOpen(true)
+    },
+    [nodeById],
+  )
+
+  const buildSSHInspectCreds = (): SSHOneShotCredentials | undefined | null => {
+    const target = nodeById.get(sshInspectNodeId)
+    const needsOneShot =
+      target?.access_mode === 'ssh' &&
+      (target.ssh?.credential_mode === 'ephemeral' || !target.ssh?.has_credential)
+    if (!needsOneShot && !sshPassword && !sshPrivateKey.trim()) {
+      return undefined
+    }
+    if (sshAuthType === 'password') {
+      if (!sshPassword) {
+        message.warning('该 SSH 节点为临时凭据模式，请输入 SSH 密码')
+        return null
+      }
+      return { auth_type: 'password', password: sshPassword }
+    }
+    if (!sshPrivateKey.trim()) {
+      message.warning('该 SSH 节点为临时凭据模式，请粘贴 SSH 私钥 PEM')
+      return null
+    }
+    return {
+      auth_type: 'key',
+      private_key_pem: sshPrivateKey,
+      ...(sshPassphrase ? { passphrase: sshPassphrase } : {}),
+    }
+  }
+
+  const loadSSHComposeStatus = async () => {
+    if (!sshInspectNodeId) {
+      message.warning('请选择 SSH 节点')
+      return
+    }
+    if (!sshInspectInstance.trim()) {
+      message.warning('请输入实例名')
+      return
+    }
+    const creds = buildSSHInspectCreds()
+    if (creds === null) return
+    setSSHStatusLoading(true)
+    try {
+      const res = await getSSHComposeStatus(sshInspectNodeId, sshInspectInstance.trim(), creds)
+      setSSHContainers(res.data.containers ?? [])
+      setSSHInstanceDir(res.data.instance_dir ?? '')
+    } catch (err) {
+      notifyError(message, err, '获取 SSH 容器状态失败')
+    } finally {
+      setSSHStatusLoading(false)
+    }
+  }
+
+  const loadSSHComposeLogs = async () => {
+    if (!sshInspectNodeId) {
+      message.warning('请选择 SSH 节点')
+      return
+    }
+    if (!sshInspectInstance.trim()) {
+      message.warning('请输入实例名')
+      return
+    }
+    const creds = buildSSHInspectCreds()
+    if (creds === null) return
+    setSSHLogsLoading(true)
+    try {
+      const res = await getSSHComposeLogs(
+        sshInspectNodeId,
+        sshInspectInstance.trim(),
+        sshInspectTail,
+        creds,
+      )
+      setSSHLogs(res.data.logs ?? '')
+      setSSHInstanceDir(res.data.instance_dir ?? '')
+    } catch (err) {
+      notifyError(message, err, '获取 SSH 容器日志失败')
+    } finally {
+      setSSHLogsLoading(false)
+    }
+  }
 
   const nodeLabel = useCallback(
     (id: string) => {
@@ -1112,7 +1227,19 @@ export default function Instances() {
   ]
 
   const nodeColumns: TableProps<DeploymentView['nodes'][number]>['columns'] = [
-    { title: '节点', dataIndex: 'node_id', render: (id: string) => nodeLabel(id) },
+    {
+      title: '节点',
+      dataIndex: 'node_id',
+      render: (id: string) => {
+        const n = nodeById.get(id)
+        return (
+          <Space size={6}>
+            <span>{nodeLabel(id)}</span>
+            {n?.access_mode === 'ssh' && <Tag color="cyan">SSH 无 Agent</Tag>}
+          </Space>
+        )
+      },
+    },
     {
       title: '当前版本',
       dataIndex: 'current_version',
@@ -1159,9 +1286,47 @@ export default function Instances() {
         ),
     },
     { title: '更新时间', dataIndex: 'updated_at', width: 160, render: formatTime },
+    {
+      title: 'SSH 容器',
+      key: 'ssh_ops',
+      width: 120,
+      render: (_: unknown, row) => {
+        const n = nodeById.get(row.node_id)
+        if (n?.access_mode !== 'ssh' || !detail) return '-'
+        return (
+          <Button
+            type="link"
+            size="small"
+            style={{ padding: 0 }}
+            onClick={() => openSSHInspector(row.node_id, detail.name)}
+          >
+            状态 / 日志
+          </Button>
+        )
+      },
+    },
   ]
 
   const detailAgg = detail ? aggregateStatus(detail) : null
+  const detailSSHNodes = useMemo(() => {
+    if (!detail) return []
+    const ids = new Set<string>()
+    for (const n of detail.nodes ?? []) ids.add(n.node_id)
+    for (const id of detail.targets?.nodes ?? []) ids.add(id)
+    if (detail.targets?.group) {
+      for (const n of nodes) {
+        if (n.group === detail.targets.group) ids.add(n.id)
+      }
+    }
+    return Array.from(ids)
+      .map((id) => nodeById.get(id))
+      .filter((n): n is NodeView => Boolean(n && n.access_mode === 'ssh'))
+  }, [detail, nodes, nodeById])
+  const sshInspectNode = sshInspectNodeId ? nodeById.get(sshInspectNodeId) : undefined
+  const sshInspectNeedsCred = Boolean(
+    sshInspectNode &&
+      (sshInspectNode.ssh?.credential_mode === 'ephemeral' || !sshInspectNode.ssh?.has_credential),
+  )
   const upgradeCurrent = upgradeDep ? uniqueVersions(upgradeDep) : []
   const upgradeTargetPkg = uPkgId ? pkgById.get(uPkgId) : undefined
 
@@ -1186,6 +1351,11 @@ export default function Instances() {
           <Checkbox checked={changeOverride} onChange={(e) => setChangeOverride(e.target.checked)}>
             窗口外仍要变更
           </Checkbox>
+          {sshNodes.length > 0 && (
+            <Button onClick={() => openSSHInspector(sshNodes[0].id, '')}>
+              SSH 容器状态 / 日志
+            </Button>
+          )}
           <Button type="primary" onClick={openCreate}>
             新建实例
           </Button>
@@ -1607,6 +1777,21 @@ export default function Instances() {
                 scroll={{ y: 320 }}
               />
             </Card>
+            {detailSSHNodes.length > 0 && (
+              <Card size="small" title="SSH 无 Agent 容器状态与日志" style={{ marginBottom: 16 }}>
+                <Space wrap>
+                  {detailSSHNodes.map((n) => (
+                    <Button
+                      key={n.id}
+                      size="small"
+                      onClick={() => openSSHInspector(n.id, detail.name)}
+                    >
+                      查看 {n.hostname} 容器状态 / 日志
+                    </Button>
+                  ))}
+                </Space>
+              </Card>
+            )}
             <InstanceDriftPanel deploymentId={detail.id} />
             <Card size="small" title="参数（values）">
               <pre style={{ margin: 0, fontSize: 12, whiteSpace: 'pre-wrap' }}>
@@ -1616,6 +1801,164 @@ export default function Instances() {
           </>
         )}
       </Drawer>
+
+      {/* SSH agentless Compose status & logs modal. */}
+      <Modal
+        title="SSH 无 Agent · Docker Compose 状态与日志"
+        open={sshInspectOpen}
+        width={820}
+        onCancel={() => setSSHInspectOpen(false)}
+        footer={[
+          <Button key="status" type="primary" loading={sshStatusLoading} onClick={() => void loadSSHComposeStatus()}>
+            刷新容器状态
+          </Button>,
+          <Button key="logs" loading={sshLogsLoading} onClick={() => void loadSSHComposeLogs()}>
+            拉取最近日志
+          </Button>,
+          <Button key="close" onClick={() => setSSHInspectOpen(false)}>
+            关闭
+          </Button>,
+        ]}
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size={12}>
+          <Space wrap style={{ width: '100%' }}>
+            <Select
+              placeholder="选择 SSH 节点"
+              style={{ width: 280 }}
+              value={sshInspectNodeId || undefined}
+              onChange={(val) => {
+                setSSHInspectNodeId(val)
+                const n = nodeById.get(val)
+                if (n?.ssh?.auth_type) setSSHAuthType(n.ssh.auth_type)
+                setSSHContainers(null)
+                setSSHLogs(null)
+              }}
+              options={sshNodes.map((n) => ({
+                value: n.id,
+                label: `${n.hostname} (${n.ssh?.host ?? n.last_addr})`,
+              }))}
+            />
+            <Input
+              placeholder="实例名（如 nginx-prod）"
+              style={{ width: 220 }}
+              value={sshInspectInstance}
+              onChange={(e) => setSSHInspectInstance(e.target.value)}
+            />
+            <InputNumber
+              min={10}
+              max={2000}
+              addonBefore="日志行数"
+              style={{ width: 170 }}
+              value={sshInspectTail}
+              onChange={(v) => setSSHInspectTail(v ?? 100)}
+            />
+          </Space>
+
+          {sshInspectNeedsCred && (
+            <div
+              style={{
+                padding: 10,
+                borderRadius: 6,
+                border: '1px solid #bfdbfe',
+                background: '#eff6ff',
+              }}
+            >
+              <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                <Space style={{ width: '100%', justifyContent: 'space-between' }} wrap>
+                  <Typography.Text strong style={{ fontSize: 12 }}>
+                    一次性 SSH 凭据（临时模式节点必填，仅用于本次查询，不落盘不入审计）
+                  </Typography.Text>
+                  <Radio.Group
+                    size="small"
+                    optionType="button"
+                    value={sshAuthType}
+                    onChange={(e) => setSSHAuthType(e.target.value)}
+                    options={[
+                      { value: 'key', label: '私钥' },
+                      { value: 'password', label: '密码' },
+                    ]}
+                  />
+                </Space>
+                {sshAuthType === 'password' ? (
+                  <Input.Password
+                    placeholder="输入 SSH 密码"
+                    value={sshPassword}
+                    onChange={(e) => setSSHPassword(e.target.value)}
+                  />
+                ) : (
+                  <Space direction="vertical" style={{ width: '100%' }} size={6}>
+                    <Input.TextArea
+                      rows={3}
+                      placeholder="粘贴 SSH 私钥 PEM"
+                      value={sshPrivateKey}
+                      onChange={(e) => setSSHPrivateKey(e.target.value)}
+                      style={{ fontFamily: 'var(--mono)', fontSize: 12 }}
+                    />
+                    <Input.Password
+                      placeholder="私钥口令 Passphrase（可选）"
+                      value={sshPassphrase}
+                      onChange={(e) => setSSHPassphrase(e.target.value)}
+                    />
+                  </Space>
+                )}
+              </Space>
+            </div>
+          )}
+
+          {sshInstanceDir && (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              远端目录：<Typography.Text code>{sshInstanceDir}</Typography.Text>
+            </Typography.Text>
+          )}
+
+          {sshContainers !== null && (
+            <Table
+              rowKey={(r) => r.name || r.service}
+              size="small"
+              pagination={false}
+              dataSource={sshContainers}
+              locale={{ emptyText: '该实例目录下暂无容器' }}
+              columns={[
+                { title: '容器名', dataIndex: 'name' },
+                { title: '服务', dataIndex: 'service', width: 120 },
+                {
+                  title: '状态',
+                  dataIndex: 'state',
+                  width: 100,
+                  render: (s: string) => (
+                    <Tag color={s === 'running' ? 'success' : s === 'exited' ? 'error' : 'default'}>
+                      {s || '-'}
+                    </Tag>
+                  ),
+                },
+                { title: '详情', dataIndex: 'status' },
+                { title: '端口映射', dataIndex: 'ports', render: (v: string) => v || '-' },
+              ]}
+            />
+          )}
+
+          {sshLogs !== null && (
+            <Card size="small" title={`docker compose logs --tail ${sshInspectTail}`}>
+              <pre
+                style={{
+                  margin: 0,
+                  maxHeight: 320,
+                  overflow: 'auto',
+                  fontSize: 12,
+                  whiteSpace: 'pre-wrap',
+                  fontFamily: 'var(--mono)',
+                  background: '#0f172a',
+                  color: '#e2e8f0',
+                  padding: 12,
+                  borderRadius: 6,
+                }}
+              >
+                {sshLogs.trim() || '(无日志输出)'}
+              </pre>
+            </Card>
+          )}
+        </Space>
+      </Modal>
     </div>
   )
 }

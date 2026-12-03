@@ -23,7 +23,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"path"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,9 +34,11 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/suaniao-tech/opsx/internal/authz"
+	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/env"
 	"github.com/suaniao-tech/opsx/internal/external"
+	"github.com/suaniao-tech/opsx/internal/sshdeploy"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -692,6 +697,172 @@ func deploymentPreviewHandler(svc *deployment.Service) http.HandlerFunc {
 			"preflight":         preflight,
 			"overwritten_drift": overwritten,
 			"applied_patches":   applied,
+		})
+	}
+}
+
+var sshComposeInstanceRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+
+type sshComposeQueryRequest struct {
+	Instance           string `json:"instance"`
+	Tail               int    `json:"tail"`
+	AuthType           string `json:"auth_type"`
+	Password           string `json:"password"`
+	PrivateKeyPEM      string `json:"private_key_pem"`
+	Passphrase         string `json:"passphrase"`
+	HostKeyFP          string `json:"host_key_fp"`
+	HostKeyFingerprint string `json:"host_key_fingerprint"`
+}
+
+func parseSSHComposeQuery(r *http.Request) (instance string, tail int, oneShot sshOneShotCred, err error) {
+	instance = strings.TrimSpace(r.URL.Query().Get("instance"))
+	if rawTail := strings.TrimSpace(r.URL.Query().Get("tail")); rawTail != "" {
+		v, perr := strconv.Atoi(rawTail)
+		if perr != nil || v <= 0 {
+			return "", 0, sshOneShotCred{}, errors.New("tail must be a positive integer")
+		}
+		tail = v
+	}
+	if r.Method == http.MethodPost && r.Body != nil {
+		raw, rerr := io.ReadAll(r.Body)
+		if rerr != nil {
+			return "", 0, sshOneShotCred{}, errors.New("invalid request body")
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			var req sshComposeQueryRequest
+			if jerr := json.Unmarshal(raw, &req); jerr != nil {
+				return "", 0, sshOneShotCred{}, errors.New("invalid request body")
+			}
+			if strings.TrimSpace(req.Instance) != "" {
+				instance = strings.TrimSpace(req.Instance)
+			}
+			if req.Tail > 0 {
+				tail = req.Tail
+			}
+			oneShot = sshOneShotCred{
+				AuthType:           req.AuthType,
+				Password:           req.Password,
+				PrivateKeyPEM:      req.PrivateKeyPEM,
+				Passphrase:         req.Passphrase,
+				HostKeyFP:          req.HostKeyFP,
+				HostKeyFingerprint: req.HostKeyFingerprint,
+			}
+		}
+	}
+	if instance == "" {
+		return "", 0, sshOneShotCred{}, errors.New("instance is required")
+	}
+	if !sshComposeInstanceRe.MatchString(instance) {
+		return "", 0, sshOneShotCred{}, errors.New("invalid instance name")
+	}
+	if tail <= 0 {
+		tail = 100
+	} else if tail > 2000 {
+		tail = 2000
+	}
+	return instance, tail, oneShot, nil
+}
+
+func resolveSSHComposeTarget(
+	w http.ResponseWriter,
+	r *http.Request,
+	st *store.Store,
+	master seal.Key,
+) (instance, instanceDir string, tail int, conn sshdeploy.ConnParams, secrets []string, ok bool) {
+	id := chi.URLParam(r, "id")
+	n, err := st.GetNode(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "node not found")
+		return "", "", 0, sshdeploy.ConnParams{}, nil, false
+	}
+	if err != nil {
+		slog.Error("api: get node for ssh compose", "id", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal error")
+		return "", "", 0, sshdeploy.ConnParams{}, nil, false
+	}
+	if !hideOutOfScope(w, r, st, n.Group) {
+		return "", "", 0, sshdeploy.ConnParams{}, nil, false
+	}
+	if n.AccessMode != store.AccessModeSSH {
+		writeError(w, http.StatusBadRequest, "node is not an SSH-managed node")
+		return "", "", 0, sshdeploy.ConnParams{}, nil, false
+	}
+	instance, tail, oneShot, err := parseSSHComposeQuery(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return "", "", 0, sshdeploy.ConnParams{}, nil, false
+	}
+	conn, secrets, status, err := resolveSSHConnParams(n, master, oneShot)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return "", "", 0, sshdeploy.ConnParams{}, nil, false
+	}
+	instanceDir = path.Join(sshNodeDeployRoot(n), instance)
+	return instance, instanceDir, tail, conn, secrets, true
+}
+
+// sshComposeStatusHandler serves GET/POST /api/v1/nodes/{id}/ssh-compose/status:
+// connects over SSH to inspect live `docker compose ps` status for an instance
+// deployed on an agentless SSH node. POST allows supplying one-shot credentials
+// for ephemeral nodes without exposing secrets in query strings.
+func sshComposeStatusHandler(st *store.Store, master seal.Key) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		instance, instanceDir, _, conn, secrets, ok := resolveSSHComposeTarget(w, r, st, master)
+		if !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		defer cancel()
+		client, _, err := sshDeployDialFn(ctx, conn)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, scrubSecretsFromMessage(err.Error(), secrets...))
+			return
+		}
+		defer client.Close()
+
+		containers, err := client.ComposeStatus(ctx, instanceDir)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, scrubSecretsFromMessage(err.Error(), secrets...))
+			return
+		}
+		if containers == nil {
+			containers = []sshdeploy.ContainerStatus{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"instance":     instance,
+			"instance_dir": instanceDir,
+			"containers":   containers,
+		})
+	}
+}
+
+// sshComposeLogsHandler serves GET/POST /api/v1/nodes/{id}/ssh-compose/logs:
+// connects over SSH to fetch recent `docker compose logs` for an instance
+// deployed on an agentless SSH node.
+func sshComposeLogsHandler(st *store.Store, master seal.Key) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		instance, instanceDir, tail, conn, secrets, ok := resolveSSHComposeTarget(w, r, st, master)
+		if !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		defer cancel()
+		client, _, err := sshDeployDialFn(ctx, conn)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, scrubSecretsFromMessage(err.Error(), secrets...))
+			return
+		}
+		defer client.Close()
+
+		logs, err := client.ComposeLogs(ctx, instanceDir, tail)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, scrubSecretsFromMessage(err.Error(), secrets...))
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"instance":     instance,
+			"instance_dir": instanceDir,
+			"logs":         scrubSecretsFromMessage(logs, secrets...),
 		})
 	}
 }
