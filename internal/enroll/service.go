@@ -25,6 +25,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 
@@ -138,9 +139,10 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 	}
 
 	// 4. Determine the node ID: if an offline/stopped/pending node matches
-	// the exact same machine (same role, machine-id, hostname, and overlapping
-	// MACs), reuse its node ID in place instead of spawning duplicate rows.
-	reenrollID, err := s.findReenrollNode(ctx, role, req.Identity)
+	// the exact same machine, or an existing SSH-only node in the same group
+	// is transitioning to agent mode, reuse its node ID in place instead of
+	// spawning duplicate rows.
+	reenrollID, err := s.findReenrollNode(ctx, role, tok.Group, req.Identity)
 	if err != nil {
 		return JoinResponse{}, err
 	}
@@ -209,26 +211,61 @@ func (s *Service) Join(ctx context.Context, req JoinRequest) (JoinResponse, erro
 	}, nil
 }
 
-// findReenrollNode returns the ID of an existing non-online node that belongs
-// to the exact same machine (same role, machine-id, hostname, and intersecting
-// NIC MACs). Cloned VMs with a different hostname or active online nodes are
-// never matched so clone detection continues to warn cleanly.
-func (s *Service) findReenrollNode(ctx context.Context, role pki.Role, f identity.Features) (string, error) {
-	if strings.TrimSpace(f.MachineID) == "" || strings.TrimSpace(f.Hostname) == "" {
+// findReenrollNode returns the ID of an existing node to reuse in place:
+//  1. A non-online node belonging to the exact same machine (same role,
+//     machine-id, hostname, and intersecting NIC MACs). Cloned VMs with a
+//     different hostname or active online agent nodes are never matched so
+//     clone detection continues to warn cleanly.
+//  2. An existing SSH-only node (AccessModeSSH and empty CertSerial) in the
+//     same group, even when StatusOnline (test-ssh marks SSH nodes online
+//     without an agent), matched by MachineID, Hostname, or SSH.Host IP.
+func (s *Service) findReenrollNode(ctx context.Context, role pki.Role, group string, f identity.Features) (string, error) {
+	hasMachineID := strings.TrimSpace(f.MachineID) != ""
+	hasHostname := strings.TrimSpace(f.Hostname) != ""
+	if !hasMachineID && !hasHostname && len(f.IPs) == 0 {
 		return "", nil
 	}
 	nodes, err := s.Store.ListNodes(ctx)
 	if err != nil {
 		return "", err
 	}
+
+	// Pass 1: exact same non-online machine re-enrollment.
+	if hasMachineID && hasHostname {
+		for _, n := range nodes {
+			if n.Role != role || n.Status == store.StatusOnline {
+				continue
+			}
+			if n.Identity.MachineID != f.MachineID || n.Hostname != f.Hostname {
+				continue
+			}
+			if len(n.Identity.MACs) > 0 && len(f.MACs) > 0 && !slicesIntersect(n.Identity.MACs, f.MACs) {
+				continue
+			}
+			denied, derr := s.Store.IsDenied(ctx, n.ID)
+			if derr != nil {
+				return "", derr
+			}
+			if denied {
+				continue
+			}
+			return n.ID, nil
+		}
+	}
+
+	// Pass 2: existing SSH-only node (no agent cert yet) in the same group
+	// upgrading from ssh → agent mode, including StatusOnline SSH nodes.
 	for _, n := range nodes {
-		if n.Role != role || n.Status == store.StatusOnline {
+		if n.Role != role || n.Group != group {
 			continue
 		}
-		if n.Identity.MachineID != f.MachineID || n.Hostname != f.Hostname {
+		if n.AccessMode != store.AccessModeSSH || n.CertSerial != "" {
 			continue
 		}
-		if len(n.Identity.MACs) > 0 && len(f.MACs) > 0 && !slicesIntersect(n.Identity.MACs, f.MACs) {
+		matched := (n.Identity.MachineID != "" && hasMachineID && n.Identity.MachineID == f.MachineID) ||
+			(n.Hostname != "" && hasHostname && n.Hostname == f.Hostname) ||
+			sshHostMatchesFeatures(n.SSH.Host, f)
+		if !matched {
 			continue
 		}
 		denied, derr := s.Store.IsDenied(ctx, n.ID)
@@ -241,6 +278,35 @@ func (s *Service) findReenrollNode(ctx context.Context, role pki.Role, f identit
 		return n.ID, nil
 	}
 	return "", nil
+}
+
+func sshHostMatchesFeatures(sshHost string, f identity.Features) bool {
+	host := strings.TrimSpace(sshHost)
+	if host == "" {
+		return false
+	}
+	if f.Hostname != "" && strings.EqualFold(host, strings.TrimSpace(f.Hostname)) {
+		return true
+	}
+	hostIP := net.ParseIP(host)
+	for _, raw := range f.IPs {
+		addr := strings.TrimSpace(raw)
+		if ipOnly, _, ok := strings.Cut(addr, "/"); ok {
+			addr = strings.TrimSpace(ipOnly)
+		}
+		if addr == "" {
+			continue
+		}
+		if strings.EqualFold(addr, host) {
+			return true
+		}
+		if hostIP != nil {
+			if ip := net.ParseIP(addr); ip != nil && ip.Equal(hostIP) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func slicesIntersect(a, b []string) bool {

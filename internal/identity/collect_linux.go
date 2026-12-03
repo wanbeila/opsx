@@ -61,6 +61,9 @@ func Collect() (Features, error) {
 	}
 	f.DiskSerials = serials
 
+	// non-loopback host IPs (best-effort, used to match pre-registered SSH nodes)
+	f.IPs = collectIPs()
+
 	return f, nil
 }
 

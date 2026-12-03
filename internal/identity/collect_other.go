@@ -26,5 +26,6 @@ func Collect() (Features, error) {
 	if h, err := os.Hostname(); err == nil {
 		f.Hostname = h
 	}
+	f.IPs = collectIPs()
 	return f, nil
 }

@@ -231,7 +231,7 @@ func (s *Store) ReenrollNode(ctx context.Context, n Node) error {
 		return fmt.Errorf("store: marshal identity: %w", err)
 	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE nodes SET hostname = ?, role = ?, group_name = ?, relay_group = ?,
+		`UPDATE nodes SET hostname = COALESCE(NULLIF(?, ''), hostname), role = ?, group_name = ?, relay_group = ?,
 		 identity = ?, cert_serial = ?, cert_not_after = ?, status = ?,
 		 agent_version = ?, access_mode = ?, suspected_copy = 0, outdated = 0
 		 WHERE id = ?`,

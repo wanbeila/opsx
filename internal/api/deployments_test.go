@@ -629,3 +629,52 @@ runtimes:
 	require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
 	require.NotContains(t, w.Body.String(), "http-secret-token", "list response must not echo the secret")
 }
+
+func TestDeploymentRejectsSSHNodesAndEnforcesDirectPolicy(t *testing.T) {
+	st := openTestStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	v1 := putDeploymentTestPackage(t, st, arts, "policyapp", "1.0.0", "true")
+	v2 := putDeploymentTestPackage(t, st, arts, "policyapp", "2.0.0", "true")
+	h, _, _ := newDeploymentTestRouter(t, st, offlineSessions{})
+	sess := newSession(t, st)
+	ctx := context.Background()
+
+	agentNode := testAPINode("node-agent-1", store.StatusOnline, "agent-grp")
+	createTestNode(t, st, agentNode)
+
+	sshNode := testAPINode("node-ssh-1", store.StatusOnline, "ssh-grp")
+	sshNode.AccessMode = store.AccessModeSSH
+	sshNode.SSH = store.NodeSSHConfig{Host: "10.60.0.10", Port: 22, User: "root"}
+	createTestNode(t, st, sshNode)
+
+	// Creating deployment targeting an SSH-only node by explicit node ID yields 400.
+	w := postTask(t, h, sess, "/api/v1/deployments",
+		deploymentCreateBody("ssh-explicit", v1, map[string]any{"nodes": []string{"node-ssh-1"}}))
+	require.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+	require.Contains(t, w.Body.String(), "SSH 无 Agent 节点不支持托管部署实例编排")
+
+	// Creating deployment targeting a group containing an SSH-only node yields 400.
+	w = postTask(t, h, sess, "/api/v1/deployments",
+		deploymentCreateBody("ssh-group", v1, map[string]any{"group": "ssh-grp"}))
+	require.Equal(t, http.StatusBadRequest, w.Code, "body: %s", w.Body.String())
+	require.Contains(t, w.Body.String(), "SSH 无 Agent 节点不支持托管部署实例编排")
+
+	// Creating deployment targeting an agent node succeeds.
+	w = postTask(t, h, sess, "/api/v1/deployments",
+		deploymentCreateBody("agent-ok", v1, map[string]any{"nodes": []string{"node-agent-1"}}))
+	require.Equal(t, http.StatusCreated, w.Code, "body: %s", w.Body.String())
+	depID := decodeDeploymentView(t, w).ID
+
+	// Disabling "direct" delivery mode blocks deploy, upgrade, and rollback with 403.
+	require.NoError(t, st.PutSetting(ctx, SettingAllowedDeliveryModes, "push_bundle,export_bundle"))
+	require.NoError(t, st.PutSetting(ctx, SettingDefaultDeliveryMode, "push_bundle"))
+
+	w = postTask(t, h, sess, "/api/v1/deployments/"+depID+"/deploy", nil)
+	require.Equal(t, http.StatusForbidden, w.Code, "body: %s", w.Body.String())
+
+	w = postTask(t, h, sess, "/api/v1/deployments/"+depID+"/upgrade", map[string]any{"package_id": v2})
+	require.Equal(t, http.StatusForbidden, w.Code, "body: %s", w.Body.String())
+
+	w = postTask(t, h, sess, "/api/v1/deployments/"+depID+"/rollback", nil)
+	require.Equal(t, http.StatusForbidden, w.Code, "body: %s", w.Body.String())
+}

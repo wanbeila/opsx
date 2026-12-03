@@ -45,7 +45,7 @@ type createTokenRequest struct {
 //
 // The AuditLog middleware already records token.create for this route;
 // the handler must not write an audit entry itself.
-func createTokenHandler(svc *enroll.Service) http.HandlerFunc {
+func createTokenHandler(st *store.Store, svc *enroll.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "token service not configured")
@@ -76,6 +76,10 @@ func createTokenHandler(svc *enroll.Service) http.HandlerFunc {
 		}
 		if role != "agent" && role != "relay" {
 			writeError(w, http.StatusBadRequest, "role must be agent or relay")
+			return
+		}
+		if role == "agent" && !isAccessModeAllowed(r.Context(), st, store.AccessModeAgent) {
+			writeError(w, http.StatusForbidden, "当前系统策略已禁用常驻 Agent 接入模式")
 			return
 		}
 		relayGroup := strings.TrimSpace(req.RelayGroup)

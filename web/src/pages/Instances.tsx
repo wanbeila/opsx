@@ -618,6 +618,7 @@ export default function Instances() {
   const pkgById = useMemo(() => new Map(packages.map((p) => [p.id, p])), [packages])
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
   const sshNodes = useMemo(() => nodes.filter((n) => n.access_mode === 'ssh'), [nodes])
+  const agentNodes = useMemo(() => nodes.filter((n) => n.access_mode !== 'ssh'), [nodes])
 
   const openSSHInspector = useCallback(
     (nodeId: string, instanceName: string) => {
@@ -1503,22 +1504,27 @@ export default function Instances() {
               {cTargetMode === 'nodes' ? (
                 <Select
                   mode="multiple"
-                  placeholder="选择目标节点"
+                  placeholder="选择目标节点（仅常驻 Agent 节点）"
                   style={{ width: '100%' }}
                   value={cNodes}
                   onChange={setCNodes}
-                  options={nodes.map((n) => ({
+                  options={agentNodes.map((n) => ({
                     value: n.id,
                     label: `${n.hostname} (${n.id.slice(0, 8)})`,
                   }))}
                 />
               ) : (
                 <Input
-                  placeholder="分组名（如 prod）"
+                  placeholder="分组名（如 prod，分组内节点须为常驻 Agent 节点）"
                   value={cGroup}
                   onChange={(e) => setCGroup(e.target.value)}
                 />
               )}
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {sshNodes.length > 0
+                  ? `仅展示常驻 Agent 节点（已过滤 ${sshNodes.length} 台 SSH 无 Agent 主机）；SSH 无 Agent 主机请直接前往「应用商店」部署，或先安装监控 Agent。`
+                  : '托管部署实例仅支持常驻 Agent 节点；SSH 无 Agent 主机请直接前往「应用商店」部署。'}
+              </Typography.Text>
             </Space>
           </div>
           <Space size={12} style={{ width: '100%' }} styles={{ item: { flex: 1 } }}>

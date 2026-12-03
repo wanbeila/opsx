@@ -1109,6 +1109,9 @@ func installAgentHandler(
 		}
 
 		// Preserve existing SSH configuration and transition access_mode to "agent".
+		if res.NodeID != "" && res.NodeID != n.ID {
+			slog.Warn("api: install-agent enrolled under different node_id", "ssh_node_id", n.ID, "enrolled_node_id", res.NodeID)
+		}
 		if err := st.SetNodeAccessMode(r.Context(), n.ID, store.AccessModeAgent); err != nil {
 			slog.Error("api: set access_mode=agent after install-agent", "node_id", n.ID, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
@@ -1119,6 +1122,9 @@ func installAgentHandler(
 			cfg.HostKeyFP = res.HostKeyFingerprint
 			_ = st.UpdateNodeSSH(r.Context(), n.ID, cfg)
 		}
+		// Refresh the node record from the store so fields updated during
+		// enroll.Service.Join (cert serial, machine identity, access_mode)
+		// are reflected when res.NodeID == n.ID.
 		updated, err := st.GetNode(r.Context(), n.ID)
 		if err != nil {
 			slog.Error("api: reload node after install-agent", "node_id", n.ID, "error", err)

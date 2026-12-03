@@ -19,7 +19,9 @@ package identity
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
+	"sort"
 
 	"github.com/suaniao-tech/opsx/internal/fsutil"
 )
@@ -30,6 +32,7 @@ type Features struct {
 	MACs        []string `json:"macs"`
 	Hostname    string   `json:"hostname"`
 	DiskSerials []string `json:"disk_serials"`
+	IPs         []string `json:"ips,omitempty"`
 }
 
 // Changed reports whether the current machine identity differs from the
@@ -148,4 +151,35 @@ func Save(path string, f Features) error {
 		return fmt.Errorf("identity: save: %w", err)
 	}
 	return nil
+}
+
+// collectIPs returns sorted, unique non-loopback unicast IP addresses of this
+// host. Errors are ignored because IP collection is best-effort for matching
+// pre-registered SSH nodes during agent enrollment.
+func collectIPs() []string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var ips []string
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+			continue
+		}
+		s := ip.String()
+		if _, dup := seen[s]; !dup {
+			seen[s] = struct{}{}
+			ips = append(ips, s)
+		}
+	}
+	sort.Strings(ips)
+	return ips
 }

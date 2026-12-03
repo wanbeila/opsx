@@ -29,6 +29,9 @@ import (
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/auth"
+	"github.com/suaniao-tech/opsx/internal/crypto/pki"
+	"github.com/suaniao-tech/opsx/internal/enroll"
+	"github.com/suaniao-tech/opsx/internal/identity"
 	"github.com/suaniao-tech/opsx/internal/sshtunnel"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
@@ -325,18 +328,40 @@ func TestSSHNodeProbeAndInstallAgentPreservesSSH(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, store.StatusOffline, afterFail.Status)
 
-	// Install agent onto SSH node preserves SSH config and updates access_mode to "agent".
+	// Bring node back online (as after a successful test-ssh) and install agent
+	// running real enrollSvc.Join to verify SSH node ID reuse, cert issuance,
+	// and SSH config preservation end-to-end.
+	require.NoError(t, st.UpdateNodeSession(ctx, nodeID, store.SessionUpdate{
+		Status: store.StatusOnline,
+		Addr:   "10.30.0.15",
+		Seen:   time.Now(),
+	}))
 	origBootstrap := bootstrapAgentFn
 	t.Cleanup(func() { bootstrapAgentFn = origBootstrap })
-	bootstrapAgentFn = func(_ context.Context, opts sshtunnel.BootstrapOptions) (sshtunnel.BootstrapResult, error) {
+	bootstrapAgentFn = func(bctx context.Context, opts sshtunnel.BootstrapOptions) (sshtunnel.BootstrapResult, error) {
 		require.Equal(t, "10.30.0.15", opts.SSHHost)
 		require.Equal(t, "probe-secret-pw", opts.Password)
 		require.Equal(t, "https://cp.example.com:8443", opts.ServerURL)
 		require.NotEmpty(t, opts.Token)
 		require.NotEmpty(t, opts.CAPin)
+		nodeKey, kerr := pki.NewNodeKey()
+		require.NoError(t, kerr)
+		csr, cerr := pki.NewCSR(nodeKey)
+		require.NoError(t, cerr)
+		joined, jerr := enrollSvc.Join(bctx, enroll.JoinRequest{
+			Token: opts.Token,
+			CSR:   csr,
+			Identity: identity.Features{
+				MachineID: "real-hybrid-mid",
+				Hostname:  "remote-linux-host",
+				IPs:       []string{"10.30.0.15"},
+			},
+			AgentVersion: "0.2.0",
+		})
+		require.NoError(t, jerr)
 		return sshtunnel.BootstrapResult{
 			Arch:               "amd64",
-			NodeID:             nodeID,
+			NodeID:             joined.NodeID,
 			HostKeyFingerprint: "SHA256:testfp123",
 		}, nil
 	}
@@ -347,10 +372,16 @@ func TestSSHNodeProbeAndInstallAgentPreservesSSH(t *testing.T) {
 	require.Equal(t, http.StatusOK, instW.Code, instW.Body.String())
 	require.NotContains(t, instW.Body.String(), "probe-secret-pw")
 
+	allNodes, err := st.ListNodes(ctx)
+	require.NoError(t, err)
+	require.Len(t, allNodes, 1, "install-agent must reuse existing SSH node without creating a duplicate row")
+
 	upgraded, err := st.GetNode(ctx, nodeID)
 	require.NoError(t, err)
 	require.Equal(t, nodeID, upgraded.ID)
 	require.Equal(t, store.AccessModeAgent, upgraded.AccessMode)
+	require.NotEmpty(t, upgraded.CertSerial)
+	require.Equal(t, "real-hybrid-mid", upgraded.Identity.MachineID)
 	require.Equal(t, "10.30.0.15", upgraded.SSH.Host)
 	require.NotEmpty(t, upgraded.SSH.SecretSealed)
 }
@@ -554,6 +585,26 @@ func TestDeliveryPolicySettingsRejectDisallowedMode(t *testing.T) {
 		"server_url": "https://cp.example.com:8443",
 	})
 	require.Equal(t, http.StatusForbidden, bootDenied.Code, bootDenied.Body.String())
+
+	tokenDefaultDenied := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/tokens", map[string]any{
+		"group": "prod",
+	})
+	require.Equal(t, http.StatusForbidden, tokenDefaultDenied.Code, tokenDefaultDenied.Body.String())
+	require.Contains(t, tokenDefaultDenied.Body.String(), "当前系统策略已禁用常驻 Agent 接入模式")
+
+	tokenAgentDenied := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/tokens", map[string]any{
+		"group": "prod",
+		"role":  "agent",
+	})
+	require.Equal(t, http.StatusForbidden, tokenAgentDenied.Code, tokenAgentDenied.Body.String())
+
+	tunnelDenied := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/ssh-tunnels", map[string]any{
+		"ssh_host":  "10.50.0.10",
+		"ssh_user":  "root",
+		"auth_type": "password",
+		"password":  "irrelevant",
+	})
+	require.Equal(t, http.StatusForbidden, tunnelDenied.Code, tunnelDenied.Body.String())
 
 	// Disabling "ssh" in allowed_access_modes blocks POST /api/v1/nodes/ssh with 403.
 	setAgentOnly := doAuthedJSON(t, h, sess, http.MethodPut, "/api/v1/settings", map[string]any{

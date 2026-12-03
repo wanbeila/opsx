@@ -490,3 +490,154 @@ func TestJoinReusesExistingNodeOnSameMachineReenroll(t *testing.T) {
 	require.Equal(t, "0.2.0", nodes[0].AgentVersion)
 	require.NotEqual(t, oldNode.CertSerial, nodes[0].CertSerial)
 }
+
+func TestEnrollJoinReusesExistingOnlineSSHNode(t *testing.T) {
+	t.Run("match by IP on online SSH node", func(t *testing.T) {
+		svc, st, _ := newTestService(t)
+		ctx := context.Background()
+
+		sshNode := store.Node{
+			ID:         "ssh-node-01",
+			Hostname:   "ssh-alias-01",
+			Role:       pki.RoleAgent,
+			Group:      "prod",
+			Identity:   identity.Features{Hostname: "ssh-alias-01"},
+			CertSerial: "",
+			Status:     store.StatusOnline,
+			LastAddr:   "10.0.0.55",
+			CreatedAt:  time.Now(),
+			AccessMode: store.AccessModeSSH,
+			SSH: store.NodeSSHConfig{
+				Host:           "10.0.0.55",
+				Port:           2222,
+				User:           "ops",
+				AuthType:       "password",
+				CredentialMode: store.SSHCredentialStored,
+				SecretSealed:   []byte("sealed-ssh-secret"),
+				HostKeyFP:      "SHA256:sshfp01",
+				DeployRoot:     "/srv/apps",
+			},
+		}
+		require.NoError(t, st.CreateNode(ctx, sshNode))
+
+		tok, err := svc.CreateToken(ctx, "prod", 0)
+		require.NoError(t, err)
+
+		joined, err := svc.Join(ctx, JoinRequest{
+			Token: tok,
+			CSR:   newTestCSR(t),
+			Identity: identity.Features{
+				MachineID: "real-machine-id",
+				Hostname:  "ubuntu-real-host",
+				MACs:      []string{"aa:bb:cc:dd:ee:55"},
+				IPs:       []string{"10.0.0.55/24"},
+			},
+			AgentVersion: "0.2.0",
+		})
+		require.NoError(t, err)
+		require.Equal(t, sshNode.ID, joined.NodeID)
+
+		nodes, err := st.ListNodes(ctx)
+		require.NoError(t, err)
+		require.Len(t, nodes, 1)
+		node := nodes[0]
+		require.Equal(t, sshNode.ID, node.ID)
+		require.Equal(t, store.AccessModeAgent, node.AccessMode)
+		require.NotEmpty(t, node.CertSerial)
+		require.Equal(t, "real-machine-id", node.Identity.MachineID)
+		require.Equal(t, "10.0.0.55", node.SSH.Host)
+		require.Equal(t, 2222, node.SSH.Port)
+		require.Equal(t, "ops", node.SSH.User)
+		require.Equal(t, []byte("sealed-ssh-secret"), node.SSH.SecretSealed)
+		require.Equal(t, "/srv/apps", node.SSH.DeployRoot)
+	})
+
+	t.Run("match by hostname on online SSH node", func(t *testing.T) {
+		svc, st, _ := newTestService(t)
+		ctx := context.Background()
+
+		sshNode := store.Node{
+			ID:         "ssh-node-02",
+			Hostname:   "edge-host-02",
+			Role:       pki.RoleAgent,
+			Group:      "prod",
+			Identity:   identity.Features{Hostname: "edge-host-02"},
+			CertSerial: "",
+			Status:     store.StatusOnline,
+			LastAddr:   "10.0.0.66",
+			CreatedAt:  time.Now(),
+			AccessMode: store.AccessModeSSH,
+			SSH: store.NodeSSHConfig{
+				Host: "10.0.0.66",
+				Port: 22,
+				User: "root",
+			},
+		}
+		require.NoError(t, st.CreateNode(ctx, sshNode))
+
+		tok, err := svc.CreateToken(ctx, "prod", 0)
+		require.NoError(t, err)
+
+		joined, err := svc.Join(ctx, JoinRequest{
+			Token: tok,
+			CSR:   newTestCSR(t),
+			Identity: identity.Features{
+				MachineID: "real-machine-id-2",
+				Hostname:  "edge-host-02",
+			},
+			AgentVersion: "0.2.0",
+		})
+		require.NoError(t, err)
+		require.Equal(t, sshNode.ID, joined.NodeID)
+
+		nodes, err := st.ListNodes(ctx)
+		require.NoError(t, err)
+		require.Len(t, nodes, 1)
+		require.Equal(t, store.AccessModeAgent, nodes[0].AccessMode)
+		require.NotEmpty(t, nodes[0].CertSerial)
+		require.Equal(t, "10.0.0.66", nodes[0].SSH.Host)
+	})
+
+	t.Run("does not match SSH node in different group", func(t *testing.T) {
+		svc, st, _ := newTestService(t)
+		ctx := context.Background()
+
+		sshNode := store.Node{
+			ID:         "ssh-node-other-group",
+			Hostname:   "shared-host",
+			Role:       pki.RoleAgent,
+			Group:      "staging",
+			Identity:   identity.Features{Hostname: "shared-host"},
+			CertSerial: "",
+			Status:     store.StatusOnline,
+			CreatedAt:  time.Now(),
+			AccessMode: store.AccessModeSSH,
+			SSH: store.NodeSSHConfig{
+				Host: "10.0.0.77",
+				Port: 22,
+				User: "root",
+			},
+		}
+		require.NoError(t, st.CreateNode(ctx, sshNode))
+
+		tok, err := svc.CreateToken(ctx, "prod", 0)
+		require.NoError(t, err)
+
+		joined, err := svc.Join(ctx, JoinRequest{
+			Token: tok,
+			CSR:   newTestCSR(t),
+			Identity: identity.Features{
+				MachineID: "other-machine-id",
+				Hostname:  "shared-host",
+				IPs:       []string{"10.0.0.77"},
+			},
+			AgentVersion: "0.2.0",
+		})
+		require.NoError(t, err)
+		require.NotEqual(t, sshNode.ID, joined.NodeID)
+
+		nodes, err := st.ListNodes(ctx)
+		require.NoError(t, err)
+		require.Len(t, nodes, 2)
+	})
+}

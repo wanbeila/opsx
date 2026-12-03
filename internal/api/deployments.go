@@ -46,6 +46,42 @@ import (
 // deployment stores none, matching deployment.parseRollout's defaults.
 const defaultDeploymentRollout = `{"batch":1,"max_failures":0}`
 
+const errSSHNodeUnsupportedForDeployment = "SSH 无 Agent 节点不支持托管部署实例编排，请直接在应用商店部署，或先为该节点安装监控 Agent"
+
+func hasSSHDeploymentTarget(ctx context.Context, st *store.Store, group string, nodeIDs []string) (bool, error) {
+	if st == nil {
+		return false, nil
+	}
+	if group != "" {
+		nodes, err := st.ListNodes(ctx)
+		if err != nil {
+			return false, err
+		}
+		for _, n := range nodes {
+			if n.Group == group && n.AccessMode == store.AccessModeSSH {
+				return true, nil
+			}
+		}
+	}
+	for _, raw := range nodeIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		n, err := st.GetNode(ctx, id)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if n.AccessMode == store.AccessModeSSH {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // createDeploymentRequest is the body of POST /api/v1/deployments.
 // Targets selects the nodes ({"group":...} or {"nodes":[...]}); Values,
 // Bind, Rollout and Replicas are optional. Bind maps dependency names to
@@ -295,6 +331,16 @@ func createDeploymentHandler(svc *deployment.Service, ext *external.Service, st 
 			writeError(w, http.StatusBadRequest, "targets must specify a group or nodes")
 			return
 		}
+		hasSSH, err := hasSSHDeploymentTarget(r.Context(), st, strings.TrimSpace(sel.Group), sel.Nodes)
+		if err != nil {
+			slog.Error("api: check deployment target nodes", "name", req.Name, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if hasSSH {
+			writeError(w, http.StatusBadRequest, errSSHNodeUnsupportedForDeployment)
+			return
+		}
 		if !deploymentObjectValid(req.Values) {
 			writeError(w, http.StatusBadRequest, "values must be a JSON object")
 			return
@@ -482,6 +528,10 @@ func deployDeploymentHandler(svc *deployment.Service, st *store.Store) http.Hand
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
 			return
 		}
+		if !isDeliveryModeAllowed(r.Context(), st, "direct") {
+			writeError(w, http.StatusForbidden, "direct delivery mode is disabled by policy")
+			return
+		}
 		id := chi.URLParam(r, "id")
 		rec, err := svc.Get(r.Context(), id)
 		if err != nil {
@@ -525,6 +575,10 @@ func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service, st
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
+			return
+		}
+		if !isDeliveryModeAllowed(r.Context(), st, "direct") {
+			writeError(w, http.StatusForbidden, "direct delivery mode is disabled by policy")
 			return
 		}
 		raw, err := io.ReadAll(r.Body)
@@ -598,6 +652,10 @@ func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store) http.Ha
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
+			return
+		}
+		if !isDeliveryModeAllowed(r.Context(), st, "direct") {
+			writeError(w, http.StatusForbidden, "direct delivery mode is disabled by policy")
 			return
 		}
 		id := chi.URLParam(r, "id")

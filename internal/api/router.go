@@ -297,7 +297,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Patch("/users/{username}", requireAction(st, "user.manage", patchUserHandler(st)).ServeHTTP)
 		r.Post("/users/{username}/totp/reset", requireAction(st, "user.manage", http.HandlerFunc(authHandlers.totpReset)).ServeHTTP)
 
-		r.Post("/tokens", requireAction(st, "user.manage", createTokenHandler(opts.Enroll)).ServeHTTP)
+		r.Post("/tokens", requireAction(st, "user.manage", createTokenHandler(st, opts.Enroll)).ServeHTTP)
 		r.Get("/tokens", requireAction(st, "user.manage", listTokensHandler(st)).ServeHTTP)
 		r.Delete("/tokens/{id}", requireAction(st, "user.manage", deleteTokenHandler(st)).ServeHTTP)
 

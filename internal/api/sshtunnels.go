@@ -52,6 +52,10 @@ func listSSHTunnelsHandler(mgr *sshtunnel.Manager) http.HandlerFunc {
 // enter the audit log.
 func createSSHTunnelHandler(st *store.Store, mgr *sshtunnel.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !isAccessModeAllowed(r.Context(), st, store.AccessModeAgent) {
+			writeError(w, http.StatusForbidden, "当前系统策略已禁用常驻 Agent 接入模式")
+			return
+		}
 		if mgr == nil {
 			writeError(w, http.StatusNotImplemented, "ssh tunnel manager not configured")
 			return
