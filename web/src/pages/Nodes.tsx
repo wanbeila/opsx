@@ -5,12 +5,16 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
+  Col,
   Empty,
   Form,
   Input,
   InputNumber,
   Modal,
   Popconfirm,
+  Radio,
+  Row,
   Segmented,
   Select,
   Space,
@@ -24,20 +28,29 @@ import {
 import type { TableProps } from 'antd'
 import {
   clearNodeMaintenance,
+  createSSHNode,
   deleteNode,
   deleteRelayGroup,
+  getSettings,
+  installNodeAgent,
   listArtifacts,
   listMaintenance,
   listNodes,
   listRelayGroups,
   notifyError,
   setNodeMaintenance,
+  testSSHNode,
+  uninstallNodeAgent,
+  updateSSHNode,
   upgradeAgents,
   upsertRelayGroup,
   type AgentUpgradeResponse,
   type ArtifactView,
+  type InstallNodeAgentRequest,
   type NodeView,
   type RelayGroupView,
+  type SSHOneShotCredentials,
+  type UpsertSSHNodeRequest,
 } from '../api/client'
 import AutoRefreshControl from '../components/AutoRefreshControl'
 import { TABLE_SCROLL_Y } from '../layout'
@@ -79,11 +92,62 @@ interface UpgradeFormValues {
   max_failures: number
 }
 
+interface SSHNodeFormValues {
+  hostname: string
+  group: string
+  host: string
+  port: number
+  user: string
+  auth_type: 'key' | 'password'
+  credential_mode: 'stored' | 'ephemeral'
+  password?: string
+  private_key_pem?: string
+  passphrase?: string
+  deploy_root: string
+  host_key_fp?: string
+}
+
+interface OneShotTestFormValues {
+  auth_type: 'key' | 'password'
+  password?: string
+  private_key_pem?: string
+  passphrase?: string
+}
+
+interface InstallAgentFormValues {
+  use_reverse_tunnel: boolean
+  server_url?: string
+  remote_bind_port?: number
+  enable_port_forward: boolean
+  enable_manage: boolean
+  auth_type: 'key' | 'password'
+  password?: string
+  private_key_pem?: string
+  passphrase?: string
+}
+
+function defaultServerURL(): string {
+  if (typeof window === 'undefined') return ''
+  return window.location.origin
+}
+
+function parseAccessModes(raw: string | undefined): string[] {
+  if (!raw) return ['ssh', 'agent']
+  const modes = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  return modes.length > 0 ? modes : ['ssh', 'agent']
+}
+
 export default function Nodes() {
   const navigate = useNavigate()
   const [messageApi, contextHolder] = message.useMessage()
   const [relayForm] = Form.useForm<RelayFormValues>()
   const [upgradeForm] = Form.useForm<UpgradeFormValues>()
+  const [sshForm] = Form.useForm<SSHNodeFormValues>()
+  const [testCredForm] = Form.useForm<OneShotTestFormValues>()
+  const [installForm] = Form.useForm<InstallAgentFormValues>()
   const [activeTab, setActiveTab] = useState('nodes')
 
   const [nodes, setNodes] = useState<NodeView[]>([])
@@ -92,6 +156,32 @@ export default function Nodes() {
   const [statusFilter, setStatusFilter] = useState('all')
   const [groupFilter, setGroupFilter] = useState('all')
   const [maintenance, setMaintenance] = useState<Record<string, string>>({})
+  const [allowedAccessModes, setAllowedAccessModes] = useState<string[]>(['ssh', 'agent'])
+
+  // SSH node add/edit modal state
+  const [sshModalOpen, setSshModalOpen] = useState(false)
+  const [sshEditingNode, setSshEditingNode] = useState<NodeView | null>(null)
+  const [sshSaving, setSshSaving] = useState(false)
+
+  // SSH connectivity test state
+  const [testingNodeId, setTestingNodeId] = useState<string | null>(null)
+  const [testCredNode, setTestCredNode] = useState<NodeView | null>(null)
+
+  // Install monitoring Agent modal state
+  const [installNode, setInstallNode] = useState<NodeView | null>(null)
+  const [installingAgent, setInstallingAgent] = useState(false)
+
+  // Remote uninstall Agent modal state
+  const [uninstallNode, setUninstallNode] = useState<NodeView | null>(null)
+  const [uninstallPurge, setUninstallPurge] = useState(false)
+  const [uninstallDeleteNode, setUninstallDeleteNode] = useState(false)
+  const [uninstallingAgent, setUninstallingAgent] = useState(false)
+
+  const sshAuthType = Form.useWatch('auth_type', sshForm) ?? 'key'
+  const sshCredMode = Form.useWatch('credential_mode', sshForm) ?? 'stored'
+  const testCredAuthType = Form.useWatch('auth_type', testCredForm) ?? 'key'
+  const installUseTunnel = Form.useWatch('use_reverse_tunnel', installForm) ?? false
+  const installAuthType = Form.useWatch('auth_type', installForm) ?? 'key'
 
   const [relayGroups, setRelayGroups] = useState<RelayGroupView[]>([])
   const [relayLoading, setRelayLoading] = useState(false)
@@ -102,6 +192,9 @@ export default function Nodes() {
   const [artifacts, setArtifacts] = useState<ArtifactView[]>([])
   const [upgrading, setUpgrading] = useState(false)
   const [upgradeResult, setUpgradeResult] = useState<AgentUpgradeResponse | null>(null)
+
+  const sshAllowed = allowedAccessModes.includes('ssh')
+  const agentAllowed = allowedAccessModes.includes('agent')
 
   const load = useCallback(
     async (quiet = false) => {
@@ -147,11 +240,23 @@ export default function Nodes() {
     }
   }, [])
 
+  const loadPolicy = useCallback(async () => {
+    try {
+      const res = await getSettings()
+      setAllowedAccessModes(
+        parseAccessModes(res.data.settings?.allowed_access_modes ?? res.data.defaults?.allowed_access_modes),
+      )
+    } catch {
+      // Keep default policy if settings cannot be read.
+    }
+  }, [])
+
   useEffect(() => {
     void load()
+    void loadPolicy()
     void loadRelays()
     void loadArtifacts()
-  }, [load, loadRelays, loadArtifacts])
+  }, [load, loadPolicy, loadRelays, loadArtifacts])
 
   const groups = useMemo(
     () => Array.from(new Set(nodes.map((n) => n.group).filter(Boolean))).sort(),
@@ -175,6 +280,232 @@ export default function Nodes() {
       void load()
     } catch (err) {
       notifyError(messageApi, err, '删除服务器失败')
+    }
+  }
+
+  const openCreateSSH = () => {
+    setSshEditingNode(null)
+    sshForm.resetFields()
+    sshForm.setFieldsValue({
+      hostname: '',
+      group: 'default',
+      host: '',
+      port: 22,
+      user: 'root',
+      auth_type: 'key',
+      credential_mode: 'stored',
+      deploy_root: '/opt/apps',
+      host_key_fp: '',
+    })
+    setSshModalOpen(true)
+  }
+
+  const openEditSSH = (node: NodeView) => {
+    setSshEditingNode(node)
+    sshForm.resetFields()
+    sshForm.setFieldsValue({
+      hostname: node.hostname,
+      group: node.group || 'default',
+      host: node.ssh?.host || '',
+      port: node.ssh?.port || 22,
+      user: node.ssh?.user || 'root',
+      auth_type: node.ssh?.auth_type || 'key',
+      credential_mode: node.ssh?.credential_mode || 'ephemeral',
+      password: '',
+      private_key_pem: '',
+      passphrase: '',
+      deploy_root: node.ssh?.deploy_root || '/opt/apps',
+      host_key_fp: node.ssh?.host_key_fp || '',
+    })
+    setSshModalOpen(true)
+  }
+
+  const handleSaveSSH = async () => {
+    let values: SSHNodeFormValues
+    try {
+      values = await sshForm.validateFields()
+    } catch {
+      return
+    }
+    const payload: UpsertSSHNodeRequest = {
+      host: values.host.trim(),
+      port: values.port || 22,
+      user: values.user.trim(),
+      auth_type: values.auth_type,
+      credential_mode: values.credential_mode,
+      deploy_root: (values.deploy_root || '/opt/apps').trim(),
+      host_key_fp: values.host_key_fp?.trim() || undefined,
+    }
+    if (!sshEditingNode) {
+      if (values.hostname?.trim()) payload.hostname = values.hostname.trim()
+      if (values.group?.trim()) payload.group = values.group.trim()
+    }
+    if (values.credential_mode === 'stored') {
+      if (values.auth_type === 'password' && values.password) {
+        payload.password = values.password
+      }
+      if (values.auth_type === 'key' && values.private_key_pem?.trim()) {
+        payload.private_key_pem = values.private_key_pem.trim()
+        if (values.passphrase) payload.passphrase = values.passphrase
+      }
+    }
+    setSshSaving(true)
+    try {
+      if (sshEditingNode) {
+        await updateSSHNode(sshEditingNode.id, payload)
+        messageApi.success('SSH 配置已更新')
+      } else {
+        await createSSHNode(payload)
+        messageApi.success('SSH 主机已添加')
+      }
+      setSshModalOpen(false)
+      void load()
+    } catch (err) {
+      notifyError(messageApi, err, sshEditingNode ? '更新 SSH 配置失败' : '添加 SSH 主机失败')
+    } finally {
+      setSshSaving(false)
+    }
+  }
+
+  const runTestSSH = async (node: NodeView, creds?: SSHOneShotCredentials) => {
+    setTestingNodeId(node.id)
+    try {
+      const res = await testSSHNode(node.id, creds)
+      if (res.data.ok) {
+        const archText = [res.data.os, res.data.arch].filter(Boolean).join('/') || '未知架构'
+        const dockerText = res.data.docker_version ? `Docker ${res.data.docker_version}` : '未检测到 Docker'
+        messageApi.success(`连通正常：${archText} · ${dockerText}`)
+      } else {
+        messageApi.error(res.data.message || 'SSH 连通性测试失败')
+      }
+      void load(true)
+    } catch (err) {
+      notifyError(messageApi, err, 'SSH 连通性测试失败')
+    } finally {
+      setTestingNodeId(null)
+    }
+  }
+
+  const handleClickTestSSH = (node: NodeView) => {
+    if (node.ssh?.credential_mode === 'stored' && node.ssh?.has_credential) {
+      void runTestSSH(node)
+      return
+    }
+    setTestCredNode(node)
+    testCredForm.resetFields()
+    testCredForm.setFieldsValue({
+      auth_type: node.ssh?.auth_type || 'key',
+      password: '',
+      private_key_pem: '',
+      passphrase: '',
+    })
+  }
+
+  const handleSubmitTestCred = async () => {
+    if (!testCredNode) return
+    let values: OneShotTestFormValues
+    try {
+      values = await testCredForm.validateFields()
+    } catch {
+      return
+    }
+    const creds: SSHOneShotCredentials = { auth_type: values.auth_type }
+    if (values.auth_type === 'password') {
+      creds.password = values.password
+    } else {
+      creds.private_key_pem = values.private_key_pem?.trim()
+      if (values.passphrase) creds.passphrase = values.passphrase
+    }
+    const target = testCredNode
+    setTestCredNode(null)
+    await runTestSSH(target, creds)
+  }
+
+  const openInstallAgent = (node: NodeView) => {
+    setInstallNode(node)
+    installForm.resetFields()
+    installForm.setFieldsValue({
+      use_reverse_tunnel: false,
+      server_url: defaultServerURL(),
+      remote_bind_port: undefined,
+      enable_port_forward: false,
+      enable_manage: true,
+      auth_type: node.ssh?.auth_type || 'key',
+      password: '',
+      private_key_pem: '',
+      passphrase: '',
+    })
+  }
+
+  const handleInstallAgent = async () => {
+    if (!installNode) return
+    let values: InstallAgentFormValues
+    try {
+      values = await installForm.validateFields()
+    } catch {
+      return
+    }
+    const needsOneShot =
+      installNode.ssh?.credential_mode === 'ephemeral' || !installNode.ssh?.has_credential
+    const req: InstallNodeAgentRequest = {
+      use_reverse_tunnel: values.use_reverse_tunnel,
+      server_url: values.use_reverse_tunnel ? undefined : values.server_url?.trim(),
+      remote_bind_port:
+        values.use_reverse_tunnel && values.remote_bind_port ? values.remote_bind_port : undefined,
+      enable_port_forward: values.enable_port_forward,
+      enable_manage: values.enable_manage,
+    }
+    if (needsOneShot) {
+      req.auth_type = values.auth_type
+      if (values.auth_type === 'password') {
+        req.password = values.password
+      } else {
+        req.private_key_pem = values.private_key_pem?.trim()
+        if (values.passphrase) req.passphrase = values.passphrase
+      }
+    }
+    setInstallingAgent(true)
+    try {
+      const res = await installNodeAgent(installNode.id, req)
+      const archInfo = res.data.result?.arch ? `（${res.data.result.arch}）` : ''
+      messageApi.success(`监控 Agent 安装完成${archInfo}，已切换为常驻 Agent 模式`)
+      setInstallNode(null)
+      void load()
+    } catch (err) {
+      notifyError(messageApi, err, '安装监控 Agent 失败')
+    } finally {
+      setInstallingAgent(false)
+    }
+  }
+
+  const openUninstallAgent = (node: NodeView) => {
+    setUninstallNode(node)
+    setUninstallPurge(false)
+    setUninstallDeleteNode(false)
+  }
+
+  const handleUninstallAgent = async () => {
+    if (!uninstallNode) return
+    const hasSSH = Boolean(uninstallNode.ssh?.host)
+    setUninstallingAgent(true)
+    try {
+      const res = await uninstallNodeAgent(uninstallNode.id, {
+        purge: uninstallPurge,
+        delete_node: !hasSSH && uninstallDeleteNode,
+      })
+      if (res.data.deleted) {
+        messageApi.success('已下发卸载任务并删除节点记录')
+      } else if (hasSSH) {
+        messageApi.success('已下发卸载任务，节点已切回 SSH 无 Agent 模式')
+      } else {
+        messageApi.success('已下发远程卸载任务，节点状态已更新为已停止')
+      }
+      setUninstallNode(null)
+      void load()
+    } catch (err) {
+      notifyError(messageApi, err, '远程卸载 Agent 失败')
+    } finally {
+      setUninstallingAgent(false)
     }
   }
 
@@ -308,6 +639,27 @@ export default function Nodes() {
     },
     { title: '分组', dataIndex: 'group', width: 120 },
     {
+      title: '接入方式',
+      dataIndex: 'access_mode',
+      width: 125,
+      render: (mode: string, node) =>
+        mode === 'ssh' ? (
+          <Tooltip
+            title={
+              node.ssh
+                ? `${node.ssh.user}@${node.ssh.host}:${node.ssh.port} · ${
+                    node.ssh.credential_mode === 'stored' ? '加密托管' : '临时输入'
+                  }`
+                : undefined
+            }
+          >
+            <Tag color="blue">SSH 无 Agent</Tag>
+          </Tooltip>
+        ) : (
+          <Tag color="green">常驻 Agent</Tag>
+        ),
+    },
+    {
       title: '状态',
       dataIndex: 'status',
       width: 100,
@@ -322,11 +674,16 @@ export default function Nodes() {
       width: 130,
       render: (lastSeen: string | null) => relativeTime(lastSeen),
     },
-    { title: 'Agent 版本', dataIndex: 'agent_version', width: 110 },
+    {
+      title: 'Agent 版本',
+      dataIndex: 'agent_version',
+      width: 110,
+      render: (ver: string, node) => (node.access_mode === 'ssh' ? '-' : ver || '-'),
+    },
     {
       title: '标记',
       key: 'flags',
-      width: 180,
+      width: 160,
       render: (_, node) => {
         const flags = []
         if (node.outdated)
@@ -347,7 +704,7 @@ export default function Nodes() {
     {
       title: '维护',
       key: 'maintenance',
-      width: 150,
+      width: 145,
       render: (_, node) => (
         <Space size={6}>
           <Switch
@@ -366,21 +723,68 @@ export default function Nodes() {
     {
       title: '操作',
       key: 'actions',
-      width: 90,
-      render: (_, node) => (
-        <Popconfirm
-          title="删除服务器"
-          description="删除后将立即吊销该节点 ID 的旧证书并断开连接；如需再次纳管该主机，使用新令牌或 SSH 引导重新加入即可。确定删除？"
-          okText="删除"
-          okButtonProps={{ danger: true }}
-          cancelText="取消"
-          onConfirm={() => handleDelete(node.id)}
-        >
-          <Button type="link" size="small" danger>
-            删除
-          </Button>
-        </Popconfirm>
-      ),
+      width: 280,
+      render: (_, node) => {
+        const hasSSH = Boolean(node.ssh?.host)
+        const isSSHMode = node.access_mode === 'ssh'
+        return (
+          <Space size={4} wrap>
+            {hasSSH && (
+              <Button
+                type="link"
+                size="small"
+                style={{ paddingInline: 4 }}
+                loading={testingNodeId === node.id}
+                onClick={() => handleClickTestSSH(node)}
+              >
+                测试连通
+              </Button>
+            )}
+            {hasSSH && (
+              <Button
+                type="link"
+                size="small"
+                style={{ paddingInline: 4 }}
+                onClick={() => openEditSSH(node)}
+              >
+                编辑 SSH
+              </Button>
+            )}
+            {isSSHMode && agentAllowed && hasSSH && (
+              <Button
+                type="link"
+                size="small"
+                style={{ paddingInline: 4 }}
+                onClick={() => openInstallAgent(node)}
+              >
+                安装监控 Agent
+              </Button>
+            )}
+            {!isSSHMode && (
+              <Button
+                type="link"
+                size="small"
+                style={{ paddingInline: 4 }}
+                onClick={() => openUninstallAgent(node)}
+              >
+                远程卸载 Agent
+              </Button>
+            )}
+            <Popconfirm
+              title="删除服务器"
+              description="删除后将立即吊销该节点 ID 的旧证书并断开连接；如需再次纳管该主机，使用新令牌或 SSH 重新加入即可。确定删除？"
+              okText="删除"
+              okButtonProps={{ danger: true }}
+              cancelText="取消"
+              onConfirm={() => handleDelete(node.id)}
+            >
+              <Button type="link" size="small" style={{ paddingInline: 4 }} danger>
+                删除
+              </Button>
+            </Popconfirm>
+          </Space>
+        )
+      },
     },
   ]
 
@@ -476,12 +880,21 @@ export default function Nodes() {
                 storageKey="opsx.refresh.nodes"
                 defaultIntervalMs={10_000}
               />
-              <Button onClick={() => navigate('/port-forwards?tab=ssh&bootstrap=1')}>
-                SSH 纳管
-              </Button>
-              <Button type="primary" onClick={() => navigate('/tokens')}>
-                创建令牌
-              </Button>
+              {sshAllowed && (
+                <Button type="primary" onClick={openCreateSSH}>
+                  添加 SSH 主机
+                </Button>
+              )}
+              {agentAllowed && (
+                <Button onClick={() => navigate('/port-forwards?tab=ssh&bootstrap=1')}>
+                  SSH 纳管
+                </Button>
+              )}
+              {agentAllowed && (
+                <Button type={sshAllowed ? 'default' : 'primary'} onClick={() => navigate('/tokens')}>
+                  创建令牌
+                </Button>
+              )}
             </>
           )}
           {activeTab === 'relays' && (
@@ -499,14 +912,23 @@ export default function Nodes() {
 
       {activeTab === 'nodes' &&
         (!loading && nodes.length === 0 ? (
-          <Empty description="暂无服务器，请通过 SSH 纳管或加入令牌接入主机">
+          <Empty description="暂无服务器，请添加 SSH 主机或通过加入令牌接入">
             <Space>
-              <Button onClick={() => navigate('/port-forwards?tab=ssh&bootstrap=1')}>
-                SSH 纳管
-              </Button>
-              <Button type="primary" onClick={() => navigate('/tokens')}>
-                创建加入令牌
-              </Button>
+              {sshAllowed && (
+                <Button type="primary" onClick={openCreateSSH}>
+                  添加 SSH 主机
+                </Button>
+              )}
+              {agentAllowed && (
+                <Button onClick={() => navigate('/port-forwards?tab=ssh&bootstrap=1')}>
+                  SSH 纳管
+                </Button>
+              )}
+              {agentAllowed && (
+                <Button type={sshAllowed ? 'default' : 'primary'} onClick={() => navigate('/tokens')}>
+                  创建加入令牌
+                </Button>
+              )}
             </Space>
           </Empty>
         ) : (
@@ -516,7 +938,7 @@ export default function Nodes() {
             dataSource={filtered}
             loading={loading}
             pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 台` }}
-            scroll={{ x: 900, y: TABLE_SCROLL_Y }}
+            scroll={{ x: 1220, y: TABLE_SCROLL_Y }}
           />
         ))}
 
@@ -595,7 +1017,7 @@ export default function Nodes() {
             <Table<NodeView>
               rowKey="id"
               size="small"
-              dataSource={nodes}
+              dataSource={nodes.filter((n) => n.access_mode !== 'ssh')}
               pagination={false}
               columns={[
                 { title: '主机名', dataIndex: 'hostname' },
@@ -652,6 +1074,358 @@ export default function Nodes() {
             />
           </Form.Item>
         </Form>
+      </Modal>
+
+      <Modal
+        title={sshEditingNode ? `编辑 SSH 配置 · ${sshEditingNode.hostname}` : '添加 SSH 无 Agent 主机'}
+        open={sshModalOpen}
+        width={600}
+        onCancel={() => setSshModalOpen(false)}
+        onOk={() => void handleSaveSSH()}
+        confirmLoading={sshSaving}
+        okText={sshEditingNode ? '保存配置' : '添加主机'}
+        cancelText="取消"
+      >
+        <Form<SSHNodeFormValues> form={sshForm} layout="vertical">
+          {!sshEditingNode && (
+            <Row gutter={12}>
+              <Col span={12}>
+                <Form.Item name="hostname" label="主机名 / 显示名">
+                  <Input placeholder="留空则默认使用 SSH 地址" />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item name="group" label="分组">
+                  <Input placeholder="default" />
+                </Form.Item>
+              </Col>
+            </Row>
+          )}
+          <Row gutter={12}>
+            <Col span={14}>
+              <Form.Item
+                name="host"
+                label="SSH 地址"
+                rules={[{ required: true, whitespace: true, message: '请输入主机 IP 或域名' }]}
+              >
+                <Input placeholder="例如 192.168.10.20 或 app-01.internal" />
+              </Form.Item>
+            </Col>
+            <Col span={4}>
+              <Form.Item
+                name="port"
+                label="端口"
+                rules={[{ required: true, type: 'number', min: 1, max: 65535, message: '1-65535' }]}
+              >
+                <InputNumber min={1} max={65535} precision={0} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col span={6}>
+              <Form.Item
+                name="user"
+                label="用户名"
+                rules={[{ required: true, whitespace: true, message: '请输入 SSH 用户名' }]}
+              >
+                <Input placeholder="root" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Row gutter={12}>
+            <Col span={10}>
+              <Form.Item name="auth_type" label="认证方式" rules={[{ required: true }]}>
+                <Radio.Group
+                  options={[
+                    { label: 'SSH 私钥', value: 'key' },
+                    { label: '密码', value: 'password' },
+                  ]}
+                />
+              </Form.Item>
+            </Col>
+            <Col span={14}>
+              <Form.Item name="credential_mode" label="凭据模式" rules={[{ required: true }]}>
+                <Radio.Group
+                  options={[
+                    { label: '加密托管', value: 'stored' },
+                    { label: '不保存，每次临时输入', value: 'ephemeral' },
+                  ]}
+                />
+              </Form.Item>
+            </Col>
+          </Row>
+          {sshCredMode === 'stored' ? (
+            sshAuthType === 'key' ? (
+              <>
+                <Form.Item
+                  name="private_key_pem"
+                  label="SSH 私钥 (PEM)"
+                  rules={
+                    !sshEditingNode ||
+                    !sshEditingNode.ssh?.has_credential ||
+                    sshEditingNode.ssh?.auth_type !== 'key'
+                      ? [{ required: true, whitespace: true, message: '请输入 SSH 私钥内容' }]
+                      : undefined
+                  }
+                  extra={
+                    sshEditingNode?.ssh?.has_credential && sshEditingNode.ssh.auth_type === 'key'
+                      ? '已加密保存，留空表示沿用现有私钥。'
+                      : '使用控制面主密钥 AES-GCM 加密落盘，接口与审计日志永不回显明文。'
+                  }
+                >
+                  <Input.TextArea
+                    rows={4}
+                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                    style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
+                  />
+                </Form.Item>
+                <Form.Item name="passphrase" label="私钥口令（可选）">
+                  <Input.Password autoComplete="new-password" placeholder="无口令请留空" />
+                </Form.Item>
+              </>
+            ) : (
+              <Form.Item
+                name="password"
+                label="SSH 密码"
+                rules={
+                  !sshEditingNode ||
+                  !sshEditingNode.ssh?.has_credential ||
+                  sshEditingNode.ssh?.auth_type !== 'password'
+                    ? [{ required: true, message: '请输入 SSH 密码' }]
+                    : undefined
+                }
+                extra={
+                  sshEditingNode?.ssh?.has_credential && sshEditingNode.ssh.auth_type === 'password'
+                    ? '已加密保存，留空表示沿用现有密码。'
+                    : '使用控制面主密钥 AES-GCM 加密落盘，接口与审计日志永不回显明文。'
+                }
+              >
+                <Input.Password autoComplete="new-password" placeholder="输入 SSH 登录密码" />
+              </Form.Item>
+            )
+          ) : (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message="临时输入模式下不保存任何私钥或密码，执行连通测试、部署或安装 Agent 时再临时输入。"
+            />
+          )}
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item
+                name="deploy_root"
+                label="部署根目录"
+                rules={[
+                  { required: true, whitespace: true, message: '请输入部署根目录' },
+                  { pattern: /^\/.+/, message: '必须为绝对路径，例如 /opt/apps' },
+                ]}
+              >
+                <Input placeholder="/opt/apps" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item
+                name="host_key_fp"
+                label="主机指纹（可选）"
+                extra="留空则在首次 SSH 连通时自动记录并锁定"
+              >
+                <Input placeholder="SHA256:..." />
+              </Form.Item>
+            </Col>
+          </Row>
+        </Form>
+      </Modal>
+
+      <Modal
+        title={`测试 SSH 连通性 · ${testCredNode?.hostname ?? ''}`}
+        open={Boolean(testCredNode)}
+        onCancel={() => setTestCredNode(null)}
+        onOk={() => void handleSubmitTestCred()}
+        okText="开始测试"
+        cancelText="取消"
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="当前主机未托管凭据，请输入本次测试所需的临时 SSH 凭据（不会被保存）。"
+        />
+        <Form<OneShotTestFormValues> form={testCredForm} layout="vertical">
+          <Form.Item name="auth_type" label="认证方式" rules={[{ required: true }]}>
+            <Radio.Group
+              options={[
+                { label: 'SSH 私钥', value: 'key' },
+                { label: '密码', value: 'password' },
+              ]}
+            />
+          </Form.Item>
+          {testCredAuthType === 'key' ? (
+            <>
+              <Form.Item
+                name="private_key_pem"
+                label="SSH 私钥 (PEM)"
+                rules={[{ required: true, whitespace: true, message: '请输入 SSH 私钥' }]}
+              >
+                <Input.TextArea
+                  rows={4}
+                  placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                  style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
+                />
+              </Form.Item>
+              <Form.Item name="passphrase" label="私钥口令（可选）">
+                <Input.Password autoComplete="new-password" placeholder="无口令请留空" />
+              </Form.Item>
+            </>
+          ) : (
+            <Form.Item
+              name="password"
+              label="SSH 密码"
+              rules={[{ required: true, message: '请输入 SSH 密码' }]}
+            >
+              <Input.Password autoComplete="new-password" placeholder="输入 SSH 登录密码" />
+            </Form.Item>
+          )}
+        </Form>
+      </Modal>
+
+      <Modal
+        title={`安装监控 Agent · ${installNode?.hostname ?? ''}`}
+        open={Boolean(installNode)}
+        width={560}
+        onCancel={() => !installingAgent && setInstallNode(null)}
+        onOk={() => void handleInstallAgent()}
+        confirmLoading={installingAgent}
+        okText="开始安装"
+        cancelText="取消"
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="保留原有节点 ID 与 SSH 配置，通过 SSH 安装常驻 opsx-agent 以启用实时监控、日志流与端口转发。"
+        />
+        <Form<InstallAgentFormValues> form={installForm} layout="vertical">
+          <Form.Item
+            name="use_reverse_tunnel"
+            label="通过 SSH 反向隧道连接控制面"
+            valuePropName="checked"
+            extra="适用于目标主机无法直连控制面（内网/NAT 穿透）的场景。"
+          >
+            <Switch />
+          </Form.Item>
+          {!installUseTunnel ? (
+            <Form.Item
+              name="server_url"
+              label="控制面接入地址 (server_url)"
+              rules={[{ required: true, whitespace: true, message: '请输入控制面接入地址' }]}
+            >
+              <Input placeholder="https://opsx.example.com:8443" />
+            </Form.Item>
+          ) : (
+            <Form.Item
+              name="remote_bind_port"
+              label="远端回环监听端口（可选）"
+              extra="留空自动分配远端 127.0.0.1 端口"
+            >
+              <InputNumber min={1024} max={65535} precision={0} style={{ width: '100%' }} />
+            </Form.Item>
+          )}
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item name="enable_port_forward" label="启用端口转发" valuePropName="checked">
+                <Switch />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="enable_manage" label="启用运维管理权限" valuePropName="checked">
+                <Switch />
+              </Form.Item>
+            </Col>
+          </Row>
+          {installNode &&
+            (installNode.ssh?.credential_mode === 'ephemeral' || !installNode.ssh?.has_credential) && (
+              <>
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ marginBottom: 12 }}
+                  message="该主机为临时凭据模式，请输入本次安装 Agent 所需的 SSH 凭据（不落盘）。"
+                />
+                <Form.Item name="auth_type" label="SSH 认证方式" rules={[{ required: true }]}>
+                  <Radio.Group
+                    options={[
+                      { label: 'SSH 私钥', value: 'key' },
+                      { label: '密码', value: 'password' },
+                    ]}
+                  />
+                </Form.Item>
+                {installAuthType === 'key' ? (
+                  <>
+                    <Form.Item
+                      name="private_key_pem"
+                      label="SSH 私钥 (PEM)"
+                      rules={[{ required: true, whitespace: true, message: '请输入 SSH 私钥' }]}
+                    >
+                      <Input.TextArea
+                        rows={4}
+                        placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                        style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
+                      />
+                    </Form.Item>
+                    <Form.Item name="passphrase" label="私钥口令（可选）">
+                      <Input.Password autoComplete="new-password" placeholder="无口令请留空" />
+                    </Form.Item>
+                  </>
+                ) : (
+                  <Form.Item
+                    name="password"
+                    label="SSH 密码"
+                    rules={[{ required: true, message: '请输入 SSH 密码' }]}
+                  >
+                    <Input.Password autoComplete="new-password" placeholder="输入 SSH 登录密码" />
+                  </Form.Item>
+                )}
+              </>
+            )}
+        </Form>
+      </Modal>
+
+      <Modal
+        title={`远程卸载 Agent · ${uninstallNode?.hostname ?? ''}`}
+        open={Boolean(uninstallNode)}
+        onCancel={() => !uninstallingAgent && setUninstallNode(null)}
+        onOk={() => void handleUninstallAgent()}
+        confirmLoading={uninstallingAgent}
+        okText="确认卸载"
+        okButtonProps={{ danger: true }}
+        cancelText="取消"
+      >
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="仅卸载 opsx-agent 服务与证书，不会停止或删除节点上已部署的业务容器与业务数据。"
+          description={
+            uninstallNode?.ssh?.host
+              ? '该节点保留有 SSH 配置，卸载完成后将自动降级回「SSH 无 Agent」模式并保留节点 ID。'
+              : '该节点未配置 SSH 连接，卸载后将吊销证书并标记为已停止（也可勾选下方选项同时删除节点记录）。'
+          }
+        />
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Checkbox
+            checked={uninstallPurge}
+            onChange={(e) => setUninstallPurge(e.target.checked)}
+          >
+            清理 /etc/opsx 与数据目录 (purge)
+          </Checkbox>
+          {uninstallNode && !uninstallNode.ssh?.host && (
+            <Checkbox
+              checked={uninstallDeleteNode}
+              onChange={(e) => setUninstallDeleteNode(e.target.checked)}
+            >
+              同时删除节点记录（仅无 SSH 配置时）
+            </Checkbox>
+          )}
+        </Space>
       </Modal>
     </div>
   )

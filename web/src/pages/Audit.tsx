@@ -26,6 +26,11 @@ import { TABLE_SCROLL_Y_TALL } from '../layout'
 const actionOptions = [
   { value: 'user.login', label: 'user.login · 登录' },
   { value: 'user.logout', label: 'user.logout · 登出' },
+  { value: 'node.ssh_create', label: 'node.ssh_create · 添加 SSH 主机' },
+  { value: 'node.ssh_update', label: 'node.ssh_update · 更新 SSH 配置' },
+  { value: 'node.ssh_test', label: 'node.ssh_test · 测试 SSH 连通性' },
+  { value: 'node.agent_install', label: 'node.agent_install · 安装监控 Agent' },
+  { value: 'node.agent_uninstall', label: 'node.agent_uninstall · 远程卸载 Agent' },
   { value: 'node.delete', label: 'node.delete · 删除节点' },
   { value: 'token.create', label: 'token.create · 创建令牌' },
   { value: 'token.delete', label: 'token.delete · 删除令牌' },
@@ -81,6 +86,11 @@ const actionOptions = [
 const actionColors: Record<string, string> = {
   'user.login': 'default',
   'user.logout': 'default',
+  'node.ssh_create': 'blue',
+  'node.ssh_update': 'blue',
+  'node.ssh_test': 'cyan',
+  'node.agent_install': 'green',
+  'node.agent_uninstall': 'orange',
   'node.delete': 'red',
   'token.create': 'purple',
   'token.delete': 'purple',

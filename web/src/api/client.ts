@@ -137,7 +137,20 @@ export function notifyError(api: { error: (content: string) => void }, err: unkn
   api.error(text)
 }
 
-// ---- Nodes (internal/api/nodes.go) ----
+// ---- Nodes (internal/api/nodes.go, ssh_nodes.go) ----
+
+export type NodeAccessMode = 'ssh' | 'agent'
+
+export interface NodeSSHView {
+  host: string
+  port: number
+  user: string
+  auth_type: 'key' | 'password'
+  credential_mode: 'stored' | 'ephemeral'
+  has_credential: boolean
+  host_key_fp: string
+  deploy_root: string
+}
 
 export interface NodeView {
   id: string
@@ -154,10 +167,103 @@ export interface NodeView {
   cert_serial: string
   cert_not_after: string
   created_at: string
+  access_mode: NodeAccessMode
+  ssh?: NodeSSHView
+}
+
+export interface UpsertSSHNodeRequest {
+  id?: string
+  hostname?: string
+  group?: string
+  host: string
+  port?: number
+  user: string
+  auth_type: 'key' | 'password'
+  credential_mode: 'stored' | 'ephemeral'
+  password?: string
+  private_key_pem?: string
+  passphrase?: string
+  clear_credential?: boolean
+  host_key_fp?: string
+  deploy_root?: string
+}
+
+export interface SSHOneShotCredentials {
+  auth_type?: 'key' | 'password'
+  password?: string
+  private_key_pem?: string
+  passphrase?: string
+  host_key_fp?: string
+  host_key_fingerprint?: string
+}
+
+export interface TestSSHNodeResult {
+  ok: boolean
+  status: string
+  os?: string
+  arch?: string
+  docker_version?: string
+  host_key_fingerprint?: string
+  message: string
+}
+
+export interface InstallNodeAgentRequest extends SSHOneShotCredentials {
+  server_url?: string
+  use_reverse_tunnel?: boolean
+  remote_bind_port?: number
+  enable_port_forward?: boolean
+  enable_manage?: boolean
+  artifact_sha256?: string
+}
+
+export interface InstallNodeAgentResult {
+  node: NodeView
+  result: BootstrapResult
+  tunnel?: SSHTunnelView | null
+}
+
+export interface UninstallNodeAgentRequest {
+  purge?: boolean
+  delete_node?: boolean
+}
+
+export interface UninstallNodeAgentResult {
+  task_id: string
+  deleted: boolean
+  node?: NodeView
 }
 
 export function listNodes() {
   return client.get<{ nodes: NodeView[] }>('/nodes')
+}
+
+export function createSSHNode(req: UpsertSSHNodeRequest) {
+  return client.post<{ node: NodeView }>('/nodes/ssh', req)
+}
+
+export function updateSSHNode(id: string, req: UpsertSSHNodeRequest) {
+  return client.put<{ node: NodeView }>(`/nodes/${encodeURIComponent(id)}/ssh`, req)
+}
+
+export function testSSHNode(id: string, req?: SSHOneShotCredentials) {
+  return client.post<TestSSHNodeResult>(`/nodes/${encodeURIComponent(id)}/test-ssh`, req ?? {}, {
+    timeout: 30_000,
+  })
+}
+
+export function installNodeAgent(id: string, req?: InstallNodeAgentRequest) {
+  return client.post<InstallNodeAgentResult>(
+    `/nodes/${encodeURIComponent(id)}/install-agent`,
+    req ?? {},
+    { timeout: 180_000 },
+  )
+}
+
+export function uninstallNodeAgent(id: string, req?: UninstallNodeAgentRequest) {
+  return client.post<UninstallNodeAgentResult>(
+    `/nodes/${encodeURIComponent(id)}/uninstall-agent`,
+    req ?? {},
+  )
 }
 
 export function deleteNode(id: string) {
@@ -920,6 +1026,8 @@ export interface NodeDetail {
   cert_serial: string
   cert_not_after: string
   created_at: string
+  access_mode: NodeAccessMode
+  ssh?: NodeSSHView
 }
 
 // getNode returns the node object directly (no wrapper).

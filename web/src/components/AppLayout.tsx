@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Badge, Dropdown, Layout, Menu, Spin, Tabs } from 'antd'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import axios from 'axios'
-import { canOpenTerminal, currentUser, listAlerts, logout } from '../api/client'
+import { canOpenTerminal, currentUser, getSettings, listAlerts, logout } from '../api/client'
 import {
   Activity,
   Bell,
@@ -190,6 +190,7 @@ export default function AppLayout() {
   const [username, setUsername] = useState('')
   const [role, setRole] = useState('')
   const [firing, setFiring] = useState(0)
+  const [allowedAccessModes, setAllowedAccessModes] = useState<string[]>(['ssh', 'agent'])
   const [openKeys, setOpenKeys] = useState<string[]>(['infra', 'delivery', 'ops'])
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
@@ -240,8 +241,43 @@ export default function AppLayout() {
     }
   }, [gate, pathname, navigate])
 
+  const agentEnabled = allowedAccessModes.includes('agent')
+
   useEffect(() => {
     if (gate !== 'authenticated') return
+    let cancelled = false
+    const applyModes = (raw: string | undefined) => {
+      if (!raw) return
+      const modes = raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      if (modes.length > 0) setAllowedAccessModes(modes)
+    }
+    getSettings()
+      .then((res) => {
+        if (cancelled) return
+        applyModes(res.data.settings?.allowed_access_modes ?? res.data.defaults?.allowed_access_modes)
+      })
+      .catch(() => {
+        // Keep default access modes when settings cannot be loaded.
+      })
+    const onSettingsUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<Record<string, string>>).detail
+      applyModes(detail?.allowed_access_modes)
+    }
+    window.addEventListener('opsx:settings-updated', onSettingsUpdated)
+    return () => {
+      cancelled = true
+      window.removeEventListener('opsx:settings-updated', onSettingsUpdated)
+    }
+  }, [gate])
+
+  useEffect(() => {
+    if (gate !== 'authenticated' || !agentEnabled) {
+      setFiring(0)
+      return
+    }
     let stop = false
     const tick = () => {
       listAlerts()
@@ -259,7 +295,7 @@ export default function AppLayout() {
       stop = true
       window.clearInterval(timer)
     }
-  }, [gate])
+  }, [gate, agentEnabled])
 
   const selectedKey = resolveSelectedKey(pathname)
 
@@ -275,6 +311,7 @@ export default function AppLayout() {
           children: group.children
             .filter((item) => {
               if (gate === 'enroll') return false
+              if (!agentEnabled && (item.key === '/dashboard' || item.key === '/logs')) return false
               if (item.key === '/port-forwards') return canOpenTerminal(role)
               return true
             })
@@ -293,7 +330,7 @@ export default function AppLayout() {
             ),
         }))
         .filter((group) => group.children.length > 0),
-    [gate, role, firing],
+    [gate, role, firing, agentEnabled],
   )
 
   useEffect(() => {
@@ -469,39 +506,41 @@ export default function AppLayout() {
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <button
-              type="button"
-              style={{
-                width: 36,
-                height: 36,
-                borderRadius: 8,
-                border: '1px solid #eef0f3',
-                background: '#fff',
-                color: '#6b7280',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                position: 'relative',
-              }}
-              title={firing > 0 ? `${firing} 条活跃告警` : '告警管理'}
-              onClick={() => navigate('/alerts')}
-            >
-              <Bell size={16} />
-              {firing > 0 && (
-                <span
-                  style={{
-                    position: 'absolute',
-                    top: 8,
-                    right: 9,
-                    width: 6,
-                    height: 6,
-                    borderRadius: '50%',
-                    background: '#dc2626',
-                  }}
-                />
-              )}
-            </button>
+            {agentEnabled && (
+              <button
+                type="button"
+                style={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: 8,
+                  border: '1px solid #eef0f3',
+                  background: '#fff',
+                  color: '#6b7280',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  position: 'relative',
+                }}
+                title={firing > 0 ? `${firing} 条活跃告警` : '告警管理'}
+                onClick={() => navigate('/alerts')}
+              >
+                <Bell size={16} />
+                {firing > 0 && (
+                  <span
+                    style={{
+                      position: 'absolute',
+                      top: 8,
+                      right: 9,
+                      width: 6,
+                      height: 6,
+                      borderRadius: '50%',
+                      background: '#dc2626',
+                    }}
+                  />
+                )}
+              </button>
+            )}
             <Dropdown
               menu={{
                 items: [

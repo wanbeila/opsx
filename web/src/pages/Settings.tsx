@@ -10,6 +10,7 @@ import {
   InputNumber,
   Row,
   Segmented,
+  Select,
   Space,
   Spin,
   Switch,
@@ -61,6 +62,29 @@ interface SettingsForm {
   password_require_digit: boolean
   password_require_special: boolean
   allow_unsigned_packages: boolean
+  allowed_access_modes: string[]
+  allowed_delivery_modes: string[]
+  default_delivery_mode: string
+}
+
+const ACCESS_MODE_OPTIONS = [
+  { label: 'SSH 无 Agent', value: 'ssh' },
+  { label: '常驻 Agent', value: 'agent' },
+]
+
+const DELIVERY_MODE_OPTIONS = [
+  { label: '直接部署', value: 'direct' },
+  { label: '仅推送部署包', value: 'push_bundle' },
+  { label: '导出离线交付包', value: 'export_bundle' },
+]
+
+function parseCSVList(raw: string | undefined, fallback: string[]): string[] {
+  if (!raw) return fallback
+  const items = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  return items.length > 0 ? items : fallback
 }
 
 const WEEKDAYS = [
@@ -121,6 +145,16 @@ function toNumber(v: string | undefined, fallback: number): number {
 
 function toFormValues(settings: SettingsMap, defaults: SettingsMap): SettingsForm {
   const pick = (key: string) => settings[key] ?? defaults[key] ?? ''
+  const allowedAccessModes = parseCSVList(pick('allowed_access_modes'), ['ssh', 'agent'])
+  const allowedDeliveryModes = parseCSVList(pick('allowed_delivery_modes'), [
+    'direct',
+    'push_bundle',
+    'export_bundle',
+  ])
+  const defaultDeliveryRaw = pick('default_delivery_mode') || allowedDeliveryModes[0] || 'direct'
+  const defaultDeliveryMode = allowedDeliveryModes.includes(defaultDeliveryRaw)
+    ? defaultDeliveryRaw
+    : (allowedDeliveryModes[0] ?? 'direct')
   return {
     tsdb_retention: pick('tsdb_retention'),
     ooo_window: pick('ooo_window'),
@@ -142,6 +176,9 @@ function toFormValues(settings: SettingsMap, defaults: SettingsMap): SettingsFor
     ldap_bind_dn: pick('ldap_bind_dn'),
     ...passwordFields(pick('password_policy')),
     allow_unsigned_packages: pick('allow_unsigned_packages') === 'true',
+    allowed_access_modes: allowedAccessModes,
+    allowed_delivery_modes: allowedDeliveryModes,
+    default_delivery_mode: defaultDeliveryMode,
   }
 }
 
@@ -253,7 +290,7 @@ function offlineLabel(seconds: number): string {
 export default function Settings() {
   const [messageApi, contextHolder] = message.useMessage()
   const [form] = Form.useForm<SettingsForm>()
-  const [section, setSection] = useState<'runtime' | 'security' | 'sso' | 'change'>('runtime')
+  const [section, setSection] = useState<'runtime' | 'delivery' | 'security' | 'sso' | 'change'>('runtime')
   const [defaults, setDefaults] = useState<SettingsMap>({})
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -263,6 +300,15 @@ export default function Settings() {
 
   const heartbeatInterval = Form.useWatch('heartbeat_interval', form)
   const heartbeatMisses = Form.useWatch('heartbeat_misses', form)
+  const allowedDeliveryModes = Form.useWatch('allowed_delivery_modes', form)
+  const defaultDeliveryMode = Form.useWatch('default_delivery_mode', form)
+
+  useEffect(() => {
+    if (!Array.isArray(allowedDeliveryModes) || allowedDeliveryModes.length === 0) return
+    if (!defaultDeliveryMode || !allowedDeliveryModes.includes(defaultDeliveryMode)) {
+      form.setFieldValue('default_delivery_mode', allowedDeliveryModes[0])
+    }
+  }, [allowedDeliveryModes, defaultDeliveryMode, form])
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -339,12 +385,16 @@ export default function Settings() {
           special: values.password_require_special,
         }),
         allow_unsigned_packages: values.allow_unsigned_packages ? 'true' : 'false',
+        allowed_access_modes: (values.allowed_access_modes ?? []).join(','),
+        allowed_delivery_modes: (values.allowed_delivery_modes ?? []).join(','),
+        default_delivery_mode: values.default_delivery_mode,
       })
       const nextDefaults = res.data.defaults ?? {}
       const nextSettings = res.data.settings ?? {}
       setDefaults(nextDefaults)
       setSecretSet(nextSettings.oidc_client_secret_set === 'true')
       form.setFieldsValue(toFormValues(nextSettings, nextDefaults))
+      window.dispatchEvent(new CustomEvent('opsx:settings-updated', { detail: nextSettings }))
       for (const env of environments) {
         await putEnvironment(env.name, draftPayload(env))
       }
@@ -409,9 +459,10 @@ export default function Settings() {
       >
         <Segmented
           value={section}
-          onChange={(v) => setSection(v as 'runtime' | 'security' | 'sso' | 'change')}
+          onChange={(v) => setSection(v as 'runtime' | 'delivery' | 'security' | 'sso' | 'change')}
           options={[
             { value: 'runtime', label: '运行与监控' },
+            { value: 'delivery', label: '交付与接入策略' },
             { value: 'security', label: '安全与审计' },
             { value: 'sso', label: '外部登录 (OIDC / LDAP)' },
             { value: 'change', label: '变更窗口与环境' },
@@ -527,6 +578,57 @@ export default function Settings() {
                   style={{ marginBottom: 0 }}
                 >
                   <Input placeholder="30d" />
+                </Form.Item>
+              </Card>
+            </Col>
+          </Row>
+
+          <Row gutter={[16, 16]} style={{ display: section === 'delivery' ? undefined : 'none' }}>
+            <Col xs={24} lg={12}>
+              <Card title="交付与接入策略" size="small">
+                <Form.Item
+                  label="允许的主机接入方式"
+                  name="allowed_access_modes"
+                  rules={[
+                    {
+                      validator: (_, value: string[] | undefined) =>
+                        Array.isArray(value) && value.length > 0
+                          ? Promise.resolve()
+                          : Promise.reject(new Error('请至少启用一种接入方式')),
+                    },
+                  ]}
+                  extra="关闭「常驻 Agent」后将隐藏仅依赖 Agent 的监控与实时日志入口，并禁止通过控制台安装 Agent。"
+                >
+                  <Checkbox.Group options={ACCESS_MODE_OPTIONS} />
+                </Form.Item>
+                <Form.Item
+                  label="允许的应用交付方式"
+                  name="allowed_delivery_modes"
+                  rules={[
+                    {
+                      validator: (_, value: string[] | undefined) =>
+                        Array.isArray(value) && value.length > 0
+                          ? Promise.resolve()
+                          : Promise.reject(new Error('请至少启用一种交付方式')),
+                    },
+                  ]}
+                  extra="控制交付链路中可选的执行策略：直接部署、仅推送部署包到目标目录，或导出离线交付包。"
+                >
+                  <Checkbox.Group options={DELIVERY_MODE_OPTIONS} />
+                </Form.Item>
+                <Form.Item
+                  label="默认交付方式"
+                  name="default_delivery_mode"
+                  rules={[{ required: true, message: '请选择默认交付方式' }]}
+                  extra="仅可从当前已启用的交付方式中选择，保存后即时生效。"
+                  style={{ marginBottom: 0 }}
+                >
+                  <Select
+                    options={DELIVERY_MODE_OPTIONS.filter((opt) =>
+                      (allowedDeliveryModes ?? []).includes(opt.value),
+                    )}
+                    placeholder="选择默认交付方式"
+                  />
                 </Form.Item>
               </Card>
             </Col>
