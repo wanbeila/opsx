@@ -611,7 +611,7 @@ export default function Nodes() {
     {
       title: 'ID',
       dataIndex: 'id',
-      width: 120,
+      width: 115,
       render: (id: string) => (
         <Tooltip title={id}>
           <Typography.Text
@@ -627,21 +627,27 @@ export default function Nodes() {
     {
       title: '主机名',
       dataIndex: 'hostname',
+      width: 175,
+      ellipsis: true,
       render: (hostname: string, node) => (
-        <Button
-          type="link"
-          style={{ padding: 0, height: 'auto' }}
-          onClick={() => navigate(`/nodes/${node.id}`)}
-        >
-          {hostname}
-        </Button>
+        <Tooltip title={hostname}>
+          <Button
+            type="link"
+            style={{ padding: 0, height: 'auto', maxWidth: '100%' }}
+            onClick={() => navigate(`/nodes/${node.id}`)}
+          >
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-block', maxWidth: 155 }}>
+              {hostname}
+            </span>
+          </Button>
+        </Tooltip>
       ),
     },
-    { title: '分组', dataIndex: 'group', width: 120 },
+    { title: '分组', dataIndex: 'group', width: 95, ellipsis: true },
     {
       title: '接入方式',
       dataIndex: 'access_mode',
-      width: 125,
+      width: 120,
       render: (mode: string, node) =>
         mode === 'ssh' ? (
           <Tooltip
@@ -653,16 +659,16 @@ export default function Nodes() {
                 : undefined
             }
           >
-            <Tag color="blue">SSH 无 Agent</Tag>
+            <Tag color="blue" style={{ margin: 0 }}>SSH 无 Agent</Tag>
           </Tooltip>
         ) : (
-          <Tag color="green">常驻 Agent</Tag>
+          <Tag color="green" style={{ margin: 0 }}>常驻 Agent</Tag>
         ),
     },
     {
       title: '状态',
       dataIndex: 'status',
-      width: 100,
+      width: 85,
       render: (status: string) => {
         const presence = nodePresence(status)
         return <Badge status={presence.badge} text={presence.text} />
@@ -671,19 +677,19 @@ export default function Nodes() {
     {
       title: '最近在线',
       dataIndex: 'last_seen',
-      width: 130,
+      width: 105,
       render: (lastSeen: string | null) => relativeTime(lastSeen),
     },
     {
       title: 'Agent 版本',
       dataIndex: 'agent_version',
-      width: 110,
+      width: 105,
       render: (ver: string, node) => (node.access_mode === 'ssh' ? '-' : ver || '-'),
     },
     {
       title: '标记',
       key: 'flags',
-      width: 160,
+      width: 110,
       render: (_, node) => {
         const flags = []
         if (node.outdated)
@@ -704,7 +710,7 @@ export default function Nodes() {
     {
       title: '维护',
       key: 'maintenance',
-      width: 145,
+      width: 120,
       render: (_, node) => (
         <Space size={6}>
           <Switch
@@ -723,7 +729,7 @@ export default function Nodes() {
     {
       title: '操作',
       key: 'actions',
-      width: 280,
+      width: 240,
       render: (_, node) => {
         const hasSSH = Boolean(node.ssh?.host)
         const isSSHMode = node.access_mode === 'ssh'
@@ -938,7 +944,7 @@ export default function Nodes() {
             dataSource={filtered}
             loading={loading}
             pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 台` }}
-            scroll={{ x: 1220, y: TABLE_SCROLL_Y }}
+            scroll={{ x: 1280, y: TABLE_SCROLL_Y }}
           />
         ))}
 
