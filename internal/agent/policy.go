@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -164,6 +165,9 @@ func EnableManagePolicy(path string) error {
 		}
 		if p.Systemd.UnitPrefix == "" {
 			p.Systemd.UnitPrefix = "opsx-"
+		}
+		if len(p.Modules.Allow) > 0 && !slices.Contains(p.Modules.Allow, "agent.uninstall") {
+			p.Modules.Allow = append(p.Modules.Allow, "agent.uninstall")
 		}
 	})
 }

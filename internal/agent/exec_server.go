@@ -74,6 +74,9 @@ func buildTaskRegistry(o Options) (*task.Registry, *Fetcher, *artifact.Cache, er
 	// managed config files. Like the write modules it is gated by
 	// mode=manage, Modules.Allow and the writable path prefixes.
 	reg.Register(task.NewDriftCheck())
+	// Self-removal (multi-mode delivery): detached agent uninstall gated by
+	// mode=manage and Modules.Allow.
+	reg.Register(task.NewAgentUninstallModule(nil))
 	return reg, fetcher, cache, nil
 }
 

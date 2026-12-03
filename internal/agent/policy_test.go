@@ -131,3 +131,24 @@ func TestLoadPolicyRejectsLoosePermissions(t *testing.T) {
 	require.NoError(t, err, "0600 policy must be accepted")
 	require.Equal(t, ModeMonitor, p.Mode)
 }
+
+func TestEnableManagePolicyAllowsAgentUninstall(t *testing.T) {
+	dir := t.TempDir()
+
+	// Fresh policy file: empty Modules.Allow stays empty so all modules (including agent.uninstall) are allowed.
+	fresh := filepath.Join(dir, "fresh.yaml")
+	require.NoError(t, EnableManagePolicy(fresh))
+	p, err := LoadPolicy(fresh)
+	require.NoError(t, err)
+	require.Equal(t, ModeManage, p.Mode)
+	require.Empty(t, p.Modules.Allow)
+
+	// Pre-configured non-empty allowlist gains "agent.uninstall" without dropping existing entries.
+	restricted := filepath.Join(dir, "restricted.yaml")
+	require.NoError(t, os.WriteFile(restricted, []byte("mode: monitor\nmodules:\n  allow: [file.write]\n"), 0o600))
+	require.NoError(t, EnableManagePolicy(restricted))
+	p, err = LoadPolicy(restricted)
+	require.NoError(t, err)
+	require.Equal(t, ModeManage, p.Mode)
+	require.Equal(t, []string{"file.write", "agent.uninstall"}, p.Modules.Allow)
+}
