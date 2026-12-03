@@ -42,9 +42,12 @@ import {
   listPackages,
   retryWhenApproved,
   rollbackDeployment,
+  runDeploymentAction,
   setDeploymentMaintenance,
   clearDeploymentMaintenance,
+  syncDeploymentStatus,
   upgradeDeployment,
+  type DeploymentLifecycleAction,
   type DeploymentPreview,
   type DeploymentView,
   type ExternalServiceView,
@@ -63,6 +66,7 @@ const nodeStatusMeta: Record<string, { label: string; color: string }> = {
   pending: { label: '等待中', color: 'default' },
   deploying: { label: '部署中', color: 'processing' },
   running: { label: '运行中', color: 'success' },
+  stopped: { label: '已停止', color: 'default' },
   pushed: { label: '已推送包', color: 'cyan' },
   failed: { label: '失败', color: 'error' },
   rolled_back: { label: '已回滚', color: 'warning' },
@@ -70,6 +74,7 @@ const nodeStatusMeta: Record<string, { label: string; color: string }> = {
 
 const statusFilterOptions = [
   { value: 'running', label: '运行中' },
+  { value: 'stopped', label: '已停止' },
   { value: 'pushed', label: '已推送包' },
   { value: 'deploying', label: '部署中' },
   { value: 'failed', label: '失败' },
@@ -95,12 +100,20 @@ export function aggregateStatus(dep: DeploymentView): { key: string; label: stri
   const rolledBack = count('rolled_back')
   const pending = count('pending')
   const pushed = count('pushed')
+  const stopped = count('stopped')
   if (deploying > 0) return { key: 'deploying', label: `部署中 ${deploying}/${ns.length}`, color: 'processing' }
   if (failed > 0) return { key: 'failed', label: `失败 ${failed}/${ns.length}`, color: 'error' }
   if (rolledBack > 0) return { key: 'rolled_back', label: `已回滚 ${rolledBack}/${ns.length}`, color: 'warning' }
   if (pending > 0) return { key: 'pending', label: `等待中 ${pending}/${ns.length}`, color: 'default' }
   if (count('running') === ns.length) return { key: 'running', label: '运行中', color: 'success' }
-  if (pushed > 0 && count('running') + pushed === ns.length) {
+  if (stopped > 0 && count('running') + stopped === ns.length) {
+    return {
+      key: 'stopped',
+      label: stopped === ns.length ? '已停止' : `已停止 ${stopped}/${ns.length}`,
+      color: 'default',
+    }
+  }
+  if (pushed > 0 && count('running') + pushed + stopped === ns.length) {
     return {
       key: 'pushed',
       label: pushed === ns.length ? '已推送包' : `已推送 ${pushed}/${ns.length}`,
@@ -800,14 +813,143 @@ export default function Instances() {
     }
   }
 
-  const doRollback = async (dep: DeploymentView) => {
-    try {
-      await rollbackDeployment(dep.id, changeOverride)
-      message.success('回滚任务已提交，节点状态将自动刷新')
-      trackAsyncAction()
-    } catch (err) {
-      notifyError(message, err, '提交回滚失败')
+  const [lifecycleBusy, setLifecycleBusy] = useState(false)
+  const [uninstallPurge, setUninstallPurge] = useState(false)
+  const [ephemeralOp, setEphemeralOp] = useState<{
+    title: string
+    nodes: NodeView[]
+    onConfirm: (creds: Record<string, SSHOneShotCredentials>) => Promise<void>
+  } | null>(null)
+  const [ephemeralCreds, setEphemeralCreds] = useState<Record<string, SSHOneShotCredentials>>({})
+
+  const ephemeralSSHNodesOf = (dep: DeploymentView): NodeView[] => {
+    const ids = new Set<string>([...(dep.targets?.nodes ?? []), ...(dep.nodes ?? []).map((n) => n.node_id)])
+    const out: NodeView[] = []
+    for (const id of ids) {
+      const n = nodeById.get(id)
+      if (n && n.access_mode === 'ssh' && (n.ssh?.credential_mode === 'ephemeral' || !n.ssh?.has_credential)) {
+        out.push(n)
+      }
     }
+    return out
+  }
+
+  const runWithOptionalSSHCreds = (
+    dep: DeploymentView,
+    title: string,
+    exec: (creds?: Record<string, SSHOneShotCredentials>) => Promise<void>,
+  ) => {
+    const ephem = ephemeralSSHNodesOf(dep)
+    if (ephem.length === 0) {
+      void exec()
+      return
+    }
+    const init: Record<string, SSHOneShotCredentials> = {}
+    for (const n of ephem) {
+      init[n.id] = { auth_type: n.ssh?.auth_type || 'key' }
+    }
+    setEphemeralCreds(init)
+    setEphemeralOp({
+      title,
+      nodes: ephem,
+      onConfirm: async (creds) => {
+        await exec(creds)
+      },
+    })
+  }
+
+  const doRollback = (dep: DeploymentView) => {
+    runWithOptionalSSHCreds(dep, `回滚实例 · ${dep.name}`, async (creds) => {
+      setLifecycleBusy(true)
+      try {
+        const res = await rollbackDeployment(dep.id, changeOverride, creds)
+        if (res.data.status === 'rolled_back') {
+          const errs = (res.data.results ?? []).filter((r) => r.error)
+          if (errs.length > 0) {
+            message.warning(`部分节点回滚失败：${errs.map((e) => e.error).join('；')}`)
+          } else {
+            message.success('SSH 实例已回滚到上一版本')
+          }
+          await refresh()
+          if (detail?.id === dep.id) {
+            const refreshed = await getDeployment(dep.id)
+            setDetail(refreshed.data)
+          }
+        } else {
+          message.success('回滚任务已提交，节点状态将自动刷新')
+          trackAsyncAction()
+        }
+      } catch (err) {
+        notifyError(message, err, '提交回滚失败')
+      } finally {
+        setLifecycleBusy(false)
+      }
+    })
+  }
+
+  const doLifecycleAction = (dep: DeploymentView, action: DeploymentLifecycleAction, removeVolumes = false) => {
+    const actionLabel: Record<DeploymentLifecycleAction, string> = {
+      start: '启动',
+      stop: '停止',
+      restart: '重启',
+      uninstall: '卸载',
+    }
+    runWithOptionalSSHCreds(dep, `${actionLabel[action]}实例 · ${dep.name}`, async (creds) => {
+      setLifecycleBusy(true)
+      try {
+        const res = await runDeploymentAction(dep.id, {
+          action,
+          remove_volumes: removeVolumes,
+          ...(creds && Object.keys(creds).length > 0 ? { ssh_credentials: creds } : {}),
+        })
+        const errs = (res.data.results ?? []).filter((r) => r.error)
+        if (errs.length > 0) {
+          message.warning(`${actionLabel[action]}部分失败：${errs.map((e) => e.error).join('；')}`)
+        } else {
+          message.success(`实例 ${dep.name} ${actionLabel[action]}成功`)
+        }
+        if (res.data.deployment_deleted) {
+          if (detail?.id === dep.id) {
+            setDetailOpen(false)
+            setDetail(null)
+          }
+        } else if (detail?.id === dep.id) {
+          const refreshed = await getDeployment(dep.id)
+          setDetail(refreshed.data)
+        }
+        await refresh()
+      } catch (err) {
+        notifyError(message, err, `${actionLabel[action]}实例失败`)
+      } finally {
+        setLifecycleBusy(false)
+      }
+    })
+  }
+
+  const doSyncSSHStatus = (dep: DeploymentView) => {
+    runWithOptionalSSHCreds(dep, `探测容器状态 · ${dep.name}`, async (creds) => {
+      setLifecycleBusy(true)
+      try {
+        const res = await syncDeploymentStatus(dep.id, {
+          ...(creds && Object.keys(creds).length > 0 ? { ssh_credentials: creds } : {}),
+        })
+        const errs = (res.data.results ?? []).filter((r) => r.error)
+        if (errs.length > 0) {
+          message.warning(`部分节点探测失败：${errs.map((e) => e.error).join('；')}`)
+        } else {
+          message.success('已同步目标主机容器运行状态')
+        }
+        await refresh()
+        if (detail?.id === dep.id) {
+          const refreshed = await getDeployment(dep.id)
+          setDetail(refreshed.data)
+        }
+      } catch (err) {
+        notifyError(message, err, '探测状态失败')
+      } finally {
+        setLifecycleBusy(false)
+      }
+    })
   }
 
   const doDelete = async (dep: DeploymentView) => {
@@ -1711,29 +1853,92 @@ export default function Instances() {
         {detail && (
           <>
             <Space style={{ marginBottom: 16 }} wrap>
+              {detailSSHNodes.length === 0 ? (
+                <>
+                  <Button
+                    type="primary"
+                    size="small"
+                    disabled={detailAgg?.key === 'deploying'}
+                    onClick={() => doDeploy(detail)}
+                  >
+                    部署
+                  </Button>
+                  <Button size="small" onClick={() => openUpgrade(detail)}>
+                    升级
+                  </Button>
+                  <Button size="small" onClick={() => openPreview(detail)}>
+                    预览
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button size="small" type="primary" onClick={() => navigate('/catalog')}>
+                    前往商店升级
+                  </Button>
+                  <Button
+                    size="small"
+                    loading={lifecycleBusy}
+                    onClick={() => doSyncSSHStatus(detail)}
+                  >
+                    探测状态
+                  </Button>
+                </>
+              )}
               <Button
-                type="primary"
                 size="small"
-                disabled={detailAgg?.key === 'deploying'}
-                onClick={() => doDeploy(detail)}
+                loading={lifecycleBusy}
+                onClick={() => doLifecycleAction(detail, 'start')}
               >
-                部署
+                启动
               </Button>
-              <Button size="small" onClick={() => openUpgrade(detail)}>
-                升级
+              <Button
+                size="small"
+                loading={lifecycleBusy}
+                onClick={() => doLifecycleAction(detail, 'stop')}
+              >
+                停止
+              </Button>
+              <Button
+                size="small"
+                loading={lifecycleBusy}
+                onClick={() => doLifecycleAction(detail, 'restart')}
+              >
+                重启
               </Button>
               <Popconfirm
                 title="确认回滚到上一版本？"
                 onConfirm={() => doRollback(detail)}
                 disabled={!canRollback(detail)}
               >
-                <Button size="small" disabled={!canRollback(detail)}>
+                <Button size="small" loading={lifecycleBusy} disabled={!canRollback(detail)}>
                   回滚
                 </Button>
               </Popconfirm>
-              <Button size="small" onClick={() => openPreview(detail)}>
-                预览
-              </Button>
+              <Popconfirm
+                title={`卸载实例 ${detail.name}？`}
+                description={
+                  <Space direction="vertical" size={6}>
+                    <span>将在目标主机停止并移除该应用容器，并同步清理实例台账。</span>
+                    <Checkbox
+                      checked={uninstallPurge}
+                      onChange={(e) => setUninstallPurge(e.target.checked)}
+                    >
+                      同时删除数据卷和部署目录（不可恢复）
+                    </Checkbox>
+                  </Space>
+                }
+                okText="确认卸载"
+                okButtonProps={{ danger: true, loading: lifecycleBusy }}
+                cancelText="取消"
+                onOpenChange={(open) => {
+                  if (open) setUninstallPurge(false)
+                }}
+                onConfirm={() => doLifecycleAction(detail, 'uninstall', uninstallPurge)}
+              >
+                <Button size="small" danger loading={lifecycleBusy}>
+                  卸载
+                </Button>
+              </Popconfirm>
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 节点状态每 3 秒自动刷新
               </Typography.Text>
@@ -1817,6 +2022,89 @@ export default function Instances() {
           </>
         )}
       </Drawer>
+
+      {/* One-shot SSH credentials prompt for ephemeral SSH lifecycle actions */}
+      <Modal
+        title={ephemeralOp?.title || '输入临时 SSH 凭据'}
+        open={ephemeralOp !== null}
+        width={560}
+        onCancel={() => setEphemeralOp(null)}
+        confirmLoading={lifecycleBusy}
+        okText="确认执行"
+        cancelText="取消"
+        onOk={async () => {
+          if (!ephemeralOp) return
+          for (const n of ephemeralOp.nodes) {
+            const c = ephemeralCreds[n.id] ?? {}
+            const authType = c.auth_type ?? n.ssh?.auth_type ?? 'key'
+            if (authType === 'password' && !c.password) {
+              message.warning(`请输入 ${n.hostname} 的 SSH 密码`)
+              return
+            }
+            if (authType === 'key' && !c.private_key_pem?.trim()) {
+              message.warning(`请输入 ${n.hostname} 的 SSH 私钥`)
+              return
+            }
+          }
+          const op = ephemeralOp
+          setEphemeralOp(null)
+          await op.onConfirm(ephemeralCreds)
+        }}
+      >
+        <Space direction="vertical" style={{ width: '100%' }} size={12}>
+          <Alert
+            type="info"
+            showIcon
+            message="目标包含未托管凭据的临时 SSH 主机，请输入一次性凭据（仅用于本次操作，不保存、不入审计）。"
+          />
+          {(ephemeralOp?.nodes ?? []).map((n) => {
+            const c = ephemeralCreds[n.id] ?? {}
+            const authType = c.auth_type ?? n.ssh?.auth_type ?? 'key'
+            const patchCred = (p: Partial<SSHOneShotCredentials>) =>
+              setEphemeralCreds((prev) => ({
+                ...prev,
+                [n.id]: { ...(prev[n.id] ?? {}), ...p },
+              }))
+            return (
+              <Card key={n.id} size="small" title={`${n.hostname} (${n.ssh?.user}@${n.ssh?.host}:${n.ssh?.port || 22})`}>
+                <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                  <Radio.Group
+                    size="small"
+                    value={authType}
+                    onChange={(e) => patchCred({ auth_type: e.target.value })}
+                    options={[
+                      { value: 'key', label: 'SSH 私钥' },
+                      { value: 'password', label: '密码' },
+                    ]}
+                  />
+                  {authType === 'password' ? (
+                    <Input.Password
+                      placeholder="输入 SSH 密码"
+                      value={c.password ?? ''}
+                      onChange={(e) => patchCred({ password: e.target.value })}
+                    />
+                  ) : (
+                    <>
+                      <Input.TextArea
+                        rows={3}
+                        placeholder="粘贴 SSH 私钥 PEM"
+                        value={c.private_key_pem ?? ''}
+                        onChange={(e) => patchCred({ private_key_pem: e.target.value })}
+                        style={{ fontFamily: 'var(--mono)', fontSize: 12 }}
+                      />
+                      <Input.Password
+                        placeholder="私钥口令（无口令留空）"
+                        value={c.passphrase ?? ''}
+                        onChange={(e) => patchCred({ passphrase: e.target.value })}
+                      />
+                    </>
+                  )}
+                </Space>
+              </Card>
+            )
+          })}
+        </Space>
+      </Modal>
 
       {/* SSH agentless Compose status & logs modal. */}
       <Modal

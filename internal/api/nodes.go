@@ -39,6 +39,11 @@ type nodeSSHView struct {
 	HasCredential  bool   `json:"has_credential"`
 	HostKeyFP      string `json:"host_key_fp"`
 	DeployRoot     string `json:"deploy_root"`
+	JumpHost       string `json:"jump_host,omitempty"`
+	JumpPort       int    `json:"jump_port,omitempty"`
+	JumpUser       string `json:"jump_user,omitempty"`
+	JumpAuthType   string `json:"jump_auth_type,omitempty"`
+	JumpHostKeyFP  string `json:"jump_host_key_fp,omitempty"`
 }
 
 // nodeView is the JSON representation of a node in management API
@@ -81,6 +86,11 @@ func newNodeView(n store.Node) nodeView {
 			HasCredential:  len(n.SSH.SecretSealed) > 0,
 			HostKeyFP:      n.SSH.HostKeyFP,
 			DeployRoot:     n.SSH.DeployRoot,
+			JumpHost:       n.SSH.JumpHost,
+			JumpPort:       n.SSH.JumpPort,
+			JumpUser:       n.SSH.JumpUser,
+			JumpAuthType:   n.SSH.JumpAuthType,
+			JumpHostKeyFP:  n.SSH.JumpHostKeyFP,
 		}
 	}
 	return nodeView{
@@ -204,16 +214,17 @@ func deleteNodeHandler(st *store.Store) http.HandlerFunc {
 // nodeInstalledAppView is the JSON representation of one application instance
 // installed or pushed onto a node.
 type nodeInstalledAppView struct {
-	DeploymentID    string    `json:"deployment_id"`
-	Instance        string    `json:"instance"`
-	PackageID       string    `json:"package_id"`
-	AppName         string    `json:"app_name"`
-	CurrentVersion  string    `json:"current_version"`
-	PreviousVersion string    `json:"previous_version,omitempty"`
-	Runtime         string    `json:"runtime"`
-	Status          string    `json:"status"`
-	ReleaseDir      string    `json:"release_dir,omitempty"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	DeploymentID    string         `json:"deployment_id"`
+	Instance        string         `json:"instance"`
+	PackageID       string         `json:"package_id"`
+	AppName         string         `json:"app_name"`
+	CurrentVersion  string         `json:"current_version"`
+	PreviousVersion string         `json:"previous_version,omitempty"`
+	Runtime         string         `json:"runtime"`
+	Status          string         `json:"status"`
+	ReleaseDir      string         `json:"release_dir,omitempty"`
+	Params          map[string]any `json:"params,omitempty"`
+	UpdatedAt       time.Time      `json:"updated_at"`
 }
 
 // nodeInstalledAppsHandler serves GET /api/v1/nodes/{id}/installed-apps.
@@ -238,6 +249,7 @@ func nodeInstalledAppsHandler(st *store.Store) http.HandlerFunc {
 				Runtime:         a.Runtime,
 				Status:          a.Status,
 				ReleaseDir:      a.ReleaseDir,
+				Params:          parseSafeStoredParams(a.Values),
 				UpdatedAt:       a.UpdatedAt,
 			})
 		}

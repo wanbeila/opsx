@@ -2038,6 +2038,59 @@ const openAPISpec = `{
         }
       }
     },
+    "/api/v1/deployments/{id}/actions": {
+      "post": {
+        "tags": ["deployments"],
+        "summary": "执行部署实例生命周期操作（启动/停止/重启/卸载）",
+        "description": "对指定部署实例的目标节点执行 start、stop、restart 或 uninstall 操作，同时支持常驻 Agent 与 SSH 无 Agent 节点；uninstall 可选清理数据卷并在所有节点卸载后清理实例记录。",
+        "operationId": "deploymentAction",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "部署实例 ID",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": { "description": "操作结果" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/api/v1/deployments/{id}/sync-status": {
+      "post": {
+        "tags": ["deployments"],
+        "summary": "探测并同步 SSH 部署实例运行状态",
+        "description": "通过 SSH 实时探测部署实例的 Docker Compose 容器状态，并同步更新节点台账状态（如将已推送包 pushed 更新为 running 或 stopped）。",
+        "operationId": "syncDeploymentStatus",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "部署实例 ID",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": { "description": "同步结果" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
     "/api/v1/deployments/{id}/preview": {
       "get": {
         "tags": ["deployments"],

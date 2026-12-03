@@ -33,13 +33,18 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
+	"github.com/suaniao-tech/opsx/internal/deploy"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/env"
 	"github.com/suaniao-tech/opsx/internal/external"
+	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/sshdeploy"
 	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/task"
 )
 
 // defaultDeploymentRollout is the rollout section reported when a
@@ -638,17 +643,19 @@ func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service, st
 	}
 }
 
-// rollbackDeploymentHandler serves POST
-// /api/v1/deployments/{id}/rollback: it switches every target node back
-// to its previous release asynchronously and answers 202
-// {"status":"rolling_back"}. When no target node remembers a previous
-// release the request fails synchronously with 409; unknown ids yield
-// 404. Rollout errors are logged, not returned. When no deployment
-// service is configured the endpoint reports 501.
+type deploymentRollbackRequest struct {
+	SSHCredentials map[string]sshOneShotCred `json:"ssh_credentials,omitempty"`
+}
+
+// rollbackDeploymentHandler serves POST /api/v1/deployments/{id}/rollback.
+// For Agent nodes it delegates to svc.Rollback asynchronously (202); for
+// agentless SSH nodes it restores the previous compose snapshot over SSH and
+// swaps CurrentVersion <-> PreviousVersion synchronously (200).
 //
-// The AuditLog middleware already records deployment.rollback for this
-// route; the handler must not write an audit entry itself.
-func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store) http.HandlerFunc {
+// This route is in handlerOwnedAuditRoutes so one-shot ssh_credentials never
+// reach the audit log; rollbackDeploymentHandler writes a redacted
+// deployment.rollback audit entry directly.
+func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store, master seal.Key) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
@@ -658,8 +665,26 @@ func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store) http.Ha
 			writeError(w, http.StatusForbidden, "direct delivery mode is disabled by policy")
 			return
 		}
+		var req deploymentRollbackRequest
+		if r.Body != nil {
+			raw, _ := io.ReadAll(r.Body)
+			if len(bytes.TrimSpace(raw)) > 0 {
+				if err := json.Unmarshal(raw, &req); err != nil {
+					writeError(w, http.StatusBadRequest, "invalid request body")
+					return
+				}
+			}
+		}
 		id := chi.URLParam(r, "id")
-		rec, err := svc.Get(r.Context(), id)
+		var (
+			rec store.DeploymentRecord
+			err error
+		)
+		if svc != nil {
+			rec, err = svc.Get(r.Context(), id)
+		} else {
+			rec, err = st.GetDeployment(r.Context(), id)
+		}
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "deployment not found")
@@ -669,28 +694,136 @@ func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store) http.Ha
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		nodes, err := svc.Nodes(r.Context(), id)
+		var nodes []store.DeploymentNode
+		if svc != nil {
+			nodes, err = svc.Nodes(r.Context(), id)
+		} else {
+			nodes, err = st.ListDeploymentNodes(r.Context(), id)
+		}
 		if err != nil {
 			slog.Error("api: list deployment nodes for rollback", "deployment_id", id, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		hasPrevious := false
-		for _, n := range nodes {
-			if n.PreviousVersion != "" && n.PreviousReleaseDir != "" {
-				hasPrevious = true
-				break
+		var (
+			sshRollbackTargets []struct {
+				dn   store.DeploymentNode
+				node store.Node
+			}
+			hasAgentPrevious bool
+		)
+		for _, dn := range nodes {
+			if dn.PreviousVersion == "" {
+				continue
+			}
+			if st != nil {
+				if n, nerr := st.GetNode(r.Context(), dn.NodeID); nerr == nil && n.AccessMode == store.AccessModeSSH {
+					sshRollbackTargets = append(sshRollbackTargets, struct {
+						dn   store.DeploymentNode
+						node store.Node
+					}{dn: dn, node: n})
+					continue
+				}
+			}
+			if dn.PreviousReleaseDir != "" {
+				hasAgentPrevious = true
 			}
 		}
-		if !hasPrevious {
+		if len(sshRollbackTargets) == 0 && !hasAgentPrevious {
 			writeError(w, http.StatusConflict, "no previous version to roll back to")
 			return
 		}
 		r = requestInEnvironment(r, rec.Environment)
-		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "deployment", id)
+		var checkChange func(context.Context) error
+		if svc != nil {
+			checkChange = svc.CheckChange
+		}
+		ctx, ok := authorizeChange(w, r, st, checkChange, "deployment", id)
 		if !ok {
 			return
 		}
+
+		// Handle SSH nodes synchronously if present.
+		if len(sshRollbackTargets) > 0 && !hasAgentPrevious {
+			type sshRollbackResult struct {
+				NodeID  string `json:"node_id"`
+				Version string `json:"version,omitempty"`
+				Status  string `json:"status,omitempty"`
+				Error   string `json:"error,omitempty"`
+			}
+			results := make([]sshRollbackResult, 0, len(sshRollbackTargets))
+			failed := 0
+			for _, tgt := range sshRollbackTargets {
+				res := sshRollbackResult{NodeID: tgt.node.ID}
+				conn, secrets, credStatus, cerr := resolveSSHConnParams(tgt.node, master, req.SSHCredentials[tgt.node.ID])
+				if cerr != nil {
+					if len(sshRollbackTargets) == 1 && credStatus >= 400 && credStatus < 500 {
+						writeError(w, credStatus, cerr.Error())
+						return
+					}
+					res.Error = cerr.Error()
+					failed++
+					results = append(results, res)
+					continue
+				}
+				releaseDir := strings.TrimSpace(tgt.dn.ReleaseDir)
+				if releaseDir == "" {
+					releaseDir = path.Join(sshNodeDeployRoot(tgt.node), rec.Name)
+				}
+				dialCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+				client, _, derr := sshDeployDialFn(dialCtx, conn)
+				if derr != nil {
+					cancel()
+					res.Error = scrubSecretsFromMessage(derr.Error(), secrets...)
+					failed++
+					results = append(results, res)
+					continue
+				}
+				_, rerr := client.RollbackCompose(dialCtx, releaseDir)
+				_ = client.Close()
+				cancel()
+				if rerr != nil {
+					res.Error = scrubSecretsFromMessage(rerr.Error(), secrets...)
+					failed++
+					results = append(results, res)
+					continue
+				}
+				now := time.Now()
+				updated := tgt.dn
+				updated.CurrentVersion = tgt.dn.PreviousVersion
+				updated.PreviousVersion = ""
+				updated.PreviousReleaseDir = ""
+				updated.Status = store.DeploymentNodeStatusRolledBack
+				updated.UpdatedAt = now
+				_ = st.UpsertDeploymentNode(ctx, updated)
+				res.Version = updated.CurrentVersion
+				res.Status = updated.Status
+				results = append(results, res)
+			}
+			outcome := "success"
+			if failed > 0 && failed == len(results) {
+				outcome = "failure"
+			}
+			writeDeploymentCustomAudit(r, st, "deployment.rollback", id, outcome, map[string]any{
+				"deployment_id": id,
+				"name":          rec.Name,
+				"mode":          "ssh",
+				"total":         len(results),
+				"failed":        failed,
+			})
+			writeJSON(w, http.StatusOK, map[string]any{"status": "rolled_back", "results": results})
+			return
+		}
+
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "deployment service not configured")
+			return
+		}
+		writeDeploymentCustomAudit(r, st, "deployment.rollback", id, "success", map[string]any{
+			"deployment_id": id,
+			"name":          rec.Name,
+			"mode":          "agent",
+		})
 		go func() {
 			if err := svc.Rollback(context.WithoutCancel(ctx), id); err != nil {
 				slog.Error("api: deployment rollback failed", "deployment_id", id, "error", err)
@@ -922,5 +1055,491 @@ func sshComposeLogsHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 			"instance_dir": instanceDir,
 			"logs":         scrubSecretsFromMessage(logs, secrets...),
 		})
+	}
+}
+
+func writeDeploymentCustomAudit(r *http.Request, st *store.Store, action, target, outcome string, detail map[string]any) {
+	if st == nil {
+		return
+	}
+	actor := "anonymous"
+	if sess := SessionFromContext(r.Context()); sess != nil && sess.Username != "" {
+		actor = sess.Username
+	}
+	b, err := json.Marshal(detail)
+	if err != nil {
+		b = []byte("{}")
+	}
+	entry := audit.Entry{
+		Timestamp:  time.Now(),
+		Actor:      actor,
+		SourceIP:   sourceIP(r),
+		Action:     action,
+		TargetType: "deployment",
+		TargetID:   target,
+		Params:     string(b),
+		Result:     outcome,
+	}
+	if err := audit.Log(r.Context(), st, entry); err != nil {
+		slog.Error("api: audit deployment custom action", "action", action, "target", target, "error", err)
+	}
+}
+
+type deploymentActionRequest struct {
+	Action         string                    `json:"action"` // start | stop | restart | uninstall
+	NodeIDs        []string                  `json:"node_ids,omitempty"`
+	RemoveVolumes  bool                      `json:"remove_volumes,omitempty"`
+	SSHCredentials map[string]sshOneShotCred `json:"ssh_credentials,omitempty"`
+}
+
+type deploymentActionNodeResult struct {
+	NodeID string `json:"node_id"`
+	Status string `json:"status,omitempty"`
+	TaskID string `json:"task_id,omitempty"`
+	Output string `json:"output,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+func filterDeploymentNodesByID(nodes []store.DeploymentNode, ids []string) []store.DeploymentNode {
+	if len(ids) == 0 {
+		return nodes
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if s := strings.TrimSpace(id); s != "" {
+			want[s] = true
+		}
+	}
+	out := make([]store.DeploymentNode, 0, len(nodes))
+	for _, dn := range nodes {
+		if want[dn.NodeID] {
+			out = append(out, dn)
+		}
+	}
+	return out
+}
+
+func removeNodeFromTargetsJSON(targetsJSON, nodeID string) string {
+	var tObj struct {
+		Group string   `json:"group,omitempty"`
+		Nodes []string `json:"nodes,omitempty"`
+	}
+	_ = json.Unmarshal([]byte(targetsJSON), &tObj)
+	filtered := make([]string, 0, len(tObj.Nodes))
+	for _, id := range tObj.Nodes {
+		if id != nodeID {
+			filtered = append(filtered, id)
+		}
+	}
+	tObj.Nodes = filtered
+	b, err := json.Marshal(tObj)
+	if err != nil {
+		return targetsJSON
+	}
+	return string(b)
+}
+
+func buildAgentLifecycleSteps(rec store.DeploymentRecord, dn store.DeploymentNode, pkg *pkgformat.Package, action string, removeVolumes bool) ([]*agentv1.Step, error) {
+	if rec.Runtime == "compose" || rec.Runtime == "" {
+		releaseDir := strings.TrimSpace(dn.ReleaseDir)
+		if releaseDir == "" && pkg != nil {
+			releaseDir = deploy.NewLayout(pkg, rec.Name).Current
+		}
+		if releaseDir == "" {
+			return nil, errors.New("compose release directory unknown")
+		}
+		composeFile := path.Join(releaseDir, "docker-compose.yml")
+		mkStep := func(id, mod string, volumes bool) (*agentv1.Step, error) {
+			payload := map[string]any{"project": rec.Name, "file": composeFile}
+			if volumes && mod == "compose.down" {
+				payload["volumes"] = true
+			}
+			args, err := json.Marshal(payload)
+			if err != nil {
+				return nil, err
+			}
+			return &agentv1.Step{Id: id, Module: mod, Args: args}, nil
+		}
+		switch action {
+		case "start":
+			s, err := mkStep("compose-start", "compose.up", false)
+			return []*agentv1.Step{s}, err
+		case "stop":
+			s, err := mkStep("compose-stop", "compose.down", false)
+			return []*agentv1.Step{s}, err
+		case "restart":
+			s1, err := mkStep("compose-down", "compose.down", false)
+			if err != nil {
+				return nil, err
+			}
+			s2, err := mkStep("compose-up", "compose.up", false)
+			if err != nil {
+				return nil, err
+			}
+			return []*agentv1.Step{s1, s2}, nil
+		case "uninstall":
+			s, err := mkStep("compose-uninstall", "compose.down", removeVolumes)
+			return []*agentv1.Step{s}, err
+		default:
+			return nil, fmt.Errorf("unsupported action %q", action)
+		}
+	}
+	if rec.Runtime == "systemd" {
+		unit := fmt.Sprintf("opsx-%s.service", rec.Name)
+		if pkg != nil {
+			if rtNode, ok := pkg.Runtimes["systemd"]; ok && rtNode.Kind != 0 {
+				var rtSpec struct {
+					Unit string `yaml:"unit"`
+				}
+				if err := rtNode.Decode(&rtSpec); err == nil && strings.TrimSpace(rtSpec.Unit) != "" {
+					unit = strings.TrimSpace(rtSpec.Unit)
+				}
+			}
+		}
+		mod := "systemd." + action
+		if action == "uninstall" {
+			mod = "systemd.stop"
+		}
+		args, _ := json.Marshal(map[string]any{"unit": unit})
+		return []*agentv1.Step{{Id: "systemd-" + action, Module: mod, Args: args}}, nil
+	}
+	return nil, fmt.Errorf("unsupported runtime %q", rec.Runtime)
+}
+
+// deploymentActionHandler serves POST /api/v1/deployments/{id}/actions:
+// executes start, stop, restart, or uninstall across target nodes (both SSH
+// agentless nodes and persistent Agent nodes).
+func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *store.Store, master seal.Key) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if st == nil {
+			writeError(w, http.StatusNotImplemented, "store not configured")
+			return
+		}
+		var req deploymentActionRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		action := strings.ToLower(strings.TrimSpace(req.Action))
+		switch action {
+		case "start", "stop", "restart", "uninstall":
+		default:
+			writeError(w, http.StatusBadRequest, "action must be one of start, stop, restart, uninstall")
+			return
+		}
+
+		id := chi.URLParam(r, "id")
+		rec, err := st.GetDeployment(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "deployment not found")
+			return
+		}
+		if err != nil {
+			slog.Error("api: get deployment for action", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		allNodes, err := st.ListDeploymentNodes(r.Context(), id)
+		if err != nil {
+			slog.Error("api: list deployment nodes for action", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		targets := filterDeploymentNodesByID(allNodes, req.NodeIDs)
+		if len(targets) == 0 {
+			writeError(w, http.StatusBadRequest, "no matching target nodes in deployment")
+			return
+		}
+
+		var pkg *pkgformat.Package
+		if prec, perr := st.GetPackage(r.Context(), rec.PackageID); perr == nil {
+			pkg, _ = pkgformat.ParsePackage(prec.Manifest)
+		}
+
+		results := make([]deploymentActionNodeResult, 0, len(targets))
+		failed := 0
+		uninstalledNodes := make([]string, 0)
+
+		for _, dn := range targets {
+			res := deploymentActionNodeResult{NodeID: dn.NodeID}
+			node, nerr := st.GetNode(r.Context(), dn.NodeID)
+			if nerr != nil {
+				if errors.Is(nerr, store.ErrNotFound) && action == "uninstall" {
+					_ = st.DeleteDeploymentNode(r.Context(), id, dn.NodeID)
+					uninstalledNodes = append(uninstalledNodes, dn.NodeID)
+					res.Status = "uninstalled"
+					results = append(results, res)
+					continue
+				}
+				res.Error = "node not found"
+				failed++
+				results = append(results, res)
+				continue
+			}
+
+			if node.AccessMode == store.AccessModeSSH {
+				conn, secrets, credStatus, cerr := resolveSSHConnParams(node, master, req.SSHCredentials[node.ID])
+				if cerr != nil {
+					if len(targets) == 1 && credStatus >= 400 && credStatus < 500 {
+						writeError(w, credStatus, cerr.Error())
+						return
+					}
+					res.Error = cerr.Error()
+					failed++
+					results = append(results, res)
+					continue
+				}
+				releaseDir := strings.TrimSpace(dn.ReleaseDir)
+				if releaseDir == "" {
+					releaseDir = path.Join(sshNodeDeployRoot(node), rec.Name)
+				}
+				actCtx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+				client, _, derr := sshDeployDialFn(actCtx, conn)
+				if derr != nil {
+					cancel()
+					res.Error = scrubSecretsFromMessage(derr.Error(), secrets...)
+					failed++
+					results = append(results, res)
+					continue
+				}
+				out, aerr := client.ComposeAction(actCtx, releaseDir, action, req.RemoveVolumes)
+				_ = client.Close()
+				cancel()
+				if aerr != nil {
+					res.Error = scrubSecretsFromMessage(aerr.Error(), secrets...)
+					failed++
+					results = append(results, res)
+					continue
+				}
+				res.Output = scrubSecretsFromMessage(strings.TrimSpace(out), secrets...)
+				switch action {
+				case "start", "restart":
+					dn.Status = store.DeploymentNodeStatusRunning
+					dn.UpdatedAt = time.Now()
+					_ = st.UpsertDeploymentNode(r.Context(), dn)
+					res.Status = dn.Status
+				case "stop":
+					dn.Status = store.DeploymentNodeStatusStopped
+					dn.UpdatedAt = time.Now()
+					_ = st.UpsertDeploymentNode(r.Context(), dn)
+					res.Status = dn.Status
+				case "uninstall":
+					_ = st.DeleteDeploymentNode(r.Context(), id, node.ID)
+					uninstalledNodes = append(uninstalledNodes, node.ID)
+					res.Status = "uninstalled"
+				}
+				results = append(results, res)
+				continue
+			}
+
+			// Agent node path.
+			if tasks == nil {
+				res.Error = "task service not configured"
+				failed++
+				results = append(results, res)
+				continue
+			}
+			steps, serr := buildAgentLifecycleSteps(rec, dn, pkg, action, req.RemoveVolumes)
+			if serr != nil {
+				res.Error = serr.Error()
+				failed++
+				results = append(results, res)
+				continue
+			}
+			t, terr := tasks.Create(r.Context(), node.ID, rec.Name, steps)
+			if terr != nil {
+				res.Error = terr.Error()
+				failed++
+				results = append(results, res)
+				continue
+			}
+			res.TaskID = t.ID
+			switch action {
+			case "start", "restart":
+				dn.Status = store.DeploymentNodeStatusDeploying
+				dn.UpdatedAt = time.Now()
+				_ = st.UpsertDeploymentNode(r.Context(), dn)
+				res.Status = dn.Status
+			case "stop":
+				dn.Status = store.DeploymentNodeStatusStopped
+				dn.UpdatedAt = time.Now()
+				_ = st.UpsertDeploymentNode(r.Context(), dn)
+				res.Status = dn.Status
+			case "uninstall":
+				_ = st.DeleteDeploymentNode(r.Context(), id, node.ID)
+				uninstalledNodes = append(uninstalledNodes, node.ID)
+				res.Status = "uninstalled"
+			}
+			results = append(results, res)
+		}
+
+		deploymentDeleted := false
+		if len(uninstalledNodes) > 0 {
+			newTargets := rec.Targets
+			for _, nid := range uninstalledNodes {
+				newTargets = removeNodeFromTargetsJSON(newTargets, nid)
+			}
+			_ = st.UpdateDeploymentTargets(r.Context(), id, newTargets)
+			if rem, rerr := st.ListDeploymentNodes(r.Context(), id); rerr == nil && len(rem) == 0 {
+				if svc != nil {
+					_ = svc.Delete(r.Context(), id)
+				} else {
+					_ = st.DeleteDeployment(r.Context(), id)
+				}
+				deploymentDeleted = true
+			}
+		}
+
+		outcome := "success"
+		if failed > 0 && failed == len(results) {
+			outcome = "failure"
+		}
+		writeDeploymentCustomAudit(r, st, "deployment.action", id, outcome, map[string]any{
+			"deployment_id":      id,
+			"name":               rec.Name,
+			"action":             action,
+			"remove_volumes":     req.RemoveVolumes,
+			"total":              len(results),
+			"failed":             failed,
+			"deployment_deleted": deploymentDeleted,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"action":             action,
+			"results":            results,
+			"deployment_deleted": deploymentDeleted,
+		})
+	}
+}
+
+type syncDeploymentStatusRequest struct {
+	NodeIDs        []string                  `json:"node_ids,omitempty"`
+	SSHCredentials map[string]sshOneShotCred `json:"ssh_credentials,omitempty"`
+}
+
+type syncDeploymentNodeResult struct {
+	NodeID     string                      `json:"node_id"`
+	Status     string                      `json:"status,omitempty"`
+	Containers []sshdeploy.ContainerStatus `json:"containers,omitempty"`
+	Error      string                      `json:"error,omitempty"`
+}
+
+// syncDeploymentStatusHandler serves POST /api/v1/deployments/{id}/sync-status:
+// probes live `docker compose ps` status on SSH target nodes and updates
+// deployment_nodes.status (e.g. reconciling `pushed` to `running`/`stopped`).
+func syncDeploymentStatusHandler(st *store.Store, master seal.Key) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if st == nil {
+			writeError(w, http.StatusNotImplemented, "store not configured")
+			return
+		}
+		var req syncDeploymentStatusRequest
+		if r.Body != nil {
+			raw, _ := io.ReadAll(r.Body)
+			if len(bytes.TrimSpace(raw)) > 0 {
+				if err := json.Unmarshal(raw, &req); err != nil {
+					writeError(w, http.StatusBadRequest, "invalid request body")
+					return
+				}
+			}
+		}
+		id := chi.URLParam(r, "id")
+		rec, err := st.GetDeployment(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "deployment not found")
+			return
+		}
+		if err != nil {
+			slog.Error("api: get deployment for sync-status", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		allNodes, err := st.ListDeploymentNodes(r.Context(), id)
+		if err != nil {
+			slog.Error("api: list deployment nodes for sync-status", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		targets := filterDeploymentNodesByID(allNodes, req.NodeIDs)
+		results := make([]syncDeploymentNodeResult, 0, len(targets))
+		failed := 0
+
+		for _, dn := range targets {
+			node, nerr := st.GetNode(r.Context(), dn.NodeID)
+			if nerr != nil || node.AccessMode != store.AccessModeSSH {
+				continue
+			}
+			res := syncDeploymentNodeResult{NodeID: node.ID}
+			conn, secrets, credStatus, cerr := resolveSSHConnParams(node, master, req.SSHCredentials[node.ID])
+			if cerr != nil {
+				if len(targets) == 1 && credStatus >= 400 && credStatus < 500 {
+					writeError(w, credStatus, cerr.Error())
+					return
+				}
+				res.Error = cerr.Error()
+				failed++
+				results = append(results, res)
+				continue
+			}
+			releaseDir := strings.TrimSpace(dn.ReleaseDir)
+			if releaseDir == "" {
+				releaseDir = path.Join(sshNodeDeployRoot(node), rec.Name)
+			}
+			probeCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+			client, _, derr := sshDeployDialFn(probeCtx, conn)
+			if derr != nil {
+				cancel()
+				res.Error = scrubSecretsFromMessage(derr.Error(), secrets...)
+				failed++
+				results = append(results, res)
+				continue
+			}
+			containers, serr := client.ComposeStatus(probeCtx, releaseDir)
+			_ = client.Close()
+			cancel()
+			if serr != nil {
+				res.Error = scrubSecretsFromMessage(serr.Error(), secrets...)
+				failed++
+				results = append(results, res)
+				continue
+			}
+			if containers == nil {
+				containers = []sshdeploy.ContainerStatus{}
+			}
+			runningCount := 0
+			for _, c := range containers {
+				if strings.EqualFold(strings.TrimSpace(c.State), "running") {
+					runningCount++
+				}
+			}
+			nextStatus := dn.Status
+			switch {
+			case runningCount > 0:
+				nextStatus = store.DeploymentNodeStatusRunning
+			case len(containers) > 0:
+				nextStatus = store.DeploymentNodeStatusStopped
+			case dn.Status != store.DeploymentNodeStatusPushed:
+				nextStatus = store.DeploymentNodeStatusStopped
+			}
+			if nextStatus != dn.Status {
+				dn.Status = nextStatus
+				dn.UpdatedAt = time.Now()
+				_ = st.UpsertDeploymentNode(r.Context(), dn)
+			}
+			res.Status = nextStatus
+			res.Containers = containers
+			results = append(results, res)
+		}
+
+		outcome := "success"
+		if failed > 0 && failed == len(results) {
+			outcome = "failure"
+		}
+		writeDeploymentCustomAudit(r, st, "deployment.sync_status", id, outcome, map[string]any{
+			"deployment_id": id,
+			"name":          rec.Name,
+			"total":         len(results),
+			"failed":        failed,
+		})
+		writeJSON(w, http.StatusOK, map[string]any{"results": results})
 	}
 }

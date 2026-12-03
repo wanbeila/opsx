@@ -53,6 +53,11 @@ type NodeSSHConfig struct {
 	SecretSealed   []byte
 	HostKeyFP      string
 	DeployRoot     string
+	JumpHost       string
+	JumpPort       int
+	JumpUser       string
+	JumpAuthType   string
+	JumpHostKeyFP  string
 }
 
 // Node is the control-plane record of a managed machine.
@@ -81,7 +86,8 @@ type Node struct {
 // stay in sync with scanNode.
 const nodeColumns = `id, hostname, role, group_name, identity, cert_serial, cert_not_after,
 	status, last_addr, last_seen, clock_skew, suspected_copy, agent_version, outdated, created_at, relay_group,
-	access_mode, ssh_host, ssh_port, ssh_user, ssh_auth_type, ssh_credential_mode, ssh_secret_sealed, ssh_host_key_fp, deploy_root`
+	access_mode, ssh_host, ssh_port, ssh_user, ssh_auth_type, ssh_credential_mode, ssh_secret_sealed, ssh_host_key_fp, deploy_root,
+	ssh_jump_host, ssh_jump_port, ssh_jump_user, ssh_jump_auth_type, ssh_jump_host_key_fp`
 
 func normalizeSSHConfig(cfg NodeSSHConfig) NodeSSHConfig {
 	if cfg.Port == 0 {
@@ -95,6 +101,19 @@ func normalizeSSHConfig(cfg NodeSSHConfig) NodeSSHConfig {
 	}
 	if cfg.DeployRoot == "" {
 		cfg.DeployRoot = "/opt/apps"
+	}
+	if cfg.JumpHost != "" {
+		if cfg.JumpPort == 0 {
+			cfg.JumpPort = 22
+		}
+		if cfg.JumpAuthType == "" {
+			cfg.JumpAuthType = "key"
+		}
+	} else {
+		cfg.JumpPort = 0
+		cfg.JumpUser = ""
+		cfg.JumpAuthType = ""
+		cfg.JumpHostKeyFP = ""
 	}
 	if cfg.CredentialMode == SSHCredentialEphemeral || cfg.SecretSealed == nil {
 		cfg.SecretSealed = []byte{}
@@ -113,13 +132,14 @@ func (s *Store) CreateNode(ctx context.Context, n Node) error {
 	}
 	n.SSH = normalizeSSHConfig(n.SSH)
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO nodes (`+nodeColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO nodes (`+nodeColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		n.ID, n.Hostname, string(n.Role), n.Group, string(identityJSON),
 		n.CertSerial, n.CertNotAfter.UnixMilli(), n.Status, n.LastAddr, nullMS(n.LastSeen),
 		int64(n.ClockSkew), boolToInt(n.SuspectedCopy), n.AgentVersion, boolToInt(n.Outdated),
 		n.CreatedAt.UnixMilli(), n.RelayGroup,
 		n.AccessMode, n.SSH.Host, n.SSH.Port, n.SSH.User, n.SSH.AuthType,
-		n.SSH.CredentialMode, n.SSH.SecretSealed, n.SSH.HostKeyFP, n.SSH.DeployRoot)
+		n.SSH.CredentialMode, n.SSH.SecretSealed, n.SSH.HostKeyFP, n.SSH.DeployRoot,
+		n.SSH.JumpHost, n.SSH.JumpPort, n.SSH.JumpUser, n.SSH.JumpAuthType, n.SSH.JumpHostKeyFP)
 	if err != nil {
 		return fmt.Errorf("store: create node %q: %w", n.ID, err)
 	}
@@ -247,10 +267,12 @@ func (s *Store) UpdateNodeSSH(ctx context.Context, id string, cfg NodeSSHConfig)
 	cfg = normalizeSSHConfig(cfg)
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE nodes SET ssh_host = ?, ssh_port = ?, ssh_user = ?, ssh_auth_type = ?,
-		 ssh_credential_mode = ?, ssh_secret_sealed = ?, ssh_host_key_fp = ?, deploy_root = ?
+		 ssh_credential_mode = ?, ssh_secret_sealed = ?, ssh_host_key_fp = ?, deploy_root = ?,
+		 ssh_jump_host = ?, ssh_jump_port = ?, ssh_jump_user = ?, ssh_jump_auth_type = ?, ssh_jump_host_key_fp = ?
 		 WHERE id = ?`,
 		cfg.Host, cfg.Port, cfg.User, cfg.AuthType,
-		cfg.CredentialMode, cfg.SecretSealed, cfg.HostKeyFP, cfg.DeployRoot, id)
+		cfg.CredentialMode, cfg.SecretSealed, cfg.HostKeyFP, cfg.DeployRoot,
+		cfg.JumpHost, cfg.JumpPort, cfg.JumpUser, cfg.JumpAuthType, cfg.JumpHostKeyFP, id)
 	return checkUpdated(res, err, "update node ssh", id)
 }
 
@@ -356,7 +378,8 @@ func scanNode(row interface{ Scan(dest ...any) error }) (Node, error) {
 		&n.CertSerial, &certNotAfter, &n.Status, &n.LastAddr, &lastSeen,
 		&clockSkew, &suspectedCopy, &n.AgentVersion, &outdated, &createdAt, &n.RelayGroup,
 		&n.AccessMode, &n.SSH.Host, &n.SSH.Port, &n.SSH.User, &n.SSH.AuthType,
-		&n.SSH.CredentialMode, &n.SSH.SecretSealed, &n.SSH.HostKeyFP, &n.SSH.DeployRoot)
+		&n.SSH.CredentialMode, &n.SSH.SecretSealed, &n.SSH.HostKeyFP, &n.SSH.DeployRoot,
+		&n.SSH.JumpHost, &n.SSH.JumpPort, &n.SSH.JumpUser, &n.SSH.JumpAuthType, &n.SSH.JumpHostKeyFP)
 	if err != nil {
 		return Node{}, err
 	}

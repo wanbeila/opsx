@@ -15,19 +15,16 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"path"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -45,6 +42,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/identity"
+	"github.com/suaniao-tech/opsx/internal/sshdeploy"
 	"github.com/suaniao-tech/opsx/internal/sshtunnel"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
@@ -53,9 +51,12 @@ import (
 // sshSecretPayload holds encrypted-at-rest SSH credential material for a node.
 // It is never serialized into API responses or audit records.
 type sshSecretPayload struct {
-	Password      string `json:"password,omitempty"`
-	PrivateKeyPEM string `json:"private_key_pem,omitempty"`
-	Passphrase    string `json:"passphrase,omitempty"`
+	Password          string `json:"password,omitempty"`
+	PrivateKeyPEM     string `json:"private_key_pem,omitempty"`
+	Passphrase        string `json:"passphrase,omitempty"`
+	JumpPassword      string `json:"jump_password,omitempty"`
+	JumpPrivateKeyPEM string `json:"jump_private_key_pem,omitempty"`
+	JumpPassphrase    string `json:"jump_passphrase,omitempty"`
 }
 
 var errMasterKeyUnavailable = errors.New("master key not configured")
@@ -111,6 +112,7 @@ type sshProbeTarget struct {
 	PrivateKeyPEM string
 	Passphrase    string
 	HostKeyFP     string
+	Jump          *sshdeploy.JumpParams
 }
 
 type sshProbeResult struct {
@@ -130,69 +132,28 @@ var (
 
 func probeSSHHost(ctx context.Context, target sshProbeTarget) (sshProbeResult, error) {
 	var res sshProbeResult
-	authMethod, err := buildProbeSSHAuth(target.AuthType, target.Password, target.PrivateKeyPEM, target.Passphrase)
+	client, observedFP, err := sshdeploy.Dial(ctx, sshdeploy.ConnParams{
+		Host:          target.Host,
+		Port:          target.Port,
+		User:          target.User,
+		AuthType:      target.AuthType,
+		Password:      target.Password,
+		PrivateKeyPEM: target.PrivateKeyPEM,
+		Passphrase:    target.Passphrase,
+		HostKeyFP:     target.HostKeyFP,
+		Jump:          target.Jump,
+	})
 	if err != nil {
 		return res, err
 	}
-	port := target.Port
-	if port == 0 {
-		port = 22
-	}
-	addr := net.JoinHostPort(target.Host, strconv.Itoa(port))
-
-	var observedFP string
-	pinnedFP := strings.TrimSpace(target.HostKeyFP)
-	hostKeyCB := func(_ string, _ net.Addr, key ssh.PublicKey) error {
-		fp := ssh.FingerprintSHA256(key)
-		if pinnedFP != "" && !strings.EqualFold(pinnedFP, fp) {
-			return fmt.Errorf("SSH host key fingerprint mismatch: expected %s, got %s", pinnedFP, fp)
-		}
-		observedFP = fp
-		return nil
-	}
-
-	dialer := net.Dialer{Timeout: 10 * time.Second}
-	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return res, fmt.Errorf("dial ssh %s failed: %w", addr, err)
-	}
-	sshCfg := &ssh.ClientConfig{
-		User:            target.User,
-		Auth:            []ssh.AuthMethod{authMethod},
-		HostKeyCallback: hostKeyCB,
-		Timeout:         10 * time.Second,
-	}
-	cc, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
-	if err != nil {
-		_ = rawConn.Close()
-		return res, fmt.Errorf("ssh handshake/auth failed: %w", err)
-	}
-	client := ssh.NewClient(cc, chans, reqs)
 	defer client.Close()
 
-	sess, err := client.NewSession()
+	out, err := client.Exec(ctx, "uname -s && uname -m && (docker --version 2>/dev/null || true)", nil)
 	if err != nil {
-		return res, fmt.Errorf("open ssh session failed: %w", err)
-	}
-	defer sess.Close()
-
-	var stdout bytes.Buffer
-	sess.Stdout = &stdout
-	done := make(chan error, 1)
-	go func() {
-		done <- sess.Run("uname -s && uname -m && (docker --version 2>/dev/null || true)")
-	}()
-	select {
-	case <-ctx.Done():
-		_ = sess.Close()
-		return res, ctx.Err()
-	case err := <-done:
-		if err != nil {
-			return res, fmt.Errorf("probe command failed: %w", err)
-		}
+		return res, fmt.Errorf("probe command failed: %w", err)
 	}
 
-	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if len(lines) < 2 {
 		return res, errors.New("unexpected probe output from remote host")
 	}
@@ -385,6 +346,9 @@ type sshOneShotCreds struct {
 	Passphrase         string
 	HostKeyFP          string
 	HostKeyFingerprint string
+	JumpPassword       string
+	JumpPrivateKeyPEM  string
+	JumpPassphrase     string
 }
 
 // resolveNodeSSHCreds resolves effective credentials for an SSH operation:
@@ -410,9 +374,12 @@ func resolveNodeSSHCreds(n store.Node, master seal.Key, oneShot sshOneShotCreds)
 
 	if oneShot.Password != "" || strings.TrimSpace(oneShot.PrivateKeyPEM) != "" {
 		payload = sshSecretPayload{
-			Password:      oneShot.Password,
-			PrivateKeyPEM: strings.TrimSpace(oneShot.PrivateKeyPEM),
-			Passphrase:    oneShot.Passphrase,
+			Password:          oneShot.Password,
+			PrivateKeyPEM:     strings.TrimSpace(oneShot.PrivateKeyPEM),
+			Passphrase:        oneShot.Passphrase,
+			JumpPassword:      oneShot.JumpPassword,
+			JumpPrivateKeyPEM: strings.TrimSpace(oneShot.JumpPrivateKeyPEM),
+			JumpPassphrase:    oneShot.JumpPassphrase,
 		}
 		if authType == "password" && payload.Password == "" {
 			return "", sshSecretPayload{}, "", http.StatusBadRequest, errors.New("password is required for password auth")
@@ -431,6 +398,13 @@ func resolveNodeSSHCreds(n store.Node, master seal.Key, oneShot sshOneShotCreds)
 			}
 			return "", sshSecretPayload{}, "", http.StatusInternalServerError, openErr
 		}
+		if oneShot.JumpPassword != "" {
+			opened.JumpPassword = oneShot.JumpPassword
+		}
+		if strings.TrimSpace(oneShot.JumpPrivateKeyPEM) != "" {
+			opened.JumpPrivateKeyPEM = strings.TrimSpace(oneShot.JumpPrivateKeyPEM)
+			opened.JumpPassphrase = oneShot.JumpPassphrase
+		}
 		return authType, opened, hostKeyFP, http.StatusOK, nil
 	}
 
@@ -446,19 +420,27 @@ func createSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 			return
 		}
 		var req struct {
-			ID             string `json:"id"`
-			Hostname       string `json:"hostname"`
-			Group          string `json:"group"`
-			Host           string `json:"host"`
-			Port           int    `json:"port"`
-			User           string `json:"user"`
-			AuthType       string `json:"auth_type"`
-			CredentialMode string `json:"credential_mode"`
-			Password       string `json:"password"`
-			PrivateKeyPEM  string `json:"private_key_pem"`
-			Passphrase     string `json:"passphrase"`
-			HostKeyFP      string `json:"host_key_fp"`
-			DeployRoot     string `json:"deploy_root"`
+			ID                string `json:"id"`
+			Hostname          string `json:"hostname"`
+			Group             string `json:"group"`
+			Host              string `json:"host"`
+			Port              int    `json:"port"`
+			User              string `json:"user"`
+			AuthType          string `json:"auth_type"`
+			CredentialMode    string `json:"credential_mode"`
+			Password          string `json:"password"`
+			PrivateKeyPEM     string `json:"private_key_pem"`
+			Passphrase        string `json:"passphrase"`
+			HostKeyFP         string `json:"host_key_fp"`
+			DeployRoot        string `json:"deploy_root"`
+			JumpHost          string `json:"jump_host"`
+			JumpPort          int    `json:"jump_port"`
+			JumpUser          string `json:"jump_user"`
+			JumpAuthType      string `json:"jump_auth_type"`
+			JumpPassword      string `json:"jump_password"`
+			JumpPrivateKeyPEM string `json:"jump_private_key_pem"`
+			JumpPassphrase    string `json:"jump_passphrase"`
+			JumpHostKeyFP     string `json:"jump_host_key_fp"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
@@ -522,6 +504,32 @@ func createSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 			hostname = host
 		}
 
+		jumpHost := strings.TrimSpace(req.JumpHost)
+		jumpPort := 22
+		jumpUser := strings.TrimSpace(req.JumpUser)
+		jumpAuthType := "key"
+		if jumpHost != "" {
+			if hasSpaceOrControl(jumpHost) {
+				writeError(w, http.StatusBadRequest, "invalid jump_host")
+				return
+			}
+			var jerr error
+			jumpPort, jerr = validateSSHPort(req.JumpPort, 22)
+			if jerr != nil {
+				writeError(w, http.StatusBadRequest, "jump_"+jerr.Error())
+				return
+			}
+			if jumpUser != "" && hasSpaceOrControl(jumpUser) {
+				writeError(w, http.StatusBadRequest, "invalid jump_user")
+				return
+			}
+			jumpAuthType, jerr = validateSSHAuthType(req.JumpAuthType, authType)
+			if jerr != nil {
+				writeError(w, http.StatusBadRequest, "jump_"+jerr.Error())
+				return
+			}
+		}
+
 		var sealed []byte
 		if credMode == store.SSHCredentialStored {
 			var payload sshSecretPayload
@@ -540,6 +548,11 @@ func createSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 				}
 				payload.PrivateKeyPEM = keyPEM
 				payload.Passphrase = req.Passphrase
+			}
+			if jumpHost != "" {
+				payload.JumpPassword = req.JumpPassword
+				payload.JumpPrivateKeyPEM = strings.TrimSpace(req.JumpPrivateKeyPEM)
+				payload.JumpPassphrase = req.JumpPassphrase
 			}
 			sealed, err = sealNodeSSHSecret(master, nodeID, payload)
 			if err != nil {
@@ -574,6 +587,11 @@ func createSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 				SecretSealed:   sealed,
 				HostKeyFP:      strings.TrimSpace(req.HostKeyFP),
 				DeployRoot:     deployRoot,
+				JumpHost:       jumpHost,
+				JumpPort:       jumpPort,
+				JumpUser:       jumpUser,
+				JumpAuthType:   jumpAuthType,
+				JumpHostKeyFP:  strings.TrimSpace(req.JumpHostKeyFP),
 			},
 		}
 		if err := st.CreateNode(r.Context(), node); err != nil {
@@ -621,17 +639,25 @@ func updateSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 		}
 
 		var req struct {
-			Host            string `json:"host"`
-			Port            int    `json:"port"`
-			User            string `json:"user"`
-			AuthType        string `json:"auth_type"`
-			CredentialMode  string `json:"credential_mode"`
-			Password        string `json:"password"`
-			PrivateKeyPEM   string `json:"private_key_pem"`
-			Passphrase      string `json:"passphrase"`
-			ClearCredential bool   `json:"clear_credential"`
-			HostKeyFP       string `json:"host_key_fp"`
-			DeployRoot      string `json:"deploy_root"`
+			Host              string  `json:"host"`
+			Port              int     `json:"port"`
+			User              string  `json:"user"`
+			AuthType          string  `json:"auth_type"`
+			CredentialMode    string  `json:"credential_mode"`
+			Password          string  `json:"password"`
+			PrivateKeyPEM     string  `json:"private_key_pem"`
+			Passphrase        string  `json:"passphrase"`
+			ClearCredential   bool    `json:"clear_credential"`
+			HostKeyFP         string  `json:"host_key_fp"`
+			DeployRoot        string  `json:"deploy_root"`
+			JumpHost          *string `json:"jump_host"`
+			JumpPort          int     `json:"jump_port"`
+			JumpUser          string  `json:"jump_user"`
+			JumpAuthType      string  `json:"jump_auth_type"`
+			JumpPassword      string  `json:"jump_password"`
+			JumpPrivateKeyPEM string  `json:"jump_private_key_pem"`
+			JumpPassphrase    string  `json:"jump_passphrase"`
+			JumpHostKeyFP     string  `json:"jump_host_key_fp"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
@@ -712,32 +738,86 @@ func updateSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 			cfg.HostKeyFP = fp
 		}
 
+		if req.JumpHost != nil {
+			jh := strings.TrimSpace(*req.JumpHost)
+			if jh == "" {
+				cfg.JumpHost = ""
+				cfg.JumpPort = 22
+				cfg.JumpUser = ""
+				cfg.JumpAuthType = "key"
+				cfg.JumpHostKeyFP = ""
+			} else {
+				if hasSpaceOrControl(jh) {
+					writeError(w, http.StatusBadRequest, "invalid jump_host")
+					return
+				}
+				cfg.JumpHost = jh
+				jp, jerr := validateSSHPort(req.JumpPort, cfg.JumpPort)
+				if jerr != nil {
+					writeError(w, http.StatusBadRequest, "jump_"+jerr.Error())
+					return
+				}
+				cfg.JumpPort = jp
+				ju := strings.TrimSpace(req.JumpUser)
+				if ju != "" && hasSpaceOrControl(ju) {
+					writeError(w, http.StatusBadRequest, "invalid jump_user")
+					return
+				}
+				cfg.JumpUser = ju
+				ja, jerr := validateSSHAuthType(req.JumpAuthType, cfg.JumpAuthType)
+				if jerr != nil {
+					writeError(w, http.StatusBadRequest, "jump_"+jerr.Error())
+					return
+				}
+				cfg.JumpAuthType = ja
+				if jfp := strings.TrimSpace(req.JumpHostKeyFP); jfp != "" {
+					cfg.JumpHostKeyFP = jfp
+				}
+			}
+		}
+
 		if credMode == store.SSHCredentialEphemeral {
 			// Ephemeral mode MUST always drop any stored secret and ignore
 			// any accidental password/key in the request.
 			cfg.SecretSealed = nil
 		} else {
 			hasNewCred := req.Password != "" || strings.TrimSpace(req.PrivateKeyPEM) != ""
+			hasNewJumpCred := req.JumpPassword != "" || strings.TrimSpace(req.JumpPrivateKeyPEM) != ""
 			switch {
 			case req.ClearCredential:
 				cfg.SecretSealed = nil
-			case hasNewCred:
+			case hasNewCred || hasNewJumpCred:
 				var payload sshSecretPayload
-				switch authType {
-				case "password":
-					if req.Password == "" {
-						writeError(w, http.StatusBadRequest, "password is required for password auth")
-						return
+				if len(existing.SSH.SecretSealed) > 0 {
+					if opened, oerr := openNodeSSHSecret(master, existing.ID, existing.SSH.SecretSealed); oerr == nil {
+						payload = opened
 					}
-					payload.Password = req.Password
-				case "key":
-					keyPEM := strings.TrimSpace(req.PrivateKeyPEM)
-					if keyPEM == "" {
-						writeError(w, http.StatusBadRequest, "private_key_pem is required for key auth")
-						return
+				}
+				if hasNewCred {
+					switch authType {
+					case "password":
+						if req.Password == "" {
+							writeError(w, http.StatusBadRequest, "password is required for password auth")
+							return
+						}
+						payload.Password = req.Password
+						payload.PrivateKeyPEM = ""
+						payload.Passphrase = ""
+					case "key":
+						keyPEM := strings.TrimSpace(req.PrivateKeyPEM)
+						if keyPEM == "" {
+							writeError(w, http.StatusBadRequest, "private_key_pem is required for key auth")
+							return
+						}
+						payload.PrivateKeyPEM = keyPEM
+						payload.Passphrase = req.Passphrase
+						payload.Password = ""
 					}
-					payload.PrivateKeyPEM = keyPEM
-					payload.Passphrase = req.Passphrase
+				}
+				if hasNewJumpCred {
+					payload.JumpPassword = req.JumpPassword
+					payload.JumpPrivateKeyPEM = strings.TrimSpace(req.JumpPrivateKeyPEM)
+					payload.JumpPassphrase = req.JumpPassphrase
 				}
 				sealed, err := sealNodeSSHSecret(master, existing.ID, payload)
 				if err != nil {
@@ -832,6 +912,31 @@ func testSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 			return
 		}
 
+		var jump *sshdeploy.JumpParams
+		if jh := strings.TrimSpace(n.SSH.JumpHost); jh != "" {
+			jp := n.SSH.JumpPort
+			if jp == 0 {
+				jp = 22
+			}
+			ju := strings.TrimSpace(n.SSH.JumpUser)
+			if ju == "" {
+				ju = n.SSH.User
+			}
+			ja := strings.TrimSpace(n.SSH.JumpAuthType)
+			if ja == "" {
+				ja = authType
+			}
+			jump = &sshdeploy.JumpParams{
+				Host:          jh,
+				Port:          jp,
+				User:          ju,
+				AuthType:      ja,
+				Password:      creds.JumpPassword,
+				PrivateKeyPEM: creds.JumpPrivateKeyPEM,
+				Passphrase:    creds.JumpPassphrase,
+				HostKeyFP:     strings.TrimSpace(n.SSH.JumpHostKeyFP),
+			}
+		}
 		res, probeErr := defaultSSHProbe(r.Context(), sshProbeTarget{
 			Host:          n.SSH.Host,
 			Port:          n.SSH.Port,
@@ -841,6 +946,7 @@ func testSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 			PrivateKeyPEM: creds.PrivateKeyPEM,
 			Passphrase:    creds.Passphrase,
 			HostKeyFP:     hostKeyFP,
+			Jump:          jump,
 		})
 		if probeErr != nil {
 			_, _ = st.SetNodeStatusIf(r.Context(), n.ID, n.Status, store.StatusOffline)

@@ -50,14 +50,15 @@ type runtimeReadiness struct {
 }
 
 type catalogInstalledNodeView struct {
-	NodeID          string    `json:"node_id"`
-	Hostname        string    `json:"hostname"`
-	Instance        string    `json:"instance"`
-	PackageID       string    `json:"package_id"`
-	Version         string    `json:"version"`
-	PreviousVersion string    `json:"previous_version,omitempty"`
-	Status          string    `json:"status"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	NodeID          string         `json:"node_id"`
+	Hostname        string         `json:"hostname"`
+	Instance        string         `json:"instance"`
+	PackageID       string         `json:"package_id"`
+	Version         string         `json:"version"`
+	PreviousVersion string         `json:"previous_version,omitempty"`
+	Status          string         `json:"status"`
+	Params          map[string]any `json:"params,omitempty"`
+	UpdatedAt       time.Time      `json:"updated_at"`
 }
 
 type catalogItem struct {
@@ -159,6 +160,7 @@ func catalogHandler(st *store.Store) http.HandlerFunc {
 					Version:         row.CurrentVersion,
 					PreviousVersion: row.PreviousVersion,
 					Status:          row.Status,
+					Params:          parseSafeStoredParams(row.Values),
 					UpdatedAt:       row.UpdatedAt,
 				})
 			}

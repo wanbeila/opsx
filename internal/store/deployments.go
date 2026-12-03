@@ -31,6 +31,7 @@ const (
 	DeploymentNodeStatusPending    = "pending"
 	DeploymentNodeStatusDeploying  = "deploying"
 	DeploymentNodeStatusRunning    = "running"
+	DeploymentNodeStatusStopped    = "stopped"
 	DeploymentNodeStatusFailed     = "failed"
 	DeploymentNodeStatusRolledBack = "rolled_back"
 	DeploymentNodeStatusPushed     = "pushed"
@@ -47,6 +48,7 @@ type NodeInstalledApp struct {
 	Runtime         string
 	Status          string
 	ReleaseDir      string
+	Values          string
 	UpdatedAt       time.Time
 }
 
@@ -326,7 +328,7 @@ func (s *Store) ListNodeInstalledApps(ctx context.Context, nodeID string) ([]Nod
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT dn.deployment_id, d.name, d.package_id, COALESCE(p.name, d.name),
 		       dn.current_version, dn.previous_version, d.runtime, dn.status,
-		       dn.release_dir, dn.updated_at
+		       dn.release_dir, d."values", dn.updated_at
 		  FROM deployment_nodes dn
 		  JOIN deployments d ON d.id = dn.deployment_id
 		  LEFT JOIN packages p ON p.id = d.package_id
@@ -343,7 +345,7 @@ func (s *Store) ListNodeInstalledApps(ctx context.Context, nodeID string) ([]Nod
 		if err := rows.Scan(
 			&item.DeploymentID, &item.Instance, &item.PackageID, &item.AppName,
 			&item.CurrentVersion, &item.PreviousVersion, &item.Runtime, &item.Status,
-			&item.ReleaseDir, &updatedAt,
+			&item.ReleaseDir, &item.Values, &updatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("store: scan node installed app: %w", err)
 		}
@@ -367,7 +369,7 @@ func (s *Store) ListAllInstalledApps(ctx context.Context) ([]struct {
 		SELECT dn.node_id, COALESCE(n.hostname, dn.node_id),
 		       dn.deployment_id, d.name, d.package_id, COALESCE(p.name, d.name),
 		       dn.current_version, dn.previous_version, d.runtime, dn.status,
-		       dn.release_dir, dn.updated_at
+		       dn.release_dir, d."values", dn.updated_at
 		  FROM deployment_nodes dn
 		  JOIN deployments d ON d.id = dn.deployment_id
 		  LEFT JOIN packages p ON p.id = d.package_id
@@ -393,7 +395,7 @@ func (s *Store) ListAllInstalledApps(ctx context.Context) ([]struct {
 			&row.NodeID, &row.Hostname,
 			&row.DeploymentID, &row.Instance, &row.PackageID, &row.AppName,
 			&row.CurrentVersion, &row.PreviousVersion, &row.Runtime, &row.Status,
-			&row.ReleaseDir, &updatedAt,
+			&row.ReleaseDir, &row.Values, &updatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("store: scan installed app: %w", err)
 		}
@@ -404,6 +406,16 @@ func (s *Store) ListAllInstalledApps(ctx context.Context) ([]struct {
 		return nil, fmt.Errorf("store: list all installed apps: %w", err)
 	}
 	return out, nil
+}
+
+// DeleteDeploymentNode removes a single node's rollout state from a deployment.
+func (s *Store) DeleteDeploymentNode(ctx context.Context, deploymentID, nodeID string) error {
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM deployment_nodes WHERE deployment_id = ? AND node_id = ?`,
+		deploymentID, nodeID); err != nil {
+		return fmt.Errorf("store: delete deployment node %q/%q: %w", deploymentID, nodeID, err)
+	}
+	return nil
 }
 
 // UpdateDeploymentNodeStatusIfDeploying updates a node's rollout status for

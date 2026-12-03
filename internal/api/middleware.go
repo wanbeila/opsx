@@ -244,6 +244,11 @@ var handlerOwnedAuditRoutes = map[string]bool{
 	"POST /api/v1/packages/deploy/preview":        true,
 	"POST /api/v1/nodes/{id}/ssh-compose/status":  true,
 	"POST /api/v1/nodes/{id}/ssh-compose/logs":    true,
+	// Deployment lifecycle actions, SSH rollback, and SSH status sync may carry
+	// one-shot ssh_credentials; handlers write redacted audit entries directly.
+	"POST /api/v1/deployments/{id}/rollback":    true,
+	"POST /api/v1/deployments/{id}/actions":     true,
+	"POST /api/v1/deployments/{id}/sync-status": true,
 	// container registries carry pull passwords that must never be audited.
 	"POST /api/v1/registries":        true,
 	"PUT /api/v1/registries/{id}":    true,

@@ -251,6 +251,8 @@ export default function DeployPackageModal({
   const [editMode, setEditMode] = useState<'form' | 'json'>('form')
   const [paramsObj, setParamsObj] = useState<Record<string, unknown>>({})
   const [paramsText, setParamsText] = useState('{}')
+  const [paramsTouched, setParamsTouched] = useState(false)
+  const [inheritedInstance, setInheritedInstance] = useState<string | null>(null)
   const [instance, setInstance] = useState('')
   const [preview, setPreview] = useState<DeployPreview | null>(null)
   const [results, setResults] = useState<DeployTargetResult[] | null>(null)
@@ -315,6 +317,8 @@ export default function DeployPackageModal({
     setEditMode(schemaProps.length > 0 ? 'form' : 'json')
     setParamsObj(defaults)
     setParamsText(JSON.stringify(defaults, null, 2))
+    setParamsTouched(false)
+    setInheritedInstance(null)
     setInstance(scope === 'instance' && packageName ? packageName : '')
     setPreview(null)
     setResults(null)
@@ -378,6 +382,7 @@ export default function DeployPackageModal({
       setParamsText(JSON.stringify(next, null, 2))
       return next
     })
+    setParamsTouched(true)
     setPreview(null)
   }
 
@@ -765,6 +770,37 @@ export default function DeployPackageModal({
     return installedNodes.filter((row) => targetIds.has(row.node_id))
   }, [installedNodes, deliveryMode, pushSelectedNodes, targetMode, selectedNodes, group, nodes])
 
+  // Auto-inherit the previous instance name & non-secret params when upgrading
+  // an already-installed target node (preserving the new package's default
+  // container image when crossing versions so upgrades don't stay on the old tag).
+  useEffect(() => {
+    if (!packageID || paramsTouched || matchedInstalled.length === 0) return
+    const primary = matchedInstalled[0]
+    if (!primary) return
+    if (primary.instance && primary.instance !== instance) {
+      setInstance(primary.instance)
+    }
+    if (primary.params && Object.keys(primary.params).length > 0) {
+      const defaults = buildDefaultParams(schemaProps)
+      const merged: Record<string, unknown> = { ...defaults, ...primary.params }
+      if (targetVersion && primary.version && primary.version !== targetVersion && defaults.image !== undefined) {
+        merged.image = defaults.image
+      }
+      setParamsObj(merged)
+      setParamsText(JSON.stringify(merged, null, 2))
+      setInheritedInstance(primary.instance)
+    }
+  }, [packageID, paramsTouched, matchedInstalled, schemaProps, targetVersion, instance])
+
+  const resetToDefaultParams = () => {
+    const defaults = buildDefaultParams(schemaProps)
+    setParamsObj(defaults)
+    setParamsText(JSON.stringify(defaults, null, 2))
+    setInheritedInstance(null)
+    setParamsTouched(true)
+    setPreview(null)
+  }
+
   const renderInstalledHint = () => {
     if (matchedInstalled.length === 0) return null
     return (
@@ -799,9 +835,18 @@ export default function DeployPackageModal({
                 </div>
               )
             })}
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              保持相同实例名将原地覆盖/升级并记录上一版本；如需同主机多开，请填写新的实例名。
-            </Typography.Text>
+            <Space size={8} wrap>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {inheritedInstance
+                  ? `已自动继承实例 ${inheritedInstance} 的上次非敏感部署参数（跨版本升级已自动保留新版本默认镜像）。`
+                  : '保持相同实例名将原地覆盖/升级并记录上一版本；如需同主机多开，请填写新的实例名。'}
+              </Typography.Text>
+              {inheritedInstance && (
+                <Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={resetToDefaultParams}>
+                  恢复默认参数
+                </Button>
+              )}
+            </Space>
           </Space>
         }
       />

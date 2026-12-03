@@ -191,6 +191,7 @@ export default function AppLayout() {
   const [role, setRole] = useState('')
   const [firing, setFiring] = useState(0)
   const [allowedAccessModes, setAllowedAccessModes] = useState<string[]>(['ssh', 'agent'])
+  const [uiMode, setUiMode] = useState<'standard' | 'full'>('standard')
   const [openKeys, setOpenKeys] = useState<string[]>(['infra', 'delivery', 'ops'])
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
@@ -254,10 +255,14 @@ export default function AppLayout() {
         .filter(Boolean)
       if (modes.length > 0) setAllowedAccessModes(modes)
     }
+    const applyUiMode = (raw: string | undefined) => {
+      if (raw === 'full' || raw === 'standard') setUiMode(raw)
+    }
     getSettings()
       .then((res) => {
         if (cancelled) return
         applyModes(res.data.settings?.allowed_access_modes ?? res.data.defaults?.allowed_access_modes)
+        applyUiMode(res.data.settings?.ui_mode ?? res.data.defaults?.ui_mode)
       })
       .catch(() => {
         // Keep default access modes when settings cannot be loaded.
@@ -265,6 +270,7 @@ export default function AppLayout() {
     const onSettingsUpdated = (ev: Event) => {
       const detail = (ev as CustomEvent<Record<string, string>>).detail
       applyModes(detail?.allowed_access_modes)
+      applyUiMode(detail?.ui_mode)
     }
     window.addEventListener('opsx:settings-updated', onSettingsUpdated)
     return () => {
@@ -300,8 +306,18 @@ export default function AppLayout() {
   const selectedKey = resolveSelectedKey(pathname)
 
   // Only show section sub-tabs on exact section routes (hide on deep detail pages like /nodes/:id).
-  const activeSectionTabs =
-    gate === 'authenticated' && routeToParent[pathname] ? sectionTabsByParent[selectedKey] : undefined
+  const activeSectionTabs = useMemo(() => {
+    if (gate !== 'authenticated' || !routeToParent[pathname]) return undefined
+    const tabs = sectionTabsByParent[selectedKey]
+    if (!tabs) return undefined
+    if (uiMode === 'full') return tabs
+    if (selectedKey === '/instances') {
+      const hidden = new Set(['/products', '/drift', '/instance-backups'])
+      const trimmed = tabs.filter((t) => !hidden.has(t.key))
+      return trimmed.length > 1 ? trimmed : undefined
+    }
+    return tabs
+  }, [gate, pathname, selectedKey, uiMode])
 
   const visibleGroups = useMemo(
     () =>
@@ -313,6 +329,7 @@ export default function AppLayout() {
               if (gate === 'enroll') return false
               if (!agentEnabled && (item.key === '/dashboard' || item.key === '/logs')) return false
               if (item.key === '/port-forwards') return canOpenTerminal(role)
+              if (uiMode === 'standard' && item.key === '/config-groups') return false
               return true
             })
             .map((item) =>
@@ -330,7 +347,7 @@ export default function AppLayout() {
             ),
         }))
         .filter((group) => group.children.length > 0),
-    [gate, role, firing, agentEnabled],
+    [gate, role, firing, agentEnabled, uiMode],
   )
 
   useEffect(() => {

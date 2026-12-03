@@ -7,6 +7,7 @@ import {
   Card,
   Checkbox,
   Col,
+  Collapse,
   Empty,
   Form,
   Input,
@@ -105,6 +106,14 @@ interface SSHNodeFormValues {
   passphrase?: string
   deploy_root: string
   host_key_fp?: string
+  jump_host?: string
+  jump_port?: number
+  jump_user?: string
+  jump_auth_type?: 'key' | 'password'
+  jump_password?: string
+  jump_private_key_pem?: string
+  jump_passphrase?: string
+  jump_host_key_fp?: string
 }
 
 interface OneShotTestFormValues {
@@ -296,6 +305,14 @@ export default function Nodes() {
       credential_mode: 'stored',
       deploy_root: '/opt/apps',
       host_key_fp: '',
+      jump_host: '',
+      jump_port: 22,
+      jump_user: '',
+      jump_auth_type: 'key',
+      jump_password: '',
+      jump_private_key_pem: '',
+      jump_passphrase: '',
+      jump_host_key_fp: '',
     })
     setSshModalOpen(true)
   }
@@ -316,6 +333,14 @@ export default function Nodes() {
       passphrase: '',
       deploy_root: node.ssh?.deploy_root || '/opt/apps',
       host_key_fp: node.ssh?.host_key_fp || '',
+      jump_host: node.ssh?.jump_host || '',
+      jump_port: node.ssh?.jump_port || 22,
+      jump_user: node.ssh?.jump_user || '',
+      jump_auth_type: node.ssh?.jump_auth_type || 'key',
+      jump_password: '',
+      jump_private_key_pem: '',
+      jump_passphrase: '',
+      jump_host_key_fp: node.ssh?.jump_host_key_fp || '',
     })
     setSshModalOpen(true)
   }
@@ -327,6 +352,7 @@ export default function Nodes() {
     } catch {
       return
     }
+    const jumpHost = values.jump_host?.trim() || ''
     const payload: UpsertSSHNodeRequest = {
       host: values.host.trim(),
       port: values.port || 22,
@@ -335,6 +361,15 @@ export default function Nodes() {
       credential_mode: values.credential_mode,
       deploy_root: (values.deploy_root || '/opt/apps').trim(),
       host_key_fp: values.host_key_fp?.trim() || undefined,
+      jump_host: jumpHost,
+      ...(jumpHost
+        ? {
+            jump_port: values.jump_port || 22,
+            jump_user: values.jump_user?.trim() || undefined,
+            jump_auth_type: values.jump_auth_type || values.auth_type,
+            jump_host_key_fp: values.jump_host_key_fp?.trim() || undefined,
+          }
+        : {}),
     }
     if (!sshEditingNode) {
       if (values.hostname?.trim()) payload.hostname = values.hostname.trim()
@@ -347,6 +382,13 @@ export default function Nodes() {
       if (values.auth_type === 'key' && values.private_key_pem?.trim()) {
         payload.private_key_pem = values.private_key_pem.trim()
         if (values.passphrase) payload.passphrase = values.passphrase
+      }
+      if (jumpHost) {
+        if (values.jump_password) payload.jump_password = values.jump_password
+        if (values.jump_private_key_pem?.trim()) {
+          payload.jump_private_key_pem = values.jump_private_key_pem.trim()
+          if (values.jump_passphrase) payload.jump_passphrase = values.jump_passphrase
+        }
       }
     }
     setSshSaving(true)
@@ -1238,6 +1280,80 @@ export default function Nodes() {
               </Form.Item>
             </Col>
           </Row>
+          <Collapse
+            size="small"
+            ghost
+            style={{ background: '#f8fafc', border: '1px solid #e4e4e7', borderRadius: 6 }}
+            items={[
+              {
+                key: 'bastion',
+                forceRender: true,
+                label: '跳板机 / Bastion（ProxyJump，可选，用于穿透隔离内网）',
+                children: (
+                  <div>
+                    <Row gutter={12}>
+                      <Col span={12}>
+                        <Form.Item name="jump_host" label="跳板机地址">
+                          <Input placeholder="留空表示直连，如 bastion.corp.internal" />
+                        </Form.Item>
+                      </Col>
+                      <Col span={4}>
+                        <Form.Item name="jump_port" label="端口">
+                          <InputNumber min={1} max={65535} precision={0} style={{ width: '100%' }} placeholder="22" />
+                        </Form.Item>
+                      </Col>
+                      <Col span={8}>
+                        <Form.Item name="jump_user" label="跳板机用户">
+                          <Input placeholder="留空同目标用户" />
+                        </Form.Item>
+                      </Col>
+                    </Row>
+                    <Row gutter={12}>
+                      <Col span={10}>
+                        <Form.Item name="jump_auth_type" label="跳板机认证方式">
+                          <Radio.Group
+                            options={[
+                              { label: '私钥', value: 'key' },
+                              { label: '密码', value: 'password' },
+                            ]}
+                          />
+                        </Form.Item>
+                      </Col>
+                      <Col span={14}>
+                        <Form.Item name="jump_host_key_fp" label="跳板机指纹（可选）">
+                          <Input placeholder="SHA256:..." />
+                        </Form.Item>
+                      </Col>
+                    </Row>
+                    {sshCredMode === 'stored' && (
+                      <>
+                        <Form.Item
+                          name="jump_password"
+                          label="跳板机密码（留空则复用目标主机凭据）"
+                        >
+                          <Input.Password autoComplete="new-password" placeholder="仅跳板机使用独立密码时填写" />
+                        </Form.Item>
+                        <Form.Item
+                          name="jump_private_key_pem"
+                          label="跳板机私钥 PEM（留空则复用目标主机私钥）"
+                          style={{ marginBottom: 8 }}
+                        >
+                          <Input.TextArea
+                            rows={3}
+                            placeholder="仅跳板机使用独立私钥时粘贴"
+                            style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
+                          />
+                        </Form.Item>
+                        <Form.Item name="jump_passphrase" label="跳板机私钥口令（可选）" style={{ marginBottom: 0 }}>
+                          <Input.Password autoComplete="new-password" placeholder="无口令请留空" />
+                        </Form.Item>
+                      </>
+                    )}
+                  </div>
+                ),
+              },
+            ]}
+          />
         </Form>
       </Modal>
 

@@ -274,11 +274,17 @@ func TestCatalogInstalledAppsLedgerAndNodeEndpoint(t *testing.T) {
 	// Simulate initial install v1.0.0 then upgrade to v1.1.0 via recordInstalledApp.
 	dp1, _, err := loadDeployPackage(t.Context(), st, "billing-api-1.0.0-1")
 	require.NoError(t, err)
-	recordInstalledApp(t.Context(), st, "billing-prod", dp1, "node-1", "compose", "/opt/apps/billing-prod", store.DeploymentNodeStatusRunning)
+	recordInstalledApp(t.Context(), st, "billing-prod", dp1, "node-1", "compose", "/opt/apps/billing-prod", store.DeploymentNodeStatusRunning, map[string]any{
+		"port":     8081,
+		"password": "super-secret-password",
+	})
 
 	dp2, _, err := loadDeployPackage(t.Context(), st, "billing-api-1.1.0-1")
 	require.NoError(t, err)
-	recordInstalledApp(t.Context(), st, "billing-prod", dp2, "node-1", "compose", "/opt/apps/billing-prod", store.DeploymentNodeStatusRunning)
+	recordInstalledApp(t.Context(), st, "billing-prod", dp2, "node-1", "compose", "/opt/apps/billing-prod", store.DeploymentNodeStatusRunning, map[string]any{
+		"port":     8082,
+		"password": "super-secret-password",
+	})
 
 	// 1. GET /api/v1/nodes/node-1/installed-apps reports current v1.1.0 and previous v1.0.0.
 	nreq := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/nodes/node-1/installed-apps", nil), sess)
@@ -295,8 +301,10 @@ func TestCatalogInstalledAppsLedgerAndNodeEndpoint(t *testing.T) {
 	require.Equal(t, "1.1.0", nbody.Apps[0].CurrentVersion)
 	require.Equal(t, "1.0.0", nbody.Apps[0].PreviousVersion)
 	require.Equal(t, store.DeploymentNodeStatusRunning, nbody.Apps[0].Status)
+	require.Equal(t, float64(8082), nbody.Apps[0].Params["port"])
+	require.NotContains(t, nbody.Apps[0].Params, "password")
 
-	// 2. GET /api/v1/catalog includes installed_nodes on billing-api items.
+	// 2. GET /api/v1/catalog includes installed_nodes on billing-api items with sanitized params.
 	creq := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/catalog?arch=amd64", nil), sess)
 	cw := httptest.NewRecorder()
 	h.ServeHTTP(cw, creq)
@@ -311,6 +319,8 @@ func TestCatalogInstalledAppsLedgerAndNodeEndpoint(t *testing.T) {
 			found++
 			require.Len(t, it.InstalledNodes, 1)
 			require.Equal(t, "1.1.0", it.InstalledNodes[0].Version)
+			require.Equal(t, float64(8082), it.InstalledNodes[0].Params["port"])
+			require.NotContains(t, it.InstalledNodes[0].Params, "password")
 		}
 	}
 	require.Equal(t, 2, found)

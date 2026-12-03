@@ -150,10 +150,18 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 		return redactError(err, secrets...)
 	}
 
-	// 1. Prepare instance directory.
+	// 1. Prepare instance directory & snapshot previous compose config for rollback.
 	emit("prepare", fmt.Sprintf("准备实例目录 %s", instanceDir))
 	if out, err := c.RunPriv(ctx, "mkdir -p "+shellQuote(instanceDir)); err != nil {
 		return wrapErr(fmt.Errorf("sshdeploy: prepare %s: %w (%s)", instanceDir, err, strings.TrimSpace(out)))
+	}
+	snapshotCmd := fmt.Sprintf(
+		`DIR=%s; if [ -f "$DIR/docker-compose.yml" ] || [ -f "$DIR/docker-compose.yaml" ] || [ -f "$DIR/compose.yml" ] || [ -f "$DIR/compose.yaml" ]; then rm -rf "$DIR/.opsx-prev" && mkdir -p "$DIR/.opsx-prev" && for f in "$DIR"/*; do b=$(basename "$f"); case "$b" in images|shared|.opsx-prev) continue;; esac; [ -f "$f" ] && cp -p "$f" "$DIR/.opsx-prev/$b"; done; fi`,
+		shellQuote(instanceDir),
+	)
+	if _, err := c.RunPriv(ctx, snapshotCmd); err != nil {
+		// Best-effort snapshot: do not fail fresh deploy if snapshot fails.
+		emit("prepare", fmt.Sprintf("跳过旧版本配置快照（%v）", err))
 	}
 
 	// 2. Upload rendered files.
@@ -474,6 +482,63 @@ func (c *Client) ComposeLogs(ctx context.Context, instanceDir string, tail int) 
 		return out, fmt.Errorf("sshdeploy: compose logs %s: %w", instanceDir, err)
 	}
 	return out, nil
+}
+
+// ComposeAction executes a lifecycle action (start|stop|restart|uninstall) on
+// an existing Docker Compose stack under instanceDir. For uninstall, containers
+// are torn down via `docker compose down --remove-orphans` (with `-v` and full
+// directory removal when removeVolumes is true).
+func (c *Client) ComposeAction(ctx context.Context, instanceDir, action string, removeVolumes bool) (string, error) {
+	if c == nil || c.ssh == nil {
+		return "", errors.New("sshdeploy: client is not connected")
+	}
+	if err := validateRemotePath(instanceDir); err != nil {
+		return "", err
+	}
+	qDir := shellQuote(instanceDir)
+	var cmd string
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "start":
+		cmd = fmt.Sprintf("cd %s && docker compose up -d", qDir)
+	case "stop":
+		cmd = fmt.Sprintf("cd %s && docker compose stop", qDir)
+	case "restart":
+		cmd = fmt.Sprintf("cd %s && docker compose restart", qDir)
+	case "uninstall":
+		if removeVolumes {
+			cmd = fmt.Sprintf("if [ -d %s ]; then (cd %s && docker compose down -v --remove-orphans || true); rm -rf %s; fi", qDir, qDir, qDir)
+		} else {
+			cmd = fmt.Sprintf("if [ -d %s ]; then (cd %s && docker compose down --remove-orphans || true); rm -rf %s/.opsx-prev %s/docker-compose.yml %s/docker-compose.yaml %s/compose.yml %s/compose.yaml; fi", qDir, qDir, qDir, qDir, qDir, qDir, qDir)
+		}
+	default:
+		return "", fmt.Errorf("sshdeploy: unsupported compose action %q", action)
+	}
+	out, err := c.RunPriv(ctx, cmd)
+	if err != nil {
+		return redactText(out, c.password), fmt.Errorf("sshdeploy: compose %s %s: %w (%s)", action, instanceDir, err, strings.TrimSpace(redactText(out, c.password)))
+	}
+	return redactText(out, c.password), nil
+}
+
+// RollbackCompose restores the previous compose snapshot from <instanceDir>/.opsx-prev
+// and runs `docker compose up -d` to roll back an SSH-managed compose instance.
+func (c *Client) RollbackCompose(ctx context.Context, instanceDir string) (string, error) {
+	if c == nil || c.ssh == nil {
+		return "", errors.New("sshdeploy: client is not connected")
+	}
+	if err := validateRemotePath(instanceDir); err != nil {
+		return "", err
+	}
+	qDir := shellQuote(instanceDir)
+	cmd := fmt.Sprintf(
+		`set -e; DIR=%s; if [ ! -d "$DIR/.opsx-prev" ]; then echo "no previous snapshot found at $DIR/.opsx-prev" >&2; exit 1; fi; for f in "$DIR/.opsx-prev"/*; do [ -f "$f" ] && cp -p "$f" "$DIR/$(basename "$f")"; done; cd "$DIR" && docker compose up -d`,
+		qDir,
+	)
+	out, err := c.RunPriv(ctx, cmd)
+	if err != nil {
+		return redactText(out, c.password), fmt.Errorf("sshdeploy: rollback %s: %w (%s)", instanceDir, err, strings.TrimSpace(redactText(out, c.password)))
+	}
+	return redactText(out, c.password), nil
 }
 
 // InstallDockerOnline installs Docker Engine and the Docker Compose v2 plugin

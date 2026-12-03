@@ -7,6 +7,7 @@ import {
   Card,
   Checkbox,
   Col,
+  Collapse,
   Descriptions,
   Empty,
   Form,
@@ -45,9 +46,12 @@ import {
   listNodeInstalledApps,
   notifyError,
   queryMetricsRange,
+  runDeploymentAction,
+  syncDeploymentStatus,
   testSSHNode,
   uninstallNodeAgent,
   updateSSHNode,
+  type DeploymentLifecycleAction,
   type DiskView,
   type FactsView,
   type InstallNodeAgentRequest,
@@ -217,6 +221,7 @@ function CenterSpin() {
 
 const INSTALLED_APP_STATUS: Record<string, { label: string; color: string }> = {
   running: { label: '运行中', color: 'success' },
+  stopped: { label: '已停止', color: 'default' },
   deploying: { label: '部署中', color: 'processing' },
   pushed: { label: '已推送包', color: 'cyan' },
   failed: { label: '失败', color: 'error' },
@@ -228,6 +233,7 @@ function OverviewTab({
   node,
   facts,
   installedApps,
+  appActionBusy,
   cpuPoints,
   memPoints,
   loadLatest,
@@ -236,10 +242,13 @@ function OverviewTab({
   onRangeChange,
   onGoCatalog,
   onGoInstances,
+  onAppAction,
+  onAppSync,
 }: {
   node: NodeDetailType
   facts: FactsView | null
   installedApps: NodeInstalledAppView[]
+  appActionBusy: boolean
   cpuPoints: ChartPoint[]
   memPoints: ChartPoint[]
   loadLatest: number | null
@@ -248,7 +257,10 @@ function OverviewTab({
   onRangeChange: (idx: number) => void
   onGoCatalog: () => void
   onGoInstances: () => void
+  onAppAction: (app: NodeInstalledAppView, action: DeploymentLifecycleAction, removeVolumes?: boolean) => void
+  onAppSync: (app: NodeInstalledAppView) => void
 }) {
+  const [purgeOnUninstall, setPurgeOnUninstall] = useState(false)
   const rangeLabel = METRIC_TIME_RANGES[rangeIdx]?.label ?? '近 1 小时'
   const cpuLatest = lastValue(cpuPoints)
   const memLatest = lastValue(memPoints)
@@ -486,7 +498,7 @@ function OverviewTab({
             rowKey={(r) => `${r.deployment_id}-${r.instance}`}
             pagination={false}
             dataSource={installedApps}
-            scroll={{ x: 760 }}
+            scroll={{ x: 960 }}
             columns={[
               {
                 title: '应用',
@@ -563,9 +575,72 @@ function OverviewTab({
               {
                 title: '最近更新',
                 dataIndex: 'updated_at',
-                width: 165,
+                width: 160,
                 render: (v: string) => (
                   <span style={{ fontSize: 12, color: '#52525b' }}>{formatTime(v)}</span>
+                ),
+              },
+              {
+                title: '操作',
+                key: 'actions',
+                width: 220,
+                render: (_, r) => (
+                  <Space size={4} wrap>
+                    {node.access_mode === 'ssh' && (
+                      <Button
+                        type="link"
+                        size="small"
+                        style={{ paddingInline: 4 }}
+                        loading={appActionBusy}
+                        onClick={() => onAppSync(r)}
+                      >
+                        探测
+                      </Button>
+                    )}
+                    <Button
+                      type="link"
+                      size="small"
+                      style={{ paddingInline: 4 }}
+                      loading={appActionBusy}
+                      onClick={() => onAppAction(r, r.status === 'stopped' ? 'start' : 'restart')}
+                    >
+                      {r.status === 'stopped' ? '启动' : '重启'}
+                    </Button>
+                    <Button
+                      type="link"
+                      size="small"
+                      style={{ paddingInline: 4 }}
+                      loading={appActionBusy}
+                      onClick={() => onAppAction(r, 'stop')}
+                    >
+                      停止
+                    </Button>
+                    <Popconfirm
+                      title={`卸载 ${r.instance}？`}
+                      description={
+                        <Space direction="vertical" size={6}>
+                          <span>将在该主机停止并移除该应用容器。</span>
+                          <Checkbox
+                            checked={purgeOnUninstall}
+                            onChange={(e) => setPurgeOnUninstall(e.target.checked)}
+                          >
+                            同时删除数据卷和目录
+                          </Checkbox>
+                        </Space>
+                      }
+                      okText="确认卸载"
+                      okButtonProps={{ danger: true, loading: appActionBusy }}
+                      cancelText="取消"
+                      onOpenChange={(open) => {
+                        if (open) setPurgeOnUninstall(false)
+                      }}
+                      onConfirm={() => onAppAction(r, 'uninstall', purgeOnUninstall)}
+                    >
+                      <Button type="link" size="small" danger style={{ paddingInline: 4 }}>
+                        卸载
+                      </Button>
+                    </Popconfirm>
+                  </Space>
                 ),
               },
             ]}
@@ -627,6 +702,19 @@ function OverviewTab({
                   '首次连接时自动记录'
                 ),
               },
+              ...(node.ssh.jump_host
+                ? [
+                    {
+                      key: 'jumpHost',
+                      label: '跳板机（Bastion）',
+                      children: (
+                        <Typography.Text code style={{ fontSize: 12 }}>
+                          {node.ssh.jump_user || node.ssh.user}@{node.ssh.jump_host}:{node.ssh.jump_port || 22}
+                        </Typography.Text>
+                      ),
+                    },
+                  ]
+                : []),
             ]}
           />
         </Card>
@@ -1045,6 +1133,14 @@ interface EditSSHFormValues {
   passphrase?: string
   deploy_root: string
   host_key_fp?: string
+  jump_host?: string
+  jump_port?: number
+  jump_user?: string
+  jump_auth_type?: 'key' | 'password'
+  jump_password?: string
+  jump_private_key_pem?: string
+  jump_passphrase?: string
+  jump_host_key_fp?: string
 }
 
 interface OneShotTestFormValues {
@@ -1096,9 +1192,14 @@ export default function NodeDetail() {
   const [sshModalOpen, setSshModalOpen] = useState(false)
   const [sshSaving, setSshSaving] = useState(false)
 
-  // SSH connectivity test
+  // SSH connectivity test & ephemeral app action prompt
   const [testingSSH, setTestingSSH] = useState(false)
   const [testCredOpen, setTestCredOpen] = useState(false)
+  const [appActionBusy, setAppActionBusy] = useState(false)
+  const [pendingAppOp, setPendingAppOp] = useState<{
+    title: string
+    exec: (creds?: SSHOneShotCredentials) => Promise<void>
+  } | null>(null)
 
   // Install monitoring Agent modal
   const [installModalOpen, setInstallModalOpen] = useState(false)
@@ -1254,6 +1355,14 @@ export default function NodeDetail() {
       passphrase: '',
       deploy_root: node.ssh?.deploy_root || '/opt/apps',
       host_key_fp: node.ssh?.host_key_fp || '',
+      jump_host: node.ssh?.jump_host || '',
+      jump_port: node.ssh?.jump_port || 22,
+      jump_user: node.ssh?.jump_user || '',
+      jump_auth_type: node.ssh?.jump_auth_type || 'key',
+      jump_password: '',
+      jump_private_key_pem: '',
+      jump_passphrase: '',
+      jump_host_key_fp: node.ssh?.jump_host_key_fp || '',
     })
     setSshModalOpen(true)
   }
@@ -1266,6 +1375,7 @@ export default function NodeDetail() {
     } catch {
       return
     }
+    const jumpHost = values.jump_host?.trim() || ''
     const payload: UpsertSSHNodeRequest = {
       host: values.host.trim(),
       port: values.port || 22,
@@ -1274,6 +1384,15 @@ export default function NodeDetail() {
       credential_mode: values.credential_mode,
       deploy_root: (values.deploy_root || '/opt/apps').trim(),
       host_key_fp: values.host_key_fp?.trim() || undefined,
+      jump_host: jumpHost,
+      ...(jumpHost
+        ? {
+            jump_port: values.jump_port || 22,
+            jump_user: values.jump_user?.trim() || undefined,
+            jump_auth_type: values.jump_auth_type || values.auth_type,
+            jump_host_key_fp: values.jump_host_key_fp?.trim() || undefined,
+          }
+        : {}),
     }
     if (values.credential_mode === 'stored') {
       if (values.auth_type === 'password' && values.password) {
@@ -1282,6 +1401,13 @@ export default function NodeDetail() {
       if (values.auth_type === 'key' && values.private_key_pem?.trim()) {
         payload.private_key_pem = values.private_key_pem.trim()
         if (values.passphrase) payload.passphrase = values.passphrase
+      }
+      if (jumpHost) {
+        if (values.jump_password) payload.jump_password = values.jump_password
+        if (values.jump_private_key_pem?.trim()) {
+          payload.jump_private_key_pem = values.jump_private_key_pem.trim()
+          if (values.jump_passphrase) payload.jump_passphrase = values.jump_passphrase
+        }
       }
     }
     setSshSaving(true)
@@ -1323,6 +1449,7 @@ export default function NodeDetail() {
       void runTestSSH()
       return
     }
+    setPendingAppOp(null)
     testCredForm.resetFields()
     testCredForm.setFieldsValue({
       auth_type: node.ssh?.auth_type || 'key',
@@ -1331,6 +1458,89 @@ export default function NodeDetail() {
       passphrase: '',
     })
     setTestCredOpen(true)
+  }
+
+  const runNodeAppOpWithCreds = (
+    title: string,
+    exec: (creds?: SSHOneShotCredentials) => Promise<void>,
+  ) => {
+    if (!node) return
+    const needsOneShot =
+      node.access_mode === 'ssh' &&
+      (node.ssh?.credential_mode === 'ephemeral' || !node.ssh?.has_credential)
+    if (!needsOneShot) {
+      void exec()
+      return
+    }
+    setPendingAppOp({ title, exec })
+    testCredForm.resetFields()
+    testCredForm.setFieldsValue({
+      auth_type: node.ssh?.auth_type || 'key',
+      password: '',
+      private_key_pem: '',
+      passphrase: '',
+    })
+    setTestCredOpen(true)
+  }
+
+  const handleAppAction = (
+    app: NodeInstalledAppView,
+    action: DeploymentLifecycleAction,
+    removeVolumes = false,
+  ) => {
+    if (!node) return
+    const labels: Record<DeploymentLifecycleAction, string> = {
+      start: '启动',
+      stop: '停止',
+      restart: '重启',
+      uninstall: '卸载',
+    }
+    runNodeAppOpWithCreds(`${labels[action]}应用 · ${app.instance}`, async (creds) => {
+      setAppActionBusy(true)
+      try {
+        const res = await runDeploymentAction(app.deployment_id, {
+          action,
+          node_ids: [node.id],
+          remove_volumes: removeVolumes,
+          ...(creds ? { ssh_credentials: { [node.id]: creds } } : {}),
+        })
+        const errItem = (res.data.results ?? []).find((r) => r.error)
+        if (errItem?.error) {
+          messageApi.error(`${labels[action]}失败：${errItem.error}`)
+        } else {
+          messageApi.success(`${app.instance} ${labels[action]}成功`)
+        }
+        await loadAll(true)
+      } catch (err) {
+        notifyError(messageApi, err, `${labels[action]}应用失败`)
+      } finally {
+        setAppActionBusy(false)
+      }
+    })
+  }
+
+  const handleAppSync = (app: NodeInstalledAppView) => {
+    if (!node) return
+    runNodeAppOpWithCreds(`探测应用状态 · ${app.instance}`, async (creds) => {
+      setAppActionBusy(true)
+      try {
+        const res = await syncDeploymentStatus(app.deployment_id, {
+          node_ids: [node.id],
+          ...(creds ? { ssh_credentials: { [node.id]: creds } } : {}),
+        })
+        const errItem = (res.data.results ?? []).find((r) => r.error)
+        if (errItem?.error) {
+          messageApi.error(`探测失败：${errItem.error}`)
+        } else {
+          messageApi.success(`已同步 ${app.instance} 运行状态`)
+        }
+        await loadAll(true)
+      } catch (err) {
+        notifyError(messageApi, err, '探测应用状态失败')
+      } finally {
+        setAppActionBusy(false)
+      }
+    })
   }
 
   const handleSubmitTestCred = async () => {
@@ -1347,7 +1557,13 @@ export default function NodeDetail() {
       creds.private_key_pem = values.private_key_pem?.trim()
       if (values.passphrase) creds.passphrase = values.passphrase
     }
+    const op = pendingAppOp
+    setPendingAppOp(null)
     setTestCredOpen(false)
+    if (op) {
+      await op.exec(creds)
+      return
+    }
     await runTestSSH(creds)
   }
 
@@ -1580,6 +1796,7 @@ export default function NodeDetail() {
                 node={node}
                 facts={facts}
                 installedApps={installedApps}
+                appActionBusy={appActionBusy}
                 cpuPoints={cpuPoints}
                 memPoints={memPoints}
                 loadLatest={loadLatest}
@@ -1588,6 +1805,8 @@ export default function NodeDetail() {
                 onRangeChange={setRangeIdx}
                 onGoCatalog={() => navigate('/catalog')}
                 onGoInstances={() => navigate('/instances')}
+                onAppAction={handleAppAction}
+                onAppSync={handleAppSync}
               />
             ),
           },
@@ -1740,15 +1959,92 @@ export default function NodeDetail() {
               </Form.Item>
             </Col>
           </Row>
+          <Collapse
+            size="small"
+            ghost
+            style={{ background: '#f8fafc', border: '1px solid #e4e4e7', borderRadius: 6 }}
+            items={[
+              {
+                key: 'bastion',
+                forceRender: true,
+                label: '跳板机 / Bastion（ProxyJump，可选，用于穿透隔离内网）',
+                children: (
+                  <div>
+                    <Row gutter={12}>
+                      <Col span={12}>
+                        <Form.Item name="jump_host" label="跳板机地址">
+                          <Input placeholder="留空表示直连，如 bastion.corp.internal" />
+                        </Form.Item>
+                      </Col>
+                      <Col span={4}>
+                        <Form.Item name="jump_port" label="端口">
+                          <InputNumber min={1} max={65535} precision={0} style={{ width: '100%' }} placeholder="22" />
+                        </Form.Item>
+                      </Col>
+                      <Col span={8}>
+                        <Form.Item name="jump_user" label="跳板机用户">
+                          <Input placeholder="留空同目标用户" />
+                        </Form.Item>
+                      </Col>
+                    </Row>
+                    <Row gutter={12}>
+                      <Col span={10}>
+                        <Form.Item name="jump_auth_type" label="跳板机认证方式">
+                          <Radio.Group
+                            options={[
+                              { label: '私钥', value: 'key' },
+                              { label: '密码', value: 'password' },
+                            ]}
+                          />
+                        </Form.Item>
+                      </Col>
+                      <Col span={14}>
+                        <Form.Item name="jump_host_key_fp" label="跳板机指纹（可选）">
+                          <Input placeholder="SHA256:..." />
+                        </Form.Item>
+                      </Col>
+                    </Row>
+                    {sshCredMode === 'stored' && (
+                      <>
+                        <Form.Item
+                          name="jump_password"
+                          label="跳板机密码（留空则复用目标主机凭据）"
+                        >
+                          <Input.Password autoComplete="new-password" placeholder="仅跳板机使用独立密码时填写" />
+                        </Form.Item>
+                        <Form.Item
+                          name="jump_private_key_pem"
+                          label="跳板机私钥 PEM（留空则复用目标主机私钥）"
+                          style={{ marginBottom: 8 }}
+                        >
+                          <Input.TextArea
+                            rows={3}
+                            placeholder="仅跳板机使用独立私钥时粘贴"
+                            style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
+                          />
+                        </Form.Item>
+                        <Form.Item name="jump_passphrase" label="跳板机私钥口令（可选）" style={{ marginBottom: 0 }}>
+                          <Input.Password autoComplete="new-password" placeholder="无口令请留空" />
+                        </Form.Item>
+                      </>
+                    )}
+                  </div>
+                ),
+              },
+            ]}
+          />
         </Form>
       </Modal>
 
       <Modal
-        title={`测试 SSH 连通性 · ${node.hostname}`}
+        title={pendingAppOp ? pendingAppOp.title : `测试 SSH 连通性 · ${node.hostname}`}
         open={testCredOpen}
-        onCancel={() => setTestCredOpen(false)}
+        onCancel={() => {
+          setPendingAppOp(null)
+          setTestCredOpen(false)
+        }}
         onOk={() => void handleSubmitTestCred()}
-        okText="开始测试"
+        okText={pendingAppOp ? '确认执行' : '开始测试'}
         cancelText="取消"
       >
         <Alert

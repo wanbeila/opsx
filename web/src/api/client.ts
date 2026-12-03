@@ -150,6 +150,11 @@ export interface NodeSSHView {
   has_credential: boolean
   host_key_fp: string
   deploy_root: string
+  jump_host?: string
+  jump_port?: number
+  jump_user?: string
+  jump_auth_type?: 'key' | 'password'
+  jump_host_key_fp?: string
 }
 
 export interface NodeView {
@@ -186,6 +191,14 @@ export interface UpsertSSHNodeRequest {
   clear_credential?: boolean
   host_key_fp?: string
   deploy_root?: string
+  jump_host?: string
+  jump_port?: number
+  jump_user?: string
+  jump_auth_type?: 'key' | 'password'
+  jump_password?: string
+  jump_private_key_pem?: string
+  jump_passphrase?: string
+  jump_host_key_fp?: string
 }
 
 export interface SSHOneShotCredentials {
@@ -195,6 +208,9 @@ export interface SSHOneShotCredentials {
   passphrase?: string
   host_key_fp?: string
   host_key_fingerprint?: string
+  jump_password?: string
+  jump_private_key_pem?: string
+  jump_passphrase?: string
 }
 
 export interface TestSSHNodeResult {
@@ -403,6 +419,7 @@ export interface CatalogInstalledNode {
   version: string
   previous_version?: string
   status: string
+  params?: Record<string, unknown>
   updated_at: string
 }
 
@@ -977,8 +994,59 @@ export function upgradeDeployment(
   )
 }
 
-export function rollbackDeployment(id: string, override?: boolean) {
-  return client.post(`/deployments/${encodeURIComponent(id)}/rollback`, null, withOverride(override))
+export function rollbackDeployment(
+  id: string,
+  override?: boolean,
+  sshCredentials?: Record<string, SSHOneShotCredentials>,
+) {
+  const body = sshCredentials && Object.keys(sshCredentials).length > 0 ? { ssh_credentials: sshCredentials } : null
+  return client.post<{
+    status: string
+    results?: { node_id: string; version?: string; status?: string; error?: string }[]
+  }>(`/deployments/${encodeURIComponent(id)}/rollback`, body, withOverride(override))
+}
+
+export type DeploymentLifecycleAction = 'start' | 'stop' | 'restart' | 'uninstall'
+
+export interface DeploymentActionNodeResult {
+  node_id: string
+  status?: string
+  task_id?: string
+  output?: string
+  error?: string
+}
+
+export function runDeploymentAction(
+  id: string,
+  req: {
+    action: DeploymentLifecycleAction
+    node_ids?: string[]
+    remove_volumes?: boolean
+    ssh_credentials?: Record<string, SSHOneShotCredentials>
+  },
+) {
+  return client.post<{
+    action: string
+    results: DeploymentActionNodeResult[]
+    deployment_deleted?: boolean
+  }>(`/deployments/${encodeURIComponent(id)}/actions`, req)
+}
+
+export function syncDeploymentStatus(
+  id: string,
+  req?: {
+    node_ids?: string[]
+    ssh_credentials?: Record<string, SSHOneShotCredentials>
+  },
+) {
+  return client.post<{
+    results: {
+      node_id: string
+      status?: string
+      containers?: SSHComposeContainerStatus[]
+      error?: string
+    }[]
+  }>(`/deployments/${encodeURIComponent(id)}/sync-status`, req ?? {})
 }
 
 export interface DeploymentPreview {
@@ -1165,6 +1233,7 @@ export interface NodeInstalledAppView {
   runtime: string
   status: string
   release_dir?: string
+  params?: Record<string, unknown>
   updated_at: string
 }
 

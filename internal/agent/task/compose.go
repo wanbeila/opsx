@@ -71,6 +71,7 @@ func (m composeModule) Execute(ctx context.Context, args json.RawMessage, emit f
 	var a struct {
 		Project string `json:"project"`
 		File    string `json:"file"`
+		Volumes bool   `json:"volumes,omitempty"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("%s: parse args: %w", m.Name(), err)
@@ -91,6 +92,8 @@ func (m composeModule) Execute(ctx context.Context, args json.RawMessage, emit f
 	cmdArgs := []string{"compose", "-p", a.Project, "-f", a.File, m.action}
 	if m.action == "up" {
 		cmdArgs = append(cmdArgs, "-d")
+	} else if m.action == "down" && a.Volumes {
+		cmdArgs = append(cmdArgs, "-v")
 	}
 	if emit != nil {
 		emit("docker " + strings.Join(cmdArgs, " "))

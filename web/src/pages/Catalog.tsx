@@ -14,6 +14,7 @@ import {
   Input,
   InputNumber,
   Modal,
+  Popconfirm,
   Row,
   Segmented,
   Select,
@@ -32,6 +33,7 @@ import type { TableProps, UploadProps } from 'antd'
 import {
   createAPIToken,
   createStoreSubmission,
+  deletePackage,
   exportOfflineStoreBundle,
   importOfflineStoreBundle,
   listCatalog,
@@ -804,6 +806,32 @@ opsx store status`
                                 <Button size="small" onClick={() => openNewVersion(item)}>
                                   发新版
                                 </Button>
+                                {item.trust !== 'builtin' && (
+                                  <Popconfirm
+                                    title={`下架并删除 ${item.title || item.name} v${item.version}？`}
+                                    description={
+                                      group.installedNodes.some((n) => n.package_id === item.package_id)
+                                        ? '注意：当前仍有节点运行此版本，删除仅从应用商店移除安装包，不会影响已运行的容器。'
+                                        : '删除后该版本将从应用商店移除，可在审核队列或重新提交上架。'
+                                    }
+                                    okText="确认删除"
+                                    okButtonProps={{ danger: true }}
+                                    cancelText="取消"
+                                    onConfirm={async () => {
+                                      try {
+                                        await deletePackage(item.package_id)
+                                        messageApi.success(`已删除版本 v${item.version}`)
+                                        await refresh(arch)
+                                      } catch (err) {
+                                        notifyError(messageApi, err, '删除版本失败')
+                                      }
+                                    }}
+                                  >
+                                    <Button size="small" danger>
+                                      删除
+                                    </Button>
+                                  </Popconfirm>
+                                )}
                                 <Button
                                   type="primary"
                                   size="small"

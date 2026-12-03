@@ -40,6 +40,7 @@ const (
 	SettingDefaultDeliveryMode   = "default_delivery_mode"
 	SettingAllowedDeliveryModes  = "allowed_delivery_modes"
 	SettingAllowedAccessModes    = "allowed_access_modes"
+	SettingUIMode                = "ui_mode"
 )
 
 var validDeliveryModes = map[string]bool{
@@ -83,6 +84,7 @@ var settingDefaults = map[string]string{
 	SettingDefaultDeliveryMode:   "direct",
 	SettingAllowedDeliveryModes:  "direct,push_bundle,export_bundle",
 	SettingAllowedAccessModes:    "ssh,agent",
+	SettingUIMode:                "standard",
 }
 
 // getSettingsHandler serves GET /api/v1/settings: the current effective
@@ -251,6 +253,10 @@ func validateSetting(key, val string) error {
 	case SettingAllowedAccessModes:
 		if _, err := parseModeList(val, validAccessModes); err != nil {
 			return fmt.Errorf("%s: %w", SettingAllowedAccessModes, err)
+		}
+	case SettingUIMode:
+		if val != "standard" && val != "full" {
+			return fmt.Errorf("%s must be \"standard\" or \"full\"", SettingUIMode)
 		}
 	}
 	return nil

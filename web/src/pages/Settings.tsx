@@ -65,6 +65,7 @@ interface SettingsForm {
   allowed_access_modes: string[]
   allowed_delivery_modes: string[]
   default_delivery_mode: string
+  ui_mode: 'standard' | 'full'
 }
 
 const ACCESS_MODE_OPTIONS = [
@@ -179,6 +180,7 @@ function toFormValues(settings: SettingsMap, defaults: SettingsMap): SettingsFor
     allowed_access_modes: allowedAccessModes,
     allowed_delivery_modes: allowedDeliveryModes,
     default_delivery_mode: defaultDeliveryMode,
+    ui_mode: pick('ui_mode') === 'full' ? 'full' : 'standard',
   }
 }
 
@@ -388,6 +390,7 @@ export default function Settings() {
         allowed_access_modes: (values.allowed_access_modes ?? []).join(','),
         allowed_delivery_modes: (values.allowed_delivery_modes ?? []).join(','),
         default_delivery_mode: values.default_delivery_mode,
+        ui_mode: values.ui_mode === 'full' ? 'full' : 'standard',
       })
       const nextDefaults = res.data.defaults ?? {}
       const nextSettings = res.data.settings ?? {}
@@ -628,6 +631,24 @@ export default function Settings() {
                       (allowedDeliveryModes ?? []).includes(opt.value),
                     )}
                     placeholder="选择默认交付方式"
+                  />
+                </Form.Item>
+              </Card>
+            </Col>
+            <Col xs={24} lg={12}>
+              <Card title="控制台界面模式" size="small">
+                <Form.Item
+                  label="菜单与模块展示范围"
+                  name="ui_mode"
+                  rules={[{ required: true }]}
+                  extra="精简交付模式聚焦主机管理、多模式应用交付、实例运维与审计设置，隐藏低频高级编排菜单（产品组合、配置漂移、实例备份、高级配置组）；完整模式展示全部模块，保存后即时生效。"
+                  style={{ marginBottom: 0 }}
+                >
+                  <Select
+                    options={[
+                      { value: 'standard', label: '精简交付模式（推荐）' },
+                      { value: 'full', label: '完整高级模式（显示全部模块）' },
+                    ]}
                   />
                 </Form.Item>
               </Card>

@@ -60,6 +60,9 @@ type sshOneShotCred struct {
 	Passphrase         string `json:"passphrase,omitempty"`
 	HostKeyFP          string `json:"host_key_fp,omitempty"`
 	HostKeyFingerprint string `json:"host_key_fingerprint,omitempty"`
+	JumpPassword       string `json:"jump_password,omitempty"`
+	JumpPrivateKeyPEM  string `json:"jump_private_key_pem,omitempty"`
+	JumpPassphrase     string `json:"jump_passphrase,omitempty"`
 }
 
 func (c sshOneShotCred) toCreds() sshOneShotCreds {
@@ -70,6 +73,9 @@ func (c sshOneShotCred) toCreds() sshOneShotCreds {
 		Passphrase:         c.Passphrase,
 		HostKeyFP:          c.HostKeyFP,
 		HostKeyFingerprint: c.HostKeyFingerprint,
+		JumpPassword:       c.JumpPassword,
+		JumpPrivateKeyPEM:  c.JumpPrivateKeyPEM,
+		JumpPassphrase:     c.JumpPassphrase,
 	}
 }
 
@@ -81,6 +87,8 @@ type sshDeployClient interface {
 	DeployCompose(ctx context.Context, in sshdeploy.DeployInput) error
 	ComposeStatus(ctx context.Context, instanceDir string) ([]sshdeploy.ContainerStatus, error)
 	ComposeLogs(ctx context.Context, instanceDir string, tail int) (string, error)
+	ComposeAction(ctx context.Context, instanceDir, action string, removeVolumes bool) (string, error)
+	RollbackCompose(ctx context.Context, instanceDir string) (string, error)
 	InstallDockerOnline(ctx context.Context, mirror, dataRoot string, emit func(string)) error
 }
 
@@ -836,20 +844,80 @@ func deployToNode(
 	if t.ID != "" {
 		res.TaskID = t.ID
 		res.Status = t.Status
-		recordInstalledApp(ctx, st, instance, dp, node.ID, rt, deploy.NewLayout(dp.pkg, instance).Release, store.DeploymentNodeStatusDeploying)
+		recordInstalledApp(ctx, st, instance, dp, node.ID, rt, deploy.NewLayout(dp.pkg, instance).Release, store.DeploymentNodeStatusDeploying, merged)
 	}
 	return res
+}
+
+func isSensitiveParamKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	for _, tok := range []string{"password", "passwd", "secret", "token", "private_key", "passphrase", "api_key"} {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeParamsForStorage(pkg *pkgformat.Package, params map[string]any) map[string]any {
+	if len(params) == 0 {
+		return nil
+	}
+	secretSchema := map[string]bool{}
+	if pkg != nil && pkg.Params.Kind != 0 {
+		var schema map[string]any
+		if err := pkg.Params.Decode(&schema); err == nil {
+			if props, ok := schema["properties"].(map[string]any); ok {
+				for k, raw := range props {
+					if m, ok := raw.(map[string]any); ok {
+						if sec, ok := m["secret"].(bool); ok && sec {
+							secretSchema[k] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	out := make(map[string]any, len(params))
+	for k, v := range params {
+		if secretSchema[k] || isSensitiveParamKey(k) {
+			continue
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func parseSafeStoredParams(raw string) map[string]any {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &m); err != nil || len(m) == 0 {
+		return nil
+	}
+	return sanitizeParamsForStorage(nil, m)
 }
 
 // recordInstalledApp upserts the control-plane deployment + deployment_nodes
 // ledger whenever an application is deployed or pushed from the App Store so
 // /instances, /nodes/{id}/installed-apps, and /catalog always reflect what is
-// installed and at which version.
-func recordInstalledApp(ctx context.Context, st *store.Store, instance string, dp *deployPackage, nodeID, runtime, releaseDir, status string) {
+// installed, at which version, and with which non-secret parameters.
+func recordInstalledApp(ctx context.Context, st *store.Store, instance string, dp *deployPackage, nodeID, runtime, releaseDir, status string, params map[string]any) {
 	if st == nil || dp == nil || dp.pkg == nil || instance == "" || nodeID == "" {
 		return
 	}
 	now := time.Now()
+	valuesJSON := "{}"
+	if safeParams := sanitizeParamsForStorage(dp.pkg, params); len(safeParams) > 0 {
+		if vb, merr := json.Marshal(safeParams); merr == nil {
+			valuesJSON = string(vb)
+		}
+	}
 	dep, err := st.GetDeploymentByName(ctx, instance)
 	if errors.Is(err, store.ErrNotFound) {
 		targetsJSON, _ := json.Marshal(map[string]any{"nodes": []string{nodeID}})
@@ -863,7 +931,7 @@ func recordInstalledApp(ctx context.Context, st *store.Store, instance string, d
 			PackageID: dp.rec.ID,
 			Runtime:   runtime,
 			Targets:   string(targetsJSON),
-			Values:    "{}",
+			Values:    valuesJSON,
 			Bind:      "{}",
 			Rollout:   "{}",
 			Replicas:  1,
@@ -886,7 +954,7 @@ func recordInstalledApp(ctx context.Context, st *store.Store, instance string, d
 		slog.Warn("api: lookup deployment for installed app", "instance", instance, "error", err)
 		return
 	} else {
-		// Merge nodeID into targets.nodes if absent and refresh package_id.
+		// Merge nodeID into targets.nodes if absent and refresh package_id / values.
 		var tObj struct {
 			Group string   `json:"group,omitempty"`
 			Nodes []string `json:"nodes,omitempty"`
@@ -907,6 +975,9 @@ func recordInstalledApp(ctx context.Context, st *store.Store, instance string, d
 		}
 		if dep.PackageID != dp.rec.ID {
 			_ = st.UpdateDeploymentPackage(ctx, dep.ID, dp.rec.ID)
+		}
+		if valuesJSON != "{}" {
+			_ = st.UpdateDeploymentValues(ctx, dep.ID, valuesJSON)
 		}
 	}
 
@@ -987,14 +1058,38 @@ func resolveSSHConnParams(n store.Node, master seal.Key, oneShot sshOneShotCred)
 		port = 22
 	}
 	var secrets []string
-	if payload.Password != "" {
-		secrets = append(secrets, payload.Password)
+	for _, s := range []string{
+		payload.Password, payload.PrivateKeyPEM, payload.Passphrase,
+		payload.JumpPassword, payload.JumpPrivateKeyPEM, payload.JumpPassphrase,
+	} {
+		if s != "" {
+			secrets = append(secrets, s)
+		}
 	}
-	if payload.PrivateKeyPEM != "" {
-		secrets = append(secrets, payload.PrivateKeyPEM)
-	}
-	if payload.Passphrase != "" {
-		secrets = append(secrets, payload.Passphrase)
+	var jump *sshdeploy.JumpParams
+	if jHost := strings.TrimSpace(n.SSH.JumpHost); jHost != "" {
+		jPort := n.SSH.JumpPort
+		if jPort == 0 {
+			jPort = 22
+		}
+		jUser := strings.TrimSpace(n.SSH.JumpUser)
+		if jUser == "" {
+			jUser = user
+		}
+		jAuth := strings.TrimSpace(n.SSH.JumpAuthType)
+		if jAuth == "" {
+			jAuth = authType
+		}
+		jump = &sshdeploy.JumpParams{
+			Host:          jHost,
+			Port:          jPort,
+			User:          jUser,
+			AuthType:      jAuth,
+			Password:      payload.JumpPassword,
+			PrivateKeyPEM: payload.JumpPrivateKeyPEM,
+			Passphrase:    payload.JumpPassphrase,
+			HostKeyFP:     strings.TrimSpace(n.SSH.JumpHostKeyFP),
+		}
 	}
 	return sshdeploy.ConnParams{
 		Host:          host,
@@ -1005,6 +1100,7 @@ func resolveSSHConnParams(n store.Node, master seal.Key, oneShot sshOneShotCred)
 		PrivateKeyPEM: payload.PrivateKeyPEM,
 		Passphrase:    payload.Passphrase,
 		HostKeyFP:     hostKeyFP,
+		Jump:          jump,
 	}, secrets, http.StatusOK, nil
 }
 
@@ -1491,7 +1587,7 @@ func deployToSSHNode(
 	if job.isDockerInstall && job.dockerDataRoot != "" {
 		sshDir = job.dockerDataRoot
 	}
-	recordInstalledApp(ctx, st, instance, dp, node.ID, rt, sshDir, store.DeploymentNodeStatusDeploying)
+	recordInstalledApp(ctx, st, instance, dp, node.ID, rt, sshDir, store.DeploymentNodeStatusDeploying, merged)
 
 	job.taskID = t.ID
 	go runSSHDeployTask(st, job)

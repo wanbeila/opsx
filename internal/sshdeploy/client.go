@@ -42,8 +42,8 @@ const (
 	defaultDialTimeout = 15 * time.Second
 )
 
-// ConnParams configures an SSH connection to a remote Linux host.
-type ConnParams struct {
+// JumpParams configures an optional SSH Bastion / Jump Host (ProxyJump).
+type JumpParams struct {
 	Host          string
 	Port          int
 	User          string
@@ -54,17 +54,32 @@ type ConnParams struct {
 	HostKeyFP     string
 }
 
+// ConnParams configures an SSH connection to a remote Linux host.
+type ConnParams struct {
+	Host          string
+	Port          int
+	User          string
+	AuthType      string // "password" or "key"
+	Password      string
+	PrivateKeyPEM string
+	Passphrase    string
+	HostKeyFP     string
+	Jump          *JumpParams
+}
+
 // Client wraps an authenticated ssh.Client with privilege elevation and
 // secret-safe execution helpers.
 type Client struct {
-	ssh      *ssh.Client
-	user     string
-	password string // retained solely for sudo -S fallback; never logged or returned
+	ssh        *ssh.Client
+	jumpClient *ssh.Client
+	user       string
+	password   string // retained solely for sudo -S fallback; never logged or returned
 }
 
-// Dial connects and authenticates to the remote SSH host, honoring ctx and a
+// Dial connects and authenticates to the remote SSH host (optionally tunneling
+// through a Bastion / Jump Host when p.Jump is configured), honoring ctx and a
 // bounded handshake deadline. It returns the live client, the observed SHA-256
-// host key fingerprint (for TOFU pinning), and any error.
+// host key fingerprint of the target host (for TOFU pinning), and any error.
 func Dial(ctx context.Context, p ConnParams) (*Client, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -86,9 +101,100 @@ func Dial(ctx context.Context, p ConnParams) (*Client, string, error) {
 	}
 
 	secrets := []string{p.Password, p.PrivateKeyPEM, p.Passphrase}
+	if p.Jump != nil {
+		secrets = append(secrets, p.Jump.Password, p.Jump.PrivateKeyPEM, p.Jump.Passphrase)
+	}
 	authMethod, err := buildSSHAuth(p.AuthType, p.Password, p.PrivateKeyPEM, p.Passphrase)
 	if err != nil {
 		return nil, "", redactError(err, secrets...)
+	}
+
+	deadline := time.Now().Add(defaultDialTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+
+	var (
+		rawConn    net.Conn
+		jumpClient *ssh.Client
+	)
+	if p.Jump != nil && strings.TrimSpace(p.Jump.Host) != "" {
+		jHost := strings.TrimSpace(p.Jump.Host)
+		jPort := p.Jump.Port
+		if jPort == 0 {
+			jPort = defaultSSHPort
+		}
+		if jPort < 1 || jPort > 65535 {
+			return nil, "", fmt.Errorf("sshdeploy: invalid jump port %d", jPort)
+		}
+		jUser := strings.TrimSpace(p.Jump.User)
+		if jUser == "" {
+			jUser = user
+		}
+		jAuthType := strings.TrimSpace(p.Jump.AuthType)
+		if jAuthType == "" {
+			jAuthType = p.AuthType
+		}
+		jPass := p.Jump.Password
+		jKey := p.Jump.PrivateKeyPEM
+		jPhrase := p.Jump.Passphrase
+		if jPass == "" && strings.TrimSpace(jKey) == "" && jAuthType == p.AuthType {
+			jPass = p.Password
+			jKey = p.PrivateKeyPEM
+			jPhrase = p.Passphrase
+		}
+		jAuth, jerr := buildSSHAuth(jAuthType, jPass, jKey, jPhrase)
+		if jerr != nil {
+			return nil, "", redactError(fmt.Errorf("sshdeploy: jump auth: %w", jerr), secrets...)
+		}
+		jPinned := strings.TrimSpace(p.Jump.HostKeyFP)
+		jHostKeyCB := func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			fp := ssh.FingerprintSHA256(key)
+			if jPinned != "" && !strings.EqualFold(jPinned, fp) {
+				return fmt.Errorf("sshdeploy: jump host key fingerprint mismatch: expected %s, got %s", jPinned, fp)
+			}
+			return nil
+		}
+		jAddr := net.JoinHostPort(jHost, strconv.Itoa(jPort))
+		jDialer := net.Dialer{Timeout: defaultDialTimeout}
+		jRaw, derr := jDialer.DialContext(ctx, "tcp", jAddr)
+		if derr != nil {
+			return nil, "", redactError(fmt.Errorf("sshdeploy: dial jump host %s: %w", jAddr, derr), secrets...)
+		}
+		_ = jRaw.SetDeadline(deadline)
+		jStop := context.AfterFunc(ctx, func() { _ = jRaw.SetDeadline(time.Now()) })
+		jCC, jChans, jReqs, herr := ssh.NewClientConn(jRaw, jAddr, &ssh.ClientConfig{
+			User:            jUser,
+			Auth:            []ssh.AuthMethod{jAuth},
+			HostKeyCallback: jHostKeyCB,
+			Timeout:         defaultDialTimeout,
+		})
+		if !jStop() && herr == nil && ctx.Err() != nil {
+			_ = jCC.Close()
+			return nil, "", ctx.Err()
+		}
+		if herr != nil {
+			_ = jRaw.Close()
+			return nil, "", redactError(fmt.Errorf("sshdeploy: jump ssh handshake/auth %s: %w", jAddr, herr), secrets...)
+		}
+		_ = jRaw.SetDeadline(time.Time{})
+		jumpClient = ssh.NewClient(jCC, jChans, jReqs)
+
+		tunConn, terr := jumpClient.Dial("tcp", addr)
+		if terr != nil {
+			_ = jumpClient.Close()
+			return nil, "", redactError(fmt.Errorf("sshdeploy: jump dial target %s via %s: %w", addr, jAddr, terr), secrets...)
+		}
+		rawConn = tunConn
+	} else {
+		dialer := net.Dialer{Timeout: defaultDialTimeout}
+		var derr error
+		rawConn, derr = dialer.DialContext(ctx, "tcp", addr)
+		if derr != nil {
+			return nil, "", redactError(fmt.Errorf("sshdeploy: dial %s: %w", addr, derr), secrets...)
+		}
 	}
 
 	var observedFP string
@@ -100,18 +206,6 @@ func Dial(ctx context.Context, p ConnParams) (*Client, string, error) {
 		}
 		observedFP = fp
 		return nil
-	}
-
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	deadline := time.Now().Add(defaultDialTimeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-
-	dialer := net.Dialer{Timeout: defaultDialTimeout}
-	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, "", redactError(fmt.Errorf("sshdeploy: dial %s: %w", addr, err), secrets...)
 	}
 
 	// Bound the SSH handshake & auth so a stalling peer respects ctx/timeout.
@@ -129,10 +223,16 @@ func Dial(ctx context.Context, p ConnParams) (*Client, string, error) {
 	cc, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
 	if !stopCancel() && err == nil && ctx.Err() != nil {
 		_ = cc.Close()
+		if jumpClient != nil {
+			_ = jumpClient.Close()
+		}
 		return nil, "", ctx.Err()
 	}
 	if err != nil {
 		_ = rawConn.Close()
+		if jumpClient != nil {
+			_ = jumpClient.Close()
+		}
 		return nil, "", redactError(fmt.Errorf("sshdeploy: ssh handshake/auth %s: %w", addr, err), secrets...)
 	}
 	// Clear the handshake deadline so subsequent sessions and uploads are not
@@ -140,18 +240,28 @@ func Dial(ctx context.Context, p ConnParams) (*Client, string, error) {
 	_ = rawConn.SetDeadline(time.Time{})
 
 	return &Client{
-		ssh:      ssh.NewClient(cc, chans, reqs),
-		user:     user,
-		password: p.Password,
+		ssh:        ssh.NewClient(cc, chans, reqs),
+		jumpClient: jumpClient,
+		user:       user,
+		password:   p.Password,
 	}, observedFP, nil
 }
 
-// Close closes the underlying SSH connection.
+// Close closes the underlying SSH connection (and jump host connection if present).
 func (c *Client) Close() error {
-	if c == nil || c.ssh == nil {
+	if c == nil {
 		return nil
 	}
-	return c.ssh.Close()
+	var firstErr error
+	if c.ssh != nil {
+		firstErr = c.ssh.Close()
+	}
+	if c.jumpClient != nil {
+		if err := c.jumpClient.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // Exec runs cmd in a fresh SSH session with optional stdin and returns combined

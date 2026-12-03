@@ -37,6 +37,7 @@ import (
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
@@ -975,6 +976,14 @@ func (f *fakeSSHDeployClient) ComposeLogs(_ context.Context, instanceDir string,
 	return f.logsOut, f.logsErr
 }
 
+func (f *fakeSSHDeployClient) ComposeAction(_ context.Context, _ string, _ string, _ bool) (string, error) {
+	return "ok", nil
+}
+
+func (f *fakeSSHDeployClient) RollbackCompose(_ context.Context, _ string) (string, error) {
+	return "rolled back", nil
+}
+
 func (f *fakeSSHDeployClient) InstallDockerOnline(_ context.Context, mirror, dataRoot string, emit func(string)) error {
 	f.mu.Lock()
 	f.dockerInstalls = append(f.dockerInstalls, struct {
@@ -1431,4 +1440,85 @@ func TestDeployRejectsEphemeralSSHNodeWithoutCredentials(t *testing.T) {
 	// GET ssh-compose/status on ephemeral node without creds -> 400.
 	wStatus := doAuthedJSON(t, h, sess, http.MethodGet, "/api/v1/nodes/ssh-ephem-nocred/ssh-compose/status?instance=web-nocred", nil)
 	require.Equal(t, http.StatusBadRequest, wStatus.Code, wStatus.Body.String())
+}
+
+func TestSSHDeploymentLifecycleActionsRollbackAndSync(t *testing.T) {
+	st := openTestStore(t)
+	mk := testMasterKey(t)
+	ctx := context.Background()
+	require.NoError(t, builtin.Register(ctx, st))
+	taskSvc := task.NewService(st, offlineSessions{}, nil)
+	depSvc := deployment.NewService(st, taskSvc, offlineSessions{}, nil, nil, nil, nil)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Tasks: taskSvc, Deployments: depSvc, MasterKey: mk})
+	sess := newSession(t, st)
+
+	wNode := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/nodes/ssh", map[string]any{
+		"id":              "ssh-life-1",
+		"hostname":        "edge-life-01",
+		"group":           "prod",
+		"host":            "10.50.0.10",
+		"port":            22,
+		"user":            "ops",
+		"auth_type":       "password",
+		"credential_mode": "stored",
+		"password":        "SSH-Life-Pass!2026",
+		"deploy_root":     "/opt/apps",
+	})
+	require.Equal(t, http.StatusCreated, wNode.Code, wNode.Body.String())
+
+	fake := &fakeSSHDeployClient{
+		statusRes: []sshdeploy.ContainerStatus{
+			{Name: "web-1", Service: "web", State: "running", Status: "Up 2 minutes"},
+		},
+	}
+	origDial := sshDeployDialFn
+	sshDeployDialFn = func(_ context.Context, _ sshdeploy.ConnParams) (sshDeployClient, string, error) {
+		return fake, "SHA256:lifefp", nil
+	}
+	t.Cleanup(func() { sshDeployDialFn = origDial })
+
+	dp, _, err := loadDeployPackage(ctx, st, "nginx-1.27.3-1")
+	require.NoError(t, err)
+	recordInstalledApp(ctx, st, "web-life", dp, "ssh-life-1", "compose", "/opt/apps/web-life", store.DeploymentNodeStatusPushed, map[string]any{"http_port": 8088})
+	dep, err := st.GetDeploymentByName(ctx, "web-life")
+	require.NoError(t, err)
+
+	// 1. Sync status reconciles pushed -> running.
+	wSync := postTask(t, h, sess, "/api/v1/deployments/"+dep.ID+"/sync-status", map[string]any{})
+	require.Equal(t, http.StatusOK, wSync.Code, wSync.Body.String())
+	dn, err := st.GetDeploymentNode(ctx, dep.ID, "ssh-life-1")
+	require.NoError(t, err)
+	require.Equal(t, store.DeploymentNodeStatusRunning, dn.Status)
+
+	// 2. Stop action updates status -> stopped.
+	wStop := postTask(t, h, sess, "/api/v1/deployments/"+dep.ID+"/actions", map[string]any{"action": "stop"})
+	require.Equal(t, http.StatusOK, wStop.Code, wStop.Body.String())
+	dn, err = st.GetDeploymentNode(ctx, dep.ID, "ssh-life-1")
+	require.NoError(t, err)
+	require.Equal(t, store.DeploymentNodeStatusStopped, dn.Status)
+
+	// 3. Restart action updates status -> running.
+	wRestart := postTask(t, h, sess, "/api/v1/deployments/"+dep.ID+"/actions", map[string]any{"action": "restart"})
+	require.Equal(t, http.StatusOK, wRestart.Code, wRestart.Body.String())
+	dn, err = st.GetDeploymentNode(ctx, dep.ID, "ssh-life-1")
+	require.NoError(t, err)
+	require.Equal(t, store.DeploymentNodeStatusRunning, dn.Status)
+
+	// 4. SSH rollback restores previous version and marks rolled_back.
+	dn.PreviousVersion = "1.26.0"
+	dn.PreviousReleaseDir = "/opt/apps/web-life"
+	require.NoError(t, st.UpsertDeploymentNode(ctx, dn))
+	wRb := postTask(t, h, sess, "/api/v1/deployments/"+dep.ID+"/rollback", map[string]any{})
+	require.Equal(t, http.StatusOK, wRb.Code, wRb.Body.String())
+	dn, err = st.GetDeploymentNode(ctx, dep.ID, "ssh-life-1")
+	require.NoError(t, err)
+	require.Equal(t, "1.26.0", dn.CurrentVersion)
+	require.Empty(t, dn.PreviousVersion)
+	require.Equal(t, store.DeploymentNodeStatusRolledBack, dn.Status)
+
+	// 5. Uninstall action tears down stack and deletes empty deployment.
+	wUninst := postTask(t, h, sess, "/api/v1/deployments/"+dep.ID+"/actions", map[string]any{"action": "uninstall", "remove_volumes": true})
+	require.Equal(t, http.StatusOK, wUninst.Code, wUninst.Body.String())
+	_, err = st.GetDeployment(ctx, dep.ID)
+	require.ErrorIs(t, err, store.ErrNotFound)
 }
