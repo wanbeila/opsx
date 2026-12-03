@@ -1,0 +1,813 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sshdeploy
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/suaniao-tech/opsx/internal/deploy"
+	"github.com/suaniao-tech/opsx/internal/pkgformat"
+	"golang.org/x/crypto/ssh"
+)
+
+type execCall struct {
+	Cmd   string
+	Stdin []byte
+}
+
+type execHandler func(cmd string, stdin []byte) (stdout string, exitCode uint32)
+
+type mockSSHServer struct {
+	host    string
+	port    int
+	hostFP  string
+	ln      net.Listener
+	mu      sync.Mutex
+	calls   []execCall
+	handler execHandler
+}
+
+func startMockSSHServer(t *testing.T, wantUser, wantPass string, handler execHandler) *mockSSHServer {
+	t.Helper()
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	hostSigner, err := ssh.NewSignerFromKey(hostPriv)
+	require.NoError(t, err)
+
+	cfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if c.User() == wantUser && string(pass) == wantPass {
+				return nil, nil
+			}
+			return nil, errors.New("invalid credentials")
+		},
+	}
+	cfg.AddHostKey(hostSigner)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	host, portStr, err := net.SplitHostPort(ln.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+
+	srv := &mockSSHServer{
+		host:    host,
+		port:    port,
+		hostFP:  ssh.FingerprintSHA256(hostSigner.PublicKey()),
+		ln:      ln,
+		handler: handler,
+	}
+
+	go func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc, chans, reqs, err := ssh.NewServerConn(c, cfg)
+				if err != nil {
+					return
+				}
+				defer sc.Close()
+				go ssh.DiscardRequests(reqs)
+				for nc := range chans {
+					if nc.ChannelType() != "session" {
+						_ = nc.Reject(ssh.UnknownChannelType, "")
+						continue
+					}
+					ch, chReqs, err := nc.Accept()
+					if err != nil {
+						continue
+					}
+					go func(channel ssh.Channel, requests <-chan *ssh.Request) {
+						defer channel.Close()
+						for req := range requests {
+							if req.Type != "exec" {
+								_ = req.Reply(false, nil)
+								continue
+							}
+							var p struct{ Cmd string }
+							_ = ssh.Unmarshal(req.Payload, &p)
+							_ = req.Reply(true, nil)
+
+							var stdinBytes []byte
+							// Read stdin only for commands expected to stream stdin so
+							// non-stdin commands don't block waiting for EOF on mock channels.
+							if strings.Contains(p.Cmd, "cat >") || strings.Contains(p.Cmd, "sudo -S") || strings.Contains(p.Cmd, "sudo -k -S") {
+								stdinBytes, _ = io.ReadAll(channel)
+							}
+
+							srv.mu.Lock()
+							srv.calls = append(srv.calls, execCall{Cmd: p.Cmd, Stdin: stdinBytes})
+							h := srv.handler
+							srv.mu.Unlock()
+
+							out, code := h(p.Cmd, stdinBytes)
+							if out != "" {
+								_, _ = channel.Write([]byte(out))
+							}
+							_ = channel.CloseWrite()
+							_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{Code: code}))
+							return
+						}
+					}(ch, chReqs)
+				}
+			}(raw)
+		}
+	}()
+
+	return srv
+}
+
+func (s *mockSSHServer) recordedCalls() []execCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]execCall, len(s.calls))
+	copy(out, s.calls)
+	return out
+}
+
+type failOnReadReader struct{}
+
+func (failOnReadReader) Read([]byte) (int, error) {
+	return 0, errors.New("body must not be read when upload is skipped")
+}
+
+func TestSSHDialHandshakeTimeoutAndHostKeyPin(t *testing.T) {
+	// 1. Stalling server: accepts TCP connection and never sends SSH banner.
+	stallLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer stallLn.Close()
+	go func() {
+		for {
+			c, err := stallLn.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			// Hold open without writing SSH banner.
+			time.Sleep(5 * time.Second)
+		}
+	}()
+	stallHost, stallPortStr, err := net.SplitHostPort(stallLn.Addr().String())
+	require.NoError(t, err)
+	stallPort, err := strconv.Atoi(stallPortStr)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, err = Dial(ctx, ConnParams{
+		Host:     stallHost,
+		Port:     stallPort,
+		User:     "root",
+		AuthType: "password",
+		Password: "secret-password-never-leak",
+	})
+	require.Error(t, err)
+	require.Less(t, time.Since(start), 2*time.Second, "handshake should honor ctx deadline")
+	require.NotContains(t, err.Error(), "secret-password-never-leak")
+
+	// 2. Host key TOFU and pin mismatch.
+	srv := startMockSSHServer(t, "root", "pass123", func(cmd string, _ []byte) (string, uint32) {
+		return "ok\n", 0
+	})
+	client, fp, err := Dial(context.Background(), ConnParams{
+		Host:     srv.host,
+		Port:     srv.port,
+		User:     "root",
+		AuthType: "password",
+		Password: "pass123",
+	})
+	require.NoError(t, err)
+	require.Equal(t, srv.hostFP, fp)
+	require.NoError(t, client.Close())
+
+	// Wrong host key fingerprint must be rejected.
+	_, _, err = Dial(context.Background(), ConnParams{
+		Host:      srv.host,
+		Port:      srv.port,
+		User:      "root",
+		AuthType:  "password",
+		Password:  "pass123",
+		HostKeyFP: "SHA256:wrongfingerprint000000000000000000000000000",
+	})
+	require.Error(t, err)
+}
+
+func TestSSHRunPrivRootAndSudoFallback(t *testing.T) {
+	srv := startMockSSHServer(t, "ops", "sudo-secret-pw", func(cmd string, stdin []byte) (string, uint32) {
+		if strings.HasPrefix(cmd, "sudo -n ") {
+			return "sudo: a password is required\n", 1
+		}
+		if strings.HasPrefix(cmd, "sudo -S ") {
+			if strings.HasPrefix(string(stdin), "sudo-secret-pw\n") {
+				return "priv-ok\n", 0
+			}
+			return "wrong password\n", 1
+		}
+		return "unexpected\n", 1
+	})
+
+	client, _, err := Dial(context.Background(), ConnParams{
+		Host:     srv.host,
+		Port:     srv.port,
+		User:     "ops",
+		AuthType: "password",
+		Password: "sudo-secret-pw",
+	})
+	require.NoError(t, err)
+	defer client.Close()
+
+	out, err := client.RunPriv(context.Background(), "id -u")
+	require.NoError(t, err)
+	require.Equal(t, "priv-ok\n", out)
+	require.NotContains(t, out, "sudo-secret-pw")
+}
+
+func TestSSHUploadSkipsMatchingSHA256AndCleansPartOnFailure(t *testing.T) {
+	payload := []byte("large-offline-image-tarball-content-for-testing")
+	sum := sha256.Sum256(payload)
+	wantHex := hex.EncodeToString(sum[:])
+
+	t.Run("skips transfer when remote sha256 matches", func(t *testing.T) {
+		srv := startMockSSHServer(t, "root", "pass123", func(cmd string, _ []byte) (string, uint32) {
+			if strings.Contains(cmd, "sha256sum") && !strings.Contains(cmd, "cat >") {
+				return wantHex + "  /opt/opsx/apps/demo/images/app.tar\n", 0
+			}
+			return "", 1
+		})
+		client, _, err := Dial(context.Background(), ConnParams{
+			Host:     srv.host,
+			Port:     srv.port,
+			User:     "root",
+			AuthType: "password",
+			Password: "pass123",
+		})
+		require.NoError(t, err)
+		defer client.Close()
+
+		skipped, err := client.UploadFile(context.Background(), "/opt/opsx/apps/demo/images/app.tar", failOnReadReader{}, wantHex, 0o644)
+		require.NoError(t, err)
+		require.True(t, skipped)
+		calls := srv.recordedCalls()
+		require.Len(t, calls, 1, "only remote sha256 check should run when hash matches")
+		require.NotContains(t, calls[0].Cmd, "cat >")
+	})
+
+	t.Run("streams to part file, verifies hash, chmods and atomically renames", func(t *testing.T) {
+		var uploaded []byte
+		srv := startMockSSHServer(t, "root", "pass123", func(cmd string, stdin []byte) (string, uint32) {
+			switch {
+			case strings.Contains(cmd, "cat >"):
+				uploaded = append([]byte(nil), stdin...)
+				h := sha256.Sum256(stdin)
+				return hex.EncodeToString(h[:]) + "  /opt/opsx/apps/demo/images/app.tar.part-xxx\n", 0
+			case strings.Contains(cmd, "sha256sum"):
+				// Initial check: remote file does not exist yet.
+				return "", 0
+			case strings.Contains(cmd, "mv -f"):
+				return "", 0
+			default:
+				return "", 0
+			}
+		})
+		client, _, err := Dial(context.Background(), ConnParams{
+			Host:     srv.host,
+			Port:     srv.port,
+			User:     "root",
+			AuthType: "password",
+			Password: "pass123",
+		})
+		require.NoError(t, err)
+		defer client.Close()
+
+		skipped, err := client.UploadFile(context.Background(), "/opt/opsx/apps/demo/images/app.tar", bytes.NewReader(payload), wantHex, 0o640)
+		require.NoError(t, err)
+		require.False(t, skipped)
+		require.Equal(t, payload, uploaded)
+
+		calls := srv.recordedCalls()
+		var sawPartWrite, sawChmodMv bool
+		for _, c := range calls {
+			if strings.Contains(c.Cmd, ".part-") && strings.Contains(c.Cmd, "cat >") {
+				sawPartWrite = true
+			}
+			if strings.Contains(c.Cmd, "chmod 0640") && strings.Contains(c.Cmd, "mv -f") && strings.Contains(c.Cmd, ".part-") {
+				sawChmodMv = true
+			}
+		}
+		require.True(t, sawPartWrite, "expected streaming write into .part-<rand>")
+		require.True(t, sawChmodMv, "expected chmod and atomic mv -f from .part-<rand>")
+	})
+
+	t.Run("removes part file on checksum mismatch", func(t *testing.T) {
+		badHex := strings.Repeat("0", 64)
+		srv := startMockSSHServer(t, "root", "pass123", func(cmd string, stdin []byte) (string, uint32) {
+			switch {
+			case strings.Contains(cmd, "cat >"):
+				// Return a wrong remote hash to simulate corruption.
+				return badHex + "  /opt/opsx/apps/demo/images/app.tar.part-xxx\n", 0
+			case strings.Contains(cmd, "sha256sum"):
+				return "", 0
+			case strings.Contains(cmd, "rm -f"):
+				return "", 0
+			default:
+				return "", 0
+			}
+		})
+		client, _, err := Dial(context.Background(), ConnParams{
+			Host:     srv.host,
+			Port:     srv.port,
+			User:     "root",
+			AuthType: "password",
+			Password: "pass123",
+		})
+		require.NoError(t, err)
+		defer client.Close()
+
+		skipped, err := client.UploadFile(context.Background(), "/opt/opsx/apps/demo/images/app.tar", bytes.NewReader(payload), wantHex, 0o644)
+		require.Error(t, err)
+		require.False(t, skipped)
+
+		var sawPartCleanup, sawMv bool
+		for _, c := range srv.recordedCalls() {
+			if strings.Contains(c.Cmd, "rm -f") && strings.Contains(c.Cmd, "/opt/opsx/apps/demo/images/app.tar.part-") {
+				sawPartCleanup = true
+			}
+			if strings.Contains(c.Cmd, "mv -f") {
+				sawMv = true
+			}
+		}
+		require.True(t, sawPartCleanup, "expected remote rm -f cleanup of .part file on hash mismatch")
+		require.False(t, sawMv, "must not mv -f corrupted .part file into final destination")
+	})
+
+	t.Run("non-root sudo -n and sudo -S upload paths", func(t *testing.T) {
+		for _, passwordless := range []bool{true, false} {
+			name := "sudo-S-staged"
+			if passwordless {
+				name = "sudo-n-direct"
+			}
+			t.Run(name, func(t *testing.T) {
+				var gotBytes []byte
+				srv := startMockSSHServer(t, "ops", "ops-pass-secret", func(cmd string, stdin []byte) (string, uint32) {
+					switch {
+					case cmd == "test -w '/opt/opsx/apps/demo/images'":
+						return "", 1
+					case cmd == "sudo -n true":
+						if passwordless {
+							return "", 0
+						}
+						return "sudo: a password is required\n", 1
+					case strings.HasPrefix(cmd, "sudo -n ") && strings.Contains(cmd, "cat >"):
+						gotBytes = append([]byte(nil), stdin...)
+						h := sha256.Sum256(stdin)
+						return hex.EncodeToString(h[:]) + "  /opt/opsx/apps/demo/images/app.tar.part-x\n", 0
+					case strings.Contains(cmd, "umask 077 && cat >"):
+						gotBytes = append([]byte(nil), stdin...)
+						h := sha256.Sum256(stdin)
+						return hex.EncodeToString(h[:]) + "  /tmp/.opsx-upload-x\n", 0
+					case strings.HasPrefix(cmd, "sudo -n "):
+						if passwordless {
+							return "", 0
+						}
+						return "sudo: a password is required\n", 1
+					case strings.HasPrefix(cmd, "sudo -S "):
+						if strings.HasPrefix(string(stdin), "ops-pass-secret\n") {
+							return "", 0
+						}
+						return "wrong sudo password\n", 1
+					default:
+						return "", 0
+					}
+				})
+				client, _, err := Dial(context.Background(), ConnParams{
+					Host:     srv.host,
+					Port:     srv.port,
+					User:     "ops",
+					AuthType: "password",
+					Password: "ops-pass-secret",
+				})
+				require.NoError(t, err)
+				defer client.Close()
+
+				skipped, err := client.UploadFile(context.Background(), "/opt/opsx/apps/demo/images/app.tar", bytes.NewReader(payload), wantHex, 0o644)
+				require.NoError(t, err)
+				require.False(t, skipped)
+				require.Equal(t, payload, gotBytes)
+			})
+		}
+	})
+
+	t.Run("rejects unsafe paths", func(t *testing.T) {
+		srv := startMockSSHServer(t, "root", "pass123", func(cmd string, _ []byte) (string, uint32) {
+			return "", 0
+		})
+		client, _, err := Dial(context.Background(), ConnParams{
+			Host:     srv.host,
+			Port:     srv.port,
+			User:     "root",
+			AuthType: "password",
+			Password: "pass123",
+		})
+		require.NoError(t, err)
+		defer client.Close()
+
+		for _, badPath := range []string{"", "/opt/../etc/passwd", "/opt/foo\nrm -rf /", "/opt/foo\x00bar"} {
+			_, err := client.UploadFile(context.Background(), badPath, bytes.NewReader(payload), "", 0o644)
+			require.Error(t, err, "path %q must be rejected", badPath)
+		}
+		require.Empty(t, srv.recordedCalls(), "unsafe paths must not execute any remote command")
+	})
+}
+
+func TestSSHProbeChecksDockerDiskAndPort(t *testing.T) {
+	srv := startMockSSHServer(t, "root", "pass123", func(cmd string, _ []byte) (string, uint32) {
+		switch {
+		case strings.Contains(cmd, "docker info"):
+			return "27.3.1\n2.29.7\n", 0
+		case strings.Contains(cmd, "df -Pk"):
+			// Must walk up ancestors with while [ ! -e "$p" ]
+			if !strings.Contains(cmd, `while [ ! -e "$p" ]`) {
+				return "missing ancestor walkup\n", 1
+			}
+			if strings.Contains(cmd, "/data/small") {
+				// 256 MiB available (262144 KiB)
+				return "262144\n", 0
+			}
+			// 20 GiB available (20971520 KiB)
+			return "20971520\n", 0
+		case strings.Contains(cmd, "ss -H -ltn"):
+			if strings.Contains(cmd, ":8080") {
+				return "LISTEN 0 4096 0.0.0.0:8080 0.0.0.0:*\n", 0
+			}
+			return "", 0
+		case strings.Contains(cmd, "uname -r"):
+			return "5.15.0-91-generic\n", 0
+		case strings.Contains(cmd, "/sys/fs/cgroup/cgroup.controllers"):
+			return "v2\n", 0
+		case strings.Contains(cmd, "dpkg-query") || strings.Contains(cmd, "rpm -q"):
+			if strings.Contains(cmd, "bad-pkg") {
+				return "bad-pkg\n", 0
+			}
+			return "", 0
+		default:
+			return "", 1
+		}
+	})
+
+	client, _, err := Dial(context.Background(), ConnParams{
+		Host:     srv.host,
+		Port:     srv.port,
+		User:     "root",
+		AuthType: "password",
+		Password: "pass123",
+	})
+	require.NoError(t, err)
+	defer client.Close()
+
+	items := []pkgformat.PreflightItem{
+		{Type: "docker_ready", Args: json.RawMessage(`{}`)},
+		{Type: "disk_free", Args: json.RawMessage(`{"path":"/data/apps/demo","min":"10G"}`)},
+		{Type: "disk_free", Args: json.RawMessage(`{"path":"/data/small","min":"512Mi"}`)},
+		{Type: "port_free", Args: json.RawMessage(`{"port":9090}`)},
+		{Type: "port_free", Args: json.RawMessage(`{"port":8080}`)},
+		{Type: "kernel", Args: json.RawMessage(`{"constraint":">=4.18"}`)},
+		{Type: "kernel", Args: json.RawMessage(`{"constraint":">=6.1"}`)},
+		{Type: "cgroup", Args: json.RawMessage(`{"mode":"v2_or_v1"}`)},
+		{Type: "cgroup", Args: json.RawMessage(`{"mode":"v1"}`)},
+		{Type: "conflicts", Args: json.RawMessage(`{"packages":["ok-pkg"]}`)},
+		{Type: "conflicts", Args: json.RawMessage(`{"packages":["ok-pkg","bad-pkg"]}`)},
+	}
+
+	results, err := client.Probe(context.Background(), items)
+	require.NoError(t, err)
+	require.Len(t, results, len(items))
+
+	// docker_ready
+	require.True(t, results[0].OK, results[0].Message)
+	require.Contains(t, results[0].Message, "27.3.1")
+	require.Contains(t, results[0].Message, "2.29.7")
+
+	// disk_free pass (20.0 GiB >= 10G)
+	require.True(t, results[1].OK, results[1].Message)
+	require.Contains(t, results[1].Message, "20.0 GiB")
+
+	// disk_free fail (256.0 MiB < 512Mi)
+	require.False(t, results[2].OK, results[2].Message)
+	require.Contains(t, results[2].Message, "256.0 MiB")
+
+	// port_free pass (9090) & fail (8080)
+	require.True(t, results[3].OK, results[3].Message)
+	require.False(t, results[4].OK, results[4].Message)
+
+	// kernel pass (>=4.18) & fail (>=6.1)
+	require.True(t, results[5].OK, results[5].Message)
+	require.False(t, results[6].OK, results[6].Message)
+
+	// cgroup pass (v2_or_v1) & fail (v1)
+	require.True(t, results[7].OK, results[7].Message)
+	require.False(t, results[8].OK, results[8].Message)
+
+	// conflicts pass & fail
+	require.True(t, results[9].OK, results[9].Message)
+	require.False(t, results[10].OK, results[10].Message)
+	require.Contains(t, results[10].Message, "bad-pkg")
+}
+
+func TestSSHDeployComposeUsesEphemeralDockerConfig(t *testing.T) {
+	const regPass = "SuperSecretRegistryPass!99"
+	const regUser = "swr-user"
+	const regServer = "swr.cn-north-4.myhuaweicloud.com"
+
+	tarPayload := []byte("FAKE-DOCKER-IMAGE-TARBALL")
+	tarSum := sha256.Sum256(tarPayload)
+	tarHex := hex.EncodeToString(tarSum[:])
+
+	var pullConfigStdin []byte
+	var healthAttempts int
+	srv := startMockSSHServer(t, "root", "pass123", func(cmd string, stdin []byte) (string, uint32) {
+		switch {
+		case strings.Contains(cmd, "DOCKER_CONFIG=") && strings.Contains(cmd, "pull"):
+			pullConfigStdin = append([]byte(nil), stdin...)
+			return "Pulling app... done\n", 0
+		case strings.Contains(cmd, "cat >"):
+			h := sha256.Sum256(stdin)
+			return hex.EncodeToString(h[:]) + "  /tmp/part\n", 0
+		case strings.Contains(cmd, "sha256sum"):
+			return "", 0
+		case strings.Contains(cmd, "docker load"):
+			return "Loaded image: demo:1.0\n", 0
+		case strings.Contains(cmd, "up -d"):
+			return "Container demo-web-1 Started\n", 0
+		case strings.Contains(cmd, "curl "):
+			healthAttempts++
+			if healthAttempts < 2 {
+				return "connection refused", 7
+			}
+			return "", 0
+		default:
+			return "", 0
+		}
+	})
+
+	client, _, err := Dial(context.Background(), ConnParams{
+		Host:     srv.host,
+		Port:     srv.port,
+		User:     "root",
+		AuthType: "password",
+		Password: "pass123",
+	})
+	require.NoError(t, err)
+	defer client.Close()
+
+	var logs []string
+	err = client.DeployCompose(context.Background(), DeployInput{
+		Instance:   "my-demo",
+		DeployRoot: "/opt/opsx/apps",
+		Files: []deploy.RenderedFile{
+			{
+				Path:    "docker-compose.yml",
+				Content: "services:\n  web:\n    image: swr.cn-north-4.myhuaweicloud.com/org/demo:1.0\n",
+				Mode:    "0644",
+			},
+			{
+				Path:    "conf/app.env",
+				Content: "PORT=8080\n",
+				Mode:    "0600",
+			},
+		},
+		OfflineArtifacts: []ArtifactUpload{
+			{
+				Name:   "demo-1.0.tar",
+				SHA256: tarHex,
+				Open: func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(tarPayload)), nil
+				},
+			},
+		},
+		Registries: []deploy.RegistryCredential{
+			{
+				Server:   regServer,
+				Username: regUser,
+				Password: regPass,
+			},
+		},
+		Health: &HealthCheck{
+			Type:     "http",
+			URL:      "http://127.0.0.1:8080/healthz",
+			Period:   5 * time.Millisecond,
+			Failures: 3,
+		},
+		Emit: func(stepID, msg string) {
+			logs = append(logs, stepID+": "+msg)
+		},
+	})
+	require.NoError(t, err)
+
+	calls := srv.recordedCalls()
+	var sawMkdirInstance, sawDockerLoad, sawEphemeralPull, sawComposeUp bool
+	for _, c := range calls {
+		// Never touch ~/.docker/config.json and never put password on command line.
+		require.NotContains(t, c.Cmd, ".docker/config.json")
+		require.NotContains(t, c.Cmd, regPass)
+
+		if strings.Contains(c.Cmd, "mkdir -p") && strings.Contains(c.Cmd, "/opt/opsx/apps/my-demo") {
+			sawMkdirInstance = true
+		}
+		if strings.Contains(c.Cmd, "docker load") && strings.Contains(c.Cmd, "/opt/opsx/apps/my-demo/images/demo-1.0.tar") {
+			sawDockerLoad = true
+		}
+		if strings.Contains(c.Cmd, "mktemp -d") &&
+			strings.Contains(c.Cmd, "chmod 700") &&
+			strings.Contains(c.Cmd, "trap 'rm -rf \"$D\"' EXIT INT TERM") &&
+			strings.Contains(c.Cmd, "DOCKER_CONFIG=\"$D\"") &&
+			strings.Contains(c.Cmd, "docker compose") &&
+			strings.Contains(c.Cmd, "pull") {
+			sawEphemeralPull = true
+		}
+		if strings.Contains(c.Cmd, "docker compose") && strings.Contains(c.Cmd, "up -d") {
+			sawComposeUp = true
+		}
+	}
+
+	require.True(t, sawMkdirInstance, "expected mkdir -p for <DeployRoot>/<Instance>")
+	require.True(t, sawDockerLoad, "expected docker load for offline .tar artifact")
+	require.True(t, sawEphemeralPull, "expected ephemeral DOCKER_CONFIG with mktemp -d, chmod 700, trap cleanup, and docker compose pull")
+	require.True(t, sawComposeUp, "expected docker compose up -d")
+	require.Equal(t, 2, healthAttempts, "expected health check retry to succeed on 2nd attempt")
+
+	// Verify config.json streamed to stdin has valid Base64 auth for registry server.
+	var cfg struct {
+		Auths map[string]struct {
+			Auth string `json:"auth"`
+		} `json:"auths"`
+	}
+	require.NoError(t, json.Unmarshal(pullConfigStdin, &cfg))
+	wantAuth := base64.StdEncoding.EncodeToString([]byte(regUser + ":" + regPass))
+	require.Equal(t, wantAuth, cfg.Auths[regServer].Auth)
+
+	// Verify registry password and base64 token never appear in emitted logs.
+	allLogs := strings.Join(logs, "\n")
+	require.NotEmpty(t, allLogs)
+	require.NotContains(t, allLogs, regPass)
+	require.NotContains(t, allLogs, wantAuth)
+}
+
+func TestSSHComposeStatusAndLogs(t *testing.T) {
+	t.Run("parses NDJSON format", func(t *testing.T) {
+		ndjsonOut := strings.Join([]string{
+			`{"Name":"demo-web-1","Service":"web","State":"running","Status":"Up 2 hours","Ports":"0.0.0.0:8080->80/tcp"}`,
+			`{"Name":"demo-db-1","Service":"db","State":"running","Status":"Up 2 hours (healthy)","Publishers":[{"URL":"127.0.0.1","TargetPort":5432,"PublishedPort":5432,"Protocol":"tcp"}]}`,
+		}, "\n") + "\n"
+
+		srv := startMockSSHServer(t, "root", "pass123", func(cmd string, _ []byte) (string, uint32) {
+			if strings.Contains(cmd, "docker compose ps") && strings.Contains(cmd, "--format json") {
+				return ndjsonOut, 0
+			}
+			if strings.Contains(cmd, "docker compose logs") && strings.Contains(cmd, "--tail 50") {
+				return "web-1 | server listening on :8080\n", 0
+			}
+			return "", 1
+		})
+
+		client, _, err := Dial(context.Background(), ConnParams{
+			Host:     srv.host,
+			Port:     srv.port,
+			User:     "root",
+			AuthType: "password",
+			Password: "pass123",
+		})
+		require.NoError(t, err)
+		defer client.Close()
+
+		statuses, err := client.ComposeStatus(context.Background(), "/opt/opsx/apps/demo")
+		require.NoError(t, err)
+		require.Len(t, statuses, 2)
+		require.Equal(t, ContainerStatus{
+			Name:    "demo-web-1",
+			Service: "web",
+			State:   "running",
+			Status:  "Up 2 hours",
+			Ports:   "0.0.0.0:8080->80/tcp",
+		}, statuses[0])
+		require.Equal(t, "demo-db-1", statuses[1].Name)
+		require.Equal(t, "db", statuses[1].Service)
+		require.Equal(t, "127.0.0.1:5432->5432/tcp", statuses[1].Ports)
+
+		logOut, err := client.ComposeLogs(context.Background(), "/opt/opsx/apps/demo", 50)
+		require.NoError(t, err)
+		require.Contains(t, logOut, "server listening on :8080")
+	})
+
+	t.Run("parses JSON array format", func(t *testing.T) {
+		arrOut := `[{"Name":"demo-api-1","Service":"api","State":"exited","Status":"Exited (0) 3 minutes ago","Ports":""}]`
+		srv := startMockSSHServer(t, "root", "pass123", func(cmd string, _ []byte) (string, uint32) {
+			if strings.Contains(cmd, "docker compose ps") && strings.Contains(cmd, "--format json") {
+				return arrOut, 0
+			}
+			return "", 1
+		})
+
+		client, _, err := Dial(context.Background(), ConnParams{
+			Host:     srv.host,
+			Port:     srv.port,
+			User:     "root",
+			AuthType: "password",
+			Password: "pass123",
+		})
+		require.NoError(t, err)
+		defer client.Close()
+
+		statuses, err := client.ComposeStatus(context.Background(), "/opt/opsx/apps/demo")
+		require.NoError(t, err)
+		require.Len(t, statuses, 1)
+		require.Equal(t, ContainerStatus{
+			Name:    "demo-api-1",
+			Service: "api",
+			State:   "exited",
+			Status:  "Exited (0) 3 minutes ago",
+			Ports:   "",
+		}, statuses[0])
+	})
+}
+
+func TestSSHInstallDockerOnline(t *testing.T) {
+	var daemonJSON []byte
+	srv := startMockSSHServer(t, "root", "pass123", func(cmd string, stdin []byte) (string, uint32) {
+		switch {
+		case strings.Contains(cmd, "cat >") && strings.Contains(cmd, "/etc/docker/daemon.json"):
+			daemonJSON = append([]byte(nil), stdin...)
+			h := sha256.Sum256(stdin)
+			return hex.EncodeToString(h[:]) + "  /etc/docker/daemon.json.part-xxx\n", 0
+		case strings.Contains(cmd, "mirrors.huaweicloud.com/docker-ce"):
+			return "installed docker-ce\n", 0
+		case strings.Contains(cmd, "systemctl"):
+			return "active\n", 0
+		case strings.Contains(cmd, "docker info"):
+			return "27.3.1\n2.29.7\n", 0
+		default:
+			return "", 0
+		}
+	})
+
+	client, _, err := Dial(context.Background(), ConnParams{
+		Host:     srv.host,
+		Port:     srv.port,
+		User:     "root",
+		AuthType: "password",
+		Password: "pass123",
+	})
+	require.NoError(t, err)
+	defer client.Close()
+
+	var lines []string
+	err = client.InstallDockerOnline(context.Background(), "huaweicloud", "/data/docker", func(s string) {
+		lines = append(lines, s)
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, lines)
+	require.Contains(t, string(daemonJSON), `"/data/docker"`)
+
+	// Invalid mirror rejected.
+	err = client.InstallDockerOnline(context.Background(), "unknown-mirror", "/data/docker", nil)
+	require.Error(t, err)
+
+	// Unsafe dataRoot rejected.
+	err = client.InstallDockerOnline(context.Background(), "huaweicloud", "/data/../etc", nil)
+	require.Error(t, err)
+}

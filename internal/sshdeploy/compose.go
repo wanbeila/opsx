@@ -1,0 +1,625 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sshdeploy
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/suaniao-tech/opsx/internal/deploy"
+)
+
+// ArtifactUpload describes one offline artifact (typically a Docker image tar)
+// to upload and optionally load before starting the compose stack.
+type ArtifactUpload struct {
+	Name   string
+	SHA256 string
+	Open   func() (io.ReadCloser, error)
+}
+
+// HealthCheck configures an optional post-deploy readiness check executed on
+// the remote host after `docker compose up -d`.
+type HealthCheck struct {
+	Type     string // "http" | "tcp" | "exec"
+	Addr     string
+	URL      string
+	Command  []string
+	Period   time.Duration
+	Failures int
+}
+
+// DeployInput configures a single agentless SSH Docker Compose deployment.
+type DeployInput struct {
+	Instance         string
+	DeployRoot       string
+	Files            []deploy.RenderedFile
+	OfflineArtifacts []ArtifactUpload
+	Registries       []deploy.RegistryCredential
+	Health           *HealthCheck
+	Emit             func(stepID, msg string)
+}
+
+// ContainerStatus is one container entry returned by ComposeStatus.
+type ContainerStatus struct {
+	Name    string `json:"name"`
+	Service string `json:"service"`
+	State   string `json:"state"`
+	Status  string `json:"status"`
+	Ports   string `json:"ports"`
+}
+
+var composeProjectRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+
+var composeFileNames = map[string]bool{
+	"docker-compose.yml":  true,
+	"docker-compose.yaml": true,
+	"compose.yml":         true,
+	"compose.yaml":        true,
+}
+
+var dockerMirrorURLs = map[string]string{
+	"huaweicloud": "https://mirrors.huaweicloud.com/docker-ce",
+	"aliyun":      "https://mirrors.aliyun.com/docker-ce",
+	"tencent":     "https://mirrors.cloud.tencent.com/docker-ce",
+	"official":    "https://download.docker.com",
+}
+
+type dockerConfigJSON struct {
+	Auths map[string]dockerAuthEntry `json:"auths"`
+}
+
+type dockerAuthEntry struct {
+	Auth string `json:"auth"`
+}
+
+// DeployCompose deploys a Docker Compose application to the remote host over SSH:
+//  1. Creates <DeployRoot>/<Instance>.
+//  2. Uploads rendered files atomically with SHA-256 verification.
+//  3. Uploads offline artifacts (skipping matching SHA-256) and runs `docker load` for tar archives.
+//  4. When Registries is non-empty, pulls images using an ephemeral 0700 DOCKER_CONFIG
+//     directory cleaned up via shell `trap` — never touching ~/.docker/config.json.
+//  5. Runs `docker compose up -d`.
+//  6. Runs optional readiness HealthCheck.
+func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
+	if c == nil || c.ssh == nil {
+		return errors.New("sshdeploy: client is not connected")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	instance := strings.TrimSpace(in.Instance)
+	if !composeProjectRe.MatchString(instance) {
+		return fmt.Errorf("sshdeploy: invalid instance name %q", in.Instance)
+	}
+	deployRoot := strings.TrimSpace(in.DeployRoot)
+	if deployRoot == "" {
+		deployRoot = deploy.AppsRoot
+	}
+	if err := validateRemotePath(deployRoot); err != nil {
+		return err
+	}
+	instanceDir := path.Join(deployRoot, instance)
+	if err := validateRemotePath(instanceDir); err != nil {
+		return err
+	}
+
+	// Collect all secrets so neither emitted logs nor errors can ever leak them.
+	secrets := make([]string, 0, 1+len(in.Registries)*2)
+	if c.password != "" {
+		secrets = append(secrets, c.password)
+	}
+	for _, reg := range in.Registries {
+		if reg.Password != "" {
+			secrets = append(secrets, reg.Password)
+		}
+		if reg.Username != "" || reg.Password != "" {
+			secrets = append(secrets, base64.StdEncoding.EncodeToString([]byte(reg.Username+":"+reg.Password)))
+		}
+	}
+
+	emit := func(stepID, msg string) {
+		if in.Emit != nil {
+			in.Emit(stepID, redactText(msg, secrets...))
+		}
+	}
+	wrapErr := func(err error) error {
+		return redactError(err, secrets...)
+	}
+
+	// 1. Prepare instance directory.
+	emit("prepare", fmt.Sprintf("准备实例目录 %s", instanceDir))
+	if out, err := c.RunPriv(ctx, "mkdir -p "+shellQuote(instanceDir)); err != nil {
+		return wrapErr(fmt.Errorf("sshdeploy: prepare %s: %w (%s)", instanceDir, err, strings.TrimSpace(out)))
+	}
+
+	// 2. Upload rendered files.
+	composeFile := ""
+	for _, f := range in.Files {
+		relOrAbs := strings.TrimSpace(f.Path)
+		if err := validateRemotePath(relOrAbs); err != nil {
+			return wrapErr(fmt.Errorf("sshdeploy: file %q: %w", f.Path, err))
+		}
+		targetPath := relOrAbs
+		if !strings.HasPrefix(targetPath, "/") {
+			targetPath = path.Join(instanceDir, targetPath)
+		}
+		if err := validateRemotePath(targetPath); err != nil {
+			return wrapErr(fmt.Errorf("sshdeploy: target %q: %w", targetPath, err))
+		}
+		mode := parseOctalMode(f.Mode, 0o644)
+		emit("file.write:"+path.Base(targetPath), fmt.Sprintf("写入配置文件 %s", targetPath))
+		if _, err := c.UploadFile(ctx, targetPath, strings.NewReader(f.Content), "", mode); err != nil {
+			return wrapErr(fmt.Errorf("sshdeploy: write %s: %w", targetPath, err))
+		}
+		if composeFile == "" && composeFileNames[path.Base(targetPath)] {
+			composeFile = targetPath
+		}
+	}
+	if composeFile == "" {
+		composeFile = path.Join(instanceDir, "docker-compose.yml")
+	}
+
+	// 3. Upload offline artifacts & load Docker image tarballs.
+	for _, art := range in.OfflineArtifacts {
+		name := strings.TrimSpace(art.Name)
+		if err := validateRemotePath(name); err != nil {
+			return wrapErr(fmt.Errorf("sshdeploy: artifact %q: %w", art.Name, err))
+		}
+		baseName := path.Base(name)
+		if baseName == "." || baseName == "/" || baseName == "" {
+			return wrapErr(fmt.Errorf("sshdeploy: invalid artifact name %q", art.Name))
+		}
+		if art.Open == nil {
+			return wrapErr(fmt.Errorf("sshdeploy: artifact %q has nil Open callback", art.Name))
+		}
+		dest := path.Join(instanceDir, "images", baseName)
+		emit("artifact.upload:"+baseName, fmt.Sprintf("检查/上传离线制品 %s", baseName))
+		rc, err := art.Open()
+		if err != nil {
+			return wrapErr(fmt.Errorf("sshdeploy: open artifact %s: %w", baseName, err))
+		}
+		skipped, upErr := c.UploadFile(ctx, dest, rc, art.SHA256, 0o644)
+		_ = rc.Close()
+		if upErr != nil {
+			return wrapErr(fmt.Errorf("sshdeploy: upload artifact %s: %w", baseName, upErr))
+		}
+		if skipped {
+			emit("artifact.upload:"+baseName, fmt.Sprintf("远端已存在一致制品，跳过传输 (%s)", baseName))
+		} else {
+			emit("artifact.upload:"+baseName, fmt.Sprintf("离线制品上传完成 (%s)", dest))
+		}
+
+		if isImageTarball(baseName) {
+			emit("docker.load:"+baseName, fmt.Sprintf("导入离线镜像 %s", dest))
+			out, err := c.RunPriv(ctx, "docker load -i "+shellQuote(dest))
+			if err != nil {
+				return wrapErr(fmt.Errorf("sshdeploy: docker load %s: %w (%s)", dest, err, strings.TrimSpace(out)))
+			}
+			if trimmed := strings.TrimSpace(out); trimmed != "" {
+				emit("docker.load:"+baseName, trimmed)
+			}
+		}
+	}
+
+	// 4. Pull images using an ephemeral DOCKER_CONFIG directory when Registries
+	//    are configured. Credentials are streamed via stdin and cleaned up via
+	//    shell trap so ~/.docker/config.json is never modified.
+	if len(in.Registries) > 0 {
+		cfg := dockerConfigJSON{Auths: make(map[string]dockerAuthEntry, len(in.Registries))}
+		servers := make([]string, 0, len(in.Registries))
+		for _, reg := range in.Registries {
+			server := strings.TrimSpace(reg.Server)
+			if server == "" {
+				continue
+			}
+			if strings.ContainsAny(server, "\r\n\x00") {
+				return wrapErr(fmt.Errorf("sshdeploy: invalid registry server %q", server))
+			}
+			auth := base64.StdEncoding.EncodeToString([]byte(reg.Username + ":" + reg.Password))
+			cfg.Auths[server] = dockerAuthEntry{Auth: auth}
+			servers = append(servers, server)
+		}
+		cfgBytes, err := json.Marshal(cfg)
+		if err != nil {
+			return wrapErr(fmt.Errorf("sshdeploy: marshal ephemeral docker config: %w", err))
+		}
+
+		emit("docker.pull", fmt.Sprintf("使用临时 DOCKER_CONFIG 拉取镜像 (registries: %s)", strings.Join(servers, ", ")))
+		pullScript := fmt.Sprintf(
+			`set -e; D=$(mktemp -d); trap 'rm -rf "$D"' EXIT INT TERM; chmod 700 "$D"; cat > "$D/config.json"; chmod 600 "$D/config.json"; DOCKER_CONFIG="$D" docker compose -p %s -f %s pull`,
+			shellQuote(instance), shellQuote(composeFile),
+		)
+		out, err := c.runPrivWithStdin(ctx, pullScript, cfgBytes, secrets...)
+		if err != nil {
+			return wrapErr(fmt.Errorf("sshdeploy: docker compose pull: %w (%s)", err, strings.TrimSpace(out)))
+		}
+		if trimmed := strings.TrimSpace(out); trimmed != "" {
+			emit("docker.pull", trimmed)
+		}
+	}
+
+	// 5. Bring the compose project up.
+	emit("compose.up", fmt.Sprintf("启动 Compose 实例 %s", instance))
+	upCmd := fmt.Sprintf("docker compose -p %s -f %s up -d", shellQuote(instance), shellQuote(composeFile))
+	out, err := c.RunPriv(ctx, upCmd)
+	if err != nil {
+		return wrapErr(fmt.Errorf("sshdeploy: docker compose up: %w (%s)", err, strings.TrimSpace(out)))
+	}
+	if trimmed := strings.TrimSpace(out); trimmed != "" {
+		emit("compose.up", trimmed)
+	}
+
+	// 6. Optional readiness health check.
+	if in.Health != nil {
+		if err := c.waitHealth(ctx, in.Health, emit); err != nil {
+			return wrapErr(err)
+		}
+	}
+	return nil
+}
+
+func (c *Client) waitHealth(ctx context.Context, hc *HealthCheck, emit func(stepID, msg string)) error {
+	period := hc.Period
+	if period <= 0 {
+		period = 5 * time.Second
+	}
+	failures := hc.Failures
+	if failures <= 0 {
+		failures = 3
+	}
+
+	probeCmd, err := buildHealthProbeCmd(hc)
+	if err != nil {
+		return err
+	}
+
+	for attempt := 1; attempt <= failures; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		out, err := c.RunPriv(ctx, probeCmd)
+		if err == nil {
+			emit("health.wait", fmt.Sprintf("健康检查就绪 (%s, 第 %d 次尝试)", hc.Type, attempt))
+			return nil
+		}
+		emit("health.wait", fmt.Sprintf("健康检查未就绪 (%s, 第 %d/%d 次): %s", hc.Type, attempt, failures, strings.TrimSpace(out)))
+		if attempt >= failures {
+			return fmt.Errorf("sshdeploy: health check (%s) failed after %d attempts: %w", hc.Type, failures, err)
+		}
+		timer := time.NewTimer(period)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil
+}
+
+func buildHealthProbeCmd(hc *HealthCheck) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(hc.Type)) {
+	case "http":
+		u := strings.TrimSpace(hc.URL)
+		if u == "" || strings.ContainsAny(u, "\r\n\x00") {
+			return "", errors.New("sshdeploy: health check http url is invalid")
+		}
+		return fmt.Sprintf("curl -fsS -o /dev/null --max-time 5 %s", shellQuote(u)), nil
+	case "tcp":
+		addr := strings.TrimSpace(hc.Addr)
+		if addr == "" || strings.ContainsAny(addr, "\r\n\x00") {
+			return "", errors.New("sshdeploy: health check tcp addr is invalid")
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || host == "" || port == "" {
+			return "", fmt.Errorf("sshdeploy: health check tcp addr %q: %w", addr, err)
+		}
+		return fmt.Sprintf(
+			`if command -v nc >/dev/null 2>&1; then nc -z -w 3 %s %s; else bash -c 'exec 3<>/dev/tcp/$1/$2' _ %s %s; fi`,
+			shellQuote(host), shellQuote(port), shellQuote(host), shellQuote(port),
+		), nil
+	case "exec":
+		if len(hc.Command) == 0 {
+			return "", errors.New("sshdeploy: health check exec command is empty")
+		}
+		quoted := make([]string, 0, len(hc.Command))
+		for _, arg := range hc.Command {
+			if strings.ContainsAny(arg, "\r\n\x00") {
+				return "", errors.New("sshdeploy: health check exec argument contains control characters")
+			}
+			quoted = append(quoted, shellQuote(arg))
+		}
+		return strings.Join(quoted, " "), nil
+	default:
+		return "", fmt.Errorf("sshdeploy: unsupported health check type %q", hc.Type)
+	}
+}
+
+type rawComposePS struct {
+	Name       string `json:"Name"`
+	Service    string `json:"Service"`
+	State      string `json:"State"`
+	Status     string `json:"Status"`
+	Ports      string `json:"Ports"`
+	Publishers []struct {
+		URL           string `json:"URL"`
+		TargetPort    int    `json:"TargetPort"`
+		PublishedPort int    `json:"PublishedPort"`
+		Protocol      string `json:"Protocol"`
+	} `json:"Publishers"`
+}
+
+func (r rawComposePS) toContainerStatus() ContainerStatus {
+	ports := strings.TrimSpace(r.Ports)
+	if ports == "" && len(r.Publishers) > 0 {
+		parts := make([]string, 0, len(r.Publishers))
+		for _, p := range r.Publishers {
+			proto := p.Protocol
+			if proto == "" {
+				proto = "tcp"
+			}
+			if p.PublishedPort > 0 {
+				host := p.URL
+				if host == "" {
+					host = "0.0.0.0"
+				}
+				parts = append(parts, fmt.Sprintf("%s:%d->%d/%s", host, p.PublishedPort, p.TargetPort, proto))
+			} else if p.TargetPort > 0 {
+				parts = append(parts, fmt.Sprintf("%d/%s", p.TargetPort, proto))
+			}
+		}
+		ports = strings.Join(parts, ", ")
+	}
+	return ContainerStatus{
+		Name:    r.Name,
+		Service: r.Service,
+		State:   r.State,
+		Status:  r.Status,
+		Ports:   ports,
+	}
+}
+
+// ComposeStatus inspects container status under instanceDir via
+// `docker compose ps -a --format json`, parsing both JSON-lines (Compose v2.21+)
+// and JSON-array output formats.
+func (c *Client) ComposeStatus(ctx context.Context, instanceDir string) ([]ContainerStatus, error) {
+	if c == nil || c.ssh == nil {
+		return nil, errors.New("sshdeploy: client is not connected")
+	}
+	if err := validateRemotePath(instanceDir); err != nil {
+		return nil, err
+	}
+	cmd := fmt.Sprintf("cd %s && docker compose ps -a --format json", shellQuote(instanceDir))
+	out, err := c.RunPriv(ctx, cmd)
+	if err != nil {
+		return nil, fmt.Errorf("sshdeploy: compose ps %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
+	}
+	return parseComposePSJSON(out)
+}
+
+func parseComposePSJSON(out string) ([]ContainerStatus, error) {
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return []ContainerStatus{}, nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var rows []rawComposePS
+		if err := json.Unmarshal([]byte(trimmed), &rows); err != nil {
+			return nil, fmt.Errorf("sshdeploy: parse compose ps json array: %w", err)
+		}
+		res := make([]ContainerStatus, 0, len(rows))
+		for _, r := range rows {
+			res = append(res, r.toContainerStatus())
+		}
+		return res, nil
+	}
+
+	var res []ContainerStatus
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var r rawComposePS
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			return nil, fmt.Errorf("sshdeploy: parse compose ps json line %q: %w", line, err)
+		}
+		res = append(res, r.toContainerStatus())
+	}
+	return res, nil
+}
+
+// ComposeLogs returns recent logs from the compose stack in instanceDir.
+func (c *Client) ComposeLogs(ctx context.Context, instanceDir string, tail int) (string, error) {
+	if c == nil || c.ssh == nil {
+		return "", errors.New("sshdeploy: client is not connected")
+	}
+	if err := validateRemotePath(instanceDir); err != nil {
+		return "", err
+	}
+	if tail <= 0 {
+		tail = 200
+	}
+	cmd := fmt.Sprintf("cd %s && docker compose logs --no-color --tail %d", shellQuote(instanceDir), tail)
+	out, err := c.RunPriv(ctx, cmd)
+	if err != nil {
+		return out, fmt.Errorf("sshdeploy: compose logs %s: %w", instanceDir, err)
+	}
+	return out, nil
+}
+
+// InstallDockerOnline installs Docker Engine and the Docker Compose v2 plugin
+// on the remote Linux host from a curated mirror, configures /etc/docker/daemon.json
+// with dataRoot, and enables/starts docker.service.
+func (c *Client) InstallDockerOnline(ctx context.Context, mirror, dataRoot string, emit func(string)) error {
+	if c == nil || c.ssh == nil {
+		return errors.New("sshdeploy: client is not connected")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	m := strings.ToLower(strings.TrimSpace(mirror))
+	if m == "" {
+		m = "huaweicloud"
+	}
+	mirrorURL, ok := dockerMirrorURLs[m]
+	if !ok {
+		return fmt.Errorf("sshdeploy: unsupported docker mirror %q (want huaweicloud|aliyun|tencent|official)", mirror)
+	}
+
+	dr := strings.TrimSpace(dataRoot)
+	if dr == "" {
+		dr = "/data/docker"
+	}
+	if err := validateRemotePath(dr); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(dr, "/") || strings.ContainsAny(dr, " \t;") {
+		return fmt.Errorf("sshdeploy: invalid docker dataRoot %q", dataRoot)
+	}
+
+	log := func(msg string) {
+		if emit != nil {
+			emit(redactText(msg, c.password))
+		}
+	}
+
+	log(fmt.Sprintf("准备使用 %s 镜像源安装 Docker CE + Compose v2 (%s)", m, mirrorURL))
+
+	installScript := fmt.Sprintf(`set -eu
+if command -v apt-get >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq ca-certificates curl gnupg
+  install -m 0755 -d /etc/apt/keyrings
+  DISTRO=ubuntu
+  if grep -qi '^ID=debian' /etc/os-release 2>/dev/null || grep -qi '^ID="debian"' /etc/os-release 2>/dev/null; then DISTRO=debian; fi
+  curl -fsSL %s"/linux/${DISTRO}/gpg" -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  CODENAME=$(. /etc/os-release && echo "${VERSION_CODENAME:-$UBUNTU_CODENAME}")
+  ARCH=$(dpkg --print-architecture)
+  echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/docker.asc] %s/linux/${DISTRO} ${CODENAME} stable" > /etc/apt/sources.list.d/docker.list
+  apt-get update -qq
+  apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+  PM=yum
+  if command -v dnf >/dev/null 2>&1; then PM=dnf; fi
+  "$PM" install -y -q curl ca-certificates
+  cat > /etc/yum.repos.d/docker-ce.repo <<'EOF'
+[docker-ce-stable]
+name=Docker CE Stable - $basearch
+baseurl=%s/linux/centos/$releasever/$basearch/stable
+enabled=1
+gpgcheck=1
+gpgkey=%s/linux/centos/gpg
+EOF
+  "$PM" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+else
+  echo "unsupported package manager: require apt-get, dnf or yum" >&2
+  exit 1
+fi`, shellQuote(mirrorURL), mirrorURL, mirrorURL, mirrorURL)
+
+	out, err := c.RunPriv(ctx, installScript)
+	emitLines(out, log)
+	if err != nil {
+		return fmt.Errorf("sshdeploy: install docker-ce: %w", err)
+	}
+
+	daemonCfg := map[string]any{
+		"data-root":  dr,
+		"log-driver": "json-file",
+		"log-opts": map[string]string{
+			"max-size": "100m",
+			"max-file": "3",
+		},
+	}
+	daemonBytes, err := json.MarshalIndent(daemonCfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("sshdeploy: marshal daemon.json: %w", err)
+	}
+	daemonBytes = append(daemonBytes, '\n')
+
+	if _, err := c.RunPriv(ctx, fmt.Sprintf("mkdir -p %s /etc/docker && chmod 711 %s", shellQuote(dr), shellQuote(dr))); err != nil {
+		return fmt.Errorf("sshdeploy: create docker dirs: %w", err)
+	}
+	if _, err := c.UploadFile(ctx, "/etc/docker/daemon.json", strings.NewReader(string(daemonBytes)), "", 0o644); err != nil {
+		return fmt.Errorf("sshdeploy: write /etc/docker/daemon.json: %w", err)
+	}
+	log("已写入 /etc/docker/daemon.json")
+
+	startOut, err := c.RunPriv(ctx, "systemctl daemon-reload && systemctl enable --now docker && systemctl restart docker")
+	emitLines(startOut, log)
+	if err != nil {
+		return fmt.Errorf("sshdeploy: start docker service: %w", err)
+	}
+
+	verCmd := `DVER=$(docker info --format '{{.ServerVersion}}' 2>/dev/null) && CVER=$(docker compose version --short 2>/dev/null) && printf '%s\n%s\n' "$DVER" "$CVER"`
+	verOut, err := c.RunPriv(ctx, verCmd)
+	if err != nil {
+		return fmt.Errorf("sshdeploy: verify docker installation: %w (%s)", err, strings.TrimSpace(verOut))
+	}
+	lines := strings.Split(strings.TrimSpace(verOut), "\n")
+	if len(lines) >= 2 {
+		log(fmt.Sprintf("Docker %s / Compose %s 安装并启动完成", strings.TrimSpace(lines[0]), strings.TrimSpace(lines[1])))
+	} else {
+		log("Docker 安装并启动完成")
+	}
+	return nil
+}
+
+func emitLines(out string, emit func(string)) {
+	if emit == nil {
+		return
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if s := strings.TrimSpace(line); s != "" {
+			emit(s)
+		}
+	}
+}
+
+func parseOctalMode(raw string, fallback os.FileMode) os.FileMode {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return fallback
+	}
+	v, err := strconv.ParseUint(s, 8, 32)
+	if err != nil || v == 0 {
+		return fallback
+	}
+	return os.FileMode(v).Perm()
+}
+
+func isImageTarball(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasSuffix(lower, ".tar") ||
+		strings.HasSuffix(lower, ".tar.gz") ||
+		strings.HasSuffix(lower, ".tgz") ||
+		strings.HasSuffix(lower, ".tar.xz") ||
+		strings.HasSuffix(lower, ".tar.zst")
+}
