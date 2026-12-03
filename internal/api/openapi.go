@@ -4417,6 +4417,125 @@ const openAPISpec = `{
         }
       }
     },
+    "/api/v1/catalog/apps/{id}/delivery-bundle": {
+      "post": {
+        "tags": ["catalog"],
+        "summary": "导出单应用自包含交付包（含 docker-compose.yml、配置、可选离线镜像、生命周期脚本与 SHA256SUMS）",
+        "description": "受 allowed_delivery_modes 中的 export_bundle 策略约束。构建完成并缓冲至临时文件后再输出 HTTP 200 application/gzip 下载流，避免打包或拉取镜像失败时输出损坏归档。响应头附带 Content-Disposition、X-Opsx-Bundle-Files 与 X-Opsx-Bundle-Images。",
+        "operationId": "exportDeliveryBundle",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "包 ID（name-version-revision）",
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "instance": { "type": "string", "description": "实例名（可选，默认使用包名）" },
+                  "arch": { "type": "string", "description": "目标架构（默认 amd64，支持 amd64/arm64/loong64）" },
+                  "params": { "type": "object", "additionalProperties": true, "description": "覆盖应用参数" },
+                  "include_images": { "type": "boolean", "description": "是否打包离线容器镜像（默认 true）" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "<instance>-<version>-<arch>-delivery.tar.gz 自包含交付包流",
+            "headers": {
+              "Content-Disposition": { "schema": { "type": "string" } },
+              "X-Opsx-Bundle-Files": { "schema": { "type": "integer" } },
+              "X-Opsx-Bundle-Images": { "schema": { "type": "integer" } }
+            },
+            "content": {
+              "application/gzip": {
+                "schema": { "type": "string", "format": "binary" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/packages/push-bundle": {
+      "post": {
+        "tags": ["packages"],
+        "summary": "仅分发交付包到目标 SSH 主机（不远端执行 install.sh 或 docker）",
+        "description": "受 allowed_delivery_modes 中的 push_bundle 策略约束。校验所有目标节点在调用者分组范围内、已配置 SSH 连接且具备托管或一次性凭证，校验 target_dir 合法（拒绝相对路径、..、控制字符及根目录 /），按架构构建一次交付包并通过 SHA-256 哈希跳过增量上传至目标主机，返回每节点上传摘要与现场运维执行命令 run_command。",
+        "operationId": "pushDeliveryBundle",
+        "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["package_id"],
+                "properties": {
+                  "package_id": { "type": "string" },
+                  "node_ids": { "type": "array", "items": { "type": "string" } },
+                  "group": { "type": "string" },
+                  "instance": { "type": "string" },
+                  "arch": { "type": "string" },
+                  "params": { "type": "object", "additionalProperties": true },
+                  "include_images": { "type": "boolean" },
+                  "target_dir": { "type": "string", "description": "远端绝对目标目录（禁止 /、..、控制字符）" },
+                  "ssh_credentials": { "type": "object", "additionalProperties": { "type": "object" }, "description": "按 node_id 提供的一次性 SSH 凭证，不落库、不进审计日志" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "每节点分发结果",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "results": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "node_id": { "type": "string" },
+                          "hostname": { "type": "string" },
+                          "remote_dir": { "type": "string" },
+                          "uploaded_files": { "type": "array", "items": { "type": "string" } },
+                          "skipped_files": { "type": "array", "items": { "type": "string" } },
+                          "run_command": { "type": "string" },
+                          "error": { "type": "string" }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
     "/mcp": {
       "post": {
         "tags": ["store"],

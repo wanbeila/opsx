@@ -254,6 +254,10 @@ var handlerOwnedAuditRoutes = map[string]bool{
 	"POST /api/v1/store/offline/export":           true,
 	"POST /api/v1/store/offline/import":           true,
 	"PUT /api/v1/catalog/apps/{id}":               true,
+	// Delivery bundle export & push-only distribution may carry secret params
+	// or one-shot ssh_credentials; handlers write redacted deliver.* audits.
+	"POST /api/v1/catalog/apps/{id}/delivery-bundle": true,
+	"POST /api/v1/packages/push-bundle":              true,
 }
 
 // handlerOwnsAudit reports whether the matched route's handler writes

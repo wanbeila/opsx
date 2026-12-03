@@ -343,6 +343,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/catalog/apps", requireAction(st, "package.upload", createCatalogAppHandler(st)).ServeHTTP)
 		r.Get("/catalog/apps/{id}", requireAction(st, "package.read", getCatalogAppHandler(st)).ServeHTTP)
 		r.Put("/catalog/apps/{id}", requireAction(st, "package.upload", updateCatalogAppHandler(st)).ServeHTTP)
+		r.Post("/catalog/apps/{id}/delivery-bundle", requireAction(st, "package.read", exportDeliveryBundleHandler(st, opts.Artifacts, opts.MasterKey, opts.StoreBundlePuller)).ServeHTTP)
 		r.Post("/store/submissions/{id}/approve", requireAction(st, "package.upload", approveStoreSubmissionHandler(st, opts.MasterKey)).ServeHTTP)
 		r.Post("/store/submissions/{id}/reject", requireAction(st, "package.upload", rejectStoreSubmissionHandler(st)).ServeHTTP)
 		r.Post("/store/offline/export", requireAction(st, "package.read", exportOfflineStoreHandler(st, opts.Artifacts, opts.MasterKey, opts.StoreBundlePuller, opts.StoreBundleBinDir)).ServeHTTP)
@@ -358,6 +359,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		// the preview renders steps/files/preflight without side effects.
 		r.Post("/packages/deploy", requireAction(st, "deployment.apply", deployHandler(opts.Tasks, st, opts.Artifacts, opts.MasterKey)).ServeHTTP)
 		r.Post("/packages/deploy/preview", requireAction(st, "deployment.apply", deployPreviewHandler(opts.Tasks, st, opts.MasterKey)).ServeHTTP)
+		r.Post("/packages/push-bundle", requireAction(st, "deployment.apply", pushBundleHandler(st, opts.Artifacts, opts.MasterKey, opts.StoreBundlePuller)).ServeHTTP)
 		// External OCI container registries (Huawei SWR, Harbor, etc.) for
 		// online docker.pull; opsx never stores images as a registry itself.
 		r.Get("/registries", requireAction(st, "deployment.read", listRegistriesHandler(st)).ServeHTTP)
