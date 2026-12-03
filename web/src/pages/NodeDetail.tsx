@@ -1148,6 +1148,9 @@ interface OneShotTestFormValues {
   password?: string
   private_key_pem?: string
   passphrase?: string
+  jump_password?: string
+  jump_private_key_pem?: string
+  jump_passphrase?: string
 }
 
 interface InstallAgentFormValues {
@@ -1556,6 +1559,13 @@ export default function NodeDetail() {
     } else {
       creds.private_key_pem = values.private_key_pem?.trim()
       if (values.passphrase) creds.passphrase = values.passphrase
+    }
+    if (node?.ssh?.jump_host) {
+      if (values.jump_password) creds.jump_password = values.jump_password
+      if (values.jump_private_key_pem?.trim()) {
+        creds.jump_private_key_pem = values.jump_private_key_pem.trim()
+        if (values.jump_passphrase) creds.jump_passphrase = values.jump_passphrase
+      }
     }
     const op = pendingAppOp
     setPendingAppOp(null)
@@ -2087,6 +2097,31 @@ export default function NodeDetail() {
             >
               <Input.Password autoComplete="new-password" placeholder="输入 SSH 登录密码" />
             </Form.Item>
+          )}
+          {node.ssh?.jump_host && (
+            <div style={{ paddingTop: 8, borderTop: '1px dashed #e4e4e7' }}>
+              <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
+                跳板机 {node.ssh.jump_user || node.ssh.user}@{node.ssh.jump_host}:{node.ssh.jump_port || 22} 独立凭据（可选，留空复用上方目标主机凭据）
+              </Typography.Text>
+              {node.ssh.jump_auth_type === 'password' ? (
+                <Form.Item name="jump_password" label="跳板机密码">
+                  <Input.Password autoComplete="new-password" placeholder="留空复用目标主机密码" />
+                </Form.Item>
+              ) : (
+                <>
+                  <Form.Item name="jump_private_key_pem" label="跳板机私钥 (PEM)">
+                    <Input.TextArea
+                      rows={3}
+                      placeholder="留空复用目标主机私钥"
+                      style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}
+                    />
+                  </Form.Item>
+                  <Form.Item name="jump_passphrase" label="跳板机私钥口令（可选）" style={{ marginBottom: 0 }}>
+                    <Input.Password autoComplete="new-password" placeholder="无口令请留空" />
+                  </Form.Item>
+                </>
+              )}
+            </div>
           )}
         </Form>
       </Modal>

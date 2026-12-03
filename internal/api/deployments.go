@@ -800,6 +800,30 @@ func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store, master 
 				res.Status = updated.Status
 				results = append(results, res)
 			}
+			// Keep deployments.package_id consistent with the rolled-back version
+			// when all target SSH nodes rolled back to the same version.
+			if failed == 0 && len(results) > 0 && results[0].Version != "" {
+				rolledVer := results[0].Version
+				allSame := true
+				for _, r := range results[1:] {
+					if r.Version != rolledVer {
+						allSame = false
+						break
+					}
+				}
+				if allSame {
+					if curPkg, perr := st.GetPackage(ctx, rec.PackageID); perr == nil {
+						if pkgs, lerr := st.ListPackages(ctx); lerr == nil {
+							for _, p := range pkgs {
+								if p.Name == curPkg.Name && p.Version == rolledVer {
+									_ = st.UpdateDeploymentPackage(ctx, id, p.ID)
+									break
+								}
+							}
+						}
+					}
+				}
+			}
 			outcome := "success"
 			if failed > 0 && failed == len(results) {
 				outcome = "failure"

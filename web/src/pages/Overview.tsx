@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Badge, Button, Card, Col, Empty, Row, Space, Table, Tag, Typography } from 'antd'
 import {
+  getSettings,
   listAlerts,
   listApprovals,
   listDeployments,
@@ -45,6 +46,12 @@ export default function Overview() {
   const [firing, setFiring] = useState(0)
   const [pendingApprovals, setPendingApprovals] = useState(0)
   const [pendingSubs, setPendingSubs] = useState(0)
+  const [allowedAccessModes, setAllowedAccessModes] = useState<string[]>(['ssh', 'agent'])
+  const [allowedDeliveryModes, setAllowedDeliveryModes] = useState<string[]>([
+    'direct',
+    'push_bundle',
+    'export_bundle',
+  ])
   const [steps, setSteps] = useState<GuideStep[]>([])
   const [guideOpen, setGuideOpen] = useState(true)
   const [loading, setLoading] = useState(false)
@@ -53,7 +60,7 @@ export default function Overview() {
 
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true)
-    const [nodesRes, deploymentsRes, tasksRes, alertsRes, approvalsRes, subsRes, regsRes] =
+    const [nodesRes, deploymentsRes, tasksRes, alertsRes, approvalsRes, subsRes, regsRes, settingsRes] =
       await Promise.allSettled([
         listNodes(),
         listDeployments(),
@@ -62,6 +69,7 @@ export default function Overview() {
         listApprovals(),
         listStoreSubmissions('pending_review'),
         listRegistries(),
+        getSettings(),
       ])
     const nextNodes = nodesRes.status === 'fulfilled' ? (nodesRes.value.data.nodes ?? []) : []
     const nextDeps =
@@ -73,6 +81,22 @@ export default function Overview() {
     const nextSubs = subsRes.status === 'fulfilled' ? (subsRes.value.data.submissions ?? []) : []
     const nextRegs = regsRes.status === 'fulfilled' ? (regsRes.value.data.registries ?? []) : []
 
+    let nextAccessModes = ['ssh', 'agent']
+    if (settingsRes.status === 'fulfilled') {
+      const s = settingsRes.value.data.settings ?? {}
+      const d = settingsRes.value.data.defaults ?? {}
+      const rawAccess = (s.allowed_access_modes ?? d.allowed_access_modes ?? '').split(',').map((x) => x.trim()).filter(Boolean)
+      if (rawAccess.length > 0) {
+        nextAccessModes = rawAccess
+        setAllowedAccessModes(rawAccess)
+      }
+      const rawDelivery = (s.allowed_delivery_modes ?? d.allowed_delivery_modes ?? '').split(',').map((x) => x.trim()).filter(Boolean)
+      if (rawDelivery.length > 0) {
+        setAllowedDeliveryModes(rawDelivery)
+      }
+    }
+    const agentAllowed = nextAccessModes.includes('agent')
+
     setNodes(nextNodes)
     setDeployments(nextDeps)
     setTasks(nextTasks)
@@ -83,10 +107,12 @@ export default function Overview() {
     const nextSteps: GuideStep[] = [
       {
         title: '接入第一台服务器',
-        detail: '通过 SSH 纳管或加入令牌安装 opsx-agent，让目标主机在线。',
+        detail: agentAllowed
+          ? '通过 SSH 无 Agent 纳管，或使用加入令牌安装常驻监控 Agent。'
+          : '在服务器列表添加 SSH 主机并测试连通，无需安装常驻 Agent。',
         to: '/nodes',
         action: '前往服务器',
-        done: nextNodes.some((n) => n.status === 'online'),
+        done: nextNodes.some((n) => n.status === 'online' || n.access_mode === 'ssh'),
       },
       {
         title: '配置外部镜像仓库（可选）',
@@ -97,17 +123,17 @@ export default function Overview() {
       },
       {
         title: '从应用商店部署应用',
-        detail: '选择运行环境（如 Docker 引擎）或业务应用，通过环境预检后部署。',
+        detail: '支持直接部署、仅推送部署包或导出离线交付包，自动记录版本台账。',
         to: '/catalog',
         action: '逛应用商店',
         done: nextDeps.length > 0 || nextTasks.some((t) => Boolean(t.instance)),
       },
       {
         title: '追踪任务与运行状态',
-        detail: '在任务中心实时查看部署步骤与日志，部署完成后可在应用实例页统一升级与回滚。',
+        detail: '在任务中心查看实时日志，在应用实例页统一执行启停、升级、回滚与卸载。',
         to: '/tasks',
         action: '查看任务中心',
-        done: nextTasks.some((t) => t.status === 'succeeded'),
+        done: nextTasks.some((t) => t.status === 'succeeded') || nextDeps.length > 0,
       },
     ]
     setSteps(nextSteps)
@@ -123,10 +149,30 @@ export default function Overview() {
     void load(false)
   }, [load])
 
+  const agentEnabled = allowedAccessModes.includes('agent')
   const onlineCount = useMemo(() => nodes.filter((n) => n.status === 'online').length, [nodes])
+  const sshNodeCount = useMemo(() => nodes.filter((n) => n.access_mode === 'ssh').length, [nodes])
+  const pendingSSHCount = useMemo(
+    () => nodes.filter((n) => n.access_mode === 'ssh' && n.status === 'pending').length,
+    [nodes],
+  )
+  const offlineCount = useMemo(
+    () => nodes.filter((n) => n.status !== 'online' && !(n.access_mode === 'ssh' && n.status === 'pending')).length,
+    [nodes],
+  )
   const runningInstances = useMemo(
     () =>
       deployments.filter((d) => (d.nodes ?? []).length > 0 && (d.nodes ?? []).every((n) => n.status === 'running'))
+        .length,
+    [deployments],
+  )
+  const pushedInstances = useMemo(
+    () => deployments.filter((d) => (d.nodes ?? []).some((n) => n.status === 'pushed')).length,
+    [deployments],
+  )
+  const stoppedInstances = useMemo(
+    () =>
+      deployments.filter((d) => (d.nodes ?? []).length > 0 && (d.nodes ?? []).every((n) => n.status === 'stopped'))
         .length,
     [deployments],
   )
@@ -138,28 +184,61 @@ export default function Overview() {
   const recentTasks = useMemo(() => tasks.slice(0, 6), [tasks])
   const pendingTotal = pendingSubs + pendingApprovals
 
+  const deliveryLabelMap: Record<string, string> = {
+    direct: '直接部署',
+    push_bundle: '推包',
+    export_bundle: '离线包',
+  }
+
+  const nodeSub = useMemo(() => {
+    if (nodes.length === 0) return '暂未接入主机'
+    const parts: string[] = []
+    if (sshNodeCount > 0) parts.push(`SSH ${sshNodeCount}`)
+    if (nodes.length - sshNodeCount > 0) parts.push(`Agent ${nodes.length - sshNodeCount}`)
+    if (pendingSSHCount > 0) parts.push(`${pendingSSHCount} 台待测连通`)
+    if (offlineCount > 0) parts.push(`${offlineCount} 台离线`)
+    if (pendingSSHCount === 0 && offlineCount === 0) parts.push('全部在线')
+    return parts.join(' · ')
+  }, [nodes.length, sshNodeCount, pendingSSHCount, offlineCount])
+
+  const instanceSub = useMemo(() => {
+    if (deployments.length === 0) return '可在应用商店部署'
+    const parts = [`${runningInstances} 运行中`]
+    if (pushedInstances > 0) parts.push(`${pushedInstances} 已推送包`)
+    if (stoppedInstances > 0) parts.push(`${stoppedInstances} 已停止`)
+    return parts.join(' · ')
+  }, [deployments.length, runningInstances, pushedInstances, stoppedInstances])
+
   const cards = [
     {
-      label: '在线服务器',
+      label: agentEnabled ? '在线服务器' : '已纳管服务器',
       value: nodes.length === 0 ? '0' : `${onlineCount} / ${nodes.length}`,
-      sub: nodes.length === 0 ? '暂未接入主机' : onlineCount === nodes.length ? '全部在线' : `${nodes.length - onlineCount} 台离线`,
-      accent: nodes.length > 0 && onlineCount < nodes.length ? '#d97706' : '#18181b',
+      sub: nodeSub,
+      accent: offlineCount > 0 ? '#d97706' : '#18181b',
       to: '/nodes',
     },
     {
       label: '应用实例',
       value: deployments.length === 0 ? '0' : `${runningInstances} / ${deployments.length}`,
-      sub: deployments.length === 0 ? '可在应用商店部署' : `${runningInstances} 个运行中`,
+      sub: instanceSub,
       accent: '#18181b',
       to: '/instances',
     },
-    {
-      label: '活跃告警',
-      value: String(firing),
-      sub: firing > 0 ? '有触发告警待处理' : '无活跃告警',
-      accent: firing > 0 ? '#dc2626' : '#16a34a',
-      to: '/alerts',
-    },
+    agentEnabled
+      ? {
+          label: '活跃告警',
+          value: String(firing),
+          sub: firing > 0 ? '有触发告警待处理' : '无活跃告警',
+          accent: firing > 0 ? '#dc2626' : '#16a34a',
+          to: '/alerts',
+        }
+      : {
+          label: '当前交付策略',
+          value: `${allowedDeliveryModes.length} 种`,
+          sub: allowedDeliveryModes.map((m) => deliveryLabelMap[m] ?? m).join(' / '),
+          accent: '#2563eb',
+          to: '/settings',
+        },
     {
       label: '待审核 / 待审批',
       value: String(pendingTotal),

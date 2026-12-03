@@ -1336,40 +1336,111 @@ export default function Instances() {
     {
       title: '操作',
       key: 'actions',
-      width: 260,
+      width: 280,
       render: (_: unknown, d) => {
-        const deploying = aggregateStatus(d).key === 'deploying'
+        const agg = aggregateStatus(d)
+        const deploying = agg.key === 'deploying'
         const rollbackable = canRollback(d)
+        const targetIds = new Set<string>([
+          ...(d.targets?.nodes ?? []),
+          ...(d.nodes ?? []).map((n) => n.node_id),
+        ])
+        const hasSSH = Array.from(targetIds).some((id) => nodeById.get(id)?.access_mode === 'ssh')
+        const isStopped = agg.key === 'stopped'
         return (
           <span onClick={(e) => e.stopPropagation()}>
-            <Space size={0}>
+            <Space size={0} wrap>
+              {hasSSH ? (
+                <>
+                  <Button
+                    type="link"
+                    size="small"
+                    loading={lifecycleBusy}
+                    onClick={() => doSyncSSHStatus(d)}
+                  >
+                    探测
+                  </Button>
+                  <Button
+                    type="link"
+                    size="small"
+                    loading={lifecycleBusy}
+                    onClick={() => doLifecycleAction(d, isStopped ? 'start' : 'stop')}
+                  >
+                    {isStopped ? '启动' : '停止'}
+                  </Button>
+                  <Popconfirm
+                    title="确认回滚到上一版本？"
+                    onConfirm={() => doRollback(d)}
+                    disabled={!rollbackable}
+                  >
+                    <Button type="link" size="small" disabled={!rollbackable}>
+                      回滚
+                    </Button>
+                  </Popconfirm>
+                </>
+              ) : (
+                <>
+                  <Popconfirm
+                    title="确认向目标节点发起部署？"
+                    onConfirm={() => doDeploy(d)}
+                    disabled={deploying}
+                  >
+                    <Button type="link" size="small" disabled={deploying}>
+                      部署
+                    </Button>
+                  </Popconfirm>
+                  <Button type="link" size="small" onClick={() => openUpgrade(d)}>
+                    升级
+                  </Button>
+                  <Popconfirm
+                    title="确认回滚到上一版本？"
+                    onConfirm={() => doRollback(d)}
+                    disabled={!rollbackable}
+                  >
+                    <Button type="link" size="small" disabled={!rollbackable}>
+                      回滚
+                    </Button>
+                  </Popconfirm>
+                  <Button type="link" size="small" onClick={() => openPreview(d)}>
+                    预览
+                  </Button>
+                </>
+              )}
               <Popconfirm
-                title="确认向目标节点发起部署？"
-                onConfirm={() => doDeploy(d)}
-                disabled={deploying}
+                title={`卸载实例 ${d.name}？`}
+                description={
+                  <Space direction="vertical" size={6}>
+                    <span>将在目标主机停止并移除该应用容器，并清理实例台账。</span>
+                    <Checkbox
+                      checked={uninstallPurge}
+                      onChange={(e) => setUninstallPurge(e.target.checked)}
+                    >
+                      同时删除数据卷和目录
+                    </Checkbox>
+                  </Space>
+                }
+                okText="确认卸载"
+                okButtonProps={{ danger: true, loading: lifecycleBusy }}
+                cancelText="取消"
+                onOpenChange={(open) => {
+                  if (open) setUninstallPurge(false)
+                }}
+                onConfirm={() => doLifecycleAction(d, 'uninstall', uninstallPurge)}
               >
-                <Button type="link" size="small" disabled={deploying}>
-                  部署
-                </Button>
-              </Popconfirm>
-              <Button type="link" size="small" onClick={() => openUpgrade(d)}>
-                升级
-              </Button>
-              <Popconfirm
-                title="确认回滚到上一版本？"
-                onConfirm={() => doRollback(d)}
-                disabled={!rollbackable}
-              >
-                <Button type="link" size="small" disabled={!rollbackable}>
-                  回滚
-                </Button>
-              </Popconfirm>
-              <Button type="link" size="small" onClick={() => openPreview(d)}>
-                预览
-              </Button>
-              <Popconfirm title={`确认删除实例 ${d.name}？`} onConfirm={() => doDelete(d)}>
                 <Button type="link" size="small" danger>
-                  删除
+                  卸载
+                </Button>
+              </Popconfirm>
+              <Popconfirm
+                title={`仅删除控制面台账记录 ${d.name}？`}
+                description="仅清除控制面记录，不会停止或移除目标主机上正在运行的容器。"
+                okText="仅删记录"
+                okButtonProps={{ danger: true }}
+                cancelText="取消"
+                onConfirm={() => doDelete(d)}
+              >
+                <Button type="link" size="small" style={{ color: '#71717a' }}>
+                  删记录
                 </Button>
               </Popconfirm>
             </Space>
@@ -2098,6 +2169,37 @@ export default function Instances() {
                         onChange={(e) => patchCred({ passphrase: e.target.value })}
                       />
                     </>
+                  )}
+                  {n.ssh?.jump_host && (
+                    <div style={{ paddingTop: 6, borderTop: '1px dashed #e4e4e7' }}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>
+                        跳板机 {n.ssh.jump_user || n.ssh.user}@{n.ssh.jump_host}:{n.ssh.jump_port || 22} 独立凭据（可选，留空复用目标主机凭据）
+                      </Typography.Text>
+                      {n.ssh.jump_auth_type === 'password' ? (
+                        <Input.Password
+                          size="small"
+                          placeholder="跳板机密码（留空复用）"
+                          value={c.jump_password ?? ''}
+                          onChange={(e) => patchCred({ jump_password: e.target.value })}
+                        />
+                      ) : (
+                        <Space direction="vertical" style={{ width: '100%' }} size={4}>
+                          <Input.TextArea
+                            rows={2}
+                            placeholder="跳板机私钥 PEM（留空复用）"
+                            value={c.jump_private_key_pem ?? ''}
+                            onChange={(e) => patchCred({ jump_private_key_pem: e.target.value })}
+                            style={{ fontFamily: 'var(--mono)', fontSize: 12 }}
+                          />
+                          <Input.Password
+                            size="small"
+                            placeholder="跳板机私钥口令（可选）"
+                            value={c.jump_passphrase ?? ''}
+                            onChange={(e) => patchCred({ jump_passphrase: e.target.value })}
+                          />
+                        </Space>
+                      )}
+                    </div>
                   )}
                 </Space>
               </Card>

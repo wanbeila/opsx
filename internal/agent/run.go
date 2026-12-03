@@ -654,6 +654,9 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 	defer agentSrv.Stop()
 
 	if err := r.hello(ctx, control); err != nil {
+		if ctx.Err() != nil {
+			return r.gracefulStop(control)
+		}
 		return err
 	}
 
@@ -676,6 +679,9 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 	}()
 
 	if err := r.reportFacts(ctx, control, true); err != nil {
+		if ctx.Err() != nil {
+			return r.gracefulStop(control)
+		}
 		return err
 	}
 

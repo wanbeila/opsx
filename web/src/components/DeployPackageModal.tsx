@@ -435,12 +435,20 @@ export default function DeployPackageModal({
       if (!needsEphemeralSSH(n, mode)) continue
       const entry = sshCreds[n.id] ?? {}
       const authType = entry.auth_type ?? n.ssh?.auth_type ?? 'key'
+      const jumpExtras: Partial<SSHOneShotCredentials> = {}
+      if (n.ssh?.jump_host) {
+        if (entry.jump_password) jumpExtras.jump_password = entry.jump_password
+        if (entry.jump_private_key_pem?.trim()) {
+          jumpExtras.jump_private_key_pem = entry.jump_private_key_pem.trim()
+          if (entry.jump_passphrase) jumpExtras.jump_passphrase = entry.jump_passphrase
+        }
+      }
       if (authType === 'password') {
         if (!entry.password) {
           missing.push(n)
           continue
         }
-        creds[n.id] = { auth_type: 'password', password: entry.password }
+        creds[n.id] = { auth_type: 'password', password: entry.password, ...jumpExtras }
       } else {
         if (!entry.private_key_pem?.trim()) {
           missing.push(n)
@@ -450,6 +458,7 @@ export default function DeployPackageModal({
           auth_type: 'key',
           private_key_pem: entry.private_key_pem,
           ...(entry.passphrase ? { passphrase: entry.passphrase } : {}),
+          ...jumpExtras,
         }
       }
     }
@@ -792,6 +801,38 @@ export default function DeployPackageModal({
     }
   }, [packageID, paramsTouched, matchedInstalled, schemaProps, targetVersion, instance])
 
+  const applyInstalledRecord = (row: CatalogInstalledNode) => {
+    if (row.instance) setInstance(row.instance)
+    const defaults = buildDefaultParams(schemaProps)
+    const merged: Record<string, unknown> =
+      row.params && Object.keys(row.params).length > 0 ? { ...defaults, ...row.params } : { ...defaults }
+    if (targetVersion && row.version && row.version !== targetVersion && defaults.image !== undefined) {
+      merged.image = defaults.image
+    }
+    setParamsObj(merged)
+    setParamsText(JSON.stringify(merged, null, 2))
+    setInheritedInstance(row.instance)
+    setParamsTouched(true)
+    setPreview(null)
+  }
+
+  const startFreshInstance = () => {
+    const defaults = buildDefaultParams(schemaProps)
+    const existingNames = new Set(matchedInstalled.map((r) => r.instance))
+    let idx = matchedInstalled.length + 1
+    let candidate = `${packageName || 'app'}-${idx}`
+    while (existingNames.has(candidate)) {
+      idx++
+      candidate = `${packageName || 'app'}-${idx}`
+    }
+    setInstance(candidate)
+    setParamsObj(defaults)
+    setParamsText(JSON.stringify(defaults, null, 2))
+    setInheritedInstance(null)
+    setParamsTouched(true)
+    setPreview(null)
+  }
+
   const resetToDefaultParams = () => {
     const defaults = buildDefaultParams(schemaProps)
     setParamsObj(defaults)
@@ -817,35 +858,50 @@ export default function DeployPackageModal({
             {matchedInstalled.map((row) => {
               const statusLabel = INSTALLED_STATUS_LABELS[row.status] ?? row.status
               const sameVersion = targetVersion && row.version === targetVersion
+              const isSelected = inheritedInstance === row.instance && instance === row.instance
               return (
-                <div key={`${row.node_id}-${row.instance}`} style={{ fontSize: 12 }}>
+                <div
+                  key={`${row.node_id}-${row.instance}`}
+                  style={{ fontSize: 12, display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}
+                >
                   <Typography.Text strong>{row.hostname || row.node_id.slice(0, 8)}</Typography.Text>
-                  {' · 实例 '}
+                  <span>· 实例</span>
                   <Typography.Text code>{row.instance}</Typography.Text>
-                  {' · 当前版本 '}
-                  <Tag style={{ margin: '0 4px' }}>v{row.version || '-'}</Tag>
+                  <span>· 当前版本</span>
+                  <Tag style={{ margin: 0 }}>v{row.version || '-'}</Tag>
                   <Tag color={row.status === 'running' ? 'success' : row.status === 'pushed' ? 'cyan' : 'default'} style={{ margin: 0 }}>
                     {statusLabel}
                   </Tag>
                   {targetVersion && (
-                    <Typography.Text type="secondary" style={{ marginLeft: 6 }}>
-                      {sameVersion ? '（同版本重部署）' : `（将升级至 v${targetVersion}）`}
+                    <Typography.Text type="secondary">
+                      {sameVersion ? '（同版本重部署）' : `（升级至 v${targetVersion}）`}
                     </Typography.Text>
                   )}
+                  <Button
+                    type={isSelected ? 'primary' : 'link'}
+                    size="small"
+                    style={isSelected ? { height: 20, fontSize: 11, paddingInline: 6 } : { padding: 0, height: 'auto', fontSize: 12 }}
+                    onClick={() => applyInstalledRecord(row)}
+                  >
+                    {isSelected ? '已选中此实例' : '选用此实例参数'}
+                  </Button>
                 </div>
               )
             })}
-            <Space size={8} wrap>
+            <Space size={10} wrap>
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 {inheritedInstance
-                  ? `已自动继承实例 ${inheritedInstance} 的上次非敏感部署参数（跨版本升级已自动保留新版本默认镜像）。`
-                  : '保持相同实例名将原地覆盖/升级并记录上一版本；如需同主机多开，请填写新的实例名。'}
+                  ? `已自动继承实例 ${inheritedInstance} 的上次非敏感部署参数（跨版本升级自动保留新版本默认镜像）。`
+                  : '保持相同实例名将原地覆盖/升级并记录上一版本；如需同主机多开，可点击新开独立实例。'}
               </Typography.Text>
               {inheritedInstance && (
                 <Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={resetToDefaultParams}>
                   恢复默认参数
                 </Button>
               )}
+              <Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={startFreshInstance}>
+                新开独立实例
+              </Button>
             </Space>
           </Space>
         }
@@ -926,6 +982,37 @@ export default function DeployPackageModal({
                       onChange={(e) => updateSSHCred(n.id, { passphrase: e.target.value })}
                     />
                   </Space>
+                )}
+                {n.ssh?.jump_host && (
+                  <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px dashed #e4e4e7' }}>
+                    <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
+                      跳板机 {n.ssh.jump_user || n.ssh.user}@{n.ssh.jump_host}:{n.ssh.jump_port || 22} 独立凭据（可选，留空则复用上方目标主机凭据）
+                    </Typography.Text>
+                    {n.ssh.jump_auth_type === 'password' ? (
+                      <Input.Password
+                        size="small"
+                        placeholder="跳板机 SSH 密码（留空复用目标主机凭据）"
+                        value={entry.jump_password ?? ''}
+                        onChange={(e) => updateSSHCred(n.id, { jump_password: e.target.value })}
+                      />
+                    ) : (
+                      <Space direction="vertical" style={{ width: '100%' }} size={4}>
+                        <Input.TextArea
+                          rows={2}
+                          placeholder="跳板机 SSH 私钥 PEM（留空复用目标主机私钥）"
+                          value={entry.jump_private_key_pem ?? ''}
+                          onChange={(e) => updateSSHCred(n.id, { jump_private_key_pem: e.target.value })}
+                          style={{ fontFamily: "'Courier New', monospace", fontSize: 12 }}
+                        />
+                        <Input.Password
+                          size="small"
+                          placeholder="跳板机私钥口令（若无留空）"
+                          value={entry.jump_passphrase ?? ''}
+                          onChange={(e) => updateSSHCred(n.id, { jump_passphrase: e.target.value })}
+                        />
+                      </Space>
+                    )}
+                  </div>
                 )}
               </div>
             )

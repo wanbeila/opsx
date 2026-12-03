@@ -45,6 +45,7 @@ type BootstrapOptions struct {
 	PrivateKeyPEM      string
 	Passphrase         string
 	HostKeyFingerprint string
+	Jump               *JumpOptions
 
 	ServerURL         string
 	Token             string
@@ -158,13 +159,61 @@ func BootstrapAgent(ctx context.Context, opts BootstrapOptions) (BootstrapResult
 		})
 	}
 
+	var (
+		jHost     string
+		jPort     int
+		jUser     string
+		jAuth     ssh.AuthMethod
+		jPinnedFP string
+	)
+	if opts.Jump != nil && strings.TrimSpace(opts.Jump.Host) != "" {
+		jHost = strings.TrimSpace(opts.Jump.Host)
+		jPort = opts.Jump.Port
+		if jPort == 0 {
+			jPort = defaultSSHPort
+		}
+		if jPort < 1 || jPort > 65535 {
+			return res, errors.New("跳板机 SSH 端口必须在 1 到 65535 之间")
+		}
+		jUser = strings.TrimSpace(opts.Jump.User)
+		if jUser == "" {
+			jUser = sshUser
+		}
+		jAuthType := strings.TrimSpace(opts.Jump.AuthType)
+		if jAuthType == "" {
+			jAuthType = opts.AuthType
+		}
+		jPass := opts.Jump.Password
+		jKey := opts.Jump.PrivateKeyPEM
+		jPhrase := opts.Jump.Passphrase
+		if jPass == "" && strings.TrimSpace(jKey) == "" && jAuthType == opts.AuthType {
+			jPass = opts.Password
+			jKey = opts.PrivateKeyPEM
+			jPhrase = opts.Passphrase
+		}
+		var jerr error
+		jAuth, jerr = buildSSHAuth(jAuthType, jPass, jKey, jPhrase)
+		if jerr != nil {
+			return res, fmt.Errorf("跳板机认证配置无效: %w", jerr)
+		}
+		jPinnedFP = strings.TrimSpace(opts.Jump.HostKeyFingerprint)
+	}
+
 	addr := net.JoinHostPort(sshHost, strconv.Itoa(sshPort))
-	stepStart("连接目标主机 SSH", fmt.Sprintf("正在连接 %s@%s…", sshUser, addr))
-	dialer := net.Dialer{Timeout: dialTimeout}
-	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
+	connectMsg := fmt.Sprintf("正在连接 %s@%s…", sshUser, addr)
+	if jHost != "" {
+		connectMsg = fmt.Sprintf("正在经跳板机 %s@%s:%d 连接 %s@%s…", jUser, jHost, jPort, sshUser, addr)
+	}
+	stepStart("连接目标主机 SSH", connectMsg)
+	dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
+	rawConn, jumpClient, err := dialThroughJump(dialCtx, addr, jHost, jPort, jUser, jAuth, jPinnedFP)
+	dialCancel()
 	if err != nil {
 		stepDone("连接目标主机 SSH", false, err.Error())
-		return res, fmt.Errorf("连接 SSH %s 失败: %w", addr, err)
+		return res, err
+	}
+	if jumpClient != nil {
+		defer jumpClient.Close()
 	}
 	sshCfg := &ssh.ClientConfig{
 		User:            sshUser,

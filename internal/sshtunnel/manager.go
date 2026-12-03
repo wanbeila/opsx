@@ -50,6 +50,18 @@ const (
 	maxReconnectDelay     = 30 * time.Second
 )
 
+// JumpOptions configures an optional SSH Bastion / Jump Host (ProxyJump).
+type JumpOptions struct {
+	Host               string
+	Port               int
+	User               string
+	AuthType           string // "password" or "key"
+	Password           string
+	PrivateKeyPEM      string
+	Passphrase         string
+	HostKeyFingerprint string
+}
+
 // StartOptions configures a new SSH reverse tunnel.
 type StartOptions struct {
 	Name               string
@@ -61,6 +73,7 @@ type StartOptions struct {
 	PrivateKeyPEM      string
 	Passphrase         string
 	HostKeyFingerprint string // optional SHA256:... pin; empty uses TOFU and locks for reconnects
+	Jump               *JumpOptions
 	RemoteBindPort     int    // port bound on remote 127.0.0.1 (default 18443)
 	LocalTargetAddr    string // optional override; defaults to manager's local target callback
 	CreatedBy          string
@@ -102,6 +115,11 @@ type tunnel struct {
 	createdBy       string
 	createdAt       time.Time
 	authMethod      ssh.AuthMethod
+	jumpHost        string
+	jumpPort        int
+	jumpUser        string
+	jumpAuthMethod  ssh.AuthMethod
+	jumpPinnedFP    string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -120,6 +138,7 @@ type tunnel struct {
 	pinnedFingerprint  string
 	lastError          string
 	activeClient       *ssh.Client
+	activeJump         *ssh.Client
 	activeListener     net.Listener
 }
 
@@ -164,9 +183,10 @@ func (t *tunnel) setStatus(status, errMsg string) {
 	t.mu.Unlock()
 }
 
-func (t *tunnel) setActive(client *ssh.Client, ln net.Listener, remoteAddr string) {
+func (t *tunnel) setActive(client *ssh.Client, jump *ssh.Client, ln net.Listener, remoteAddr string) {
 	t.mu.Lock()
 	t.activeClient = client
+	t.activeJump = jump
 	t.activeListener = ln
 	if remoteAddr != "" {
 		t.remoteBindAddr = remoteAddr
@@ -180,14 +200,19 @@ func (t *tunnel) closeActive() {
 	t.mu.Lock()
 	ln := t.activeListener
 	client := t.activeClient
+	jump := t.activeJump
 	t.activeListener = nil
 	t.activeClient = nil
+	t.activeJump = nil
 	t.mu.Unlock()
 	if ln != nil {
 		_ = ln.Close()
 	}
 	if client != nil {
 		_ = client.Close()
+	}
+	if jump != nil {
+		_ = jump.Close()
 	}
 }
 
@@ -309,6 +334,46 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (TunnelView, err
 	}
 	id := "ssh-" + hex.EncodeToString(idRaw[:])
 
+	var (
+		jumpHost       string
+		jumpPort       int
+		jumpUser       string
+		jumpAuthMethod ssh.AuthMethod
+		jumpPinnedFP   string
+	)
+	if opts.Jump != nil && strings.TrimSpace(opts.Jump.Host) != "" {
+		jumpHost = strings.TrimSpace(opts.Jump.Host)
+		jumpPort = opts.Jump.Port
+		if jumpPort == 0 {
+			jumpPort = defaultSSHPort
+		}
+		if jumpPort < 1 || jumpPort > 65535 {
+			return TunnelView{}, errors.New("跳板机 SSH 端口必须在 1 到 65535 之间")
+		}
+		jumpUser = strings.TrimSpace(opts.Jump.User)
+		if jumpUser == "" {
+			jumpUser = sshUser
+		}
+		jAuthType := strings.ToLower(strings.TrimSpace(opts.Jump.AuthType))
+		if jAuthType == "" {
+			jAuthType = authType
+		}
+		jPass := opts.Jump.Password
+		jKey := opts.Jump.PrivateKeyPEM
+		jPhrase := opts.Jump.Passphrase
+		if jPass == "" && strings.TrimSpace(jKey) == "" && jAuthType == authType {
+			jPass = opts.Password
+			jKey = opts.PrivateKeyPEM
+			jPhrase = opts.Passphrase
+		}
+		var jerr error
+		jumpAuthMethod, jerr = buildSSHAuth(jAuthType, jPass, jKey, jPhrase)
+		if jerr != nil {
+			return TunnelView{}, fmt.Errorf("跳板机认证配置无效: %w", jerr)
+		}
+		jumpPinnedFP = strings.TrimSpace(opts.Jump.HostKeyFingerprint)
+	}
+
 	tCtx, cancel := context.WithCancel(context.Background())
 	t := &tunnel{
 		id:                id,
@@ -322,6 +387,11 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (TunnelView, err
 		createdBy:         opts.CreatedBy,
 		createdAt:         time.Now(),
 		authMethod:        authMethod,
+		jumpHost:          jumpHost,
+		jumpPort:          jumpPort,
+		jumpUser:          jumpUser,
+		jumpAuthMethod:    jumpAuthMethod,
+		jumpPinnedFP:      jumpPinnedFP,
 		pinnedFingerprint: strings.TrimSpace(opts.HostKeyFingerprint),
 		ctx:               tCtx,
 		cancel:            cancel,
@@ -332,12 +402,12 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (TunnelView, err
 	dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
 	defer dialCancel()
 
-	client, ln, err := t.connectAndListen(dialCtx)
+	client, jumpClient, ln, err := t.connectAndListen(dialCtx)
 	if err != nil {
 		cancel()
 		return TunnelView{}, err
 	}
-	t.setActive(client, ln, ln.Addr().String())
+	t.setActive(client, jumpClient, ln, ln.Addr().String())
 
 	m.mu.Lock()
 	m.tunnels[id] = t
@@ -407,12 +477,56 @@ func (m *Manager) Close() {
 	}
 }
 
-func (t *tunnel) connectAndListen(ctx context.Context) (*ssh.Client, net.Listener, error) {
-	addr := net.JoinHostPort(t.sshHost, strconv.Itoa(t.sshPort))
+func dialThroughJump(ctx context.Context, targetAddr, jumpHost string, jumpPort int, jumpUser string, jumpAuth ssh.AuthMethod, jumpPinnedFP string) (net.Conn, *ssh.Client, error) {
+	if jumpHost == "" {
+		var d net.Dialer
+		raw, err := d.DialContext(ctx, "tcp", targetAddr)
+		if err != nil {
+			return nil, nil, fmt.Errorf("连接 SSH %s 失败: %w", targetAddr, err)
+		}
+		return raw, nil, nil
+	}
+	jAddr := net.JoinHostPort(jumpHost, strconv.Itoa(jumpPort))
 	var d net.Dialer
-	rawConn, err := d.DialContext(ctx, "tcp", addr)
+	jRaw, err := d.DialContext(ctx, "tcp", jAddr)
 	if err != nil {
-		return nil, nil, fmt.Errorf("连接 SSH %s 失败: %w", addr, err)
+		return nil, nil, fmt.Errorf("连接跳板机 %s 失败: %w", jAddr, err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = jRaw.SetDeadline(deadline)
+	}
+	jHostKeyCB := func(_ string, _ net.Addr, key ssh.PublicKey) error {
+		fp := ssh.FingerprintSHA256(key)
+		if jumpPinnedFP != "" && !strings.EqualFold(jumpPinnedFP, fp) {
+			return fmt.Errorf("跳板机主机指纹不匹配：期望 %s，实际 %s", jumpPinnedFP, fp)
+		}
+		return nil
+	}
+	jCC, jChans, jReqs, err := ssh.NewClientConn(jRaw, jAddr, &ssh.ClientConfig{
+		User:            jumpUser,
+		Auth:            []ssh.AuthMethod{jumpAuth},
+		HostKeyCallback: jHostKeyCB,
+		Timeout:         dialTimeout,
+	})
+	if err != nil {
+		_ = jRaw.Close()
+		return nil, nil, fmt.Errorf("跳板机 SSH 握手/认证失败 (%s): %w", jAddr, err)
+	}
+	_ = jRaw.SetDeadline(time.Time{})
+	jClient := ssh.NewClient(jCC, jChans, jReqs)
+	tunConn, err := jClient.Dial("tcp", targetAddr)
+	if err != nil {
+		_ = jClient.Close()
+		return nil, nil, fmt.Errorf("经跳板机 %s 连接目标 %s 失败: %w", jAddr, targetAddr, err)
+	}
+	return tunConn, jClient, nil
+}
+
+func (t *tunnel) connectAndListen(ctx context.Context) (*ssh.Client, *ssh.Client, net.Listener, error) {
+	addr := net.JoinHostPort(t.sshHost, strconv.Itoa(t.sshPort))
+	rawConn, jumpClient, err := dialThroughJump(ctx, addr, t.jumpHost, t.jumpPort, t.jumpUser, t.jumpAuthMethod, t.jumpPinnedFP)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = rawConn.SetDeadline(deadline)
@@ -427,7 +541,10 @@ func (t *tunnel) connectAndListen(ctx context.Context) (*ssh.Client, net.Listene
 	cc, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
 	if err != nil {
 		_ = rawConn.Close()
-		return nil, nil, fmt.Errorf("SSH 握手/认证失败: %w", err)
+		if jumpClient != nil {
+			_ = jumpClient.Close()
+		}
+		return nil, nil, nil, fmt.Errorf("SSH 握手/认证失败: %w", err)
 	}
 	_ = rawConn.SetDeadline(time.Time{})
 
@@ -436,9 +553,12 @@ func (t *tunnel) connectAndListen(ctx context.Context) (*ssh.Client, net.Listene
 	ln, err := client.Listen("tcp", remoteBind)
 	if err != nil {
 		_ = client.Close()
-		return nil, nil, fmt.Errorf("远端反向监听 %s 失败（可能端口已占用或 sshd 未开启 AllowTcpForwarding）: %w", remoteBind, err)
+		if jumpClient != nil {
+			_ = jumpClient.Close()
+		}
+		return nil, nil, nil, fmt.Errorf("远端反向监听 %s 失败（可能端口已占用或 sshd 未开启 AllowTcpForwarding）: %w", remoteBind, err)
 	}
-	return client, ln, nil
+	return client, jumpClient, ln, nil
 }
 
 func (m *Manager) supervise(t *tunnel, initialClient *ssh.Client, initialLn net.Listener) {
@@ -469,7 +589,7 @@ func (m *Manager) supervise(t *tunnel, initialClient *ssh.Client, initialLn net.
 			case <-time.After(backoff):
 			}
 			dialCtx, dialCancel := context.WithTimeout(t.ctx, dialTimeout)
-			nextClient, nextLn, err := t.connectAndListen(dialCtx)
+			nextClient, nextJump, nextLn, err := t.connectAndListen(dialCtx)
 			dialCancel()
 			if err != nil {
 				t.setStatus("reconnecting", err.Error())
@@ -480,7 +600,7 @@ func (m *Manager) supervise(t *tunnel, initialClient *ssh.Client, initialLn net.
 				continue
 			}
 			t.reconnects.Add(1)
-			t.setActive(nextClient, nextLn, nextLn.Addr().String())
+			t.setActive(nextClient, nextJump, nextLn, nextLn.Addr().String())
 			client = nextClient
 			ln = nextLn
 			backoff = minReconnectDelay

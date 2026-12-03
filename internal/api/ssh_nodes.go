@@ -893,6 +893,9 @@ func testSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 			Passphrase         string `json:"passphrase"`
 			HostKeyFP          string `json:"host_key_fp"`
 			HostKeyFingerprint string `json:"host_key_fingerprint"`
+			JumpPassword       string `json:"jump_password"`
+			JumpPrivateKeyPEM  string `json:"jump_private_key_pem"`
+			JumpPassphrase     string `json:"jump_passphrase"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 			writeError(w, http.StatusBadRequest, "invalid request body")
@@ -906,6 +909,9 @@ func testSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 			Passphrase:         req.Passphrase,
 			HostKeyFP:          req.HostKeyFP,
 			HostKeyFingerprint: req.HostKeyFingerprint,
+			JumpPassword:       req.JumpPassword,
+			JumpPrivateKeyPEM:  req.JumpPrivateKeyPEM,
+			JumpPassphrase:     req.JumpPassphrase,
 		})
 		if err != nil {
 			writeError(w, code, err.Error())
@@ -1077,6 +1083,9 @@ func installAgentHandler(
 			Passphrase         string `json:"passphrase"`
 			HostKeyFP          string `json:"host_key_fp"`
 			HostKeyFingerprint string `json:"host_key_fingerprint"`
+			JumpPassword       string `json:"jump_password"`
+			JumpPrivateKeyPEM  string `json:"jump_private_key_pem"`
+			JumpPassphrase     string `json:"jump_passphrase"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 			writeError(w, http.StatusBadRequest, "invalid request body")
@@ -1090,10 +1099,39 @@ func installAgentHandler(
 			Passphrase:         req.Passphrase,
 			HostKeyFP:          req.HostKeyFP,
 			HostKeyFingerprint: req.HostKeyFingerprint,
+			JumpPassword:       req.JumpPassword,
+			JumpPrivateKeyPEM:  req.JumpPrivateKeyPEM,
+			JumpPassphrase:     req.JumpPassphrase,
 		})
 		if err != nil {
 			writeError(w, code, err.Error())
 			return
+		}
+
+		var jumpOpts *sshtunnel.JumpOptions
+		if jh := strings.TrimSpace(n.SSH.JumpHost); jh != "" {
+			jp := n.SSH.JumpPort
+			if jp == 0 {
+				jp = 22
+			}
+			ju := strings.TrimSpace(n.SSH.JumpUser)
+			if ju == "" {
+				ju = n.SSH.User
+			}
+			ja := strings.TrimSpace(n.SSH.JumpAuthType)
+			if ja == "" {
+				ja = authType
+			}
+			jumpOpts = &sshtunnel.JumpOptions{
+				Host:               jh,
+				Port:               jp,
+				User:               ju,
+				AuthType:           ja,
+				Password:           creds.JumpPassword,
+				PrivateKeyPEM:      creds.JumpPrivateKeyPEM,
+				Passphrase:         creds.JumpPassphrase,
+				HostKeyFingerprint: strings.TrimSpace(n.SSH.JumpHostKeyFP),
+			}
 		}
 
 		actor := "unknown"
@@ -1118,6 +1156,7 @@ func installAgentHandler(
 				PrivateKeyPEM:      creds.PrivateKeyPEM,
 				Passphrase:         creds.Passphrase,
 				HostKeyFingerprint: hostKeyFP,
+				Jump:               jumpOpts,
 				RemoteBindPort:     req.RemoteBindPort,
 				CreatedBy:          actor,
 			})
@@ -1128,7 +1167,7 @@ func installAgentHandler(
 					"user":               n.SSH.User,
 					"use_reverse_tunnel": true,
 				})
-				writeError(w, http.StatusBadRequest, scrubSecretsFromMessage(err.Error(), creds.Password, creds.PrivateKeyPEM, creds.Passphrase))
+				writeError(w, http.StatusBadRequest, scrubSecretsFromMessage(err.Error(), creds.Password, creds.PrivateKeyPEM, creds.Passphrase, creds.JumpPassword, creds.JumpPrivateKeyPEM, creds.JumpPassphrase))
 				return
 			}
 			createdTunnel = &tView
@@ -1190,6 +1229,7 @@ func installAgentHandler(
 			PrivateKeyPEM:      creds.PrivateKeyPEM,
 			Passphrase:         creds.Passphrase,
 			HostKeyFingerprint: hostKeyFP,
+			Jump:               jumpOpts,
 			ServerURL:          serverURL,
 			Token:              token,
 			CAPin:              caPin,
@@ -1207,7 +1247,7 @@ func installAgentHandler(
 				"use_reverse_tunnel": req.UseReverseTunnel,
 			})
 			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error":  scrubSecretsFromMessage(err.Error(), creds.Password, creds.PrivateKeyPEM, creds.Passphrase, token),
+				"error":  scrubSecretsFromMessage(err.Error(), creds.Password, creds.PrivateKeyPEM, creds.Passphrase, creds.JumpPassword, creds.JumpPrivateKeyPEM, creds.JumpPassphrase, token),
 				"result": res,
 				"tunnel": createdTunnel,
 			})
