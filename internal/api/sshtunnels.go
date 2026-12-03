@@ -161,6 +161,10 @@ func bootstrapSSHTunnelHandler(
 	dataDir string,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !isAccessModeAllowed(r.Context(), st, store.AccessModeAgent) {
+			writeError(w, http.StatusForbidden, "agent access mode is disabled by policy")
+			return
+		}
 		if enrollSvc == nil || enrollSvc.CA == nil {
 			writeError(w, http.StatusNotImplemented, "enrollment service not configured")
 			return

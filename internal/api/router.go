@@ -255,7 +255,12 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/totp/policy", requireAction(st, "user.manage", http.HandlerFunc(authHandlers.setTotpPolicy)).ServeHTTP)
 
 		r.Get("/nodes", requireAction(st, "node.read", listNodesHandler(st)).ServeHTTP)
+		r.Post("/nodes/ssh", requireAction(st, "node.write", createSSHNodeHandler(st, opts.MasterKey)).ServeHTTP)
 		r.Get("/nodes/{id}", requireAction(st, "node.read", getNodeHandler(st)).ServeHTTP)
+		r.Put("/nodes/{id}/ssh", requireAction(st, "node.write", updateSSHNodeHandler(st, opts.MasterKey)).ServeHTTP)
+		r.Post("/nodes/{id}/test-ssh", requireAction(st, "node.write", testSSHNodeHandler(st, opts.MasterKey)).ServeHTTP)
+		r.Post("/nodes/{id}/install-agent", requireAction(st, "node.write", installAgentHandler(st, opts.MasterKey, opts.SSHTunnels, opts.Enroll, opts.Artifacts, opts.DataDir)).ServeHTTP)
+		r.Post("/nodes/{id}/uninstall-agent", requireAction(st, "node.write", uninstallAgentHandler(st, opts.Tasks)).ServeHTTP)
 		r.Delete("/nodes/{id}", requireAction(st, "node.write", deleteNodeHandler(st)).ServeHTTP)
 		r.Post("/agents/upgrade", requireAction(st, "node.write", agentUpgradeHandler(opts.AgentUpgrade)).ServeHTTP)
 		r.Get("/nodes/{id}/facts", requireAction(st, "node.read", requireNodeScope(st, nodeFactsHandler(st))).ServeHTTP)

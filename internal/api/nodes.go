@@ -27,6 +27,20 @@ import (
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
+// nodeSSHView is the sanitized API view of a node's SSH configuration.
+// Raw passwords, private keys, passphrases, and sealed ciphertext bytes
+// are never included.
+type nodeSSHView struct {
+	Host           string `json:"host"`
+	Port           int    `json:"port"`
+	User           string `json:"user"`
+	AuthType       string `json:"auth_type"`
+	CredentialMode string `json:"credential_mode"`
+	HasCredential  bool   `json:"has_credential"`
+	HostKeyFP      string `json:"host_key_fp"`
+	DeployRoot     string `json:"deploy_root"`
+}
+
 // nodeView is the JSON representation of a node in management API
 // responses. Times are RFC3339; last_seen is null while the node has
 // never connected.
@@ -46,10 +60,29 @@ type nodeView struct {
 	CertSerial    string            `json:"cert_serial"`
 	CertNotAfter  time.Time         `json:"cert_not_after"`
 	CreatedAt     time.Time         `json:"created_at"`
+	AccessMode    string            `json:"access_mode"`
+	SSH           *nodeSSHView      `json:"ssh,omitempty"`
 }
 
 // newNodeView converts a stored node to its API representation.
 func newNodeView(n store.Node) nodeView {
+	accessMode := n.AccessMode
+	if accessMode == "" {
+		accessMode = store.AccessModeAgent
+	}
+	var sshView *nodeSSHView
+	if accessMode == store.AccessModeSSH || n.SSH.Host != "" {
+		sshView = &nodeSSHView{
+			Host:           n.SSH.Host,
+			Port:           n.SSH.Port,
+			User:           n.SSH.User,
+			AuthType:       n.SSH.AuthType,
+			CredentialMode: n.SSH.CredentialMode,
+			HasCredential:  len(n.SSH.SecretSealed) > 0,
+			HostKeyFP:      n.SSH.HostKeyFP,
+			DeployRoot:     n.SSH.DeployRoot,
+		}
+	}
 	return nodeView{
 		ID:            n.ID,
 		Hostname:      n.Hostname,
@@ -66,6 +99,8 @@ func newNodeView(n store.Node) nodeView {
 		CertSerial:    n.CertSerial,
 		CertNotAfter:  n.CertNotAfter,
 		CreatedAt:     n.CreatedAt,
+		AccessMode:    accessMode,
+		SSH:           sshView,
 	}
 }
 

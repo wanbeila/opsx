@@ -247,6 +247,349 @@ const openAPISpec = `{
         }
       }
     },
+    "/api/v1/nodes/ssh": {
+      "post": {
+        "tags": ["nodes"],
+        "summary": "登记 SSH 无 Agent 节点",
+        "description": "创建使用 SSH 直连管理的节点（access_mode=ssh）。credential_mode=stored 时使用主密钥加密保存凭据，credential_mode=ephemeral 时绝不落盘凭据。受 allowed_access_modes 策略约束（禁用 ssh 时返回 403）。响应与审计日志均不包含任何密码、私钥或口令。",
+        "operationId": "createSSHNode",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["host", "user"],
+                "properties": {
+                  "id": { "type": "string" },
+                  "hostname": { "type": "string" },
+                  "group": { "type": "string" },
+                  "host": { "type": "string" },
+                  "port": { "type": "integer", "default": 22 },
+                  "user": { "type": "string" },
+                  "auth_type": { "type": "string", "enum": ["key", "password"], "default": "key" },
+                  "credential_mode": { "type": "string", "enum": ["stored", "ephemeral"], "default": "ephemeral" },
+                  "password": { "type": "string", "writeOnly": true },
+                  "private_key_pem": { "type": "string", "writeOnly": true },
+                  "passphrase": { "type": "string", "writeOnly": true },
+                  "host_key_fp": { "type": "string" },
+                  "deploy_root": { "type": "string", "default": "/opt/apps" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "SSH 节点已创建",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "node": { "$ref": "#/components/schemas/Node" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": {
+            "description": "节点 ID 已存在",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "主密钥未配置，无法加密保存凭据",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{id}/ssh": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "节点 ID",
+          "schema": { "type": "string" }
+        }
+      ],
+      "put": {
+        "tags": ["nodes"],
+        "summary": "更新节点 SSH 配置",
+        "description": "更新节点的 SSH 连接参数与凭据模式。切换为 ephemeral 时自动清除已加密保存的凭据。响应与审计日志均不包含任何密钥材料。",
+        "operationId": "updateNodeSSH",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "host": { "type": "string" },
+                  "port": { "type": "integer" },
+                  "user": { "type": "string" },
+                  "auth_type": { "type": "string", "enum": ["key", "password"] },
+                  "credential_mode": { "type": "string", "enum": ["stored", "ephemeral"] },
+                  "password": { "type": "string", "writeOnly": true },
+                  "private_key_pem": { "type": "string", "writeOnly": true },
+                  "passphrase": { "type": "string", "writeOnly": true },
+                  "clear_credential": { "type": "boolean" },
+                  "host_key_fp": { "type": "string" },
+                  "deploy_root": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "SSH 配置已更新",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "node": { "$ref": "#/components/schemas/Node" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "主密钥未配置",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{id}/test-ssh": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "节点 ID",
+          "schema": { "type": "string" }
+        }
+      ],
+      "post": {
+        "tags": ["nodes"],
+        "summary": "测试节点 SSH 连通性",
+        "description": "使用已存储或一次性传入的 SSH 凭据测试连通性并探测 Linux 架构与 Docker 版本；成功时更新节点状态为 online 并写入主机 Facts，失败时置为 offline。",
+        "operationId": "testNodeSSH",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "auth_type": { "type": "string", "enum": ["key", "password"] },
+                  "password": { "type": "string", "writeOnly": true },
+                  "private_key_pem": { "type": "string", "writeOnly": true },
+                  "passphrase": { "type": "string", "writeOnly": true },
+                  "host_key_fp": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "SSH 探测结果",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean" },
+                    "status": { "type": "string" },
+                    "os": { "type": "string" },
+                    "arch": { "type": "string" },
+                    "docker_version": { "type": "string" },
+                    "host_key_fingerprint": { "type": "string" },
+                    "message": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/api/v1/nodes/{id}/install-agent": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "节点 ID",
+          "schema": { "type": "string" }
+        }
+      ],
+      "post": {
+        "tags": ["nodes"],
+        "summary": "为 SSH 节点远程安装 Agent",
+        "description": "复用已存或一次性 SSH 凭据远程安装并接入 opsx-agent，保留原 SSH 配置与节点 ID 并将 access_mode 升级为 agent。受 allowed_access_modes 策略约束（禁用 agent 时返回 403）。",
+        "operationId": "installNodeAgent",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "server_url": { "type": "string" },
+                  "use_reverse_tunnel": { "type": "boolean" },
+                  "remote_bind_port": { "type": "integer" },
+                  "enable_port_forward": { "type": "boolean" },
+                  "enable_manage": { "type": "boolean" },
+                  "artifact_sha256": { "type": "string" },
+                  "auth_type": { "type": "string", "enum": ["key", "password"] },
+                  "password": { "type": "string", "writeOnly": true },
+                  "private_key_pem": { "type": "string", "writeOnly": true },
+                  "passphrase": { "type": "string", "writeOnly": true },
+                  "host_key_fp": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Agent 安装完成并已切换 access_mode=agent",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "node": { "$ref": "#/components/schemas/Node" },
+                    "result": { "type": "object" },
+                    "tunnel": { "type": "object", "nullable": true }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "501": {
+            "description": "接入服务或主密钥未配置",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/nodes/{id}/uninstall-agent": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "description": "节点 ID",
+          "schema": { "type": "string" }
+        }
+      ],
+      "post": {
+        "tags": ["nodes"],
+        "summary": "远程卸载节点 Agent",
+        "description": "下发 agent.uninstall 任务步骤并吊销节点证书记录。若节点存在 SSH 配置且 delete_node=false，则保留同一节点 ID 并将 access_mode 降级为 ssh；若 delete_node=true 则删除节点；否则将纯 Agent 节点标记为 stopped。",
+        "operationId": "uninstallNodeAgent",
+        "security": [
+          { "sessionCookie": [], "csrfToken": [] }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "purge": { "type": "boolean", "default": false },
+                  "delete_node": { "type": "boolean", "default": false }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "卸载任务已下发且节点状态已转换",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "task_id": { "type": "string" },
+                    "deleted": { "type": "boolean" },
+                    "node": { "$ref": "#/components/schemas/Node" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "节点已有进行中的卸载任务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
     "/api/v1/nodes/{id}/logs": {
       "get": {
         "tags": ["nodes"],
@@ -4053,6 +4396,20 @@ const openAPISpec = `{
           "disk_serials": { "type": "array", "items": { "type": "string" } }
         }
       },
+      "NodeSSHView": {
+        "type": "object",
+        "description": "脱敏后的节点 SSH 配置视图，永不返回密码、私钥或密文字节",
+        "properties": {
+          "host": { "type": "string" },
+          "port": { "type": "integer" },
+          "user": { "type": "string" },
+          "auth_type": { "type": "string", "enum": ["key", "password"] },
+          "credential_mode": { "type": "string", "enum": ["stored", "ephemeral"] },
+          "has_credential": { "type": "boolean" },
+          "host_key_fp": { "type": "string" },
+          "deploy_root": { "type": "string" }
+        }
+      },
       "Node": {
         "type": "object",
         "properties": {
@@ -4075,7 +4432,9 @@ const openAPISpec = `{
           "suspected_copy": { "type": "boolean" },
           "cert_serial": { "type": "string" },
           "cert_not_after": { "type": "string", "format": "date-time" },
-          "created_at": { "type": "string", "format": "date-time" }
+          "created_at": { "type": "string", "format": "date-time" },
+          "access_mode": { "type": "string", "enum": ["agent", "ssh"] },
+          "ssh": { "$ref": "#/components/schemas/NodeSSHView" }
         }
       },
       "NodeList": {

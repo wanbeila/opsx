@@ -35,7 +35,23 @@ import (
 // SettingAllowUnsignedPackages permits importing packages that have no
 // signature file. The only accepted values are "true" and "false".
 // Unsigned packages that contain scripts/ are rejected either way.
-const SettingAllowUnsignedPackages = "allow_unsigned_packages"
+const (
+	SettingAllowUnsignedPackages = "allow_unsigned_packages"
+	SettingDefaultDeliveryMode   = "default_delivery_mode"
+	SettingAllowedDeliveryModes  = "allowed_delivery_modes"
+	SettingAllowedAccessModes    = "allowed_access_modes"
+)
+
+var validDeliveryModes = map[string]bool{
+	"direct":        true,
+	"push_bundle":   true,
+	"export_bundle": true,
+}
+
+var validAccessModes = map[string]bool{
+	store.AccessModeSSH:   true,
+	store.AccessModeAgent: true,
+}
 
 // settingDefaults are the configurable control-plane settings and their
 // default values. They are persisted in the settings table; server-level
@@ -64,6 +80,9 @@ var settingDefaults = map[string]string{
 	auth.SettingLDAPBindDN:       "",
 	settingPasswordPolicy:        defaultPasswordPolicyJSON,
 	SettingAllowUnsignedPackages: "false",
+	SettingDefaultDeliveryMode:   "direct",
+	SettingAllowedDeliveryModes:  "direct,push_bundle,export_bundle",
+	SettingAllowedAccessModes:    "ssh,agent",
 }
 
 // getSettingsHandler serves GET /api/v1/settings: the current effective
@@ -88,22 +107,51 @@ func putSettingsHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
+		normalized := make(map[string]string, len(body.Settings))
 		for key, val := range body.Settings {
 			if _, ok := settingDefaults[key]; !ok {
 				writeError(w, http.StatusBadRequest, "unknown setting: "+key)
 				return
 			}
-			if strings.TrimSpace(val) == "" && !allowsEmptySetting(key) {
+			trimmed := strings.TrimSpace(val)
+			if trimmed == "" && !allowsEmptySetting(key) {
 				writeError(w, http.StatusBadRequest, "setting value must not be empty: "+key)
 				return
 			}
-			if err := validateSetting(key, strings.TrimSpace(val)); err != nil {
+			if err := validateSetting(key, trimmed); err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
+			switch key {
+			case SettingAllowedDeliveryModes:
+				modes, _ := parseModeList(trimmed, validDeliveryModes)
+				trimmed = strings.Join(modes, ",")
+			case SettingAllowedAccessModes:
+				modes, _ := parseModeList(trimmed, validAccessModes)
+				trimmed = strings.Join(modes, ",")
+			}
+			normalized[key] = trimmed
 		}
-		for key, val := range body.Settings {
-			val = strings.TrimSpace(val)
+		// Compute effective allowed_delivery_modes and default_delivery_mode
+		// from payload + existing DB before persisting so map iteration order
+		// cannot reject a valid combined update or accept an inconsistent state.
+		_, hasAllowedDelivery := normalized[SettingAllowedDeliveryModes]
+		_, hasDefaultDelivery := normalized[SettingDefaultDeliveryMode]
+		if hasAllowedDelivery || hasDefaultDelivery {
+			effectiveAllowed := normalized[SettingAllowedDeliveryModes]
+			if !hasAllowedDelivery {
+				effectiveAllowed = effectiveSetting(r.Context(), st, SettingAllowedDeliveryModes)
+			}
+			effectiveDefault := normalized[SettingDefaultDeliveryMode]
+			if !hasDefaultDelivery {
+				effectiveDefault = effectiveSetting(r.Context(), st, SettingDefaultDeliveryMode)
+			}
+			if !modeInList(effectiveAllowed, effectiveDefault) {
+				writeError(w, http.StatusBadRequest, fmt.Sprintf("%s %q is not included in %s (%s)", SettingDefaultDeliveryMode, effectiveDefault, SettingAllowedDeliveryModes, effectiveAllowed))
+				return
+			}
+		}
+		for key, val := range normalized {
 			if key == auth.SettingOIDCClientSecret {
 				if val == "" {
 					continue
@@ -192,8 +240,81 @@ func validateSetting(key, val string) error {
 		if val != "true" && val != "false" {
 			return fmt.Errorf("%s must be \"true\" or \"false\"", SettingAllowUnsignedPackages)
 		}
+	case SettingDefaultDeliveryMode:
+		if !validDeliveryModes[val] {
+			return fmt.Errorf("%s must be one of direct, push_bundle, export_bundle", SettingDefaultDeliveryMode)
+		}
+	case SettingAllowedDeliveryModes:
+		if _, err := parseModeList(val, validDeliveryModes); err != nil {
+			return fmt.Errorf("%s: %w", SettingAllowedDeliveryModes, err)
+		}
+	case SettingAllowedAccessModes:
+		if _, err := parseModeList(val, validAccessModes); err != nil {
+			return fmt.Errorf("%s: %w", SettingAllowedAccessModes, err)
+		}
 	}
 	return nil
+}
+
+func parseModeList(val string, valid map[string]bool) ([]string, error) {
+	parts := strings.Split(val, ",")
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+	for _, p := range parts {
+		m := strings.TrimSpace(p)
+		if m == "" {
+			return nil, fmt.Errorf("empty mode entry is not allowed")
+		}
+		if !valid[m] {
+			return nil, fmt.Errorf("unsupported mode %q", m)
+		}
+		if !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("at least one mode must be specified")
+	}
+	return out, nil
+}
+
+func modeInList(csv, mode string) bool {
+	for _, p := range strings.Split(csv, ",") {
+		if strings.TrimSpace(p) == mode {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveSetting(ctx context.Context, st *store.Store, key string) string {
+	if st != nil {
+		if val, err := st.GetSetting(ctx, key); err == nil && strings.TrimSpace(val) != "" {
+			return strings.TrimSpace(val)
+		}
+	}
+	return settingDefaults[key]
+}
+
+// isDeliveryModeAllowed reports whether mode ("direct", "push_bundle",
+// "export_bundle") is permitted by the stored allowed_delivery_modes setting.
+func isDeliveryModeAllowed(ctx context.Context, st *store.Store, mode string) bool {
+	mode = strings.TrimSpace(mode)
+	if !validDeliveryModes[mode] {
+		return false
+	}
+	return modeInList(effectiveSetting(ctx, st, SettingAllowedDeliveryModes), mode)
+}
+
+// isAccessModeAllowed reports whether mode ("ssh", "agent") is permitted by
+// the stored allowed_access_modes setting.
+func isAccessModeAllowed(ctx context.Context, st *store.Store, mode string) bool {
+	mode = strings.TrimSpace(mode)
+	if !validAccessModes[mode] {
+		return false
+	}
+	return modeInList(effectiveSetting(ctx, st, SettingAllowedAccessModes), mode)
 }
 
 func validateHTTPURL(val string) error {

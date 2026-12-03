@@ -232,6 +232,13 @@ var handlerOwnedAuditRoutes = map[string]bool{
 	// must never enter the audit log.
 	"POST /api/v1/ssh-tunnels":           true,
 	"POST /api/v1/ssh-tunnels/bootstrap": true,
+	// SSH node management & agent mode transitions carry SSH credentials
+	// that must never enter the audit log.
+	"POST /api/v1/nodes/ssh":                 true,
+	"PUT /api/v1/nodes/{id}/ssh":             true,
+	"POST /api/v1/nodes/{id}/test-ssh":       true,
+	"POST /api/v1/nodes/{id}/install-agent":  true,
+	"POST /api/v1/nodes/{id}/uninstall-agent": true,
 	// container registries carry pull passwords that must never be audited.
 	"POST /api/v1/registries":        true,
 	"PUT /api/v1/registries/{id}":    true,
@@ -452,7 +459,7 @@ func auditResult(status int) string {
 // field as secret; matching values are replaced with "***" in audit
 // params. Over-masking is deliberate: losing a benign field is cheaper
 // than leaking a credential.
-var secretKeyParts = []string{"password", "secret", "token", "private_key", "api_key", "apikey", "credential"}
+var secretKeyParts = []string{"password", "passphrase", "secret", "token", "private_key", "api_key", "apikey", "credential"}
 
 // maskSecrets renders a request body as audit params: JSON objects are
 // re-encoded with every secret field (at any depth) replaced by "***".
