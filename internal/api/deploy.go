@@ -1008,7 +1008,7 @@ func buildSSHComposePlan(
 	return steps, rebasedFiles, sshCtx, nil
 }
 
-func redactStepsForStorage(steps []*agentv1.Step) []*agentv1.Step {
+func redactStepsForStorage(steps []*agentv1.Step, secrets []string) []*agentv1.Step {
 	out := make([]*agentv1.Step, 0, len(steps))
 	for _, s := range steps {
 		cp := &agentv1.Step{
@@ -1019,27 +1019,68 @@ func redactStepsForStorage(steps []*agentv1.Step) []*agentv1.Step {
 			TimeoutSeconds: s.GetTimeoutSeconds(),
 		}
 		if len(cp.Args) > 0 {
-			var args map[string]any
-			if err := json.Unmarshal(cp.Args, &args); err == nil {
-				changed := false
-				for k, v := range args {
-					if isSecretKey(k) {
-						if str, ok := v.(string); ok && str != "" {
-							args[k] = "***"
-							changed = true
-						}
-					}
-				}
+			var decoded any
+			if err := json.Unmarshal(cp.Args, &decoded); err == nil {
+				scrubbed, changed := redactJSONValue(decoded, secrets)
 				if changed {
-					if raw, err := json.Marshal(args); err == nil {
+					if raw, err := json.Marshal(scrubbed); err == nil {
 						cp.Args = raw
 					}
+				}
+			} else if len(secrets) > 0 {
+				raw := string(cp.Args)
+				scrubbed := scrubSecretsFromMessage(raw, secrets...)
+				if scrubbed != raw {
+					cp.Args = []byte(scrubbed)
 				}
 			}
 		}
 		out = append(out, cp)
 	}
 	return out
+}
+
+func redactJSONValue(v any, secrets []string) (any, bool) {
+	switch t := v.(type) {
+	case map[string]any:
+		changed := false
+		for k, val := range t {
+			if isSecretKey(k) {
+				if str, ok := val.(string); ok && str != "" && str != "***" {
+					t[k] = "***"
+					changed = true
+					continue
+				}
+			}
+			next, c := redactJSONValue(val, secrets)
+			if c {
+				t[k] = next
+				changed = true
+			}
+		}
+		return t, changed
+	case []any:
+		changed := false
+		for i, val := range t {
+			next, c := redactJSONValue(val, secrets)
+			if c {
+				t[i] = next
+				changed = true
+			}
+		}
+		return t, changed
+	case string:
+		if t == "" || len(secrets) == 0 {
+			return t, false
+		}
+		scrubbed := scrubSecretsFromMessage(t, secrets...)
+		if scrubbed != t {
+			return scrubbed, true
+		}
+		return t, false
+	default:
+		return v, false
+	}
 }
 
 func extractSSHDeployRegistries(steps []*agentv1.Step, allCreds []deploy.RegistryCredential) []deploy.RegistryCredential {
@@ -1111,14 +1152,24 @@ func extractSSHHealthCheck(steps []*agentv1.Step) *sshdeploy.HealthCheck {
 
 func collectSecretParams(merged map[string]any) []string {
 	var out []string
-	for k, v := range merged {
-		if !isSecretKey(k) {
-			continue
-		}
-		if s, ok := v.(string); ok && s != "" {
-			out = append(out, s)
+	var walk func(v any, underSecretKey bool)
+	walk = func(v any, underSecretKey bool) {
+		switch t := v.(type) {
+		case map[string]any:
+			for k, val := range t {
+				walk(val, underSecretKey || isSecretKey(k))
+			}
+		case []any:
+			for _, val := range t {
+				walk(val, underSecretKey)
+			}
+		case string:
+			if underSecretKey && t != "" {
+				out = append(out, t)
+			}
 		}
 	}
+	walk(merged, false)
 	return out
 }
 
@@ -1321,7 +1372,7 @@ func deployToSSHNode(
 		res.Error = "generate task id failed"
 		return res
 	}
-	specBytes, err := json.Marshal(redactStepsForStorage(steps))
+	specBytes, err := json.Marshal(redactStepsForStorage(steps, allSecrets))
 	if err != nil {
 		res.Error = "encode task spec failed"
 		return res
@@ -1386,16 +1437,16 @@ func runSSHDeployTask(st *store.Store, job sshDeployJob) {
 		if stepID != "" {
 			emitter.emit(bgCtx, "step_failed", stepID, stepErr, 1)
 		}
+		emitter.emit(bgCtx, task.EventTaskFailed, "", summary, 1)
 		if err := st.UpdateTaskStatus(bgCtx, job.taskID, store.TaskStatusFailed, time.Now()); err != nil {
 			slog.Error("api: mark ssh deploy task failed", "task_id", job.taskID, "error", err)
 		}
-		emitter.emit(bgCtx, task.EventTaskFailed, "", summary, 1)
 	}
 
+	emitter.emit(bgCtx, task.EventTaskStarted, "", fmt.Sprintf("开始通过 SSH 在节点 %s 上部署 %s", job.node.Hostname, job.instance), 0)
 	if err := st.UpdateTaskStatus(bgCtx, job.taskID, store.TaskStatusRunning, time.Now()); err != nil {
 		slog.Error("api: mark ssh deploy task running", "task_id", job.taskID, "error", err)
 	}
-	emitter.emit(bgCtx, task.EventTaskStarted, "", fmt.Sprintf("开始通过 SSH 在节点 %s 上部署 %s", job.node.Hostname, job.instance), 0)
 
 	emitter.emit(bgCtx, "step_started", "ssh.connect", fmt.Sprintf("连接 SSH 主机 %s:%d (%s)", job.conn.Host, job.conn.Port, job.conn.User), 0)
 	client, observedFP, err := sshDeployDialFn(bgCtx, job.conn)
@@ -1485,8 +1536,8 @@ func runSSHDeployTask(st *store.Store, job sshDeployJob) {
 		}
 	}
 
+	emitter.emit(bgCtx, task.EventTaskSucceeded, "", fmt.Sprintf("实例 %s 已通过 SSH 成功部署", job.instance), 0)
 	if err := st.UpdateTaskStatus(bgCtx, job.taskID, store.TaskStatusSucceeded, time.Now()); err != nil {
 		slog.Error("api: mark ssh deploy task succeeded", "task_id", job.taskID, "error", err)
 	}
-	emitter.emit(bgCtx, task.EventTaskSucceeded, "", fmt.Sprintf("实例 %s 已通过 SSH 成功部署", job.instance), 0)
 }

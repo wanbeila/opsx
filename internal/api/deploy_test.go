@@ -1244,6 +1244,107 @@ func TestDeployOnSSHNodeCreatesTaskAndStreamsEvents(t *testing.T) {
 	require.Equal(t, "/srv/docker", fake.dockerInstalls[0].dataRoot)
 	fake.mu.Unlock()
 
+	// 2b. Deploy redis compose package with a secret parameter value and verify
+	// that rendered file.write content in tasks.spec and GET /api/v1/tasks/{id}
+	// never leaks the plaintext secret while DeployCompose still receives it.
+	redisPass := "Redis-App-Secret!4455"
+	wRedis := postTask(t, h, sess, "/api/v1/packages/deploy", map[string]any{
+		"package_id": "redis-7.4.2-1",
+		"node_ids":   []string{"ssh-ephem-1"},
+		"runtime":    "compose",
+		"params": map[string]any{
+			"password": redisPass,
+		},
+		"ssh_credentials": map[string]any{
+			"ssh-ephem-1": map[string]any{
+				"auth_type": "password",
+				"password":  oneShotPass,
+			},
+		},
+	})
+	require.Equal(t, http.StatusOK, wRedis.Code, wRedis.Body.String())
+	redisResults := decodeDeployResults(t, wRedis)
+	require.Len(t, redisResults, 1)
+	require.Empty(t, redisResults[0].Error)
+	redisTaskID := redisResults[0].TaskID
+	require.NotEmpty(t, redisTaskID)
+
+	require.Eventually(t, func() bool {
+		got, err := st.GetTask(ctx, redisTaskID)
+		return err == nil && got.Status == store.TaskStatusSucceeded
+	}, 3*time.Second, 20*time.Millisecond)
+
+	redisStored, redisEvs, err := svc.Get(ctx, redisTaskID)
+	require.NoError(t, err)
+	require.NotContains(t, string(redisStored.Spec), redisPass, "stored tasks.spec must redact secret param rendered in file.write content")
+	require.NotContains(t, string(redisStored.Spec), oneShotPass)
+	// Terminal event must already be present as soon as status is terminal.
+	require.NotEmpty(t, redisEvs)
+	require.Equal(t, task.EventTaskSucceeded, redisEvs[len(redisEvs)-1].Type)
+
+	wTaskGet := doAuthedJSON(t, h, sess, http.MethodGet, "/api/v1/tasks/"+redisTaskID, nil)
+	require.Equal(t, http.StatusOK, wTaskGet.Code, wTaskGet.Body.String())
+	require.NotContains(t, wTaskGet.Body.String(), redisPass, "GET /api/v1/tasks/{id} must not expose rendered secret param")
+	require.NotContains(t, wTaskGet.Body.String(), oneShotPass)
+
+	// Verify DeployCompose itself still received the real rendered password.
+	fake.mu.Lock()
+	var lastCompose sshdeploy.DeployInput
+	if len(fake.deployInputs) > 0 {
+		lastCompose = fake.deployInputs[len(fake.deployInputs)-1]
+	}
+	fake.mu.Unlock()
+	foundRedisCompose := false
+	for _, f := range lastCompose.Files {
+		if strings.HasSuffix(f.Path, "/docker-compose.yml") {
+			foundRedisCompose = true
+			require.Contains(t, f.Content, redisPass)
+		}
+	}
+	require.True(t, foundRedisCompose, "expected redis docker-compose.yml in DeployCompose input")
+
+	// 2c. Failed SSH deploy must persist task_failed event BEFORE transitioning
+	// task status to failed.
+	fake.mu.Lock()
+	fake.deployErr = fmt.Errorf("compose up failed with password=%s", oneShotPass)
+	fake.mu.Unlock()
+	t.Cleanup(func() {
+		fake.mu.Lock()
+		fake.deployErr = nil
+		fake.mu.Unlock()
+	})
+	wFail := postTask(t, h, sess, "/api/v1/packages/deploy", map[string]any{
+		"package_id": "nginx-1.27.3-1",
+		"node_ids":   []string{"ssh-ephem-1"},
+		"instance":   "web-fail",
+		"runtime":    "compose",
+		"ssh_credentials": map[string]any{
+			"ssh-ephem-1": map[string]any{
+				"auth_type": "password",
+				"password":  oneShotPass,
+			},
+		},
+	})
+	require.Equal(t, http.StatusOK, wFail.Code, wFail.Body.String())
+	failResults := decodeDeployResults(t, wFail)
+	require.Len(t, failResults, 1)
+	failTaskID := failResults[0].TaskID
+	require.NotEmpty(t, failTaskID)
+	require.Eventually(t, func() bool {
+		got, err := st.GetTask(ctx, failTaskID)
+		return err == nil && got.Status == store.TaskStatusFailed
+	}, 3*time.Second, 5*time.Millisecond)
+	_, failEvs, err := svc.Get(ctx, failTaskID)
+	require.NoError(t, err)
+	require.NotEmpty(t, failEvs)
+	require.Equal(t, task.EventTaskFailed, failEvs[len(failEvs)-1].Type)
+	for _, ev := range failEvs {
+		require.NotContains(t, ev.Message, oneShotPass)
+	}
+	fake.mu.Lock()
+	fake.deployErr = nil
+	fake.mu.Unlock()
+
 	// 3. SSH Compose status & logs endpoints with one-shot credentials.
 	wStatus := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/nodes/ssh-ephem-1/ssh-compose/status", map[string]any{
 		"instance":  "web-01",
