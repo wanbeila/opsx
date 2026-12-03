@@ -61,6 +61,14 @@ func testNode(id string) Node {
 		LastAddr:     "10.0.0.1:7001",
 		AgentVersion: "0.1.0",
 		CreatedAt:    time.UnixMilli(1_700_000_000_000),
+		AccessMode:   AccessModeAgent,
+		SSH: NodeSSHConfig{
+			Port:           22,
+			AuthType:       "key",
+			CredentialMode: SSHCredentialEphemeral,
+			SecretSealed:   []byte{},
+			DeployRoot:     "/opt/apps",
+		},
 	}
 }
 

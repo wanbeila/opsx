@@ -34,6 +34,27 @@ const (
 	StatusStopped = "stopped"
 )
 
+// Node access modes and SSH credential persistence modes.
+const (
+	AccessModeAgent = "agent"
+	AccessModeSSH   = "ssh"
+
+	SSHCredentialStored    = "stored"
+	SSHCredentialEphemeral = "ephemeral"
+)
+
+// NodeSSHConfig holds agentless SSH connection and deployment settings for a node.
+type NodeSSHConfig struct {
+	Host           string
+	Port           int
+	User           string
+	AuthType       string
+	CredentialMode string
+	SecretSealed   []byte
+	HostKeyFP      string
+	DeployRoot     string
+}
+
 // Node is the control-plane record of a managed machine.
 type Node struct {
 	ID            string
@@ -52,12 +73,34 @@ type Node struct {
 	Outdated      bool
 	CreatedAt     time.Time
 	RelayGroup    string
+	AccessMode    string
+	SSH           NodeSSHConfig
 }
 
 // nodeColumns is the canonical column list used by node queries; it must
 // stay in sync with scanNode.
 const nodeColumns = `id, hostname, role, group_name, identity, cert_serial, cert_not_after,
-	status, last_addr, last_seen, clock_skew, suspected_copy, agent_version, outdated, created_at, relay_group`
+	status, last_addr, last_seen, clock_skew, suspected_copy, agent_version, outdated, created_at, relay_group,
+	access_mode, ssh_host, ssh_port, ssh_user, ssh_auth_type, ssh_credential_mode, ssh_secret_sealed, ssh_host_key_fp, deploy_root`
+
+func normalizeSSHConfig(cfg NodeSSHConfig) NodeSSHConfig {
+	if cfg.Port == 0 {
+		cfg.Port = 22
+	}
+	if cfg.AuthType == "" {
+		cfg.AuthType = "key"
+	}
+	if cfg.CredentialMode == "" {
+		cfg.CredentialMode = SSHCredentialEphemeral
+	}
+	if cfg.DeployRoot == "" {
+		cfg.DeployRoot = "/opt/apps"
+	}
+	if cfg.CredentialMode == SSHCredentialEphemeral || cfg.SecretSealed == nil {
+		cfg.SecretSealed = []byte{}
+	}
+	return cfg
+}
 
 // CreateNode inserts a new node record.
 func (s *Store) CreateNode(ctx context.Context, n Node) error {
@@ -65,12 +108,18 @@ func (s *Store) CreateNode(ctx context.Context, n Node) error {
 	if err != nil {
 		return fmt.Errorf("store: marshal identity: %w", err)
 	}
+	if n.AccessMode == "" {
+		n.AccessMode = AccessModeAgent
+	}
+	n.SSH = normalizeSSHConfig(n.SSH)
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO nodes (`+nodeColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO nodes (`+nodeColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		n.ID, n.Hostname, string(n.Role), n.Group, string(identityJSON),
 		n.CertSerial, n.CertNotAfter.UnixMilli(), n.Status, n.LastAddr, nullMS(n.LastSeen),
 		int64(n.ClockSkew), boolToInt(n.SuspectedCopy), n.AgentVersion, boolToInt(n.Outdated),
-		n.CreatedAt.UnixMilli(), n.RelayGroup)
+		n.CreatedAt.UnixMilli(), n.RelayGroup,
+		n.AccessMode, n.SSH.Host, n.SSH.Port, n.SSH.User, n.SSH.AuthType,
+		n.SSH.CredentialMode, n.SSH.SecretSealed, n.SSH.HostKeyFP, n.SSH.DeployRoot)
 	if err != nil {
 		return fmt.Errorf("store: create node %q: %w", n.ID, err)
 	}
@@ -174,7 +223,8 @@ func (s *Store) UpdateNodeCert(ctx context.Context, id, serial string, notAfter 
 
 // ReenrollNode refreshes an existing node record when the same physical/cloud
 // machine re-runs agent enrollment (reusing its node ID, history, and bindings
-// instead of creating a duplicate offline ghost row).
+// instead of creating a duplicate offline ghost row). It switches access_mode
+// to agent while preserving any stored SSH configuration.
 func (s *Store) ReenrollNode(ctx context.Context, n Node) error {
 	identityJSON, err := json.Marshal(n.Identity)
 	if err != nil {
@@ -183,12 +233,36 @@ func (s *Store) ReenrollNode(ctx context.Context, n Node) error {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE nodes SET hostname = ?, role = ?, group_name = ?, relay_group = ?,
 		 identity = ?, cert_serial = ?, cert_not_after = ?, status = ?,
-		 agent_version = ?, suspected_copy = 0, outdated = 0
+		 agent_version = ?, access_mode = ?, suspected_copy = 0, outdated = 0
 		 WHERE id = ?`,
 		n.Hostname, string(n.Role), n.Group, n.RelayGroup,
 		string(identityJSON), n.CertSerial, n.CertNotAfter.UnixMilli(), n.Status,
-		n.AgentVersion, n.ID)
+		n.AgentVersion, AccessModeAgent, n.ID)
 	return checkUpdated(res, err, "reenroll node", n.ID)
+}
+
+// UpdateNodeSSH updates a node's SSH connection configuration and enforces
+// field defaults and ephemeral-credential clearing.
+func (s *Store) UpdateNodeSSH(ctx context.Context, id string, cfg NodeSSHConfig) error {
+	cfg = normalizeSSHConfig(cfg)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE nodes SET ssh_host = ?, ssh_port = ?, ssh_user = ?, ssh_auth_type = ?,
+		 ssh_credential_mode = ?, ssh_secret_sealed = ?, ssh_host_key_fp = ?, deploy_root = ?
+		 WHERE id = ?`,
+		cfg.Host, cfg.Port, cfg.User, cfg.AuthType,
+		cfg.CredentialMode, cfg.SecretSealed, cfg.HostKeyFP, cfg.DeployRoot, id)
+	return checkUpdated(res, err, "update node ssh", id)
+}
+
+// SetNodeAccessMode switches a node's access mode between AccessModeAgent and
+// AccessModeSSH while leaving its SSH configuration intact.
+func (s *Store) SetNodeAccessMode(ctx context.Context, id, mode string) error {
+	if mode != AccessModeAgent && mode != AccessModeSSH {
+		return fmt.Errorf("store: invalid node access mode %q", mode)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE nodes SET access_mode = ? WHERE id = ?`, mode, id)
+	return checkUpdated(res, err, "set node access mode", id)
 }
 
 // SetClockSkew records the measured clock skew of a node (stored in
@@ -280,7 +354,9 @@ func scanNode(row interface{ Scan(dest ...any) error }) (Node, error) {
 	var suspectedCopy, outdated int
 	err := row.Scan(&n.ID, &n.Hostname, &role, &n.Group, &identityJSON,
 		&n.CertSerial, &certNotAfter, &n.Status, &n.LastAddr, &lastSeen,
-		&clockSkew, &suspectedCopy, &n.AgentVersion, &outdated, &createdAt, &n.RelayGroup)
+		&clockSkew, &suspectedCopy, &n.AgentVersion, &outdated, &createdAt, &n.RelayGroup,
+		&n.AccessMode, &n.SSH.Host, &n.SSH.Port, &n.SSH.User, &n.SSH.AuthType,
+		&n.SSH.CredentialMode, &n.SSH.SecretSealed, &n.SSH.HostKeyFP, &n.SSH.DeployRoot)
 	if err != nil {
 		return Node{}, err
 	}
@@ -294,5 +370,8 @@ func scanNode(row interface{ Scan(dest ...any) error }) (Node, error) {
 	n.ClockSkew = time.Duration(clockSkew)
 	n.SuspectedCopy = suspectedCopy != 0
 	n.Outdated = outdated != 0
+	if n.SSH.SecretSealed == nil {
+		n.SSH.SecretSealed = []byte{}
+	}
 	return n, nil
 }
