@@ -30,6 +30,7 @@ import {
   getSettings,
   listNodes,
   pushDeliveryBundle,
+  type CatalogInstalledNode,
   type DeliveryMode,
   type DeployPreview,
   type DeployTargetResult,
@@ -195,6 +196,15 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+const INSTALLED_STATUS_LABELS: Record<string, string> = {
+  running: '运行中',
+  deploying: '部署中',
+  pushed: '已推送包',
+  failed: '失败',
+  rolled_back: '已回滚',
+  pending: '等待中',
+}
+
 // DeployPackageModal is the unified 3-mode application delivery dialog:
 // direct deploy, SSH push-only bundle, and offline delivery bundle export.
 export default function DeployPackageModal({
@@ -205,6 +215,8 @@ export default function DeployPackageModal({
   availableRuntimes,
   paramsSchema,
   runtimeStatus,
+  installedNodes,
+  onDeployed,
   onInstallDocker,
   onClose,
 }: {
@@ -215,6 +227,8 @@ export default function DeployPackageModal({
   availableRuntimes?: string[]
   paramsSchema?: Record<string, unknown>
   runtimeStatus?: Record<string, RuntimeReadiness>
+  installedNodes?: CatalogInstalledNode[]
+  onDeployed?: () => void
   onInstallDocker?: () => void
   onClose: () => void
 }) {
@@ -528,6 +542,7 @@ export default function DeployPackageModal({
         return
       }
       setResults(res.data.tasks ?? [])
+      onDeployed?.()
       message.success('部署任务已下发，可点击下方任务链接查看实时日志')
     } catch (err) {
       notifyError(message, err, '部署失败')
@@ -566,6 +581,9 @@ export default function DeployPackageModal({
       setPushResults(list)
       const okCount = list.filter((r) => !r.error).length
       const failCount = list.length - okCount
+      if (okCount > 0) {
+        onDeployed?.()
+      }
       if (failCount === 0) {
         message.success(`已成功推送部署包到 ${okCount} 台主机`)
       } else if (okCount > 0) {
@@ -723,6 +741,71 @@ export default function DeployPackageModal({
         关闭
       </Button>,
     ]
+  }
+
+  const targetVersion = useMemo(() => {
+    if (!packageID) return ''
+    const idx = packageID.indexOf('@')
+    return idx >= 0 ? packageID.slice(idx + 1) : ''
+  }, [packageID])
+
+  const matchedInstalled = useMemo(() => {
+    if (!installedNodes || installedNodes.length === 0) return []
+    let targetIds: Set<string>
+    if (deliveryMode === 'push_bundle') {
+      targetIds = new Set(pushSelectedNodes)
+    } else if (targetMode === 'nodes') {
+      targetIds = new Set(selectedNodes)
+    } else {
+      const g = group.trim()
+      if (!g) return []
+      targetIds = new Set(nodes.filter((n) => n.group === g).map((n) => n.id))
+    }
+    if (targetIds.size === 0) return []
+    return installedNodes.filter((row) => targetIds.has(row.node_id))
+  }, [installedNodes, deliveryMode, pushSelectedNodes, targetMode, selectedNodes, group, nodes])
+
+  const renderInstalledHint = () => {
+    if (matchedInstalled.length === 0) return null
+    return (
+      <Alert
+        type="info"
+        showIcon
+        message={
+          targetVersion
+            ? `所选目标中已有 ${matchedInstalled.length} 条该应用安装记录（本次目标版本 v${targetVersion}）`
+            : `所选目标中已有 ${matchedInstalled.length} 条该应用安装记录`
+        }
+        description={
+          <Space direction="vertical" size={4} style={{ width: '100%' }}>
+            {matchedInstalled.map((row) => {
+              const statusLabel = INSTALLED_STATUS_LABELS[row.status] ?? row.status
+              const sameVersion = targetVersion && row.version === targetVersion
+              return (
+                <div key={`${row.node_id}-${row.instance}`} style={{ fontSize: 12 }}>
+                  <Typography.Text strong>{row.hostname || row.node_id.slice(0, 8)}</Typography.Text>
+                  {' · 实例 '}
+                  <Typography.Text code>{row.instance}</Typography.Text>
+                  {' · 当前版本 '}
+                  <Tag style={{ margin: '0 4px' }}>v{row.version || '-'}</Tag>
+                  <Tag color={row.status === 'running' ? 'success' : row.status === 'pushed' ? 'cyan' : 'default'} style={{ margin: 0 }}>
+                    {statusLabel}
+                  </Tag>
+                  {targetVersion && (
+                    <Typography.Text type="secondary" style={{ marginLeft: 6 }}>
+                      {sameVersion ? '（同版本重部署）' : `（将升级至 v${targetVersion}）`}
+                    </Typography.Text>
+                  )}
+                </div>
+              )
+            })}
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              保持相同实例名将原地覆盖/升级并记录上一版本；如需同主机多开，请填写新的实例名。
+            </Typography.Text>
+          </Space>
+        }
+      />
+    )
   }
 
   const renderEphemeralSSHCreds = () => {
@@ -1055,6 +1138,7 @@ export default function DeployPackageModal({
               </Col>
             </Row>
 
+            {renderInstalledHint()}
             {renderEphemeralSSHCreds()}
 
             {(scope === 'instance' || !scope) && (
@@ -1319,6 +1403,7 @@ export default function DeployPackageModal({
               </Col>
             </Row>
 
+            {renderInstalledHint()}
             {renderEphemeralSSHCreds()}
             {renderParamsEditor()}
 

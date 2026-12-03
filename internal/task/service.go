@@ -250,6 +250,13 @@ func (s *Service) IngestEvents(nodeID string, evs []*agentv1.TaskEvent) error {
 		if isTerminal(status) {
 			// The task is finished: bound the in-memory plaintext lifetime.
 			s.clearTaskSecrets(t.ID)
+			if t.Instance != "" {
+				depStatus := store.DeploymentNodeStatusFailed
+				if status == store.TaskStatusSucceeded {
+					depStatus = store.DeploymentNodeStatusRunning
+				}
+				_ = s.store.UpdateDeploymentNodeStatusIfDeploying(ctx, t.Instance, t.NodeID, depStatus, time.Now())
+			}
 		}
 	}
 	return nil

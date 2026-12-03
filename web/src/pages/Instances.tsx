@@ -63,12 +63,14 @@ const nodeStatusMeta: Record<string, { label: string; color: string }> = {
   pending: { label: '等待中', color: 'default' },
   deploying: { label: '部署中', color: 'processing' },
   running: { label: '运行中', color: 'success' },
+  pushed: { label: '已推送包', color: 'cyan' },
   failed: { label: '失败', color: 'error' },
   rolled_back: { label: '已回滚', color: 'warning' },
 }
 
 const statusFilterOptions = [
   { value: 'running', label: '运行中' },
+  { value: 'pushed', label: '已推送包' },
   { value: 'deploying', label: '部署中' },
   { value: 'failed', label: '失败' },
   { value: 'rolled_back', label: '已回滚' },
@@ -92,11 +94,19 @@ export function aggregateStatus(dep: DeploymentView): { key: string; label: stri
   const failed = count('failed')
   const rolledBack = count('rolled_back')
   const pending = count('pending')
+  const pushed = count('pushed')
   if (deploying > 0) return { key: 'deploying', label: `部署中 ${deploying}/${ns.length}`, color: 'processing' }
   if (failed > 0) return { key: 'failed', label: `失败 ${failed}/${ns.length}`, color: 'error' }
   if (rolledBack > 0) return { key: 'rolled_back', label: `已回滚 ${rolledBack}/${ns.length}`, color: 'warning' }
   if (pending > 0) return { key: 'pending', label: `等待中 ${pending}/${ns.length}`, color: 'default' }
   if (count('running') === ns.length) return { key: 'running', label: '运行中', color: 'success' }
+  if (pushed > 0 && count('running') + pushed === ns.length) {
+    return {
+      key: 'pushed',
+      label: pushed === ns.length ? '已推送包' : `已推送 ${pushed}/${ns.length}`,
+      color: 'cyan',
+    }
+  }
   return { key: 'unknown', label: '未知', color: 'default' }
 }
 

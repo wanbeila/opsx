@@ -395,6 +395,17 @@ export interface RuntimeReadiness {
   missing_artifacts?: string[]
 }
 
+export interface CatalogInstalledNode {
+  node_id: string
+  hostname: string
+  instance: string
+  package_id: string
+  version: string
+  previous_version?: string
+  status: string
+  updated_at: string
+}
+
 export interface CatalogItem {
   package_id: string
   name: string
@@ -411,6 +422,7 @@ export interface CatalogItem {
   recommended: string
   params?: Record<string, unknown>
   runtime_status?: Record<string, RuntimeReadiness>
+  installed_nodes?: CatalogInstalledNode[]
 }
 
 export function listCatalog(arch?: string) {
@@ -1140,6 +1152,25 @@ export function getNodeFacts(id: string) {
 export function getNodeFactsHistory(id: string) {
   return client.get<{ history: { changed_at: string; facts: FactsView }[] }>(
     `/nodes/${encodeURIComponent(id)}/facts-history`,
+  )
+}
+
+export interface NodeInstalledAppView {
+  deployment_id: string
+  instance: string
+  package_id: string
+  app_name: string
+  current_version: string
+  previous_version?: string
+  runtime: string
+  status: string
+  release_dir?: string
+  updated_at: string
+}
+
+export function listNodeInstalledApps(id: string) {
+  return client.get<{ apps: NodeInstalledAppView[] }>(
+    `/nodes/${encodeURIComponent(id)}/installed-apps`,
   )
 }
 

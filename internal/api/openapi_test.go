@@ -74,6 +74,7 @@ func TestOpenAPISpecCoversAllRoutes(t *testing.T) {
 		{http.MethodGet, "/api/v1/nodes"},
 		{http.MethodPost, "/api/v1/nodes/ssh"},
 		{http.MethodGet, "/api/v1/nodes/{id}"},
+		{http.MethodGet, "/api/v1/nodes/{id}/installed-apps"},
 		{http.MethodPut, "/api/v1/nodes/{id}/ssh"},
 		{http.MethodPost, "/api/v1/nodes/{id}/test-ssh"},
 		{http.MethodPost, "/api/v1/nodes/{id}/install-agent"},

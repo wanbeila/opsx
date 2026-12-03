@@ -23,6 +23,7 @@ import {
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Typography,
   Upload,
   message,
@@ -36,6 +37,7 @@ import {
   listCatalog,
   listStoreSubmissions,
   notifyError,
+  type CatalogInstalledNode,
   type CatalogItem,
   type OfflineImportResult,
   type RuntimeReadiness,
@@ -73,6 +75,64 @@ const SUBMISSION_STATUS: Record<string, { label: string; color: string }> = {
   pending_review: { label: '待审核', color: 'processing' },
   approved: { label: '已上架', color: 'success' },
   rejected: { label: '已驳回', color: 'error' },
+}
+
+const INSTALLED_STATUS_LABELS: Record<string, string> = {
+  running: '运行中',
+  deploying: '部署中',
+  pushed: '已推送包',
+  failed: '失败',
+  rolled_back: '已回滚',
+  pending: '等待中',
+}
+
+function parseVersionSegments(ver: string): number[] {
+  const clean = ver.trim().replace(/^v/i, '').split(/[-+]/)[0] ?? ''
+  if (!clean) return []
+  return clean.split('.').map((seg) => {
+    const n = Number.parseInt(seg, 10)
+    return Number.isFinite(n) ? n : 0
+  })
+}
+
+function compareVersionDesc(a: string, b: string): number {
+  const pa = parseVersionSegments(a)
+  const pb = parseVersionSegments(b)
+  const len = Math.max(pa.length, pb.length)
+  for (let i = 0; i < len; i++) {
+    const na = pa[i] ?? 0
+    const nb = pb[i] ?? 0
+    if (na !== nb) return nb - na
+  }
+  return b.localeCompare(a)
+}
+
+function bumpPatchVersion(ver: string): string {
+  const trimmed = ver.trim().replace(/^v/i, '')
+  const m = /^(\d+)\.(\d+)\.(\d+)(.*)$/.exec(trimmed)
+  if (m) {
+    return `${m[1]}.${m[2]}.${Number(m[3]) + 1}`
+  }
+  const m2 = /^(\d+)\.(\d+)$/.exec(trimmed)
+  if (m2) {
+    return `${m2[1]}.${m2[2]}.1`
+  }
+  return trimmed ? `${trimmed}.1` : '1.0.1'
+}
+
+function extractSchemaDefaults(params?: Record<string, unknown>): {
+  image?: string
+  port?: number
+  dataDir?: string
+} {
+  if (!params || typeof params !== 'object') return {}
+  const props = (params as { properties?: Record<string, { default?: unknown }> }).properties
+  if (!props || typeof props !== 'object') return {}
+  const image = typeof props.image?.default === 'string' ? props.image.default : undefined
+  const rawPort = props.port?.default ?? props.http_port?.default ?? props.host_port?.default
+  const port = typeof rawPort === 'number' && Number.isFinite(rawPort) ? rawPort : undefined
+  const dataDir = typeof props.data_dir?.default === 'string' ? props.data_dir.default : undefined
+  return { image, port, dataDir }
 }
 
 function runtimeTagText(rt: string, status?: RuntimeReadiness): { text: string; color: string } {
@@ -137,6 +197,7 @@ export default function Catalog() {
   const [install, setInstall] = useState<CatalogItem | null>(null)
   const [editPackageId, setEditPackageId] = useState<string | null>(null)
   const [detailApp, setDetailApp] = useState<CatalogItem | null>(null)
+  const [selectedVersionByApp, setSelectedVersionByApp] = useState<Record<string, string>>({})
 
   const [submissions, setSubmissions] = useState<StoreSubmissionView[]>([])
   const [subFilter, setSubFilter] = useState<string>('pending_review')
@@ -144,6 +205,7 @@ export default function Catalog() {
   const [reviewId, setReviewId] = useState<string | null>(null)
 
   const [createOpen, setCreateOpen] = useState(false)
+  const [submitModalTitle, setSubmitModalTitle] = useState('提交 Docker Compose 应用进入人工审核')
   const [creating, setCreating] = useState(false)
 
   const [tokenName, setTokenName] = useState('team-app-publisher')
@@ -200,6 +262,8 @@ export default function Catalog() {
     [submissions],
   )
 
+  const totalAppCount = useMemo(() => new Set(items.map((i) => i.name)).size, [items])
+
   const filteredApps = useMemo(() => {
     const q = keyword.trim().toLowerCase()
     return items.filter((it) => {
@@ -213,12 +277,27 @@ export default function Catalog() {
     })
   }, [items, category, keyword])
 
+  const groupedApps = useMemo(() => {
+    const byName = new Map<string, CatalogItem[]>()
+    for (const item of filteredApps) {
+      const list = byName.get(item.name)
+      if (list) list.push(item)
+      else byName.set(item.name, [item])
+    }
+    return Array.from(byName.entries()).map(([name, versions]) => {
+      const sorted = [...versions].sort((a, b) => compareVersionDesc(a.version, b.version))
+      const installedNodes: CatalogInstalledNode[] = sorted[0]?.installed_nodes ?? []
+      return { name, versions: sorted, installedNodes }
+    })
+  }, [filteredApps])
+
   const filteredSubmissions = useMemo(() => {
     if (subFilter === 'all') return submissions
     return submissions.filter((s) => s.status === subFilter)
   }, [submissions, subFilter])
 
   const openSubmitApp = () => {
+    setSubmitModalTitle('提交 Docker Compose 应用进入人工审核')
     form.setFieldsValue({
       name: '',
       version: '1.0.0',
@@ -231,6 +310,34 @@ export default function Catalog() {
       host_port: 8080,
       container_port: 8080,
       data_dir: '',
+      container_data: '',
+      env_text: '',
+      compose_yaml: '',
+    })
+    setCreateOpen(true)
+  }
+
+  const openNewVersion = (base: CatalogItem) => {
+    const defaults = extractSchemaDefaults(base.params)
+    const suggestedVer = bumpPatchVersion(base.version)
+    let suggestedImage = defaults.image ?? ''
+    if (suggestedImage && base.version && suggestedImage.endsWith(`:${base.version}`)) {
+      suggestedImage = `${suggestedImage.slice(0, -base.version.length)}${suggestedVer}`
+    }
+    const validCategories = new Set(['app', 'web', 'database', 'cache'])
+    setSubmitModalTitle(`发布新版本：${base.title || base.name}（基于 v${base.version}）`)
+    form.setFieldsValue({
+      name: base.name,
+      version: suggestedVer,
+      title: base.title || '',
+      description: base.description || '',
+      release_notes: '',
+      image: suggestedImage,
+      category: base.category && validCategories.has(base.category) ? base.category : 'app',
+      platforms: base.platforms && base.platforms.length > 0 ? base.platforms : ['linux/amd64', 'linux/arm64'],
+      host_port: defaults.port,
+      container_port: defaults.port,
+      data_dir: defaults.dataDir || '',
       container_data: '',
       env_text: '',
       compose_yaml: '',
@@ -523,7 +630,10 @@ opsx store status`
         items={[
           {
             key: 'apps',
-            label: `已上架应用（${items.length}）`,
+            label:
+              totalAppCount === items.length
+                ? `已上架应用（${totalAppCount}）`
+                : `已上架应用（${totalAppCount} 应用 · ${items.length} 版本）`,
             children: (
               <>
                 <div
@@ -570,7 +680,7 @@ opsx store status`
                   <div style={{ textAlign: 'center', padding: '64px 0' }}>
                     <Spin />
                   </div>
-                ) : filteredApps.length === 0 ? (
+                ) : groupedApps.length === 0 ? (
                   <Empty description="当前筛选条件下暂无应用" style={{ padding: '48px 0' }}>
                     <Button type="primary" onClick={openSubmitApp}>
                       提交新应用
@@ -578,28 +688,52 @@ opsx store status`
                   </Empty>
                 ) : (
                   <Row gutter={[16, 16]}>
-                    {filteredApps.map((item) => {
+                    {groupedApps.map((group) => {
+                      const selectedId = selectedVersionByApp[group.name]
+                      const item =
+                        group.versions.find((v) => v.package_id === selectedId) ?? group.versions[0]
                       const cat = CATEGORY_LABELS[item.category || 'app'] ?? CATEGORY_LABELS.app
                       const trust = TRUST_LABELS[item.trust || 'unsigned'] ?? TRUST_LABELS.unsigned
                       const anyReady =
                         !item.runtime_status ||
                         Object.values(item.runtime_status).some((s) => s.ready)
+                      const uniqueInstalledHosts = new Set(group.installedNodes.map((n) => n.node_id)).size
                       return (
-                        <Col xs={24} md={12} xl={8} key={item.package_id}>
+                        <Col xs={24} md={12} xl={8} key={group.name}>
                           <Card
                             style={{ height: '100%', display: 'flex', flexDirection: 'column', borderRadius: 8 }}
                             styles={{ body: { flex: 1, display: 'flex', flexDirection: 'column', gap: 10 } }}
                           >
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                              <div>
-                                <Space size={6} wrap>
+                              <div style={{ minWidth: 0 }}>
+                                <Space size={6} wrap align="center">
                                   <Typography.Text strong style={{ fontSize: 16 }}>
                                     {item.title || item.name}
                                   </Typography.Text>
-                                  <Tag style={{ margin: 0 }}>v{item.version}</Tag>
+                                  {group.versions.length > 1 ? (
+                                    <Select
+                                      size="small"
+                                      value={item.package_id}
+                                      style={{ minWidth: 112 }}
+                                      popupMatchSelectWidth={false}
+                                      onChange={(pkgId) =>
+                                        setSelectedVersionByApp((prev) => ({
+                                          ...prev,
+                                          [group.name]: pkgId,
+                                        }))
+                                      }
+                                      options={group.versions.map((v, idx) => ({
+                                        value: v.package_id,
+                                        label: idx === 0 ? `v${v.version} (最新)` : `v${v.version}`,
+                                      }))}
+                                    />
+                                  ) : (
+                                    <Tag style={{ margin: 0 }}>v{item.version}</Tag>
+                                  )}
                                 </Space>
                                 <div style={{ fontSize: 12, color: '#9ca3af', fontFamily: 'monospace', marginTop: 2 }}>
                                   {item.name}
+                                  {group.versions.length > 1 && ` · 共 ${group.versions.length} 个版本`}
                                 </div>
                               </div>
                               <Space size={4}>
@@ -621,6 +755,28 @@ opsx store status`
                                   </Tag>
                                 )
                               })}
+                              {uniqueInstalledHosts > 0 && (
+                                <Tooltip
+                                  title={
+                                    <div style={{ fontSize: 12 }}>
+                                      {group.installedNodes.map((n) => (
+                                        <div key={`${n.node_id}-${n.instance}`}>
+                                          {n.hostname || n.node_id.slice(0, 8)} · {n.instance} · v{n.version || '-'}（
+                                          {INSTALLED_STATUS_LABELS[n.status] ?? n.status}）
+                                        </div>
+                                      ))}
+                                    </div>
+                                  }
+                                >
+                                  <Tag
+                                    color="blue"
+                                    style={{ margin: 0, cursor: 'pointer' }}
+                                    onClick={() => navigate('/instances')}
+                                  >
+                                    已装 {uniqueInstalledHosts} 台
+                                  </Tag>
+                                </Tooltip>
+                              )}
                             </Space>
 
                             <div
@@ -630,12 +786,13 @@ opsx store status`
                                 alignItems: 'center',
                                 paddingTop: 8,
                                 borderTop: '1px solid #f3f4f6',
+                                gap: 8,
                               }}
                             >
                               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                                 {(item.platforms ?? []).map((p) => p.replace('linux/', '')).join(' / ') || '通用'}
                               </Typography.Text>
-                              <Space size={6}>
+                              <Space size={6} wrap>
                                 {item.readme && (
                                   <Button size="small" onClick={() => setDetailApp(item)}>
                                     说明
@@ -644,13 +801,16 @@ opsx store status`
                                 <Button size="small" onClick={() => setEditPackageId(item.package_id)}>
                                   编辑
                                 </Button>
+                                <Button size="small" onClick={() => openNewVersion(item)}>
+                                  发新版
+                                </Button>
                                 <Button
                                   type="primary"
                                   size="small"
                                   disabled={!anyReady}
                                   onClick={() => setInstall(item)}
                                 >
-                                  安装
+                                  {uniqueInstalledHosts > 0 ? '安装 / 升级' : '安装'}
                                 </Button>
                               </Space>
                             </div>
@@ -1054,6 +1214,8 @@ opsx store status`
         availableRuntimes={install?.runtimes}
         paramsSchema={install?.params}
         runtimeStatus={install?.runtime_status}
+        installedNodes={install?.installed_nodes}
+        onDeployed={() => void refresh(arch)}
         onInstallDocker={handleInstallDocker}
         onClose={() => setInstall(null)}
       />
@@ -1100,7 +1262,7 @@ opsx store status`
       </Modal>
 
       <Modal
-        title="提交 Docker Compose 应用进入人工审核"
+        title={submitModalTitle}
         open={createOpen}
         width={680}
         onCancel={() => setCreateOpen(false)}

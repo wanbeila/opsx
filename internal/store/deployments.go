@@ -33,7 +33,22 @@ const (
 	DeploymentNodeStatusRunning    = "running"
 	DeploymentNodeStatusFailed     = "failed"
 	DeploymentNodeStatusRolledBack = "rolled_back"
+	DeploymentNodeStatusPushed     = "pushed"
 )
+
+// NodeInstalledApp is one application instance installed or pushed onto a node.
+type NodeInstalledApp struct {
+	DeploymentID    string
+	Instance        string
+	PackageID       string
+	AppName         string
+	CurrentVersion  string
+	PreviousVersion string
+	Runtime         string
+	Status          string
+	ReleaseDir      string
+	UpdatedAt       time.Time
+}
 
 // DeploymentRecord is a deployment instance binding one package to a set
 // of target nodes. Targets, Values, Bind and Rollout hold the JSON
@@ -124,6 +139,29 @@ func (s *Store) GetDeployment(ctx context.Context, id string) (DeploymentRecord,
 		return DeploymentRecord{}, fmt.Errorf("store: get deployment %q: %w", id, err)
 	}
 	return d, nil
+}
+
+// GetDeploymentByName returns the deployment with the given unique instance
+// name, or ErrNotFound.
+func (s *Store) GetDeploymentByName(ctx context.Context, name string) (DeploymentRecord, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+deploymentColumns+` FROM deployments WHERE name = ?`, name)
+	d, err := scanDeployment(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeploymentRecord{}, ErrNotFound
+	}
+	if err != nil {
+		return DeploymentRecord{}, fmt.Errorf("store: get deployment by name %q: %w", name, err)
+	}
+	return d, nil
+}
+
+// UpdateDeploymentTargets updates the JSON targets column of a deployment and
+// refreshes updated_at.
+func (s *Store) UpdateDeploymentTargets(ctx context.Context, id, targets string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE deployments SET targets = ?, updated_at = ? WHERE id = ?`,
+		targets, time.Now().UnixMilli(), id)
+	return checkUpdated(res, err, "update deployment targets", id)
 }
 
 // ListDeployments returns all deployments ordered newest first (ties
@@ -280,6 +318,112 @@ func (s *Store) ListDeploymentNodesByStatus(ctx context.Context, status string) 
 		return nil, fmt.Errorf("store: list deployment nodes status %q: %w", status, err)
 	}
 	return nodes, nil
+}
+
+// ListNodeInstalledApps returns all deployed/pushed application instances on a
+// given node, ordered most recently updated first.
+func (s *Store) ListNodeInstalledApps(ctx context.Context, nodeID string) ([]NodeInstalledApp, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT dn.deployment_id, d.name, d.package_id, COALESCE(p.name, d.name),
+		       dn.current_version, dn.previous_version, d.runtime, dn.status,
+		       dn.release_dir, dn.updated_at
+		  FROM deployment_nodes dn
+		  JOIN deployments d ON d.id = dn.deployment_id
+		  LEFT JOIN packages p ON p.id = d.package_id
+		 WHERE dn.node_id = ?
+		 ORDER BY dn.updated_at DESC, d.name`, nodeID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list node installed apps %q: %w", nodeID, err)
+	}
+	defer rows.Close()
+	out := make([]NodeInstalledApp, 0)
+	for rows.Next() {
+		var item NodeInstalledApp
+		var updatedAt int64
+		if err := rows.Scan(
+			&item.DeploymentID, &item.Instance, &item.PackageID, &item.AppName,
+			&item.CurrentVersion, &item.PreviousVersion, &item.Runtime, &item.Status,
+			&item.ReleaseDir, &updatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan node installed app: %w", err)
+		}
+		item.UpdatedAt = time.UnixMilli(updatedAt)
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list node installed apps %q: %w", nodeID, err)
+	}
+	return out, nil
+}
+
+// ListAllInstalledApps returns all (node, deployment) installed records across
+// the fleet for catalog summary aggregation.
+func (s *Store) ListAllInstalledApps(ctx context.Context) ([]struct {
+	NodeID   string
+	Hostname string
+	NodeInstalledApp
+}, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT dn.node_id, COALESCE(n.hostname, dn.node_id),
+		       dn.deployment_id, d.name, d.package_id, COALESCE(p.name, d.name),
+		       dn.current_version, dn.previous_version, d.runtime, dn.status,
+		       dn.release_dir, dn.updated_at
+		  FROM deployment_nodes dn
+		  JOIN deployments d ON d.id = dn.deployment_id
+		  LEFT JOIN packages p ON p.id = d.package_id
+		  LEFT JOIN nodes n ON n.id = dn.node_id
+		 ORDER BY dn.updated_at DESC, dn.node_id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list all installed apps: %w", err)
+	}
+	defer rows.Close()
+	out := make([]struct {
+		NodeID   string
+		Hostname string
+		NodeInstalledApp
+	}, 0)
+	for rows.Next() {
+		var row struct {
+			NodeID   string
+			Hostname string
+			NodeInstalledApp
+		}
+		var updatedAt int64
+		if err := rows.Scan(
+			&row.NodeID, &row.Hostname,
+			&row.DeploymentID, &row.Instance, &row.PackageID, &row.AppName,
+			&row.CurrentVersion, &row.PreviousVersion, &row.Runtime, &row.Status,
+			&row.ReleaseDir, &updatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan installed app: %w", err)
+		}
+		row.UpdatedAt = time.UnixMilli(updatedAt)
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list all installed apps: %w", err)
+	}
+	return out, nil
+}
+
+// UpdateDeploymentNodeStatusIfDeploying updates a node's rollout status for
+// the named deployment when it is currently in "deploying" state. Used when a
+// background deploy task completes asynchronously.
+func (s *Store) UpdateDeploymentNodeStatusIfDeploying(ctx context.Context, instanceName, nodeID, nextStatus string, now time.Time) error {
+	if instanceName == "" || nodeID == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE deployment_nodes
+		   SET status = ?, updated_at = ?
+		 WHERE node_id = ?
+		   AND status = ?
+		   AND deployment_id IN (SELECT id FROM deployments WHERE name = ?)`,
+		nextStatus, now.UnixMilli(), nodeID, DeploymentNodeStatusDeploying, instanceName)
+	if err != nil {
+		return fmt.Errorf("store: update deployment node status %q/%q: %w", instanceName, nodeID, err)
+	}
+	return nil
 }
 
 // scanDeployment decodes one deployments row. It accepts both *sql.Row

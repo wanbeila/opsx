@@ -201,6 +201,50 @@ func deleteNodeHandler(st *store.Store) http.HandlerFunc {
 	}
 }
 
+// nodeInstalledAppView is the JSON representation of one application instance
+// installed or pushed onto a node.
+type nodeInstalledAppView struct {
+	DeploymentID    string    `json:"deployment_id"`
+	Instance        string    `json:"instance"`
+	PackageID       string    `json:"package_id"`
+	AppName         string    `json:"app_name"`
+	CurrentVersion  string    `json:"current_version"`
+	PreviousVersion string    `json:"previous_version,omitempty"`
+	Runtime         string    `json:"runtime"`
+	Status          string    `json:"status"`
+	ReleaseDir      string    `json:"release_dir,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// nodeInstalledAppsHandler serves GET /api/v1/nodes/{id}/installed-apps.
+func nodeInstalledAppsHandler(st *store.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id := chi.URLParam(r, "id")
+		apps, err := st.ListNodeInstalledApps(r.Context(), id)
+		if err != nil {
+			slog.Error("api: list node installed apps", "node_id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		views := make([]nodeInstalledAppView, 0, len(apps))
+		for _, a := range apps {
+			views = append(views, nodeInstalledAppView{
+				DeploymentID:    a.DeploymentID,
+				Instance:        a.Instance,
+				PackageID:       a.PackageID,
+				AppName:         a.AppName,
+				CurrentVersion:  a.CurrentVersion,
+				PreviousVersion: a.PreviousVersion,
+				Runtime:         a.Runtime,
+				Status:          a.Status,
+				ReleaseDir:      a.ReleaseDir,
+				UpdatedAt:       a.UpdatedAt,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"apps": views})
+	}
+}
+
 // hideOutOfScope writes 404 when group is outside the session user's
 // scope. It returns false when the response is already written.
 func hideOutOfScope(w http.ResponseWriter, r *http.Request, st *store.Store, group string) bool {

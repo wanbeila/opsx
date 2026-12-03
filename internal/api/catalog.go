@@ -34,6 +34,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/catalog"
 	"github.com/suaniao-tech/opsx/internal/deploy"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
@@ -48,22 +49,34 @@ type runtimeReadiness struct {
 	MissingArtifacts []string `json:"missing_artifacts,omitempty"`
 }
 
+type catalogInstalledNodeView struct {
+	NodeID          string    `json:"node_id"`
+	Hostname        string    `json:"hostname"`
+	Instance        string    `json:"instance"`
+	PackageID       string    `json:"package_id"`
+	Version         string    `json:"version"`
+	PreviousVersion string    `json:"previous_version,omitempty"`
+	Status          string    `json:"status"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
 type catalogItem struct {
-	PackageID     string                      `json:"package_id"`
-	Name          string                      `json:"name"`
-	Version       string                      `json:"version"`
-	Title         string                      `json:"title"`
-	Category      string                      `json:"category"`
-	Description   string                      `json:"description"`
-	Readme        string                      `json:"readme,omitempty"`
-	Platforms     []string                    `json:"platforms"`
-	Provides      []string                    `json:"provides"`
-	Scope         string                      `json:"scope"`
-	Trust         string                      `json:"trust"`
-	Runtimes      []string                    `json:"runtimes"`
-	Recommended   string                      `json:"recommended"`
-	Params        map[string]any              `json:"params,omitempty"`
-	RuntimeStatus map[string]runtimeReadiness `json:"runtime_status,omitempty"`
+	PackageID      string                      `json:"package_id"`
+	Name           string                      `json:"name"`
+	Version        string                      `json:"version"`
+	Title          string                      `json:"title"`
+	Category       string                      `json:"category"`
+	Description    string                      `json:"description"`
+	Readme         string                      `json:"readme,omitempty"`
+	Platforms      []string                    `json:"platforms"`
+	Provides       []string                    `json:"provides"`
+	Scope          string                      `json:"scope"`
+	Trust          string                      `json:"trust"`
+	Runtimes       []string                    `json:"runtimes"`
+	Recommended    string                      `json:"recommended"`
+	Params         map[string]any              `json:"params,omitempty"`
+	RuntimeStatus  map[string]runtimeReadiness `json:"runtime_status,omitempty"`
+	InstalledNodes []catalogInstalledNodeView  `json:"installed_nodes,omitempty"`
 }
 
 type builtinAppMeta struct {
@@ -118,6 +131,36 @@ func catalogHandler(st *store.Store) http.HandlerFunc {
 				if _, exists := approvedMeta[sub.PackageID]; !exists {
 					approvedMeta[sub.PackageID] = sub
 				}
+			}
+		}
+		installedByApp := map[string][]catalogInstalledNodeView{}
+		if allInst, ierr := st.ListAllInstalledApps(r.Context()); ierr == nil && len(allInst) > 0 {
+			allowedNodes := map[string]bool{}
+			filterByNode := false
+			if user, ok := loadActionUser(w, r, st); !ok {
+				return
+			} else if nodes, nerr := st.ListNodes(r.Context()); nerr == nil {
+				filterByNode = true
+				for _, n := range nodes {
+					if authz.ScopeAllows(user.Role, user.Scope, authz.Resource{Group: n.Group}) {
+						allowedNodes[n.ID] = true
+					}
+				}
+			}
+			for _, row := range allInst {
+				if filterByNode && !allowedNodes[row.NodeID] {
+					continue
+				}
+				installedByApp[row.AppName] = append(installedByApp[row.AppName], catalogInstalledNodeView{
+					NodeID:          row.NodeID,
+					Hostname:        row.Hostname,
+					Instance:        row.Instance,
+					PackageID:       row.PackageID,
+					Version:         row.CurrentVersion,
+					PreviousVersion: row.PreviousVersion,
+					Status:          row.Status,
+					UpdatedAt:       row.UpdatedAt,
+				})
 			}
 		}
 		items := make([]catalogItem, 0, len(pkgs))
@@ -177,21 +220,22 @@ func catalogHandler(st *store.Store) http.HandlerFunc {
 				provides = []string{}
 			}
 			items = append(items, catalogItem{
-				PackageID:     rec.ID,
-				Name:          rec.Name,
-				Version:       rec.Version,
-				Title:         meta.Title,
-				Category:      meta.Category,
-				Description:   meta.Description,
-				Readme:        readme,
-				Platforms:     platforms,
-				Provides:      provides,
-				Scope:         pkg.Scope,
-				Trust:         rec.Trust,
-				Runtimes:      runtimes,
-				Recommended:   recommended,
-				Params:        paramsSchema,
-				RuntimeStatus: status,
+				PackageID:      rec.ID,
+				Name:           rec.Name,
+				Version:        rec.Version,
+				Title:          meta.Title,
+				Category:       meta.Category,
+				Description:    meta.Description,
+				Readme:         readme,
+				Platforms:      platforms,
+				Provides:       provides,
+				Scope:          pkg.Scope,
+				Trust:          rec.Trust,
+				Runtimes:       runtimes,
+				Recommended:    recommended,
+				Params:         paramsSchema,
+				RuntimeStatus:  status,
+				InstalledNodes: installedByApp[rec.Name],
 			})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"catalog": items})

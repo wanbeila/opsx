@@ -269,6 +269,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Post("/agents/upgrade", requireAction(st, "node.write", agentUpgradeHandler(opts.AgentUpgrade)).ServeHTTP)
 		r.Get("/nodes/{id}/facts", requireAction(st, "node.read", requireNodeScope(st, nodeFactsHandler(st))).ServeHTTP)
 		r.Get("/nodes/{id}/facts-history", requireAction(st, "node.read", requireNodeScope(st, nodeFactsHistoryHandler(st))).ServeHTTP)
+		r.Get("/nodes/{id}/installed-apps", requireAction(st, "node.read", requireNodeScope(st, nodeInstalledAppsHandler(st))).ServeHTTP)
 		// SSE log stream: GET is CSRF-exempt; the handler forwards the
 		// node's TailLogs stream and stores nothing.
 		r.Get("/nodes/{id}/logs", requireAction(st, "node.read", requireNodeScope(st, logsHandler(opts.Sessions))).ServeHTTP)

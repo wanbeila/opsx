@@ -246,3 +246,72 @@ func TestCatalogAppGetAndUpdate(t *testing.T) {
 	h.ServeHTTP(bw, breq)
 	require.Equal(t, http.StatusBadRequest, bw.Code)
 }
+
+func TestCatalogInstalledAppsLedgerAndNodeEndpoint(t *testing.T) {
+	st := openTestStore(t)
+	require.NoError(t, builtin.Register(t.Context(), st))
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true})
+	sess := newSession(t, st)
+	createTestNode(t, st, testAPINode("node-1", store.StatusOnline, "prod"))
+
+	// Create two versions of the same custom app in catalog.
+	for _, ver := range []string{"1.0.0", "1.1.0"} {
+		payload, _ := json.Marshal(map[string]any{
+			"name":           "billing-api",
+			"version":        ver,
+			"image":          "swr.cn-north-4.myhuaweicloud.com/team/billing-api:" + ver,
+			"category":       "app",
+			"host_port":      18090,
+			"container_port": 8080,
+		})
+		req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/catalog/apps", bytes.NewReader(payload)), sess)
+		withCSRF(req, newCSRFToken(t))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	}
+
+	// Simulate initial install v1.0.0 then upgrade to v1.1.0 via recordInstalledApp.
+	dp1, _, err := loadDeployPackage(t.Context(), st, "billing-api-1.0.0-1")
+	require.NoError(t, err)
+	recordInstalledApp(t.Context(), st, "billing-prod", dp1, "node-1", "compose", "/opt/apps/billing-prod", store.DeploymentNodeStatusRunning)
+
+	dp2, _, err := loadDeployPackage(t.Context(), st, "billing-api-1.1.0-1")
+	require.NoError(t, err)
+	recordInstalledApp(t.Context(), st, "billing-prod", dp2, "node-1", "compose", "/opt/apps/billing-prod", store.DeploymentNodeStatusRunning)
+
+	// 1. GET /api/v1/nodes/node-1/installed-apps reports current v1.1.0 and previous v1.0.0.
+	nreq := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/nodes/node-1/installed-apps", nil), sess)
+	nw := httptest.NewRecorder()
+	h.ServeHTTP(nw, nreq)
+	require.Equal(t, http.StatusOK, nw.Code, nw.Body.String())
+	var nbody struct {
+		Apps []nodeInstalledAppView `json:"apps"`
+	}
+	require.NoError(t, json.Unmarshal(nw.Body.Bytes(), &nbody))
+	require.Len(t, nbody.Apps, 1)
+	require.Equal(t, "billing-prod", nbody.Apps[0].Instance)
+	require.Equal(t, "billing-api", nbody.Apps[0].AppName)
+	require.Equal(t, "1.1.0", nbody.Apps[0].CurrentVersion)
+	require.Equal(t, "1.0.0", nbody.Apps[0].PreviousVersion)
+	require.Equal(t, store.DeploymentNodeStatusRunning, nbody.Apps[0].Status)
+
+	// 2. GET /api/v1/catalog includes installed_nodes on billing-api items.
+	creq := withSession(httptest.NewRequest(http.MethodGet, "/api/v1/catalog?arch=amd64", nil), sess)
+	cw := httptest.NewRecorder()
+	h.ServeHTTP(cw, creq)
+	require.Equal(t, http.StatusOK, cw.Code)
+	var cbody struct {
+		Catalog []catalogItem `json:"catalog"`
+	}
+	require.NoError(t, json.Unmarshal(cw.Body.Bytes(), &cbody))
+	found := 0
+	for _, it := range cbody.Catalog {
+		if it.Name == "billing-api" {
+			found++
+			require.Len(t, it.InstalledNodes, 1)
+			require.Equal(t, "1.1.0", it.InstalledNodes[0].Version)
+		}
+	}
+	require.Equal(t, 2, found)
+}

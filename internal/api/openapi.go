@@ -3863,6 +3863,21 @@ const openAPISpec = `{
         }
       }
     },
+    "/api/v1/nodes/{id}/installed-apps": {
+      "get": {
+        "tags": ["nodes"],
+        "summary": "查询节点已安装或已推送的应用实例及版本清单",
+        "operationId": "listNodeInstalledApps",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "{ apps: [...] }" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
     "/api/v1/backup": {
       "post": {
         "tags": ["backup"],

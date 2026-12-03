@@ -42,6 +42,7 @@ import {
   getNodeFactsHistory,
   getSettings,
   installNodeAgent,
+  listNodeInstalledApps,
   notifyError,
   queryMetricsRange,
   testSSHNode,
@@ -52,6 +53,7 @@ import {
   type InstallNodeAgentRequest,
   type NicView,
   type NodeDetail as NodeDetailType,
+  type NodeInstalledAppView,
   type RangeQueryResponse,
   type SSHOneShotCredentials,
   type UpsertSSHNodeRequest,
@@ -213,24 +215,39 @@ function CenterSpin() {
 
 // ---- 概览 ----
 
+const INSTALLED_APP_STATUS: Record<string, { label: string; color: string }> = {
+  running: { label: '运行中', color: 'success' },
+  deploying: { label: '部署中', color: 'processing' },
+  pushed: { label: '已推送包', color: 'cyan' },
+  failed: { label: '失败', color: 'error' },
+  rolled_back: { label: '已回滚', color: 'warning' },
+  pending: { label: '等待中', color: 'default' },
+}
+
 function OverviewTab({
   node,
   facts,
+  installedApps,
   cpuPoints,
   memPoints,
   loadLatest,
   metricsDisabled,
   rangeIdx,
   onRangeChange,
+  onGoCatalog,
+  onGoInstances,
 }: {
   node: NodeDetailType
   facts: FactsView | null
+  installedApps: NodeInstalledAppView[]
   cpuPoints: ChartPoint[]
   memPoints: ChartPoint[]
   loadLatest: number | null
   metricsDisabled: boolean
   rangeIdx: number
   onRangeChange: (idx: number) => void
+  onGoCatalog: () => void
+  onGoInstances: () => void
 }) {
   const rangeLabel = METRIC_TIME_RANGES[rangeIdx]?.label ?? '近 1 小时'
   const cpuLatest = lastValue(cpuPoints)
@@ -442,6 +459,118 @@ function OverviewTab({
             { key: 'created', label: '加入时间', children: formatTime(node.created_at) },
           ]}
         />
+      </Card>
+
+      <Card
+        title={`已安装应用（${installedApps.length}）`}
+        style={{ marginTop: 16 }}
+        extra={
+          <Space size={8}>
+            <Button size="small" onClick={onGoInstances}>
+              应用实例
+            </Button>
+            <Button size="small" type="primary" onClick={onGoCatalog}>
+              前往应用商店
+            </Button>
+          </Space>
+        }
+      >
+        {installedApps.length === 0 ? (
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description="该主机尚未通过应用商店安装或推送任何应用"
+          />
+        ) : (
+          <Table<NodeInstalledAppView>
+            size="small"
+            rowKey={(r) => `${r.deployment_id}-${r.instance}`}
+            pagination={false}
+            dataSource={installedApps}
+            scroll={{ x: 760 }}
+            columns={[
+              {
+                title: '应用',
+                key: 'app',
+                width: 180,
+                render: (_, r) => (
+                  <div>
+                    <Typography.Text strong>{r.app_name || r.package_id}</Typography.Text>
+                    <div style={{ fontSize: 11, color: '#71717a', fontFamily: 'monospace' }}>
+                      {r.package_id}
+                    </div>
+                  </div>
+                ),
+              },
+              {
+                title: '实例名',
+                dataIndex: 'instance',
+                width: 140,
+                render: (v: string) => <Typography.Text code style={{ fontSize: 12 }}>{v}</Typography.Text>,
+              },
+              {
+                title: '已装版本',
+                key: 'version',
+                width: 150,
+                render: (_, r) => (
+                  <Space size={4} wrap>
+                    <Tag color="blue" style={{ margin: 0 }}>
+                      v{r.current_version || '-'}
+                    </Tag>
+                    {r.previous_version && (
+                      <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                        ← v{r.previous_version}
+                      </Typography.Text>
+                    )}
+                  </Space>
+                ),
+              },
+              {
+                title: '运行方式',
+                dataIndex: 'runtime',
+                width: 100,
+                render: (rt: string) => (
+                  <Tag color={rt === 'compose' ? 'geekblue' : 'default'} style={{ margin: 0 }}>
+                    {rt === 'compose' ? 'Docker' : rt || '-'}
+                  </Tag>
+                ),
+              },
+              {
+                title: '状态',
+                dataIndex: 'status',
+                width: 100,
+                render: (st: string) => {
+                  const meta = INSTALLED_APP_STATUS[st] ?? { label: st || '-', color: 'default' }
+                  return (
+                    <Tag color={meta.color} style={{ margin: 0 }}>
+                      {meta.label}
+                    </Tag>
+                  )
+                },
+              },
+              {
+                title: '部署目录',
+                dataIndex: 'release_dir',
+                ellipsis: true,
+                render: (dir?: string) =>
+                  dir ? (
+                    <Typography.Text code style={{ fontSize: 12 }}>
+                      {dir}
+                    </Typography.Text>
+                  ) : (
+                    '-'
+                  ),
+              },
+              {
+                title: '最近更新',
+                dataIndex: 'updated_at',
+                width: 165,
+                render: (v: string) => (
+                  <span style={{ fontSize: 12, color: '#52525b' }}>{formatTime(v)}</span>
+                ),
+              },
+            ]}
+          />
+        )}
       </Card>
 
       {node.ssh?.host && (
@@ -948,6 +1077,7 @@ export default function NodeDetail() {
   const [node, setNode] = useState<NodeDetailType | null>(null)
   const [facts, setFacts] = useState<FactsView | null>(null)
   const [factsMissing, setFactsMissing] = useState(false)
+  const [installedApps, setInstalledApps] = useState<NodeInstalledAppView[]>([])
   const [history, setHistory] = useState<HistoryEntry[] | null>(null)
   const [cpuPoints, setCpuPoints] = useState<ChartPoint[]>([])
   const [memPoints, setMemPoints] = useState<ChartPoint[]>([])
@@ -1043,13 +1173,20 @@ export default function NodeDetail() {
       const memQuery = `100 * (1 - sum(mem_available_bytes${sel}) / sum(mem_total_bytes${sel}))`
       const loadQuery = `load1${sel}`
 
-      const [factsRes, historyRes, cpuRes, memRes, loadRes] = await Promise.allSettled([
+      const [factsRes, historyRes, installedRes, cpuRes, memRes, loadRes] = await Promise.allSettled([
         getNodeFacts(id),
         getNodeFactsHistory(id),
+        listNodeInstalledApps(id),
         queryMetricsRange(cpuQuery, startISO, endISO, range.step),
         queryMetricsRange(memQuery, startISO, endISO, range.step),
         queryMetricsRange(loadQuery, startISO, endISO, range.step),
       ])
+
+      if (installedRes.status === 'fulfilled') {
+        setInstalledApps(installedRes.value.data.apps ?? [])
+      } else if (!quiet) {
+        setInstalledApps([])
+      }
 
       if (factsRes.status === 'fulfilled') {
         setFacts(factsRes.value.data)
@@ -1442,12 +1579,15 @@ export default function NodeDetail() {
               <OverviewTab
                 node={node}
                 facts={facts}
+                installedApps={installedApps}
                 cpuPoints={cpuPoints}
                 memPoints={memPoints}
                 loadLatest={loadLatest}
                 metricsDisabled={metricsDisabled}
                 rangeIdx={rangeIdx}
                 onRangeChange={setRangeIdx}
+                onGoCatalog={() => navigate('/catalog')}
+                onGoInstances={() => navigate('/instances')}
               />
             ),
           },

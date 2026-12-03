@@ -537,6 +537,7 @@ func pushBundleHandler(
 				res.SkippedFiles = pushRes.SkippedFiles
 			}
 			res.RunCommand = pushRes.RunCommand
+			recordInstalledApp(r.Context(), st, instance, dp, plan.node.ID, "compose", pushRes.RemoteDir, store.DeploymentNodeStatusPushed)
 			succeeded++
 			results = append(results, res)
 		}

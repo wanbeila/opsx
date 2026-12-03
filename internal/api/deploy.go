@@ -836,8 +836,103 @@ func deployToNode(
 	if t.ID != "" {
 		res.TaskID = t.ID
 		res.Status = t.Status
+		recordInstalledApp(ctx, st, instance, dp, node.ID, rt, deploy.NewLayout(dp.pkg, instance).Release, store.DeploymentNodeStatusDeploying)
 	}
 	return res
+}
+
+// recordInstalledApp upserts the control-plane deployment + deployment_nodes
+// ledger whenever an application is deployed or pushed from the App Store so
+// /instances, /nodes/{id}/installed-apps, and /catalog always reflect what is
+// installed and at which version.
+func recordInstalledApp(ctx context.Context, st *store.Store, instance string, dp *deployPackage, nodeID, runtime, releaseDir, status string) {
+	if st == nil || dp == nil || dp.pkg == nil || instance == "" || nodeID == "" {
+		return
+	}
+	now := time.Now()
+	dep, err := st.GetDeploymentByName(ctx, instance)
+	if errors.Is(err, store.ErrNotFound) {
+		targetsJSON, _ := json.Marshal(map[string]any{"nodes": []string{nodeID}})
+		u, uerr := uuid.NewV7()
+		if uerr != nil {
+			return
+		}
+		dep = store.DeploymentRecord{
+			ID:        u.String(),
+			Name:      instance,
+			PackageID: dp.rec.ID,
+			Runtime:   runtime,
+			Targets:   string(targetsJSON),
+			Values:    "{}",
+			Bind:      "{}",
+			Rollout:   "{}",
+			Replicas:  1,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		if cerr := st.CreateDeployment(ctx, dep); cerr != nil {
+			if errors.Is(cerr, store.ErrDeploymentExists) {
+				if existing, gerr := st.GetDeploymentByName(ctx, instance); gerr == nil {
+					dep = existing
+				} else {
+					return
+				}
+			} else {
+				slog.Warn("api: record installed app deployment", "instance", instance, "error", cerr)
+				return
+			}
+		}
+	} else if err != nil {
+		slog.Warn("api: lookup deployment for installed app", "instance", instance, "error", err)
+		return
+	} else {
+		// Merge nodeID into targets.nodes if absent and refresh package_id.
+		var tObj struct {
+			Group string   `json:"group,omitempty"`
+			Nodes []string `json:"nodes,omitempty"`
+		}
+		_ = json.Unmarshal([]byte(dep.Targets), &tObj)
+		seen := false
+		for _, id := range tObj.Nodes {
+			if id == nodeID {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			tObj.Nodes = append(tObj.Nodes, nodeID)
+			if tb, merr := json.Marshal(tObj); merr == nil {
+				_ = st.UpdateDeploymentTargets(ctx, dep.ID, string(tb))
+			}
+		}
+		if dep.PackageID != dp.rec.ID {
+			_ = st.UpdateDeploymentPackage(ctx, dep.ID, dp.rec.ID)
+		}
+	}
+
+	prevVer := ""
+	prevDir := ""
+	if existingNode, gerr := st.GetDeploymentNode(ctx, dep.ID, nodeID); gerr == nil {
+		if existingNode.CurrentVersion != "" && existingNode.CurrentVersion != dp.pkg.Metadata.Version {
+			prevVer = existingNode.CurrentVersion
+			prevDir = existingNode.ReleaseDir
+		} else {
+			prevVer = existingNode.PreviousVersion
+			prevDir = existingNode.PreviousReleaseDir
+		}
+	}
+	if err := st.UpsertDeploymentNode(ctx, store.DeploymentNode{
+		DeploymentID:       dep.ID,
+		NodeID:             nodeID,
+		CurrentVersion:     dp.pkg.Metadata.Version,
+		PreviousVersion:    prevVer,
+		Status:             status,
+		ReleaseDir:         releaseDir,
+		PreviousReleaseDir: prevDir,
+		UpdatedAt:          now,
+	}); err != nil {
+		slog.Warn("api: upsert installed app node state", "deployment_id", dep.ID, "node_id", nodeID, "error", err)
+	}
 }
 
 // checkDeployArtifacts verifies every artifact.fetch step's artifact is
@@ -1392,6 +1487,12 @@ func deployToSSHNode(
 		return res
 	}
 
+	sshDir := path.Join(sshNodeDeployRoot(node), instance)
+	if job.isDockerInstall && job.dockerDataRoot != "" {
+		sshDir = job.dockerDataRoot
+	}
+	recordInstalledApp(ctx, st, instance, dp, node.ID, rt, sshDir, store.DeploymentNodeStatusDeploying)
+
 	job.taskID = t.ID
 	go runSSHDeployTask(st, job)
 
@@ -1441,6 +1542,7 @@ func runSSHDeployTask(st *store.Store, job sshDeployJob) {
 		if err := st.UpdateTaskStatus(bgCtx, job.taskID, store.TaskStatusFailed, time.Now()); err != nil {
 			slog.Error("api: mark ssh deploy task failed", "task_id", job.taskID, "error", err)
 		}
+		_ = st.UpdateDeploymentNodeStatusIfDeploying(bgCtx, job.instance, job.node.ID, store.DeploymentNodeStatusFailed, time.Now())
 	}
 
 	emitter.emit(bgCtx, task.EventTaskStarted, "", fmt.Sprintf("开始通过 SSH 在节点 %s 上部署 %s", job.node.Hostname, job.instance), 0)
@@ -1540,4 +1642,5 @@ func runSSHDeployTask(st *store.Store, job sshDeployJob) {
 	if err := st.UpdateTaskStatus(bgCtx, job.taskID, store.TaskStatusSucceeded, time.Now()); err != nil {
 		slog.Error("api: mark ssh deploy task succeeded", "task_id", job.taskID, "error", err)
 	}
+	_ = st.UpdateDeploymentNodeStatusIfDeploying(bgCtx, job.instance, job.node.ID, store.DeploymentNodeStatusRunning, time.Now())
 }
