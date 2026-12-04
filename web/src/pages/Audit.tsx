@@ -311,7 +311,7 @@ export default function Audit() {
           <>
             {chain && !chain.valid && chain.error && <div>{chain.error}</div>}
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {verifyMeta} · 只读视图，审计记录不可修改或删除
+              {verifyMeta}
             </Typography.Text>
           </>
         }

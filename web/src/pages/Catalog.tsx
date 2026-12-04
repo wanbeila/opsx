@@ -964,11 +964,6 @@ opsx store status`
                 <Card
                   title="1. 签发提交令牌（store.submit）"
                   size="small"
-                  extra={
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      仅含规范查询、预检与提交权限，不含审核与节点权限
-                    </Typography.Text>
-                  }
                 >
                   <Space wrap>
                     <Input
@@ -1243,11 +1238,8 @@ opsx store status`
                     <Card title="私有化现场导入离线包" size="small">
                       <Space direction="vertical" size={14} style={{ width: '100%' }}>
                         <Upload.Dragger {...offlineUploadProps}>
-                          <p style={{ fontSize: 16, fontWeight: 600, marginBottom: 6 }}>
-                            {importing ? '正在校验 SHA256SUMS 并导入离线制品…' : '点击或拖拽 .opsx-store.tar.gz 到此处'}
-                          </p>
-                          <p style={{ color: '#64748b', fontSize: 12, marginBottom: 0 }}>
-                            导入时强制校验全部文件完整性，相同 SHA-256 镜像自动去重跳过，导入后应用自动变为「Docker · 离线就绪」
+                          <p style={{ fontSize: 15, fontWeight: 600, marginBottom: 0 }}>
+                            {importing ? '正在校验并导入离线包…' : '点击或拖拽 .opsx-store.tar.gz 到此处'}
                           </p>
                         </Upload.Dragger>
 

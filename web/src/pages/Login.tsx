@@ -129,7 +129,6 @@ export default function Login() {
             o
           </div>
           <h1 style={{ margin: 0, fontSize: 24, fontWeight: 650, color: '#18181b' }}>opsx</h1>
-          <p style={{ margin: '6px 0 0', fontSize: 13, color: '#64748b' }}>服务器管理与应用交付控制台</p>
         </div>
         {notice ? <Alert type="error" showIcon message={notice} style={{ marginBottom: 16 }} /> : null}
         {challenge === '' ? (

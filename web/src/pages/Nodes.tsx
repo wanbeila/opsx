@@ -1050,32 +1050,19 @@ export default function Nodes() {
         ))}
 
       {activeTab === 'relays' && (
-        <div>
-          <Alert
-            type="info"
-            showIcon
-            style={{ marginBottom: 12 }}
-            message="为隔离网段配置一级中继地址列表（多地址支持自动故障切换），保存后会主动推送给对应分组的在线 Agent。"
-          />
-          <Table<RelayGroupView>
-            rowKey="name"
-            size="small"
-            columns={relayColumns}
-            dataSource={relayGroups}
-            loading={relayLoading}
-            pagination={false}
-            scroll={{ y: TABLE_SCROLL_Y }}
-          />
-        </div>
+        <Table<RelayGroupView>
+          rowKey="name"
+          size="small"
+          columns={relayColumns}
+          dataSource={relayGroups}
+          loading={relayLoading}
+          pagination={false}
+          scroll={{ y: TABLE_SCROLL_Y }}
+        />
       )}
 
       {activeTab === 'upgrade' && (
         <div style={{ display: 'grid', gap: 16 }}>
-          <Alert
-            type="info"
-            showIcon
-            message="分批推送 Agent 新版本；单批失败超过最大容忍数时自动中止，升级后 5 分钟内失联将自动回退旧版本。"
-          />
           <Card title="发起分批升级">
             <Form<UpgradeFormValues>
               form={upgradeForm}

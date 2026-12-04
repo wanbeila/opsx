@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
-import { Alert, AutoComplete, Button, Input, InputNumber, Radio, Select, Space, Switch, Tag, message } from 'antd'
+import { useSearchParams } from 'react-router-dom'
+import { AutoComplete, Button, Input, InputNumber, Radio, Select, Space, Switch, Tag, message } from 'antd'
 import { listDeployments, listNodes, logStreamURL, type LogLine, type NodeView } from '../api/client'
 
 interface BufferedLine extends LogLine {
@@ -211,18 +211,6 @@ export default function Logs() {
 
   return (
     <div>
-      <Alert
-        type="info"
-        showIcon
-        style={{ marginBottom: 16 }}
-        message="这里是节点上的 journald 或容器实时日志，不是控制面自己的输出。"
-        action={
-          <Space>
-            <Link to="/tasks">任务日志</Link>
-            <Link to="/audit">操作审计</Link>
-          </Space>
-        }
-      />
       <Space style={{ marginBottom: 16 }} wrap>
         <Select
           placeholder="选择节点"

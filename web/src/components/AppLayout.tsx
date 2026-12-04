@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Badge, Drawer, Dropdown, Layout, Menu, Spin, Tabs } from 'antd'
+import { Suspense, useEffect, useMemo, useState } from 'react'
+import { Badge, Drawer, Dropdown, Layout, Menu, Skeleton, Spin, Tabs } from 'antd'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import axios from 'axios'
 import { canOpenTerminal, currentUser, getSettings, listAlerts, logout } from '../api/client'
@@ -544,41 +544,6 @@ export default function AppLayout() {
             style={{ background: 'transparent', borderInlineEnd: 'none', padding: '0 8px' }}
           />
         </div>
-        {showExpanded && gate === 'authenticated' && (
-          <div
-            style={{
-              padding: '10px 14px',
-              borderTop: '1px solid var(--border-soft)',
-              flexShrink: 0,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              fontSize: 12,
-              color: 'var(--text-3)',
-            }}
-          >
-            <span>{uiMode === 'full' ? '完整高级模式' : '精简交付模式'}</span>
-            <button
-              type="button"
-              onClick={() => {
-                navigate('/settings')
-                if (isDrawer) setMobileNavOpen(false)
-              }}
-              style={{
-                border: 'none',
-                background: 'transparent',
-                color: 'var(--accent)',
-                fontSize: 12,
-                fontWeight: 500,
-                cursor: 'pointer',
-                padding: '2px 4px',
-                borderRadius: 4,
-              }}
-            >
-              切换
-            </button>
-          </div>
-        )}
       </div>
     )
   }
@@ -757,7 +722,9 @@ export default function AppLayout() {
         )}
         <Content className="opsx-content" style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
           <div style={{ maxWidth: 1480, margin: '0 auto', width: '100%' }}>
-            <Outlet />
+            <Suspense fallback={<Skeleton active paragraph={{ rows: 5 }} />}>
+              <Outlet />
+            </Suspense>
           </div>
         </Content>
       </Layout>

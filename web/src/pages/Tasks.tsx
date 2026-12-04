@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
-  Alert,
   App,
   Button,
   Drawer,
@@ -628,12 +627,6 @@ export default function Tasks() {
         cancelText="取消"
         width={560}
       >
-        <Alert
-          type="info"
-          showIcon
-          style={{ marginBottom: 16 }}
-          message="不通过 shell 执行（禁止 sh/bash/cmd/powershell）。只读白名单命令免审批，其余命令需 command.exec 两人审批且受节点本地策略约束。"
-        />
         <Form<CommandFormValues> form={cmdForm} layout="vertical">
           <Form.Item
             name="node_id"
@@ -644,7 +637,7 @@ export default function Tasks() {
           </Form.Item>
           <Form.Item
             name="command"
-            label="命令与参数（直接传 argv，支持引号）"
+            label="命令与参数"
             rules={[{ required: true, whitespace: true, message: '请输入命令' }]}
           >
             <Input
@@ -664,16 +657,10 @@ export default function Tasks() {
         }}
         onOk={() => void handleDistributeFile()}
         confirmLoading={fileSubmitting}
-        okText="计算 SHA-256 并分发"
+        okText="分发文件"
         cancelText="取消"
         width={580}
       >
-        <Alert
-          type="info"
-          showIcon
-          style={{ marginBottom: 16 }}
-          message="审计日志只记录目标路径与 SHA-256，不记录文件内容；写入路径仍受节点 /etc/opsx/policy.yaml 允许目录约束。"
-        />
         <Form<FileFormValues> form={fileForm} layout="vertical">
           <Form.Item
             name="node_id"

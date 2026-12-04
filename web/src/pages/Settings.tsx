@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
-  Alert,
   Button,
   Card,
   Checkbox,
@@ -495,13 +494,6 @@ export default function Settings() {
         </Space>
       </div>
 
-      <Alert
-        type="info"
-        showIcon
-        message="部分服务端选项（时序数据库、心跳、证书、漂移周期）修改后需重启控制面才能生效，其余选项保存后即时生效。"
-        style={{ marginBottom: 16 }}
-      />
-
       <Spin spinning={loading}>
         <Form form={form} layout="vertical" requiredMark={false}>
           <Row gutter={[16, 16]} style={{ display: section === 'runtime' ? undefined : 'none' }}>
@@ -511,7 +503,6 @@ export default function Settings() {
                   label="指标保留时长"
                   name="tsdb_retention"
                   rules={durationRules}
-                  extra="超过保留期的时序数据将被自动清理，如 15d 或 360h"
                 >
                   <Input placeholder="15d" />
                 </Form.Item>
@@ -519,7 +510,6 @@ export default function Settings() {
                   label="乱序写入窗口"
                   name="ooo_window"
                   rules={durationRules}
-                  extra="允许迟到指标写入的时间窗口，窗口外的数据点将被丢弃"
                   style={{ marginBottom: 0 }}
                 >
                   <Input placeholder="24h" />
@@ -533,7 +523,6 @@ export default function Settings() {
                   label="每目标最大序列数"
                   name="series_limit_per_target"
                   rules={[{ required: true, message: '请输入每目标最大序列数' }]}
-                  extra="单个采集目标允许的最大时间序列数，防止指标爆炸"
                 >
                   <InputNumber min={100} step={100} precision={0} style={{ width: '100%' }} />
                 </Form.Item>
@@ -541,7 +530,6 @@ export default function Settings() {
                   label="每节点最大序列数"
                   name="series_limit_per_node"
                   rules={[{ required: true, message: '请输入每节点最大序列数' }]}
-                  extra="超出后新序列将被拒绝，并触发「序列数超限」告警"
                   style={{ marginBottom: 0 }}
                 >
                   <InputNumber min={1000} step={1000} precision={0} style={{ width: '100%' }} />
@@ -555,7 +543,6 @@ export default function Settings() {
                   label="心跳间隔"
                   name="heartbeat_interval"
                   rules={durationRules}
-                  extra="agent 上报心跳的间隔，修改后需重启控制面生效"
                 >
                   <Input placeholder="15s" />
                 </Form.Item>
@@ -577,7 +564,6 @@ export default function Settings() {
                   label="节点证书有效期"
                   name="cert_ttl"
                   rules={durationRules}
-                  extra="新加入节点签发的 mTLS 证书有效期，修改后需重启控制面生效"
                   style={{ marginBottom: 0 }}
                 >
                   <Input placeholder="30d" />
@@ -600,7 +586,6 @@ export default function Settings() {
                           : Promise.reject(new Error('请至少启用一种接入方式')),
                     },
                   ]}
-                  extra="关闭「常驻 Agent」后将隐藏仅依赖 Agent 的监控与实时日志入口，并禁止通过控制台安装 Agent。"
                 >
                   <Checkbox.Group options={ACCESS_MODE_OPTIONS} />
                 </Form.Item>
@@ -615,7 +600,6 @@ export default function Settings() {
                           : Promise.reject(new Error('请至少启用一种交付方式')),
                     },
                   ]}
-                  extra="控制交付链路中可选的执行策略：直接部署、仅推送部署包到目标目录，或导出离线交付包。"
                 >
                   <Checkbox.Group options={DELIVERY_MODE_OPTIONS} />
                 </Form.Item>
@@ -623,7 +607,6 @@ export default function Settings() {
                   label="默认交付方式"
                   name="default_delivery_mode"
                   rules={[{ required: true, message: '请选择默认交付方式' }]}
-                  extra="仅可从当前已启用的交付方式中选择，保存后即时生效。"
                   style={{ marginBottom: 0 }}
                 >
                   <Select
@@ -636,18 +619,17 @@ export default function Settings() {
               </Card>
             </Col>
             <Col xs={24} lg={12}>
-              <Card title="控制台界面模式" size="small">
+              <Card title="菜单显示" size="small">
                 <Form.Item
-                  label="菜单与模块展示范围"
+                  label="导航模块范围"
                   name="ui_mode"
                   rules={[{ required: true }]}
-                  extra="精简交付模式聚焦主机管理、多模式应用交付、实例运维与审计设置，隐藏低频高级编排菜单（产品组合、配置漂移、实例备份、高级配置组）；完整模式展示全部模块，保存后即时生效。"
                   style={{ marginBottom: 0 }}
                 >
                   <Select
                     options={[
-                      { value: 'standard', label: '精简交付模式（推荐）' },
-                      { value: 'full', label: '完整高级模式（显示全部模块）' },
+                      { value: 'standard', label: '标准' },
+                      { value: 'full', label: '全部（含高级配置）' },
                     ]}
                   />
                 </Form.Item>
@@ -662,29 +644,19 @@ export default function Settings() {
                   label="审计日志保留"
                   name="audit_retention"
                   rules={durationRules}
-                  extra="审计记录到期后归档清理，哈希链保持连续；保留时长不低于 180 天"
                 >
                   <Input placeholder="180d" />
                 </Form.Item>
-                <Form.Item
-                  label="链头文件"
-                  name="audit_anchor_file"
-                  extra="留空表示不写外部链头。填写时父目录必须已经存在。"
-                >
+                <Form.Item label="链头文件" name="audit_anchor_file">
                   <Input placeholder="/var/lib/opsx/audit-head" />
                 </Form.Item>
-                <Form.Item
-                  label="syslog 地址"
-                  name="audit_syslog"
-                  extra="留空表示不转发。只接受 udp://主机:端口 或 tcp://主机:端口。"
-                >
+                <Form.Item label="syslog 地址" name="audit_syslog">
                   <Input placeholder="udp://127.0.0.1:514" />
                 </Form.Item>
                 <Form.Item
                   label="会话空闲超时"
                   name="session_idle_timeout"
                   rules={durationRules}
-                  extra="管理会话空闲超过该时长后自动退出登录，如 30m"
                 >
                   <Input placeholder="30m" />
                 </Form.Item>
@@ -692,7 +664,6 @@ export default function Settings() {
                   label="允许未签名安装包"
                   name="allow_unsigned_packages"
                   valuePropName="checked"
-                  extra="包含 scripts/ 的未签名安装包会被无条件拒绝。开启后，其余未签名安装包可以导入。"
                   style={{ marginBottom: 0 }}
                 >
                   <Switch />
@@ -706,7 +677,6 @@ export default function Settings() {
                   label="最少长度"
                   name="password_min_length"
                   rules={[{ required: true, type: 'number', min: 8, max: 128, message: '长度需在 8 到 128 之间' }]}
-                  extra="保存后，新建用户和厂商账号按这里的规则校验。已经设好的密码不会被重新检查。"
                 >
                   <InputNumber min={8} max={128} step={1} precision={0} style={{ width: '100%' }} />
                 </Form.Item>
@@ -739,22 +709,14 @@ export default function Settings() {
           <Row gutter={[16, 16]} style={{ display: section === 'sso' ? undefined : 'none' }}>
             <Col xs={24} lg={12}>
               <Card title="OIDC 单点登录" size="small">
-                <Form.Item
-                  label="OIDC 发行者"
-                  name="oidc_issuer"
-                  extra="留空则不启用 OIDC，本地密码登录保持不变。"
-                >
+                <Form.Item label="OIDC 发行者" name="oidc_issuer">
                   <Input placeholder="https://idp.example.com" />
                 </Form.Item>
                 <Form.Item label="OIDC 客户端 ID" name="oidc_client_id">
                   <Input />
                 </Form.Item>
-                <Form.Item
-                  label="OIDC 客户端密钥"
-                  name="oidc_client_secret"
-                  extra={secretSet ? '已保存。留空则不修改，接口不返回明文。' : '保存后接口不再返回明文。'}
-                >
-                  <Input.Password autoComplete="new-password" placeholder={secretSet ? '已保存' : ''} />
+                <Form.Item label="OIDC 客户端密钥" name="oidc_client_secret">
+                  <Input.Password autoComplete="new-password" placeholder={secretSet ? '已保存（留空不修改）' : ''} />
                 </Form.Item>
                 <Form.Item label="OIDC 回调地址" name="oidc_redirect_url" style={{ marginBottom: 0 }}>
                   <Input placeholder="https://opsx.example/api/v1/auth/oidc/callback" />
@@ -764,19 +726,10 @@ export default function Settings() {
 
             <Col xs={24} lg={12}>
               <Card title="LDAP 目录认证" size="small">
-                <Form.Item
-                  label="LDAP 地址"
-                  name="ldap_url"
-                  extra="留空则不启用 LDAP。ldap:// 会在绑定前升级到 TLS。"
-                >
+                <Form.Item label="LDAP 地址" name="ldap_url">
                   <Input placeholder="ldaps://ldap.example.com" />
                 </Form.Item>
-                <Form.Item
-                  label="LDAP 绑定 DN"
-                  name="ldap_bind_dn"
-                  extra="可选。%s 替换为用户名。留空则用用户名作为 DN。"
-                  style={{ marginBottom: 0 }}
-                >
+                <Form.Item label="LDAP 绑定 DN" name="ldap_bind_dn" style={{ marginBottom: 0 }}>
                   <Input placeholder="uid=%s,ou=people,dc=example,dc=com" />
                 </Form.Item>
               </Card>
@@ -786,15 +739,10 @@ export default function Settings() {
           <Row gutter={[16, 16]} style={{ display: section === 'change' ? undefined : 'none' }}>
             <Col xs={24} lg={12}>
               <Card title="变更窗口与冻结" size="small">
-                <Form.Item
-                  label="启用变更窗口"
-                  name="change_window_enabled"
-                  valuePropName="checked"
-                  extra="关闭时全天允许变更。开启后，窗口外的部署、升级和产品变更会被拒绝，除非操作时勾选 override。"
-                >
+                <Form.Item label="启用变更窗口" name="change_window_enabled" valuePropName="checked">
                   <Switch />
                 </Form.Item>
-                <Form.Item label="允许变更的星期" name="change_window_days" extra="不选表示每一天">
+                <Form.Item label="允许变更的星期" name="change_window_days">
                   <Checkbox.Group options={WEEKDAYS} />
                 </Form.Item>
                 <Row gutter={12}>

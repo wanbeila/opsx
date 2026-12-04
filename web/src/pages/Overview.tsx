@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Badge, Button, Card, Col, Empty, Row, Skeleton, Space, Table, Tag, Typography } from 'antd'
 import {
@@ -7,7 +7,6 @@ import {
   listApprovals,
   listDeployments,
   listNodes,
-  listRegistries,
   listStoreSubmissions,
   listTasks,
   type DeploymentView,
@@ -15,14 +14,6 @@ import {
   type TaskView,
 } from '../api/client'
 import AutoRefreshControl from '../components/AutoRefreshControl'
-
-interface GuideStep {
-  title: string
-  detail: string
-  to: string
-  action: string
-  done: boolean
-}
 
 const taskStatusMeta: Record<string, { label: string; color: string }> = {
   pending: { label: '等待中', color: 'default' },
@@ -52,15 +43,12 @@ export default function Overview() {
     'push_bundle',
     'export_bundle',
   ])
-  const [steps, setSteps] = useState<GuideStep[]>([])
-  const [guideOpen, setGuideOpen] = useState(true)
   const [loading, setLoading] = useState(false)
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
-  const guideInitRef = useRef(false)
 
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true)
-    const [nodesRes, deploymentsRes, tasksRes, alertsRes, approvalsRes, subsRes, regsRes, settingsRes] =
+    const [nodesRes, deploymentsRes, tasksRes, alertsRes, approvalsRes, subsRes, settingsRes] =
       await Promise.allSettled([
         listNodes(),
         listDeployments(),
@@ -68,7 +56,6 @@ export default function Overview() {
         listAlerts(),
         listApprovals(),
         listStoreSubmissions('pending_review'),
-        listRegistries(),
         getSettings(),
       ])
     const nextNodes = nodesRes.status === 'fulfilled' ? (nodesRes.value.data.nodes ?? []) : []
@@ -79,15 +66,12 @@ export default function Overview() {
     const nextApprovals =
       approvalsRes.status === 'fulfilled' ? (approvalsRes.value.data.approvals ?? []) : []
     const nextSubs = subsRes.status === 'fulfilled' ? (subsRes.value.data.submissions ?? []) : []
-    const nextRegs = regsRes.status === 'fulfilled' ? (regsRes.value.data.registries ?? []) : []
 
-    let nextAccessModes = ['ssh', 'agent']
     if (settingsRes.status === 'fulfilled') {
       const s = settingsRes.value.data.settings ?? {}
       const d = settingsRes.value.data.defaults ?? {}
       const rawAccess = (s.allowed_access_modes ?? d.allowed_access_modes ?? '').split(',').map((x) => x.trim()).filter(Boolean)
       if (rawAccess.length > 0) {
-        nextAccessModes = rawAccess
         setAllowedAccessModes(rawAccess)
       }
       const rawDelivery = (s.allowed_delivery_modes ?? d.allowed_delivery_modes ?? '').split(',').map((x) => x.trim()).filter(Boolean)
@@ -95,7 +79,6 @@ export default function Overview() {
         setAllowedDeliveryModes(rawDelivery)
       }
     }
-    const agentAllowed = nextAccessModes.includes('agent')
 
     setNodes(nextNodes)
     setDeployments(nextDeps)
@@ -103,44 +86,6 @@ export default function Overview() {
     setFiring(nextAlerts.filter((a) => a.state === 'firing').length)
     setPendingApprovals(nextApprovals.filter((r) => r.status === 'pending').length)
     setPendingSubs(nextSubs.length)
-
-    const nextSteps: GuideStep[] = [
-      {
-        title: '接入第一台服务器',
-        detail: agentAllowed
-          ? '通过 SSH 无 Agent 纳管，或使用加入令牌安装常驻监控 Agent。'
-          : '在服务器列表添加 SSH 主机并测试连通，无需安装常驻 Agent。',
-        to: '/nodes',
-        action: '前往服务器',
-        done: nextNodes.some((n) => n.status === 'online' || n.access_mode === 'ssh'),
-      },
-      {
-        title: '配置外部镜像仓库（可选）',
-        detail: '登记华为云 SWR、阿里云 ACR、腾讯云 TCR 或自建 Harbor 凭证，供在线拉取与离线导出使用。',
-        to: '/registries',
-        action: '配置镜像仓库',
-        done: nextRegs.length > 0,
-      },
-      {
-        title: '从应用商店部署应用',
-        detail: '支持直接部署、仅推送部署包或导出离线交付包，自动记录版本台账。',
-        to: '/catalog',
-        action: '逛应用商店',
-        done: nextDeps.length > 0 || nextTasks.some((t) => Boolean(t.instance)),
-      },
-      {
-        title: '追踪任务与运行状态',
-        detail: '在任务中心查看实时日志，在应用实例页统一执行启停、升级、回滚与卸载。',
-        to: '/tasks',
-        action: '查看任务中心',
-        done: nextTasks.some((t) => t.status === 'succeeded') || nextDeps.length > 0,
-      },
-    ]
-    setSteps(nextSteps)
-    if (!guideInitRef.current) {
-      guideInitRef.current = true
-      if (nextSteps.every((s) => s.done)) setGuideOpen(false)
-    }
     setUpdatedAt(new Date())
     if (!quiet) setLoading(false)
   }, [])
@@ -253,17 +198,12 @@ export default function Overview() {
       <div
         style={{
           display: 'flex',
-          justifyContent: 'space-between',
+          justifyContent: 'flex-end',
           alignItems: 'center',
           gap: 12,
           flexWrap: 'wrap',
         }}
       >
-        <div className="tabular-nums" style={{ fontSize: 13, color: 'var(--text-2)' }}>
-          {updatedAt
-            ? `已纳管 ${nodes.length} 台服务器 · ${deployments.length} 个应用实例`
-            : '正在同步控制台运行状态…'}
-        </div>
         <Space wrap>
           <AutoRefreshControl
             onRefresh={load}
@@ -488,55 +428,6 @@ export default function Overview() {
           </Card>
         </Col>
       </Row>
-
-      <Card
-        style={{ borderRadius: 10, border: '1px solid var(--border)' }}
-        title="快速上手指南"
-        size="small"
-        extra={
-          <Button type="link" size="small" onClick={() => setGuideOpen((open) => !open)}>
-            {guideOpen ? '收起' : '展开'}
-          </Button>
-        }
-      >
-        {guideOpen ? (
-          <div style={{ display: 'flex', flexDirection: 'column' }}>
-            {steps.map((step, index) => (
-              <div
-                key={step.title}
-                style={{
-                  display: 'flex',
-                  gap: 12,
-                  alignItems: 'center',
-                  padding: '12px 0',
-                  borderTop: index === 0 ? 'none' : '1px solid var(--border-soft)',
-                }}
-              >
-                <span
-                  className="opsx-step-index"
-                  style={{
-                    background: step.done ? '#dcfce7' : '#f1f5f9',
-                    color: step.done ? '#15803d' : '#475569',
-                  }}
-                >
-                  {step.done ? '✓' : index + 1}
-                </span>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ fontWeight: 600, color: '#18181b', fontSize: 14 }}>{step.title}</div>
-                  <div style={{ marginTop: 2, color: 'var(--text-2)', fontSize: 13 }}>{step.detail}</div>
-                </div>
-                <Button size="small" onClick={() => navigate(step.to)}>
-                  {step.action}
-                </Button>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <Typography.Text type="secondary" style={{ fontSize: 13 }}>
-            上手步骤已收起，随时可点击右上角展开。
-          </Typography.Text>
-        )}
-      </Card>
     </Space>
   )
 }
