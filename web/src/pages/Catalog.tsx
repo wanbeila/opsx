@@ -9,7 +9,6 @@ import {
   Col,
   Collapse,
   Divider,
-  Dropdown,
   Empty,
   Form,
   Input,
@@ -29,7 +28,7 @@ import {
   Upload,
   message,
 } from 'antd'
-import type { MenuProps, TableProps, UploadProps } from 'antd'
+import type { TableProps, UploadProps } from 'antd'
 import { MoreHorizontal } from 'lucide-react'
 import {
   createAPIToken,
@@ -202,6 +201,25 @@ export default function Catalog() {
   const [editPackageId, setEditPackageId] = useState<string | null>(null)
   const [detailApp, setDetailApp] = useState<CatalogItem | null>(null)
   const [selectedVersionByApp, setSelectedVersionByApp] = useState<Record<string, string>>({})
+  const [openMenuApp, setOpenMenuApp] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!openMenuApp) return
+    const onPointerDown = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null
+      if (target?.closest('[data-opsx-card-menu]')) return
+      setOpenMenuApp(null)
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setOpenMenuApp(null)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [openMenuApp])
 
   const [submissions, setSubmissions] = useState<StoreSubmissionView[]>([])
   const [subFilter, setSubFilter] = useState<string>('pending_review')
@@ -707,18 +725,9 @@ opsx store status`
                         !item.runtime_status ||
                         Object.values(item.runtime_status).some((s) => s.ready)
                       const uniqueInstalledHosts = new Set(group.installedNodes.map((n) => n.node_id)).size
-                      const moreMenuItems: MenuProps['items'] = [
-                        ...(item.readme ? [{ key: 'readme', label: '查看说明' }] : []),
-                        { key: 'edit', label: '编辑配置' },
-                        { key: 'new_version', label: '发布新版本' },
-                        ...(item.trust !== 'builtin'
-                          ? [
-                              { type: 'divider' as const },
-                              { key: 'delete', label: `下架 v${item.version}`, danger: true },
-                            ]
-                          : []),
-                      ]
-                      const onMoreAction: MenuProps['onClick'] = ({ key }) => {
+                      const menuOpen = openMenuApp === group.name
+                      const onMoreAction = (key: 'readme' | 'edit' | 'new_version' | 'delete') => {
+                        setOpenMenuApp(null)
                         if (key === 'readme') setDetailApp(item)
                         if (key === 'edit') setEditPackageId(item.package_id)
                         if (key === 'new_version') openNewVersion(item)
@@ -887,21 +896,63 @@ opsx store status`
                                 {(item.platforms ?? []).map((p) => p.replace('linux/', '')).join(' / ') || '通用'}
                               </span>
                               <Space size={6}>
-                                <Dropdown
-                                  menu={{ items: moreMenuItems, onClick: onMoreAction }}
-                                  trigger={['click']}
-                                  placement="bottomRight"
-                                  destroyPopupOnHide
-                                >
+                                <div style={{ position: 'relative' }} data-opsx-card-menu>
                                   <Button
                                     size="small"
                                     aria-label="更多操作"
+                                    aria-expanded={menuOpen}
                                     title="更多操作"
                                     style={{ paddingInline: 6, display: 'inline-flex', alignItems: 'center' }}
+                                    onClick={() =>
+                                      setOpenMenuApp((prev) => (prev === group.name ? null : group.name))
+                                    }
                                   >
                                     <MoreHorizontal size={15} />
                                   </Button>
-                                </Dropdown>
+                                  {menuOpen && (
+                                    <div className="opsx-card-menu" role="menu">
+                                      {item.readme && (
+                                        <button
+                                          type="button"
+                                          role="menuitem"
+                                          className="opsx-card-menu-item"
+                                          onClick={() => onMoreAction('readme')}
+                                        >
+                                          查看说明
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        className="opsx-card-menu-item"
+                                        onClick={() => onMoreAction('edit')}
+                                      >
+                                        编辑配置
+                                      </button>
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        className="opsx-card-menu-item"
+                                        onClick={() => onMoreAction('new_version')}
+                                      >
+                                        发布新版本
+                                      </button>
+                                      {item.trust !== 'builtin' && (
+                                        <>
+                                          <div className="opsx-card-menu-divider" />
+                                          <button
+                                            type="button"
+                                            role="menuitem"
+                                            className="opsx-card-menu-item opsx-card-menu-item--danger"
+                                            onClick={() => onMoreAction('delete')}
+                                          >
+                                            下架 v{item.version}
+                                          </button>
+                                        </>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
                                 <Button
                                   type="primary"
                                   size="small"
