@@ -379,10 +379,14 @@ func deployPreviewHandler(svc *task.Service, st *store.Store, key seal.Key) http
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		inPlaceRedeploy := isInPlaceInstanceRedeploy(r.Context(), st, req.NodeID, instance)
 		preflightItems := effectivePreflightItems(dp.preflight, rt, steps, false)
 		preflight := make([]deployPreflightView, 0, len(preflightItems))
 		renderedPreflight := make([]pkgformat.PreflightItem, 0, len(preflightItems))
 		for _, item := range preflightItems {
+			if inPlaceRedeploy && item.Type == "port_free" {
+				continue
+			}
 			args, err := renderDeployPreflightArgs(item.Args, ctxData)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
@@ -655,14 +659,49 @@ func nodePlatform(ctx context.Context, st *store.Store, nodeID string) (platform
 		slog.Warn("api: decode node facts for deploy", "node_id", nodeID, "error", err)
 		return defaultDeployPlatform, true
 	}
-	osName, arch := f.GetOs(), f.GetArch()
+	osName := strings.ToLower(strings.TrimSpace(f.GetOs()))
+	arch := strings.ToLower(strings.TrimSpace(f.GetArch()))
+	switch arch {
+	case "x86_64":
+		arch = "amd64"
+	case "aarch64":
+		arch = "arm64"
+	case "loongarch64":
+		arch = "loong64"
+	}
 	if arch == "" {
 		return defaultDeployPlatform, true
 	}
-	if osName == "" {
+	if osName == "" || strings.Contains(osName, "linux") {
 		osName = "linux"
 	}
 	return osName + "/" + arch, false
+}
+
+// isInPlaceInstanceRedeploy reports whether instance is already deployed or
+// pushed on nodeID, so in-place upgrades/re-deploys do not fail port_free
+// against their own currently running container.
+func isInPlaceInstanceRedeploy(ctx context.Context, st *store.Store, nodeID, instance string) bool {
+	if st == nil || strings.TrimSpace(nodeID) == "" || strings.TrimSpace(instance) == "" {
+		return false
+	}
+	dep, err := st.GetDeploymentByName(ctx, instance)
+	if err != nil {
+		return false
+	}
+	dn, err := st.GetDeploymentNode(ctx, dep.ID, nodeID)
+	if err != nil {
+		return false
+	}
+	switch dn.Status {
+	case store.DeploymentNodeStatusRunning,
+		store.DeploymentNodeStatusStopped,
+		store.DeploymentNodeStatusRolledBack,
+		store.DeploymentNodeStatusPushed:
+		return true
+	default:
+		return false
+	}
 }
 
 // platformArch extracts the architecture part of an os/arch platform.
@@ -1537,9 +1576,13 @@ func deployToSSHNode(
 		return res
 	}
 
+	inPlaceRedeploy := isInPlaceInstanceRedeploy(ctx, st, node.ID, instance)
 	items := effectivePreflightItems(dp.preflight, rt, steps, false)
 	renderedPreflight := make([]pkgformat.PreflightItem, 0, len(items))
 	for _, it := range items {
+		if inPlaceRedeploy && it.Type == "port_free" {
+			continue
+		}
 		if ignoreSoftPreflight && isSoftPreflightType(it.Type) {
 			continue
 		}

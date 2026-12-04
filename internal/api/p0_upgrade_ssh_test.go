@@ -22,7 +22,9 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/sshdeploy"
@@ -168,4 +170,60 @@ runtimes:
 		}
 	}
 	require.True(t, found, "expected deployment.upgrade audit entry")
+}
+
+func TestNodePlatformNormalizesCaseAndArch(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now()
+	require.NoError(t, st.CreateNode(context.Background(), store.Node{
+		ID:         "n-linux-upper",
+		Hostname:   "ubuntu-vm",
+		AccessMode: store.AccessModeSSH,
+		Status:     store.StatusOnline,
+		CreatedAt:  now,
+	}))
+	blob, err := proto.Marshal(&agentv1.Facts{Hostname: "ubuntu-vm", Os: "Linux", Arch: "x86_64"})
+	require.NoError(t, err)
+	_, err = st.SaveFacts(context.Background(), "n-linux-upper", blob, now)
+	require.NoError(t, err)
+
+	plat, fallback := nodePlatform(context.Background(), st, "n-linux-upper")
+	require.False(t, fallback)
+	require.Equal(t, "linux/amd64", plat)
+}
+
+func TestInPlaceRedeploySkipsPortFreeCheck(t *testing.T) {
+	st := openTestStore(t)
+	now := time.Now()
+	require.NoError(t, st.CreateNode(context.Background(), store.Node{
+		ID:         "n-redeploy",
+		Hostname:   "ubuntu-vm",
+		AccessMode: store.AccessModeSSH,
+		Status:     store.StatusOnline,
+		CreatedAt:  now,
+	}))
+	// Fresh install: not an in-place redeploy.
+	require.False(t, isInPlaceInstanceRedeploy(context.Background(), st, "n-redeploy", "my-nginx"))
+
+	// Once running on that node: in-place redeploy skips port_free.
+	require.NoError(t, st.CreateDeployment(context.Background(), store.DeploymentRecord{
+		ID:        "dep-my-nginx",
+		Name:      "my-nginx",
+		PackageID: "my-nginx-1.0.0-1",
+		Runtime:   "compose",
+		Targets:   `{"nodes":["n-redeploy"]}`,
+		Replicas:  1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}))
+	require.NoError(t, st.UpsertDeploymentNode(context.Background(), store.DeploymentNode{
+		DeploymentID:   "dep-my-nginx",
+		NodeID:         "n-redeploy",
+		CurrentVersion: "1.0.0",
+		Status:         store.DeploymentNodeStatusRunning,
+		UpdatedAt:      now,
+	}))
+	require.True(t, isInPlaceInstanceRedeploy(context.Background(), st, "n-redeploy", "my-nginx"))
+	// Different node still runs port_free.
+	require.False(t, isInPlaceInstanceRedeploy(context.Background(), st, "other-node", "my-nginx"))
 }

@@ -997,10 +997,10 @@ func testSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 			facts.Hostname = n.Hostname
 		}
 		if res.OS != "" {
-			facts.Os = res.OS
+			facts.Os = strings.ToLower(strings.TrimSpace(res.OS))
 		}
 		if res.Arch != "" {
-			facts.Arch = res.Arch
+			facts.Arch = strings.ToLower(strings.TrimSpace(res.Arch))
 		}
 		if res.DockerVersion != "" {
 			facts.DockerVersion = res.DockerVersion
