@@ -32,6 +32,7 @@ html,
 body,
 #root {
   height: 100%;
+  overflow: hidden;
 }
 
 body {
@@ -98,13 +99,12 @@ input:focus-visible,
 .ant-card {
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-xs);
-  transition: border-color 180ms var(--ease-out), box-shadow 180ms var(--ease-out), transform 180ms var(--ease-out);
+  transition: border-color 180ms var(--ease-out), box-shadow 180ms var(--ease-out);
 }
 
 .ant-card-hoverable:hover {
   border-color: #cbd5e1 !important;
   box-shadow: var(--shadow-sm) !important;
-  transform: translateY(-1px);
 }
 
 .opsx-app-card {
@@ -113,13 +113,12 @@ input:focus-visible,
   flex-direction: column;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
-  transition: border-color 180ms var(--ease-out), box-shadow 180ms var(--ease-out), transform 180ms var(--ease-out);
+  transition: border-color 180ms var(--ease-out), box-shadow 180ms var(--ease-out);
 }
 
 .opsx-app-card:hover {
   border-color: #93c5fd;
   box-shadow: 0 8px 20px rgba(37, 99, 235, 0.07);
-  transform: translateY(-1px);
 }
 
 .opsx-app-desc {
@@ -286,7 +285,8 @@ input:focus-visible,
 }
 
 .opsx-auth-backdrop {
-  min-height: 100dvh;
+  height: 100dvh;
+  overflow-y: auto;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -310,10 +310,6 @@ input:focus-visible,
 .opsx-cmd-item[data-active='true'],
 .opsx-cmd-item:hover {
   background: var(--accent-soft);
-}
-
-.ant-btn:not(:disabled):active {
-  transform: scale(0.98);
 }
 
 .ant-table-wrapper .ant-table {
@@ -361,6 +357,7 @@ input:focus-visible,
 }
 .opsx-content {
   padding: 24px;
+  scrollbar-gutter: stable;
 }
 
 @media (max-width: 767px) {

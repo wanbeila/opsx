@@ -891,6 +891,7 @@ opsx store status`
                                   menu={{ items: moreMenuItems, onClick: onMoreAction }}
                                   trigger={['click']}
                                   placement="bottomRight"
+                                  destroyPopupOnHide
                                 >
                                   <Button
                                     size="small"
