@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -154,8 +155,6 @@ var auditActions = map[string]string{
 	"POST /api/v1/deployments":                                     "deployment.create",
 	"DELETE /api/v1/deployments/{id}":                              "deployment.delete",
 	"POST /api/v1/deployments/{id}/deploy":                         "deployment.deploy",
-	"POST /api/v1/deployments/{id}/upgrade":                        "deployment.upgrade",
-	"POST /api/v1/deployments/{id}/rollback":                       "deployment.rollback",
 	"DELETE /api/v1/deployments/{id}/patches/*":                    "drift.patch_delete",
 	"POST /api/v1/drift/check-now":                                 "drift.check",
 	"POST /api/v1/drift/{id}/accept":                               "drift.accept",
@@ -244,8 +243,9 @@ var handlerOwnedAuditRoutes = map[string]bool{
 	"POST /api/v1/packages/deploy/preview":        true,
 	"POST /api/v1/nodes/{id}/ssh-compose/status":  true,
 	"POST /api/v1/nodes/{id}/ssh-compose/logs":    true,
-	// Deployment lifecycle actions, SSH rollback, and SSH status sync may carry
+	// Deployment lifecycle actions, SSH upgrade/rollback, and SSH status sync may carry
 	// one-shot ssh_credentials; handlers write redacted audit entries directly.
+	"POST /api/v1/deployments/{id}/upgrade":     true,
 	"POST /api/v1/deployments/{id}/rollback":    true,
 	"POST /api/v1/deployments/{id}/actions":     true,
 	"POST /api/v1/deployments/{id}/sync-status": true,
@@ -442,18 +442,142 @@ func targetType(action string) string {
 	return ""
 }
 
-// sourceIP returns the client IP: the first X-Forwarded-For entry when
-// present, otherwise the RemoteAddr host.
-func sourceIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if first := strings.TrimSpace(strings.SplitN(xff, ",", 2)[0]); first != "" {
-			return first
+// clientIPContextKey stores the validated client IP computed by RealIP.
+type clientIPContextKey struct{}
+
+// ParseTrustedProxies parses a list of IP addresses or CIDR ranges (comma- or
+// element-separated) into netip.Prefixes for RealIP validation.
+func ParseTrustedProxies(raw []string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, entry := range raw {
+		for _, part := range strings.Split(entry, ",") {
+			s := strings.TrimSpace(part)
+			if s == "" {
+				continue
+			}
+			if strings.Contains(s, "/") {
+				p, err := netip.ParsePrefix(s)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, p.Masked())
+				continue
+			}
+			addr, err := netip.ParseAddr(s)
+			if err != nil {
+				return nil, err
+			}
+			addr = addr.Unmap()
+			out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
 		}
 	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
+	return out, nil
+}
+
+func ipInPrefixes(addr netip.Addr, prefixes []netip.Prefix) bool {
+	if !addr.IsValid() {
+		return false
 	}
-	return r.RemoteAddr
+	addr = addr.Unmap()
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func peerAddr(remoteAddr string) (netip.Addr, string) {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		return addr, addr.String()
+	}
+	return netip.Addr{}, host
+}
+
+// resolveClientIP computes the client IP from RemoteAddr and, only when the
+// immediate peer belongs to trusted proxies, walks X-Forwarded-For right-to-left
+// to return the right-most untrusted hop (or X-Real-IP when XFF is absent).
+func resolveClientIP(r *http.Request, trusted []netip.Prefix) string {
+	peer, rawPeer := peerAddr(r.RemoteAddr)
+	if len(trusted) == 0 || !ipInPrefixes(peer, trusted) {
+		return rawPeer
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		var fallback string
+		for i := len(parts) - 1; i >= 0; i-- {
+			cand := strings.TrimSpace(parts[i])
+			addr, err := netip.ParseAddr(cand)
+			if err != nil {
+				continue
+			}
+			addr = addr.Unmap()
+			fallback = addr.String()
+			if !ipInPrefixes(addr, trusted) {
+				return addr.String()
+			}
+		}
+		if fallback != "" {
+			return fallback
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		if addr, err := netip.ParseAddr(xri); err == nil {
+			return addr.Unmap().String()
+		}
+	}
+	return rawPeer
+}
+
+// RealIP records the validated client IP into request context for audit logs
+// and rate-limiting. Forwarded headers from untrusted peers are ignored.
+func RealIP(trusted []netip.Prefix) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ip := resolveClientIP(r, trusted)
+			ctx := context.WithValue(r.Context(), clientIPContextKey{}, ip)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+// SecurityHeaders injects baseline HTTPS and browser hardening headers on
+// responses served by the control plane.
+func SecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		if h.Get("Strict-Transport-Security") == "" {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		if h.Get("X-Content-Type-Options") == "" {
+			h.Set("X-Content-Type-Options", "nosniff")
+		}
+		if h.Get("X-Frame-Options") == "" {
+			h.Set("X-Frame-Options", "DENY")
+		}
+		if h.Get("Referrer-Policy") == "" {
+			h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		}
+		if h.Get("Permissions-Policy") == "" {
+			h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// sourceIP returns the validated client IP from RealIP context when present,
+// otherwise the RemoteAddr host. Untrusted X-Forwarded-For headers are ignored.
+func sourceIP(r *http.Request) string {
+	if ip, ok := r.Context().Value(clientIPContextKey{}).(string); ok && ip != "" {
+		return ip
+	}
+	_, rawPeer := peerAddr(r.RemoteAddr)
+	return rawPeer
 }
 
 // auditResult maps the response status to the audit result vocabulary:

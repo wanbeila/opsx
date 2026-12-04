@@ -494,6 +494,9 @@ func newServerRunCommand() *cobra.Command {
 		seriesLimitPerNode    int
 		allowUnsignedPackages bool
 		standby               bool
+		tlsCertFile           string
+		tlsKeyFile            string
+		trustedProxies        []string
 	)
 	cmd := &cobra.Command{
 		Use:   "server",
@@ -531,8 +534,11 @@ func newServerRunCommand() *cobra.Command {
 					_, err := agent.Stage(ctx, currentPath, nextPath, sigOK, now)
 					return err
 				},
-				Standby: standby,
-				MetaDSN: metaDSN,
+				Standby:        standby,
+				MetaDSN:        metaDSN,
+				TLSCertFile:    tlsCertFile,
+				TLSKeyFile:     tlsKeyFile,
+				TrustedProxies: trustedProxies,
 			})
 			if err != nil {
 				return err
@@ -572,6 +578,9 @@ func newServerRunCommand() *cobra.Command {
 	cmd.Flags().IntVar(&seriesLimitPerNode, "series-limit-per-node", tsdb.DefaultSeriesLimitPerNode, "单节点活跃序列数上限")
 	cmd.Flags().BoolVar(&allowUnsignedPackages, "allow-unsigned-packages", false, "允许导入未签名安装包（含 scripts/ 的未签名包仍会被拒绝）")
 	cmd.Flags().BoolVar(&standby, "standby", false, "以主备模式启动；元数据必须是外部 PostgreSQL")
+	cmd.Flags().StringVar(&tlsCertFile, "tls-cert", "", "可选：Web 控制台外部 HTTPS 证书 PEM 文件路径（支持热重载；配 --agent-listen 时 Agent 端口仍使用内部 CA 证书）")
+	cmd.Flags().StringVar(&tlsKeyFile, "tls-key", "", "可选：Web 控制台外部 HTTPS 私钥 PEM 文件路径（需与 --tls-cert 同时指定）")
+	cmd.Flags().StringSliceVar(&trustedProxies, "trusted-proxies", nil, "可选：受信任反向代理 IP 或 CIDR 列表（仅信任来自这些代理的 X-Forwarded-For / X-Real-IP）")
 	_ = cmd.Flags().MarkHidden("deny-sweep-interval")
 	_ = cmd.Flags().MarkHidden("heartbeat-interval")
 	_ = cmd.MarkFlagRequired("advertise")

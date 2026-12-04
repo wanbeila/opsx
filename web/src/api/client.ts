@@ -981,7 +981,13 @@ export function deployDeployment(id: string, override?: boolean, approvalId?: st
 export function upgradeDeployment(
   id: string,
   packageID: string,
-  extra?: { bind?: Record<string, string>; values?: Record<string, unknown>; override?: boolean; approvalId?: string },
+  extra?: {
+    bind?: Record<string, string>
+    values?: Record<string, unknown>
+    sshCredentials?: Record<string, SSHOneShotCredentials>
+    override?: boolean
+    approvalId?: string
+  },
 ) {
   return client.post(
     `/deployments/${encodeURIComponent(id)}/upgrade`,
@@ -989,6 +995,9 @@ export function upgradeDeployment(
       package_id: packageID,
       ...(extra?.bind && Object.keys(extra.bind).length > 0 ? { bind: extra.bind } : {}),
       ...(extra?.values && Object.keys(extra.values).length > 0 ? { values: extra.values } : {}),
+      ...(extra?.sshCredentials && Object.keys(extra.sshCredentials).length > 0
+        ? { ssh_credentials: extra.sshCredentials }
+        : {}),
     },
     withOverride(extra?.override, extra?.approvalId),
   )

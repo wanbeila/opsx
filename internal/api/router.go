@@ -167,6 +167,10 @@ type RouterOptions struct {
 	// SSHTunnels manages outbound SSH reverse tunnels so remote cloud hosts
 	// can reach a local control plane over 127.0.0.1:<port>.
 	SSHTunnels *sshtunnel.Manager
+	// TrustedProxies lists reverse-proxy IP addresses or CIDRs whose
+	// X-Forwarded-For / X-Real-IP headers are trusted for client IP resolution.
+	// Empty means forwarded headers are ignored (secure default).
+	TrustedProxies []string
 }
 
 // NewRouter assembles the management REST API. The middleware chain is
@@ -194,8 +198,11 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		idleTimeout = auth.SessionIdleTimeout
 	}
 
+	trustedPrefixes, _ := ParseTrustedProxies(opts.TrustedProxies)
+
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
+	r.Use(RealIP(trustedPrefixes))
 	r.Use(requestLogger)
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
@@ -376,7 +383,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/deployments/{id}", requireDeploymentAction(st, "deployment.read", requireDeploymentScope(st, getDeploymentHandler(opts.Deployments))).ServeHTTP)
 		r.Delete("/deployments/{id}", requireDeploymentAction(st, "deployment.delete", requireDeploymentScope(st, deleteDeploymentHandler(opts.Deployments, st))).ServeHTTP)
 		r.Post("/deployments/{id}/deploy", requireDeploymentAction(st, "deployment.apply", requireDeploymentScope(st, deployDeploymentHandler(opts.Deployments, st))).ServeHTTP)
-		r.Post("/deployments/{id}/upgrade", requireDeploymentAction(st, "deployment.apply", requireDeploymentScope(st, upgradeDeploymentHandler(opts.Deployments, opts.ExternalServices, st))).ServeHTTP)
+		r.Post("/deployments/{id}/upgrade", requireDeploymentAction(st, "deployment.apply", requireDeploymentScope(st, upgradeDeploymentHandler(opts.Deployments, opts.ExternalServices, opts.Artifacts, st, opts.MasterKey))).ServeHTTP)
 		r.Post("/deployments/{id}/rollback", requireDeploymentAction(st, "deployment.apply", requireDeploymentScope(st, rollbackDeploymentHandler(opts.Deployments, st, opts.MasterKey))).ServeHTTP)
 		r.Post("/deployments/{id}/actions", requireDeploymentAction(st, "deployment.apply", requireDeploymentScope(st, deploymentActionHandler(opts.Deployments, opts.Tasks, st, opts.MasterKey))).ServeHTTP)
 		r.Post("/deployments/{id}/sync-status", requireDeploymentAction(st, "deployment.read", requireDeploymentScope(st, syncDeploymentStatusHandler(st, opts.MasterKey))).ServeHTTP)

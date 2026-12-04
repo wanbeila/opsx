@@ -184,7 +184,7 @@ func TestSessionAuthTouchesSession(t *testing.T) {
 
 func TestAuditLogMiddlewareRecordsAction(t *testing.T) {
 	st := openTestStore(t)
-	h := NewRouter(st, RouterOptions{CSRFEnabled: true})
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, TrustedProxies: []string{"192.0.2.0/24", "10.0.0.0/8"}})
 	sess := newSession(t, st)
 
 	// The session is created directly in the store; then create a token
@@ -331,6 +331,35 @@ func TestSourceIP(t *testing.T) {
 	req.RemoteAddr = "192.0.2.10:54321"
 	require.Equal(t, "192.0.2.10", sourceIP(req))
 
+	// Untrusted peer cannot spoof X-Forwarded-For when TrustedProxies is empty.
 	req.Header.Set("X-Forwarded-For", "203.0.113.7, 10.0.0.1")
-	require.Equal(t, "203.0.113.7", sourceIP(req))
+	require.Equal(t, "192.0.2.10", sourceIP(req))
+
+	// Trusted proxy chain resolves the right-most untrusted IP.
+	trusted, err := ParseTrustedProxies([]string{"192.0.2.10", "10.0.0.0/8"})
+	require.NoError(t, err)
+	require.Equal(t, "203.0.113.7", resolveClientIP(req, trusted))
+
+	// Spoofed left-most entry is ignored when a real untrusted client sits to its right.
+	req.Header.Set("X-Forwarded-For", "1.1.1.1, 198.51.100.42, 10.0.0.5")
+	require.Equal(t, "198.51.100.42", resolveClientIP(req, trusted))
+
+	// Untrusted peer still cannot spoof even when TrustedProxies is non-empty.
+	req2 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req2.RemoteAddr = "198.51.100.99:4444"
+	req2.Header.Set("X-Forwarded-For", "203.0.113.7")
+	require.Equal(t, "198.51.100.99", resolveClientIP(req2, trusted))
+}
+
+func TestSecurityHeadersMiddleware(t *testing.T) {
+	h := SecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	require.Equal(t, "max-age=31536000; includeSubDomains", w.Header().Get("Strict-Transport-Security"))
+	require.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"))
+	require.Equal(t, "DENY", w.Header().Get("X-Frame-Options"))
+	require.Equal(t, "strict-origin-when-cross-origin", w.Header().Get("Referrer-Policy"))
+	require.NotEmpty(t, w.Header().Get("Permissions-Policy"))
 }

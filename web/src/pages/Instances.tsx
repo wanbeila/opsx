@@ -1159,9 +1159,11 @@ export default function Instances() {
 
   const doUpgrade = async () => {
     if (!upgradeDep || !uPkgId) {
-      message.warning('请选择目标安装包')
+      message.warning('请选择目标版本')
       return
     }
+    const targetDep = upgradeDep
+    const targetPkgId = uPkgId
     for (const r of uRequires) {
       if (!r.optional && !uBindings[r.name]) {
         message.warning(`请为依赖 ${r.name} 选择绑定目标`)
@@ -1175,23 +1177,31 @@ export default function Instances() {
     for (const [k, v] of Object.entries(uSecretValues)) {
       if (v) secretValues[k] = v
     }
-    setBusy(true)
-    try {
-      const started = await retryWhenApproved((id) =>
-        upgradeDeployment(upgradeDep.id, uPkgId, { bind, values: secretValues, override: changeOverride, approvalId: id }),
-      )
-      if (approvalPending(started)) {
-        message.info('已提交审批，等待另一位有权限的人')
-        return
+    runWithOptionalSSHCreds(targetDep, `切换版本 · ${targetDep.name}`, async (creds) => {
+      setBusy(true)
+      try {
+        const started = await retryWhenApproved((id) =>
+          upgradeDeployment(targetDep.id, targetPkgId, {
+            bind,
+            values: secretValues,
+            sshCredentials: creds,
+            override: changeOverride,
+            approvalId: id,
+          }),
+        )
+        if (approvalPending(started)) {
+          message.info('已提交审批，等待另一位有权限的人')
+          return
+        }
+        message.success('版本切换任务已提交，节点状态将自动刷新')
+        setUpgradeDep(null)
+        trackAsyncAction()
+      } catch (err) {
+        notifyError(message, err, '提交版本切换失败')
+      } finally {
+        setBusy(false)
       }
-      message.success('升级任务已提交，节点状态将自动刷新')
-      setUpgradeDep(null)
-      trackAsyncAction()
-    } catch (err) {
-      notifyError(message, err, '提交升级失败')
-    } finally {
-      setBusy(false)
-    }
+    })
   }
 
   // ---- preview ----
@@ -1368,6 +1378,9 @@ export default function Instances() {
                   >
                     {isStopped ? '启动' : '停止'}
                   </Button>
+                  <Button type="link" size="small" onClick={() => openUpgrade(d)}>
+                    切换版本
+                  </Button>
                   <Popconfirm
                     title="确认回滚到上一版本？"
                     onConfirm={() => doRollback(d)}
@@ -1390,7 +1403,7 @@ export default function Instances() {
                     </Button>
                   </Popconfirm>
                   <Button type="link" size="small" onClick={() => openUpgrade(d)}>
-                    升级
+                    切换版本
                   </Button>
                   <Popconfirm
                     title="确认回滚到上一版本？"
@@ -1786,21 +1799,34 @@ export default function Instances() {
         </Space>
       </Modal>
 
-      {/* Upgrade modal: current → target plus optional plan preview. */}
+      {/* Version switch modal (upgrade / downgrade): current → target plus optional plan preview. */}
       <Modal
-        title={upgradeDep ? `升级实例 · ${upgradeDep.name}` : '升级实例'}
+        title={upgradeDep ? `切换版本（升/降级）· ${upgradeDep.name}` : '切换版本'}
         open={upgradeDep !== null}
         width={680}
         onCancel={() => setUpgradeDep(null)}
         footer={[
-          <Button key="preview" onClick={doUpgradePreview} loading={busy}>
-            预览变更
-          </Button>,
+          ...(() => {
+            if (!upgradeDep) return []
+            const ids = new Set<string>([
+              ...(upgradeDep.targets?.nodes ?? []),
+              ...(upgradeDep.nodes ?? []).map((n) => n.node_id),
+            ])
+            const isSSHOnly =
+              ids.size > 0 && Array.from(ids).every((id) => nodeById.get(id)?.access_mode === 'ssh')
+            return isSSHOnly
+              ? []
+              : [
+                  <Button key="preview" onClick={doUpgradePreview} loading={busy}>
+                    预览变更
+                  </Button>,
+                ]
+          })(),
           <Button key="cancel" onClick={() => setUpgradeDep(null)}>
             取消
           </Button>,
           <Button key="ok" type="primary" loading={busy} onClick={doUpgrade}>
-            确认升级
+            确认切换
           </Button>,
         ]}
       >
@@ -1814,7 +1840,7 @@ export default function Instances() {
             }}
           >
             <div style={{ textAlign: 'center' }}>
-              <div style={{ fontSize: 12, color: '#9ca3af', marginBottom: 8 }}>当前版本</div>
+              <div style={{ fontSize: 12, color: 'var(--text-3)', marginBottom: 8 }}>当前版本</div>
               <Tag style={{ fontSize: 14, padding: '4px 12px', fontFamily: 'var(--mono)' }}>
                 {upgradeCurrent.length === 1
                   ? upgradeCurrent[0]
@@ -1823,33 +1849,40 @@ export default function Instances() {
                     : '未部署'}
               </Tag>
             </div>
-            <span style={{ fontSize: 20, color: '#9ca3af' }}>→</span>
+            <span style={{ fontSize: 20, color: 'var(--text-3)' }}>→</span>
             <div style={{ textAlign: 'center' }}>
-              <div style={{ fontSize: 12, color: '#9ca3af', marginBottom: 8 }}>目标版本</div>
+              <div style={{ fontSize: 12, color: 'var(--text-3)', marginBottom: 8 }}>目标版本</div>
               <Tag color="blue" style={{ fontSize: 14, padding: '4px 12px', fontFamily: 'var(--mono)' }}>
                 {upgradeTargetPkg ? `${upgradeTargetPkg.version}-${upgradeTargetPkg.revision}` : '-'}
               </Tag>
             </div>
           </div>
           <div>
-            <Typography.Text type="secondary">目标安装包</Typography.Text>
+            <Typography.Text type="secondary">目标安装包（支持升/降级）</Typography.Text>
             <Select
               showSearch
               optionFilterProp="label"
-              placeholder="选择目标安装包"
-              style={{ width: '100%' }}
+              placeholder="选择目标版本"
+              style={{ width: '100%', marginTop: 4 }}
               value={uPkgId}
               onChange={onPickUpgradePackage}
-              options={packages.map((p) => ({
-                value: p.id,
-                label: `${p.name} ${p.version}-${p.revision}`,
-              }))}
+              options={(() => {
+                const curPkg = upgradeDep ? pkgById.get(upgradeDep.package_id) : undefined
+                const sorted = [...packages].sort((a, b) => {
+                  const aSame = curPkg && a.name === curPkg.name ? 0 : 1
+                  const bSame = curPkg && b.name === curPkg.name ? 0 : 1
+                  if (aSame !== bSame) return aSame - bSame
+                  return b.version.localeCompare(a.version, undefined, { numeric: true })
+                })
+                return sorted.map((p) => ({
+                  value: p.id,
+                  label: `${p.name} v${p.version}-${p.revision}${
+                    upgradeDep && p.id === upgradeDep.package_id ? '（当前）' : ''
+                  }`,
+                }))
+              })()}
             />
           </div>
-          <Alert
-            type="warning"
-            message="升级将分批重启目标节点上的服务，失败时按包的回滚策略处理（switch 自动切回上一版本），建议避开业务高峰执行。"
-          />
           <BindingEditor
             requires={uRequires}
             secrets={uSecrets}

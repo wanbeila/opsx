@@ -34,6 +34,7 @@ import (
 	"github.com/google/uuid"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
@@ -108,7 +109,9 @@ type createDeploymentRequest struct {
 // upgradeDeploymentRequest is the body of POST
 // /api/v1/deployments/{id}/upgrade.
 type upgradeDeploymentRequest struct {
-	PackageID string `json:"package_id"`
+	PackageID      string                    `json:"package_id"`
+	Values         map[string]any            `json:"values,omitempty"`
+	SSHCredentials map[string]sshOneShotCred `json:"ssh_credentials,omitempty"`
 }
 
 // deploymentNodeView is the JSON representation of one node's rollout
@@ -566,17 +569,16 @@ func deployDeploymentHandler(svc *deployment.Service, st *store.Store) http.Hand
 }
 
 // upgradeDeploymentHandler serves POST
-// /api/v1/deployments/{id}/upgrade {package_id}: it starts the upgrade
-// rollout asynchronously and answers 202 {"status":"upgrading"}. A
-// missing package_id yields 400, unknown ids 404. The instance's stored
-// bind is revalidated first: a target that no longer names a registered
-// external service or an existing deployment yields 400. Rollout errors
-// (including automatic rollback outcomes) are logged, not returned. When
-// no deployment service is configured the endpoint reports 501.
+// /api/v1/deployments/{id}/upgrade {package_id}: for Agent nodes it starts
+// the upgrade/downgrade rollout asynchronously and answers 202
+// {"status":"upgrading"}; for agentless SSH nodes it inherits stored
+// non-secret parameters, backs up the previous release to .opsx-prev, and
+// switches the instance to the requested package version via SSH.
 //
-// The AuditLog middleware already records deployment.upgrade for this
-// route; the handler must not write an audit entry itself.
-func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service, st *store.Store) http.HandlerFunc {
+// This route is in handlerOwnedAuditRoutes so one-shot ssh_credentials never
+// reach the audit log; upgradeDeploymentHandler writes a redacted
+// deployment.upgrade audit entry directly.
+func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service, arts *artifact.Service, st *store.Store, master seal.Key) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
@@ -602,7 +604,12 @@ func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service, st
 			return
 		}
 		id := chi.URLParam(r, "id")
-		rec, err := svc.Get(r.Context(), id)
+		var rec store.DeploymentRecord
+		if svc != nil {
+			rec, err = svc.Get(r.Context(), id)
+		} else {
+			rec, err = st.GetDeployment(r.Context(), id)
+		}
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "deployment not found")
@@ -610,6 +617,128 @@ func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service, st
 			}
 			slog.Error("api: get deployment for upgrade", "id", id, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+
+		// Inspect target nodes to detect agentless SSH deployments.
+		var (
+			sshTargets  []store.Node
+			hasAgentTgt bool
+		)
+		if st != nil {
+			targetIDSet := map[string]struct{}{}
+			if dns, lerr := st.ListDeploymentNodes(r.Context(), id); lerr == nil {
+				for _, dn := range dns {
+					if dn.NodeID != "" {
+						targetIDSet[dn.NodeID] = struct{}{}
+					}
+				}
+			}
+			var tgtSpec struct {
+				Nodes []string `json:"nodes"`
+				Group string   `json:"group"`
+			}
+			_ = json.Unmarshal([]byte(rec.Targets), &tgtSpec)
+			for _, nid := range tgtSpec.Nodes {
+				if nid != "" {
+					targetIDSet[nid] = struct{}{}
+				}
+			}
+			if tgtSpec.Group != "" {
+				if allNodes, nerr := st.ListNodes(r.Context()); nerr == nil {
+					for _, n := range allNodes {
+						if n.Group == tgtSpec.Group {
+							targetIDSet[n.ID] = struct{}{}
+						}
+					}
+				}
+			}
+			for nid := range targetIDSet {
+				n, nerr := st.GetNode(r.Context(), nid)
+				if nerr != nil {
+					continue
+				}
+				if n.AccessMode == store.AccessModeSSH {
+					sshTargets = append(sshTargets, n)
+				} else {
+					hasAgentTgt = true
+				}
+			}
+		}
+
+		writeUpgradeAudit := func(result string) {
+			writeDeploymentCustomAudit(r, st, "deployment.upgrade", id, result, map[string]any{
+				"package_id": req.PackageID,
+				"instance":   rec.Name,
+			})
+		}
+
+		if len(sshTargets) > 0 && !hasAgentTgt {
+			r = requestInEnvironment(r, rec.Environment)
+			var checkChange func(context.Context) error
+			if svc != nil {
+				checkChange = svc.CheckChange
+			}
+			ctx, ok := authorizeChange(w, r, st, checkChange, "deployment", id)
+			if !ok {
+				writeUpgradeAudit("denied")
+				return
+			}
+			if !gatePackageScript(w, r, st, req.PackageID, "upgrade", id+"|"+req.PackageID, raw) {
+				writeUpgradeAudit("denied")
+				return
+			}
+			dp, pstatus, perr := loadDeployPackage(ctx, st, req.PackageID)
+			if perr != nil {
+				writeUpgradeAudit("failure")
+				writeError(w, pstatus, perr.Error())
+				return
+			}
+			sshConns := make(map[string]resolvedSSHConn, len(sshTargets))
+			for _, n := range sshTargets {
+				conn, secrets, credStatus, credErr := resolveSSHConnParams(n, master, req.SSHCredentials[n.ID])
+				if credErr != nil {
+					writeUpgradeAudit("failure")
+					writeError(w, credStatus, fmt.Sprintf("node %s: %v", n.ID, credErr))
+					return
+				}
+				sshConns[n.ID] = resolvedSSHConn{params: conn, secrets: secrets}
+			}
+			// Inherit stored non-secret parameters, letting the target package's
+			// default image take precedence unless explicitly overridden in req.Values.
+			mergedParams := map[string]any{}
+			if strings.TrimSpace(rec.Values) != "" {
+				var stored map[string]any
+				if json.Unmarshal([]byte(rec.Values), &stored) == nil {
+					for k, v := range stored {
+						if k == "image" {
+							continue
+						}
+						mergedParams[k] = v
+					}
+				}
+			}
+			for k, v := range req.Values {
+				mergedParams[k] = v
+			}
+			creds, secrets := loadDeployRegistries(ctx, st, master, false)
+			results := make([]deployNodeResult, 0, len(sshTargets))
+			for _, n := range sshTargets {
+				results = append(results, deployToSSHNode(
+					ctx, st, arts, dp, n, sshConns[n.ID],
+					mergedParams, rec.Name, rec.Runtime, creds, secrets, false,
+				))
+			}
+			writeUpgradeAudit("success")
+			writeJSON(w, http.StatusAccepted, map[string]any{
+				"status": "upgrading",
+				"tasks":  results,
+			})
+			return
+		}
+
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "deployment service not configured")
 			return
 		}
 		_, bind, err := parseDeploymentBind(json.RawMessage(rec.Bind))
@@ -629,9 +758,11 @@ func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service, st
 		r = requestInEnvironment(r, rec.Environment)
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "deployment", id)
 		if !ok {
+			writeUpgradeAudit("denied")
 			return
 		}
 		if !gatePackageScript(w, r, st, req.PackageID, "upgrade", id+"|"+req.PackageID, raw) {
+			writeUpgradeAudit("denied")
 			return
 		}
 		go func() {
@@ -639,6 +770,7 @@ func upgradeDeploymentHandler(svc *deployment.Service, ext *external.Service, st
 				slog.Error("api: deployment upgrade failed", "deployment_id", id, "package_id", req.PackageID, "error", err)
 			}
 		}()
+		writeUpgradeAudit("success")
 		writeJSON(w, http.StatusAccepted, map[string]string{"status": "upgrading"})
 	}
 }

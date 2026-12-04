@@ -114,6 +114,19 @@ type Options struct {
 	// an external PostgreSQL URL; otherwise Start returns before it listens.
 	Standby bool
 	MetaDSN string
+
+	// TLSCertFile and TLSKeyFile optionally configure an external PEM
+	// certificate/key pair (with hot reload on file mtime change) for the
+	// Web UI / management API listener. When AgentListen is also set, the
+	// dedicated Agent listener continues presenting the site-CA certificate
+	// so Agent mTLS keeps working independently of public Web certificates.
+	TLSCertFile string
+	TLSKeyFile  string
+
+	// TrustedProxies lists reverse-proxy IP addresses or CIDRs whose
+	// X-Forwarded-For / X-Real-IP headers are trusted for real client IP
+	// resolution. Empty ignores forwarded headers (secure default).
+	TrustedProxies []string
 }
 
 // withDefaults fills zero-valued options.
@@ -177,6 +190,7 @@ type Server struct {
 	masterKey   seal.Key
 	ca           *pki.CA
 	tlsCfg       *tls.Config
+	agentTLSCfg  *tls.Config
 	handler      http.Handler
 	agentHandler http.Handler
 	logger       *slog.Logger
@@ -356,6 +370,15 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	}
 	s.initToken = token
 
+	certFile := strings.TrimSpace(o.TLSCertFile)
+	keyFile := strings.TrimSpace(o.TLSKeyFile)
+	if (certFile == "") != (keyFile == "") {
+		return fail(errors.New("server: --tls-cert and --tls-key must both be set"))
+	}
+	if _, err := api.ParseTrustedProxies(o.TrustedProxies); err != nil {
+		return fail(fmt.Errorf("server: invalid trusted proxies: %w", err))
+	}
+
 	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return fail(fmt.Errorf("server: load server key pair: %w", err))
@@ -366,13 +389,35 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	if err != nil {
 		return fail(err)
 	}
-	tlsCfg, err := cryptoSuite.ServerTLS(pair)
+	agentTLSCfg, err := cryptoSuite.ServerTLS(pair)
 	if err != nil {
 		return fail(err)
 	}
-	tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
-	tlsCfg.ClientCAs = clientCAs
-	s.tlsCfg = tlsCfg
+	agentTLSCfg.ClientAuth = tls.VerifyClientCertIfGiven
+	agentTLSCfg.ClientCAs = clientCAs
+	s.agentTLSCfg = agentTLSCfg
+
+	if certFile != "" {
+		reloader, err := newCertReloader(certFile, keyFile, s.logger)
+		if err != nil {
+			return fail(err)
+		}
+		webTLSCfg := agentTLSCfg.Clone()
+		webTLSCfg.Certificates = nil
+		webTLSCfg.GetCertificate = reloader.GetCertificate
+		s.tlsCfg = webTLSCfg
+	} else {
+		s.tlsCfg = agentTLSCfg
+	}
+
+	if !o.Standby {
+		if nTasks, nDeps, rerr := st.RecoverOrphanSSHTasks(ctx, time.Now()); rerr != nil {
+			s.logger.Warn("server: recover orphan ssh tasks failed", "err", rerr)
+		} else if nTasks > 0 || nDeps > 0 {
+			s.logger.Warn("server: recovered orphaned in-flight ssh work from previous run",
+				"tasks", nTasks, "deployments", nDeps)
+		}
+	}
 
 	enrollSvc := &enroll.Service{Store: st, CA: ca, CertTTL: o.CertTTL}
 	enrollHandler := enrollSvc.Handler()
@@ -381,6 +426,23 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := st.DB().PingContext(pingCtx); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"not_ready","reason":"database unavailable"}`))
+			return
+		}
+		if o.Standby && !s.leader.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"not_ready","leader":false,"reason":"standby"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ready","leader":true}`))
 	})
 	mux.Handle("/api/v1/agent/ca", enrollHandler)
 	mux.Handle("/api/v1/agent/join", enrollHandler)
@@ -431,6 +493,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		CA:              ca,
 		PortForwards:    s.portForwards,
 		SSHTunnels:      s.sshTunnels,
+		TrustedProxies:  o.TrustedProxies,
 	})
 
 	// Content-addressed artifact downloads (mTLS + Range). GET and HEAD
@@ -476,7 +539,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		})
 		mux.Handle("/", uiHandler)
 	}
-	s.handler = mux
+	s.handler = api.SecurityHeaders(mux)
 
 	// Dedicated agent-only mux for Options.AgentListen: exposes strictly
 	// /health, /api/v1/agent/{ca,join,connect} and mTLS GET/HEAD artifact
@@ -592,6 +655,7 @@ func (s *Server) Start() error {
 	s.httpSrv = &http.Server{
 		Handler:           s.handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 		ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelError),
 	}
 	tlsLn := tls.NewListener(ln, s.tlsCfg)
@@ -604,6 +668,7 @@ func (s *Server) Start() error {
 		s.agentHTTPSrv = &http.Server{
 			Handler:           s.agentHandler,
 			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
 			ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelError),
 		}
 		workers++
@@ -616,7 +681,7 @@ func (s *Server) Start() error {
 		}
 	}()
 	if agentLn != nil {
-		agentTLSLn := tls.NewListener(agentLn, s.tlsCfg)
+		agentTLSLn := tls.NewListener(agentLn, s.agentTLSCfg)
 		go func() {
 			defer s.wg.Done()
 			if err := s.agentHTTPSrv.Serve(agentTLSLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
