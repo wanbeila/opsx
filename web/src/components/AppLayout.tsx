@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Badge, Dropdown, Layout, Menu, Spin, Tabs } from 'antd'
+import { Badge, Drawer, Dropdown, Layout, Menu, Spin, Tabs } from 'antd'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import axios from 'axios'
 import { canOpenTerminal, currentUser, getSettings, listAlerts, logout } from '../api/client'
@@ -10,6 +10,7 @@ import {
   LayoutDashboard,
   ListChecks,
   LogOut,
+  Menu as MenuIcon,
   Network,
   Package,
   PanelLeftClose,
@@ -196,6 +197,10 @@ export default function AppLayout() {
   const [uiMode, setUiMode] = useState<'standard' | 'full'>('standard')
   const [cmdOpen, setCmdOpen] = useState(false)
   const [openKeys, setOpenKeys] = useState<string[]>(['infra', 'delivery', 'ops'])
+  const [mobileNavOpen, setMobileNavOpen] = useState(false)
+  const [isMobile, setIsMobile] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 767px)').matches : false,
+  )
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem('opsx.sidebar.collapsed') === '1'
@@ -203,6 +208,18 @@ export default function AppLayout() {
       return false
     }
   })
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const mq = window.matchMedia('(max-width: 767px)')
+    const onChange = (ev: MediaQueryListEvent) => {
+      setIsMobile(ev.matches)
+      if (!ev.matches) setMobileNavOpen(false)
+    }
+    setIsMobile(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
@@ -466,143 +483,194 @@ export default function AppLayout() {
       ? [{ key: '/security', icon: <Shield size={16} />, label: '个人安全' }]
       : [{ key: '/overview', icon: <LayoutDashboard size={16} />, label: '概览' }, ...visibleGroups]
 
-  return (
-    <Layout style={{ height: '100dvh', overflow: 'hidden' }}>
-      <Sider
-        width={228}
-        collapsedWidth={64}
-        collapsible
-        collapsed={collapsed}
-        trigger={null}
-        style={{
-          background: '#ffffff',
-          borderRight: '1px solid var(--border-soft)',
-          overflow: 'hidden',
-          height: '100dvh',
-        }}
-      >
-        <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
+  const renderSidebarBody = (isDrawer: boolean) => {
+    const showExpanded = isDrawer || !collapsed
+    return (
+      <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
+        <div
+          style={{
+            height: 56,
+            flexShrink: 0,
+            padding: showExpanded ? '0 18px' : '0',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: showExpanded ? 'flex-start' : 'center',
+            gap: 10,
+            borderBottom: '1px solid var(--border-soft)',
+            cursor: 'pointer',
+          }}
+          onClick={() => {
+            navigate('/overview')
+            if (isDrawer) setMobileNavOpen(false)
+          }}
+        >
           <div
             style={{
-              height: 56,
-              flexShrink: 0,
-              padding: collapsed ? '0' : '0 18px',
+              width: 28,
+              height: 28,
+              borderRadius: 7,
+              background: '#18181b',
               display: 'flex',
               alignItems: 'center',
-              justifyContent: collapsed ? 'center' : 'flex-start',
-              gap: 10,
-              borderBottom: '1px solid var(--border-soft)',
-              cursor: 'pointer',
+              justifyContent: 'center',
+              color: '#fff',
+              fontWeight: 700,
+              fontSize: 15,
+              fontFamily: 'var(--mono)',
+              flexShrink: 0,
             }}
-            onClick={() => navigate('/overview')}
           >
-            <div
-              style={{
-                width: 28,
-                height: 28,
-                borderRadius: 7,
-                background: '#18181b',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: '#fff',
-                fontWeight: 700,
-                fontSize: 14,
-                fontFamily: 'var(--mono)',
-                flexShrink: 0,
-              }}
-            >
-              o
-            </div>
-            {!collapsed && (
-              <span style={{ fontSize: 16, fontWeight: 650, letterSpacing: '-0.02em', color: '#18181b' }}>
-                opsx
-              </span>
-            )}
+            o
           </div>
-          <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '10px 0 12px' }}>
-            <Menu
-              mode="inline"
-              selectedKeys={[selectedKey]}
-              openKeys={collapsed ? undefined : openKeys}
-              onOpenChange={(keys) => setOpenKeys(keys)}
-              items={menu}
-              onClick={({ key }) => {
-                if (key.startsWith('/')) navigate(key)
-              }}
-              style={{ background: 'transparent', borderInlineEnd: 'none', padding: '0 8px' }}
-            />
-          </div>
-          {!collapsed && gate === 'authenticated' && (
-            <div
-              style={{
-                padding: '10px 14px',
-                borderTop: '1px solid var(--border-soft)',
-                flexShrink: 0,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                fontSize: 12,
-                color: '#64748b',
-              }}
-            >
-              <span>{uiMode === 'full' ? '完整高级模式' : '精简交付模式'}</span>
-              <button
-                type="button"
-                onClick={() => navigate('/settings')}
-                style={{
-                  border: 'none',
-                  background: 'transparent',
-                  color: '#2563eb',
-                  fontSize: 12,
-                  cursor: 'pointer',
-                  padding: '2px 4px',
-                  borderRadius: 4,
-                }}
-              >
-                切换
-              </button>
-            </div>
+          {showExpanded && (
+            <span style={{ fontSize: 17, fontWeight: 700, letterSpacing: '-0.03em', color: '#18181b' }}>
+              opsx
+            </span>
           )}
         </div>
-      </Sider>
-      <Layout style={{ height: '100dvh', display: 'flex', flexDirection: 'column' }}>
+        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '10px 0 12px' }}>
+          <Menu
+            mode="inline"
+            selectedKeys={[selectedKey]}
+            openKeys={showExpanded ? openKeys : undefined}
+            onOpenChange={(keys) => setOpenKeys(keys)}
+            items={menu}
+            onClick={({ key }) => {
+              if (key.startsWith('/')) {
+                navigate(key)
+                if (isDrawer) setMobileNavOpen(false)
+              }
+            }}
+            style={{ background: 'transparent', borderInlineEnd: 'none', padding: '0 8px' }}
+          />
+        </div>
+        {showExpanded && gate === 'authenticated' && (
+          <div
+            style={{
+              padding: '10px 14px',
+              borderTop: '1px solid var(--border-soft)',
+              flexShrink: 0,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              fontSize: 12,
+              color: 'var(--text-3)',
+            }}
+          >
+            <span>{uiMode === 'full' ? '完整高级模式' : '精简交付模式'}</span>
+            <button
+              type="button"
+              onClick={() => {
+                navigate('/settings')
+                if (isDrawer) setMobileNavOpen(false)
+              }}
+              style={{
+                border: 'none',
+                background: 'transparent',
+                color: 'var(--accent)',
+                fontSize: 12,
+                fontWeight: 500,
+                cursor: 'pointer',
+                padding: '2px 4px',
+                borderRadius: 4,
+              }}
+            >
+              切换
+            </button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  return (
+    <Layout style={{ height: '100dvh', overflow: 'hidden' }}>
+      {!isMobile && (
+        <Sider
+          width={228}
+          collapsedWidth={64}
+          collapsible
+          collapsed={collapsed}
+          trigger={null}
+          style={{
+            background: '#ffffff',
+            borderRight: '1px solid var(--border-soft)',
+            overflow: 'hidden',
+            height: '100dvh',
+          }}
+        >
+          {renderSidebarBody(false)}
+        </Sider>
+      )}
+      {isMobile && (
+        <Drawer
+          placement="left"
+          open={mobileNavOpen}
+          onClose={() => setMobileNavOpen(false)}
+          width={248}
+          closable={false}
+          styles={{ body: { padding: 0 } }}
+        >
+          {renderSidebarBody(true)}
+        </Drawer>
+      )}
+      <Layout style={{ height: '100dvh', display: 'flex', flexDirection: 'column', minWidth: 0 }}>
         <Header
+          className="opsx-header"
           style={{
             height: 56,
             flexShrink: 0,
             background: '#ffffff',
             borderBottom: activeSectionTabs ? 'none' : '1px solid var(--border-soft)',
-            padding: '0 24px',
+            boxShadow: activeSectionTabs ? 'none' : '0 1px 2px rgba(15, 23, 42, 0.03)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
+            gap: 12,
+            zIndex: 10,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
             <button
               type="button"
               className="opsx-icon-btn"
-              onClick={toggleCollapsed}
-              title={collapsed ? '展开侧边栏' : '收起侧边栏'}
-              aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
+              onClick={() => (isMobile ? setMobileNavOpen(true) : toggleCollapsed())}
+              title={isMobile ? '打开导航菜单' : collapsed ? '展开侧边栏' : '收起侧边栏'}
+              aria-label={isMobile ? '打开导航菜单' : collapsed ? '展开侧边栏' : '收起侧边栏'}
             >
-              {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+              {isMobile ? (
+                <MenuIcon size={16} />
+              ) : collapsed ? (
+                <PanelLeftOpen size={16} />
+              ) : (
+                <PanelLeftClose size={16} />
+              )}
             </button>
-            <span style={{ fontSize: 15, fontWeight: 600, letterSpacing: '-0.01em', color: '#18181b' }}>
+            <span
+              style={{
+                fontSize: 15,
+                fontWeight: 600,
+                letterSpacing: '-0.015em',
+                color: '#18181b',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
               {resolvePageTitle(pathname, selectedKey)}
             </span>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
             {gate === 'authenticated' && (
               <button
                 type="button"
                 className="opsx-cmd-trigger"
                 onClick={() => setCmdOpen(true)}
                 title="快速跳转页面、服务器或应用 (Ctrl+K)"
+                aria-label="快速跳转"
               >
                 <Search size={14} />
-                <span>快速跳转…</span>
+                <span className="opsx-cmd-label">快速跳转…</span>
                 <span className="opsx-kbd">Ctrl K</span>
               </button>
             )}
@@ -660,10 +728,11 @@ export default function AppLayout() {
         </Header>
         {activeSectionTabs && (
           <div
+            className="opsx-subtabs"
             style={{
               background: '#ffffff',
               borderBottom: '1px solid var(--border-soft)',
-              padding: '0 24px',
+              boxShadow: '0 1px 2px rgba(15, 23, 42, 0.03)',
               flexShrink: 0,
             }}
           >
@@ -686,7 +755,7 @@ export default function AppLayout() {
             />
           </div>
         )}
-        <Content style={{ padding: 24, flex: 1, minHeight: 0, overflowY: 'auto' }}>
+        <Content className="opsx-content" style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
           <div style={{ maxWidth: 1480, margin: '0 auto', width: '100%' }}>
             <Outlet />
           </div>

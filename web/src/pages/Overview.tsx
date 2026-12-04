@@ -253,12 +253,17 @@ export default function Overview() {
       <div
         style={{
           display: 'flex',
-          justifyContent: 'flex-end',
+          justifyContent: 'space-between',
           alignItems: 'center',
           gap: 12,
           flexWrap: 'wrap',
         }}
       >
+        <div className="tabular-nums" style={{ fontSize: 13, color: 'var(--text-2)' }}>
+          {updatedAt
+            ? `已纳管 ${nodes.length} 台服务器 · ${deployments.length} 个应用实例`
+            : '正在同步控制台运行状态…'}
+        </div>
         <Space wrap>
           <AutoRefreshControl
             onRefresh={load}
@@ -411,7 +416,7 @@ export default function Overview() {
                 </Button>
               </Empty>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', flexDirection: 'column' }}>
                 {nodes.slice(0, 6).map((n) => {
                   const isSSH = n.access_mode === 'ssh'
                   const isPendingSSH = isSSH && n.status === 'pending'
@@ -431,33 +436,50 @@ export default function Overview() {
                         : n.status === 'stopped'
                           ? '已停止'
                           : '离线'
+                  const statusColor =
+                    n.status === 'online'
+                      ? '#15803d'
+                      : isPendingSSH
+                        ? 'var(--text-3)'
+                        : n.status === 'stopped'
+                          ? '#b45309'
+                          : '#dc2626'
+                  const metaParts = [isSSH ? 'SSH' : 'Agent']
+                  if (n.group) metaParts.push(n.group)
                   return (
                     <div
                       key={n.id}
                       className="opsx-list-row"
                       onClick={() => navigate(`/nodes/${encodeURIComponent(n.id)}`)}
                     >
-                      <Space size={8}>
+                      <Space size={10} style={{ minWidth: 0 }}>
                         <Badge status={badgeStatus} />
-                        <div>
-                          <div style={{ fontWeight: 500, fontSize: 13, color: '#18181b' }}>{n.hostname}</div>
-                          <div style={{ fontSize: 11, color: '#64748b', fontFamily: 'var(--mono)' }}>
+                        <div style={{ minWidth: 0 }}>
+                          <div
+                            style={{
+                              fontWeight: 500,
+                              fontSize: 14,
+                              color: '#18181b',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {n.hostname}
+                          </div>
+                          <div style={{ fontSize: 12, color: 'var(--text-3)', fontFamily: 'var(--mono)' }}>
                             {n.ssh?.host || n.last_addr || n.id.slice(0, 12)}
                           </div>
                         </div>
                       </Space>
-                      <Space size={4}>
-                        <Tag color={isSSH ? 'blue' : 'green'} style={{ margin: 0 }}>
-                          {isSSH ? 'SSH' : 'Agent'}
-                        </Tag>
-                        {n.group && <Tag style={{ margin: 0 }}>{n.group}</Tag>}
-                        <Tag
-                          color={n.status === 'online' ? 'success' : isPendingSSH ? 'default' : 'warning'}
-                          style={{ margin: 0 }}
-                        >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+                        <span style={{ fontSize: 12, color: 'var(--text-3)' }}>
+                          {metaParts.join(' · ')}
+                        </span>
+                        <span style={{ fontSize: 12, fontWeight: 500, color: statusColor }}>
                           {statusLabel}
-                        </Tag>
-                      </Space>
+                        </span>
+                      </div>
                     </div>
                   )
                 })}
@@ -486,16 +508,22 @@ export default function Overview() {
                   display: 'flex',
                   gap: 12,
                   alignItems: 'center',
-                  padding: '10px 0',
-                  borderTop: index === 0 ? 'none' : '1px solid #eef0f3',
+                  padding: '12px 0',
+                  borderTop: index === 0 ? 'none' : '1px solid var(--border-soft)',
                 }}
               >
-                <Tag color={step.done ? 'success' : 'default'} style={{ margin: 0 }}>
-                  {step.done ? '已完成' : `步骤 ${index + 1}`}
-                </Tag>
-                <div style={{ flex: 1 }}>
-                  <div style={{ fontWeight: 600, color: '#18181b', fontSize: 13 }}>{step.title}</div>
-                  <div style={{ marginTop: 2, color: '#6b7280', fontSize: 12 }}>{step.detail}</div>
+                <span
+                  className="opsx-step-index"
+                  style={{
+                    background: step.done ? '#dcfce7' : '#f1f5f9',
+                    color: step.done ? '#15803d' : '#475569',
+                  }}
+                >
+                  {step.done ? '✓' : index + 1}
+                </span>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontWeight: 600, color: '#18181b', fontSize: 14 }}>{step.title}</div>
+                  <div style={{ marginTop: 2, color: 'var(--text-2)', fontSize: 13 }}>{step.detail}</div>
                 </div>
                 <Button size="small" onClick={() => navigate(step.to)}>
                   {step.action}

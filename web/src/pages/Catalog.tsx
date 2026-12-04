@@ -9,12 +9,12 @@ import {
   Col,
   Collapse,
   Divider,
+  Dropdown,
   Empty,
   Form,
   Input,
   InputNumber,
   Modal,
-  Popconfirm,
   Row,
   Segmented,
   Select,
@@ -29,7 +29,8 @@ import {
   Upload,
   message,
 } from 'antd'
-import type { TableProps, UploadProps } from 'antd'
+import type { MenuProps, TableProps, UploadProps } from 'antd'
+import { MoreHorizontal } from 'lucide-react'
 import {
   createAPIToken,
   createStoreSubmission,
@@ -706,23 +707,62 @@ opsx store status`
                         !item.runtime_status ||
                         Object.values(item.runtime_status).some((s) => s.ready)
                       const uniqueInstalledHosts = new Set(group.installedNodes.map((n) => n.node_id)).size
+                      const moreMenuItems: MenuProps['items'] = [
+                        ...(item.readme ? [{ key: 'readme', label: '查看说明' }] : []),
+                        { key: 'edit', label: '编辑配置' },
+                        { key: 'new_version', label: '发布新版本' },
+                        ...(item.trust !== 'builtin'
+                          ? [
+                              { type: 'divider' as const },
+                              { key: 'delete', label: `下架 v${item.version}`, danger: true },
+                            ]
+                          : []),
+                      ]
+                      const onMoreAction: MenuProps['onClick'] = ({ key }) => {
+                        if (key === 'readme') setDetailApp(item)
+                        if (key === 'edit') setEditPackageId(item.package_id)
+                        if (key === 'new_version') openNewVersion(item)
+                        if (key === 'delete') {
+                          const hasRunning = group.installedNodes.some(
+                            (n) => n.package_id === item.package_id,
+                          )
+                          Modal.confirm({
+                            title: `下架并删除 ${item.title || item.name} v${item.version}？`,
+                            content: hasRunning
+                              ? '注意：当前仍有节点运行此版本，删除仅从应用商店移除安装包，不会影响已运行的容器。'
+                              : '删除后该版本将从应用商店移除，可在审核队列或重新提交上架。',
+                            okText: '确认删除',
+                            okButtonProps: { danger: true },
+                            cancelText: '取消',
+                            onOk: async () => {
+                              try {
+                                await deletePackage(item.package_id)
+                                messageApi.success(`已删除版本 v${item.version}`)
+                                await refresh(arch)
+                              } catch (err) {
+                                notifyError(messageApi, err, '删除版本失败')
+                              }
+                            },
+                          })
+                        }
+                      }
                       return (
                         <Col xs={24} md={12} xl={8} key={group.name}>
                           <Card
                             className="opsx-app-card"
-                            styles={{ body: { flex: 1, display: 'flex', flexDirection: 'column', gap: 10 } }}
+                            styles={{ body: { flex: 1, display: 'flex', flexDirection: 'column', gap: 12 } }}
                           >
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                              <div style={{ minWidth: 0 }}>
-                                <Space size={6} wrap align="center">
-                                  <Typography.Text strong style={{ fontSize: 16 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                  <Typography.Text strong style={{ fontSize: 16, color: 'var(--text-1)' }}>
                                     {item.title || item.name}
                                   </Typography.Text>
                                   {group.versions.length > 1 ? (
                                     <Select
                                       size="small"
                                       value={item.package_id}
-                                      style={{ minWidth: 112 }}
+                                      style={{ minWidth: 108 }}
                                       popupMatchSelectWidth={false}
                                       onChange={(pkgId) =>
                                         setSelectedVersionByApp((prev) => ({
@@ -736,36 +776,35 @@ opsx store status`
                                       }))}
                                     />
                                   ) : (
-                                    <Tag style={{ margin: 0 }}>v{item.version}</Tag>
+                                    <span style={{ fontSize: 12, color: 'var(--text-3)', fontFamily: 'var(--mono)' }}>
+                                      v{item.version}
+                                    </span>
                                   )}
-                                </Space>
-                                <div style={{ fontSize: 12, color: '#9ca3af', fontFamily: 'monospace', marginTop: 2 }}>
-                                  {item.name}
-                                  {group.versions.length > 1 && ` · 共 ${group.versions.length} 个版本`}
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 12,
+                                    color: 'var(--text-3)',
+                                    marginTop: 4,
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    flexWrap: 'wrap',
+                                  }}
+                                >
+                                  <span style={{ fontFamily: 'var(--mono)' }}>{item.name}</span>
+                                  <span>·</span>
+                                  <span>{cat.label}</span>
+                                  <span>·</span>
+                                  <span>{trust.label}</span>
+                                  {group.versions.length > 1 && (
+                                    <>
+                                      <span>·</span>
+                                      <span>{group.versions.length} 个版本</span>
+                                    </>
+                                  )}
                                 </div>
                               </div>
-                              <Space size={4}>
-                                <Tag color={cat.color} style={{ margin: 0 }}>{cat.label}</Tag>
-                                <Tag color={trust.color} style={{ margin: 0 }}>{trust.label}</Tag>
-                              </Space>
-                            </div>
-
-                            <div
-                              className="opsx-app-desc"
-                              title={item.description || `应用包 ${item.name}`}
-                            >
-                              {item.description || `应用包 ${item.name}`}
-                            </div>
-
-                            <Space size={4} wrap>
-                              {(item.runtimes ?? []).map((rt) => {
-                                const badge = runtimeTagText(rt, item.runtime_status?.[rt])
-                                return (
-                                  <Tag key={rt} color={badge.color} style={{ margin: 0 }}>
-                                    {badge.text}
-                                  </Tag>
-                                )
-                              })}
                               {uniqueInstalledHosts > 0 && (
                                 <Tooltip
                                   title={
@@ -779,68 +818,89 @@ opsx store status`
                                     </div>
                                   }
                                 >
-                                  <Tag
-                                    color="blue"
-                                    style={{ margin: 0, cursor: 'pointer' }}
+                                  <button
+                                    type="button"
+                                    className="opsx-installed-pill"
                                     onClick={() => navigate('/instances')}
                                   >
-                                    已装 {uniqueInstalledHosts} 台
-                                  </Tag>
+                                    <span
+                                      className="opsx-status-dot"
+                                      style={{ background: 'var(--accent)' }}
+                                    />
+                                    <span>已装 {uniqueInstalledHosts} 台</span>
+                                  </button>
                                 </Tooltip>
                               )}
-                            </Space>
+                            </div>
+
+                            <div
+                              className="opsx-app-desc"
+                              title={item.description || `应用包 ${item.name}`}
+                            >
+                              {item.description || `应用包 ${item.name}`}
+                            </div>
+
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 12,
+                                flexWrap: 'wrap',
+                                fontSize: 12,
+                                color: 'var(--text-2)',
+                              }}
+                            >
+                              {(item.runtimes ?? []).map((rt) => {
+                                const status = item.runtime_status?.[rt]
+                                const badge = runtimeTagText(rt, status)
+                                const dotColor = !status
+                                  ? '#64748b'
+                                  : !status.ready
+                                    ? '#94a3b8'
+                                    : status.mode === 'offline'
+                                      ? '#16a34a'
+                                      : '#2563eb'
+                                return (
+                                  <span
+                                    key={rt}
+                                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                                  >
+                                    <span className="opsx-status-dot" style={{ background: dotColor }} />
+                                    <span>{badge.text}</span>
+                                  </span>
+                                )
+                              })}
+                            </div>
 
                             <div
                               style={{
                                 display: 'flex',
                                 justifyContent: 'space-between',
                                 alignItems: 'center',
-                                paddingTop: 8,
-                                borderTop: '1px solid #f3f4f6',
+                                paddingTop: 10,
+                                marginTop: 'auto',
+                                borderTop: '1px solid var(--border-soft)',
                                 gap: 8,
                               }}
                             >
-                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                              <span style={{ fontSize: 12, color: 'var(--text-3)' }}>
                                 {(item.platforms ?? []).map((p) => p.replace('linux/', '')).join(' / ') || '通用'}
-                              </Typography.Text>
-                              <Space size={6} wrap>
-                                {item.readme && (
-                                  <Button size="small" onClick={() => setDetailApp(item)}>
-                                    说明
-                                  </Button>
-                                )}
-                                <Button size="small" onClick={() => setEditPackageId(item.package_id)}>
-                                  编辑
-                                </Button>
-                                <Button size="small" onClick={() => openNewVersion(item)}>
-                                  发新版
-                                </Button>
-                                {item.trust !== 'builtin' && (
-                                  <Popconfirm
-                                    title={`下架并删除 ${item.title || item.name} v${item.version}？`}
-                                    description={
-                                      group.installedNodes.some((n) => n.package_id === item.package_id)
-                                        ? '注意：当前仍有节点运行此版本，删除仅从应用商店移除安装包，不会影响已运行的容器。'
-                                        : '删除后该版本将从应用商店移除，可在审核队列或重新提交上架。'
-                                    }
-                                    okText="确认删除"
-                                    okButtonProps={{ danger: true }}
-                                    cancelText="取消"
-                                    onConfirm={async () => {
-                                      try {
-                                        await deletePackage(item.package_id)
-                                        messageApi.success(`已删除版本 v${item.version}`)
-                                        await refresh(arch)
-                                      } catch (err) {
-                                        notifyError(messageApi, err, '删除版本失败')
-                                      }
-                                    }}
+                              </span>
+                              <Space size={6}>
+                                <Dropdown
+                                  menu={{ items: moreMenuItems, onClick: onMoreAction }}
+                                  trigger={['click']}
+                                  placement="bottomRight"
+                                >
+                                  <Button
+                                    size="small"
+                                    aria-label="更多操作"
+                                    title="更多操作"
+                                    style={{ paddingInline: 6, display: 'inline-flex', alignItems: 'center' }}
                                   >
-                                    <Button size="small" danger>
-                                      删除
-                                    </Button>
-                                  </Popconfirm>
-                                )}
+                                    <MoreHorizontal size={15} />
+                                  </Button>
+                                </Dropdown>
                                 <Button
                                   type="primary"
                                   size="small"
