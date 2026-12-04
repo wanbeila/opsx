@@ -193,6 +193,7 @@ export default function Catalog() {
   const [arch, setArch] = useState('amd64')
   const [category, setCategory] = useState('all')
   const [keyword, setKeyword] = useState('')
+  const [onlyInstalled, setOnlyInstalled] = useState(false)
   const [items, setItems] = useState<CatalogItem[]>([])
   const [allExportItems, setAllExportItems] = useState<CatalogItem[]>([])
   const [loading, setLoading] = useState(false)
@@ -286,12 +287,13 @@ export default function Catalog() {
       if (list) list.push(item)
       else byName.set(item.name, [item])
     }
-    return Array.from(byName.entries()).map(([name, versions]) => {
+    const groups = Array.from(byName.entries()).map(([name, versions]) => {
       const sorted = [...versions].sort((a, b) => compareVersionDesc(a.version, b.version))
       const installedNodes: CatalogInstalledNode[] = sorted[0]?.installed_nodes ?? []
       return { name, versions: sorted, installedNodes }
     })
-  }, [filteredApps])
+    return onlyInstalled ? groups.filter((g) => g.installedNodes.length > 0) : groups
+  }, [filteredApps, onlyInstalled])
 
   const filteredSubmissions = useMemo(() => {
     if (subFilter === 'all') return submissions
@@ -653,7 +655,11 @@ opsx store status`
                     value={category}
                     onChange={(v) => setCategory(String(v))}
                   />
-                  <Space wrap>
+                  <Space wrap size={10}>
+                    <Space size={6} style={{ paddingInline: 4 }}>
+                      <Switch size="small" checked={onlyInstalled} onChange={setOnlyInstalled} />
+                      <span style={{ fontSize: 13, color: '#52525b' }}>仅看已安装</span>
+                    </Space>
                     <Input.Search
                       allowClear
                       placeholder="搜索应用名 / 说明"
@@ -703,7 +709,7 @@ opsx store status`
                       return (
                         <Col xs={24} md={12} xl={8} key={group.name}>
                           <Card
-                            style={{ height: '100%', display: 'flex', flexDirection: 'column', borderRadius: 8 }}
+                            className="opsx-app-card"
                             styles={{ body: { flex: 1, display: 'flex', flexDirection: 'column', gap: 10 } }}
                           >
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
@@ -744,7 +750,10 @@ opsx store status`
                               </Space>
                             </div>
 
-                            <div style={{ fontSize: 13, color: '#4b5563', flex: 1 }}>
+                            <div
+                              className="opsx-app-desc"
+                              title={item.description || `应用包 ${item.name}`}
+                            >
                               {item.description || `应用包 ${item.name}`}
                             </div>
 

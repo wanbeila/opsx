@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
   Alert,
   Badge,
@@ -56,15 +56,20 @@ import {
 import AutoRefreshControl from '../components/AutoRefreshControl'
 import { TABLE_SCROLL_Y } from '../layout'
 
-function nodePresence(status: string): { badge: 'success' | 'warning' | 'error'; text: string } {
+function nodePresence(
+  status: string,
+  accessMode?: string,
+): { badge: 'success' | 'warning' | 'error' | 'default'; text: string } {
   switch (status) {
     case 'online':
       return { badge: 'success', text: '在线' }
     case 'stopped':
       return { badge: 'warning', text: '已停止' }
-    case 'offline':
     case 'pending':
-      return { badge: 'error', text: '离线' }
+      return accessMode === 'ssh'
+        ? { badge: 'default', text: '待测连通' }
+        : { badge: 'error', text: '离线' }
+    case 'offline':
     default:
       return { badge: 'error', text: '离线' }
   }
@@ -151,6 +156,7 @@ function parseAccessModes(raw: string | undefined): string[] {
 
 export default function Nodes() {
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [messageApi, contextHolder] = message.useMessage()
   const [relayForm] = Form.useForm<RelayFormValues>()
   const [upgradeForm] = Form.useForm<UpgradeFormValues>()
@@ -162,6 +168,8 @@ export default function Nodes() {
   const [nodes, setNodes] = useState<NodeView[]>([])
   const [loading, setLoading] = useState(false)
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [accessModeFilter, setAccessModeFilter] = useState('all')
   const [statusFilter, setStatusFilter] = useState('all')
   const [groupFilter, setGroupFilter] = useState('all')
   const [maintenance, setMaintenance] = useState<Record<string, string>>({})
@@ -272,15 +280,25 @@ export default function Nodes() {
     [nodes],
   )
 
-  const filtered = useMemo(
-    () =>
-      nodes.filter(
-        (n) =>
-          (statusFilter === 'all' || n.status === statusFilter) &&
-          (groupFilter === 'all' || n.group === groupFilter),
-      ),
-    [nodes, statusFilter, groupFilter],
-  )
+  const filtered = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    return nodes.filter((n) => {
+      if (statusFilter !== 'all' && n.status !== statusFilter) return false
+      if (groupFilter !== 'all' && n.group !== groupFilter) return false
+      if (accessModeFilter !== 'all') {
+        const mode = n.access_mode === 'ssh' ? 'ssh' : 'agent'
+        if (mode !== accessModeFilter) return false
+      }
+      if (!q) return true
+      return (
+        n.hostname.toLowerCase().includes(q) ||
+        n.id.toLowerCase().includes(q) ||
+        (n.group || '').toLowerCase().includes(q) ||
+        (n.last_addr || '').toLowerCase().includes(q) ||
+        (n.ssh?.host || '').toLowerCase().includes(q)
+      )
+    })
+  }, [nodes, searchQuery, accessModeFilter, statusFilter, groupFilter])
 
   const handleDelete = async (id: string) => {
     try {
@@ -292,7 +310,7 @@ export default function Nodes() {
     }
   }
 
-  const openCreateSSH = () => {
+  const openCreateSSH = useCallback(() => {
     setSshEditingNode(null)
     sshForm.resetFields()
     sshForm.setFieldsValue({
@@ -315,7 +333,22 @@ export default function Nodes() {
       jump_host_key_fp: '',
     })
     setSshModalOpen(true)
-  }
+  }, [sshForm])
+
+  useEffect(() => {
+    if (!agentAllowed && activeTab !== 'nodes') {
+      setActiveTab('nodes')
+    }
+  }, [agentAllowed, activeTab])
+
+  useEffect(() => {
+    if (searchParams.get('add_ssh') === '1') {
+      openCreateSSH()
+      const next = new URLSearchParams(searchParams)
+      next.delete('add_ssh')
+      setSearchParams(next, { replace: true })
+    }
+  }, [searchParams, setSearchParams, openCreateSSH])
 
   const openEditSSH = (node: NodeView) => {
     setSshEditingNode(node)
@@ -710,9 +743,9 @@ export default function Nodes() {
     {
       title: '状态',
       dataIndex: 'status',
-      width: 85,
-      render: (status: string) => {
-        const presence = nodePresence(status)
+      width: 92,
+      render: (status: string, node) => {
+        const presence = nodePresence(status, node.access_mode)
         return <Badge status={presence.badge} text={presence.text} />
       },
     },
@@ -889,25 +922,51 @@ export default function Nodes() {
           flexWrap: 'wrap',
         }}
       >
-        <Segmented
-          value={activeTab}
-          onChange={(v) => setActiveTab(String(v))}
-          options={[
-            { value: 'nodes', label: `服务器列表（${nodes.length}）` },
-            { value: 'relays', label: `中继组（${relayGroups.length}）` },
-            { value: 'upgrade', label: 'Agent 升级' },
-          ]}
-        />
+        {agentAllowed ? (
+          <Segmented
+            value={activeTab}
+            onChange={(v) => setActiveTab(String(v))}
+            options={[
+              { value: 'nodes', label: `服务器列表（${nodes.length}）` },
+              { value: 'relays', label: `中继组（${relayGroups.length}）` },
+              { value: 'upgrade', label: 'Agent 升级' },
+            ]}
+          />
+        ) : (
+          <Typography.Text strong style={{ fontSize: 15 }}>
+            服务器列表（{nodes.length}）
+          </Typography.Text>
+        )}
         <Space wrap>
           {activeTab === 'nodes' && (
             <>
+              <Input.Search
+                allowClear
+                placeholder="搜索主机名 / IP / ID"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                style={{ width: 200 }}
+              />
+              {(agentAllowed || nodes.some((n) => n.access_mode !== 'ssh')) && (
+                <Select
+                  value={accessModeFilter}
+                  onChange={setAccessModeFilter}
+                  style={{ width: 132 }}
+                  options={[
+                    { value: 'all', label: '全部接入' },
+                    { value: 'ssh', label: 'SSH 无 Agent' },
+                    { value: 'agent', label: '常驻 Agent' },
+                  ]}
+                />
+              )}
               <Select
                 value={statusFilter}
                 onChange={setStatusFilter}
-                style={{ width: 120 }}
+                style={{ width: 116 }}
                 options={[
                   { value: 'all', label: '全部状态' },
                   { value: 'online', label: '在线' },
+                  { value: 'pending', label: '待测连通' },
                   { value: 'offline', label: '离线' },
                   { value: 'stopped', label: '已停止' },
                 ]}
@@ -915,7 +974,7 @@ export default function Nodes() {
               <Select
                 value={groupFilter}
                 onChange={setGroupFilter}
-                style={{ width: 140 }}
+                style={{ width: 128 }}
                 options={[
                   { value: 'all', label: '全部分组' },
                   ...groups.map((g) => ({ value: g, label: g })),

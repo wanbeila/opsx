@@ -11,6 +11,7 @@ import {
   Popconfirm,
   Select,
   Space,
+  Switch,
   Table,
   Tag,
   Timeline,
@@ -136,6 +137,7 @@ export default function Tasks() {
   const [detail, setDetail] = useState<{ task: TaskView; events: TaskEventView[] } | null>(null)
   const [detailOpen, setDetailOpen] = useState(false)
   const [detailRefreshing, setDetailRefreshing] = useState(false)
+  const [errorsOnly, setErrorsOnly] = useState(false)
 
   const [cmdOpen, setCmdOpen] = useState(false)
   const [cmdSubmitting, setCmdSubmitting] = useState(false)
@@ -230,10 +232,37 @@ export default function Tasks() {
 
   const closeDetail = () => {
     setDetailOpen(false)
+    setErrorsOnly(false)
     if (searchParams.has('task_id')) {
       const next = new URLSearchParams(searchParams)
       next.delete('task_id')
       setSearchParams(next, { replace: true })
+    }
+  }
+
+  const visibleEvents = useMemo(() => {
+    if (!detail) return []
+    if (!errorsOnly) return detail.events
+    return detail.events.filter((ev) => {
+      if (ev.type !== 'log') return true
+      const msg = (ev.message || '').toLowerCase()
+      return msg.includes('error') || msg.includes('fail') || msg.includes('err') || msg.includes('失败')
+    })
+  }, [detail, errorsOnly])
+
+  const copyTaskLogs = async () => {
+    if (!detail) return
+    const lines = detail.events.map((ev) => {
+      const step = ev.step_id ? `[${ev.step_id}] ` : ''
+      const body = ev.message ? `\n${ev.message}` : ''
+      return `#${ev.seq} [${formatTime(ev.timestamp)}] ${step}${ev.type}${body}`
+    })
+    const header = `Task ${detail.task.id} (${detail.task.status}) · Node ${nodeNameById[detail.task.node_id] ?? detail.task.node_id}`
+    try {
+      await navigator.clipboard.writeText(`${header}\n${lines.join('\n')}`)
+      message.success(`已复制 ${detail.events.length} 条任务日志`)
+    } catch {
+      message.error('复制失败，请检查浏览器剪贴板权限')
     }
   }
 
@@ -478,7 +507,14 @@ export default function Tasks() {
         onClose={closeDetail}
         extra={
           detail && (
-            <Space size={8}>
+            <Space size={8} wrap>
+              <Space size={4}>
+                <Switch size="small" checked={errorsOnly} onChange={setErrorsOnly} />
+                <span style={{ fontSize: 12, color: '#52525b' }}>仅关键步骤</span>
+              </Space>
+              <Button size="small" onClick={() => void copyTaskLogs()}>
+                复制日志
+              </Button>
               <Button
                 size="small"
                 loading={detailRefreshing}
@@ -513,10 +549,16 @@ export default function Tasks() {
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 创建于 {formatTime(detail.task.created_at)}
               </Typography.Text>
+              {errorsOnly && (
+                <Tag color="blue" style={{ margin: 0 }}>
+                  显示 {visibleEvents.length} / {detail.events.length} 条
+                </Tag>
+              )}
             </Space>
             <Timeline
-              items={detail.events.map((ev) => {
+              items={visibleEvents.map((ev) => {
                 const em = eventMeta[ev.type] ?? { label: ev.type, color: 'gray' }
+                const isFail = ev.type === 'step_failed' || ev.type === 'task_failed'
                 return {
                   color: em.color,
                   children: (
@@ -531,20 +573,16 @@ export default function Tasks() {
                       {ev.message && (
                         <pre
                           style={{
-                            margin: '4px 0',
-                            padding: '6px 10px',
-                            background:
-                              ev.type === 'step_failed' || ev.type === 'task_failed'
-                                ? '#fef2f2'
-                                : '#f8fafc',
+                            margin: '6px 0',
+                            padding: '8px 10px',
+                            background: isFail ? '#fef2f2' : '#f8fafc',
+                            border: `1px solid ${isFail ? '#fecaca' : '#e2e8f0'}`,
                             borderRadius: 6,
                             fontSize: 12,
+                            fontFamily: 'var(--mono)',
                             whiteSpace: 'pre-wrap',
                             wordBreak: 'break-all',
-                            color:
-                              ev.type === 'step_failed' || ev.type === 'task_failed'
-                                ? '#dc2626'
-                                : '#1e293b',
+                            color: isFail ? '#b91c1c' : '#1e293b',
                           }}
                         >
                           {ev.message}
@@ -555,7 +593,18 @@ export default function Tasks() {
                           <summary style={{ fontSize: 12, cursor: 'pointer', color: '#6b7280' }}>
                             查看返回 JSON
                           </summary>
-                          <pre style={{ fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                          <pre
+                            style={{
+                              fontSize: 12,
+                              fontFamily: 'var(--mono)',
+                              whiteSpace: 'pre-wrap',
+                              background: '#f8fafc',
+                              border: '1px solid #e2e8f0',
+                              borderRadius: 6,
+                              padding: '8px 10px',
+                              marginTop: 4,
+                            }}
+                          >
                             {JSON.stringify(ev.result, null, 2)}
                           </pre>
                         </details>

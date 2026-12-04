@@ -1,6 +1,6 @@
 import { Suspense, lazy } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
-import { Spin } from 'antd'
+import { Card, Skeleton } from 'antd'
 import AppLayout from './components/AppLayout'
 
 const Alerts = lazy(() => import('./pages/Alerts'))
@@ -38,8 +38,13 @@ const Approvals = lazy(() => import('./pages/Approvals'))
 
 function RouteFallback() {
   return (
-    <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: 240 }}>
-      <Spin />
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <Card>
+        <Skeleton active paragraph={{ rows: 2 }} title={{ width: '28%' }} />
+      </Card>
+      <Card>
+        <Skeleton active paragraph={{ rows: 5 }} title={{ width: '20%' }} />
+      </Card>
     </div>
   )
 }

@@ -1,18 +1,30 @@
 :root {
   --bg: #f5f6f8;
   --surface: #ffffff;
-  --surface-2: #f1f5f9;
+  --surface-2: #f8fafc;
+  --surface-hover: #f1f5f9;
   --border: #e2e5ea;
   --border-soft: #eceef2;
   --text-1: #18181b;
-  --text-2: #64748b;
+  --text-2: #52525b;
   --text-3: #94a3b8;
   --accent: #2563eb;
+  --accent-hover: #1d4ed8;
   --accent-soft: #eff6ff;
   --success: #16a34a;
   --warning: #d97706;
   --error: #dc2626;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 4px 12px rgba(15, 23, 42, 0.06);
+  --shadow-lg: 0 12px 36px rgba(15, 23, 42, 0.12);
   --mono: 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+html {
+  scroll-behavior: smooth;
 }
 
 html,
@@ -32,42 +44,227 @@ body {
   text-rendering: optimizeLegibility;
 }
 
-/* Tighter, expressive headings like Linear's Inter Display usage. */
-h1, h2, h3 {
+/* Tighter headings & tabular numerals across data-dense console views. */
+h1,
+h2,
+h3 {
   letter-spacing: -0.02em;
 }
 
-code, .mono, pre {
+.tabular-nums,
+.ant-table-cell,
+.ant-statistic-content-value,
+.ant-pagination-total-text {
+  font-variant-numeric: tabular-nums;
+}
+
+code,
+.mono,
+pre {
   font-family: var(--mono);
+}
+
+/* Accessible keyboard focus indicator across native controls. */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* Refined, unobtrusive scrollbars confined to scroll regions. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #d1d5db transparent;
+  scrollbar-color: #cbd5e1 transparent;
 }
 *::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 *::-webkit-scrollbar-thumb {
-  background: #d1d5db;
-  border-radius: 8px;
+  background: #cbd5e1;
+  border-radius: 7px;
 }
 *::-webkit-scrollbar-thumb:hover {
-  background: #b6bcc4;
+  background: #94a3b8;
 }
 *::-webkit-scrollbar-track {
   background: transparent;
 }
 
-/* Soft elevation for floating surfaces on the light canvas. */
+/* Consistent elevation and subtle interactive states on cards & buttons. */
 .ant-card {
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-xs);
+  transition: border-color 180ms ease, box-shadow 180ms ease, transform 180ms ease;
 }
+
+.ant-card-hoverable:hover {
+  border-color: #cbd5e1 !important;
+  box-shadow: var(--shadow-sm) !important;
+  transform: translateY(-1px);
+}
+
+.opsx-app-card {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  transition: border-color 180ms ease, box-shadow 180ms ease, transform 180ms ease;
+}
+
+.opsx-app-card:hover {
+  border-color: #bfdbfe;
+  box-shadow: 0 6px 18px rgba(37, 99, 235, 0.08);
+  transform: translateY(-1px);
+}
+
+.opsx-app-desc {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 40px;
+}
+
+.opsx-list-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-soft);
+  background: var(--surface);
+  cursor: pointer;
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+
+.opsx-list-row:hover {
+  background: var(--surface-2);
+  border-color: #cbd5e1;
+}
+
+.opsx-icon-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, transform 120ms ease;
+}
+
+.opsx-icon-btn:hover {
+  background: var(--surface-2);
+  border-color: #cbd5e1;
+  color: var(--text-1);
+}
+
+.opsx-icon-btn:active {
+  transform: scale(0.96);
+}
+
+.opsx-cmd-trigger {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.opsx-cmd-trigger:hover {
+  background: var(--surface);
+  border-color: #cbd5e1;
+  color: var(--text-1);
+}
+
+.opsx-kbd {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+}
+
+.opsx-avatar-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  border: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.opsx-avatar-btn:hover {
+  background: #e2e8f0;
+  border-color: #cbd5e1;
+}
+
+.opsx-auth-backdrop {
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background-color: #f5f6f8;
+  background-image: radial-gradient(#d8dde6 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+.opsx-cmd-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.opsx-cmd-item[data-active='true'],
+.opsx-cmd-item:hover {
+  background: var(--accent-soft);
+}
+
+.ant-btn:not(:disabled):active {
+  transform: scale(0.98);
+}
+
+.ant-table-wrapper .ant-table {
+  border-radius: var(--radius-md);
+}
+
 .ant-modal-content,
 .ant-drawer-content {
-  box-shadow: 0 12px 40px rgba(16, 24, 40, 0.12);
+  box-shadow: var(--shadow-lg);
 }
 
 /* Center every Ant Design modal vertically in the viewport and keep its
@@ -92,7 +289,7 @@ code, .mono, pre {
   max-width: calc(100vw - 32px);
 }
 .ant-modal-wrap .ant-modal-body {
-  max-height: calc(100vh - 200px);
+  max-height: calc(100dvh - 200px);
   overflow-y: auto;
   overflow-x: hidden;
 }

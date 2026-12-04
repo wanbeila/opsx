@@ -79,31 +79,40 @@ export default function Init() {
   const strength = passwordStrength(password)
 
   return (
-    <div
-      style={{
-        minHeight: '100vh',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 16,
-        background: 'linear-gradient(180deg, #f1f3f8 0%, #f7f8fa 360px)',
-      }}
-    >
+    <div className="opsx-auth-backdrop">
       {contextHolder}
       <Card
         style={{
           width: '100%',
-          maxWidth: 480,
+          maxWidth: 460,
           borderRadius: 12,
-          border: '1px solid #eef0f3',
+          border: '1px solid var(--border)',
           background: '#ffffff',
-          boxShadow: '0 4px 24px rgba(16, 24, 40, 0.08)',
+          boxShadow: '0 8px 30px rgba(15, 23, 42, 0.08)',
         }}
-        styles={{ body: { padding: 40 } }}
+        styles={{ body: { padding: '36px 36px 40px' } }}
       >
-        <div style={{ textAlign: 'center', marginBottom: 32 }}>
-          <h1 style={{ margin: 0, fontSize: 28, fontWeight: 600, color: '#18181b' }}>opsx 初始化向导</h1>
-          <p style={{ margin: '8px 0 0', fontSize: 14, color: '#6b7280' }}>首次启动，请完成以下设置</p>
+        <div style={{ textAlign: 'center', marginBottom: 28 }}>
+          <div
+            style={{
+              width: 40,
+              height: 40,
+              borderRadius: 10,
+              background: '#18181b',
+              color: '#ffffff',
+              fontFamily: 'var(--mono)',
+              fontWeight: 700,
+              fontSize: 20,
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              marginBottom: 12,
+            }}
+          >
+            o
+          </div>
+          <h1 style={{ margin: 0, fontSize: 24, fontWeight: 650, color: '#18181b' }}>opsx 初始化向导</h1>
+          <p style={{ margin: '6px 0 0', fontSize: 13, color: '#64748b' }}>首次启动，请设置管理员账号密码</p>
         </div>
 
         {done ? (

@@ -15,6 +15,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   ScrollText,
+  Search,
   Server,
   Settings,
   Shield,
@@ -22,6 +23,7 @@ import {
   SlidersHorizontal,
   Store,
 } from 'lucide-react'
+import CommandPalette, { type PaletteRouteItem } from './CommandPalette'
 
 const { Sider, Header, Content } = Layout
 
@@ -192,6 +194,7 @@ export default function AppLayout() {
   const [firing, setFiring] = useState(0)
   const [allowedAccessModes, setAllowedAccessModes] = useState<string[]>(['ssh', 'agent'])
   const [uiMode, setUiMode] = useState<'standard' | 'full'>('standard')
+  const [cmdOpen, setCmdOpen] = useState(false)
   const [openKeys, setOpenKeys] = useState<string[]>(['infra', 'delivery', 'ops'])
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
@@ -356,6 +359,51 @@ export default function AppLayout() {
     setOpenKeys((prev) => (prev.includes(parent.key) ? prev : [...prev, parent.key]))
   }, [selectedKey, visibleGroups])
 
+  useEffect(() => {
+    if (gate !== 'authenticated') return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setCmdOpen((prev) => !prev)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [gate])
+
+  const paletteRoutes = useMemo<PaletteRouteItem[]>(() => {
+    if (gate !== 'authenticated') return []
+    const items: PaletteRouteItem[] = [{ path: '/overview', title: '概览', keywords: 'dashboard home 首页' }]
+    for (const group of visibleGroups) {
+      for (const leaf of group.children) {
+        const subTabs = sectionTabsByParent[leaf.key]
+        if (subTabs) {
+          for (const t of subTabs) {
+            if (
+              uiMode === 'standard' &&
+              leaf.key === '/instances' &&
+              (t.key === '/products' || t.key === '/drift' || t.key === '/instance-backups')
+            ) {
+              continue
+            }
+            items.push({
+              path: t.key,
+              title: pageTitles[t.key] ?? t.label,
+              keywords: `${group.label} ${t.label}`,
+            })
+          }
+        } else {
+          items.push({
+            path: leaf.key,
+            title: pageTitles[leaf.key] ?? leaf.key,
+            keywords: group.label,
+          })
+        }
+      }
+    }
+    return items
+  }, [gate, visibleGroups, uiMode])
+
   const signOut = async () => {
     try {
       await logout()
@@ -419,7 +467,7 @@ export default function AppLayout() {
       : [{ key: '/overview', icon: <LayoutDashboard size={16} />, label: '概览' }, ...visibleGroups]
 
   return (
-    <Layout style={{ height: '100vh', overflow: 'hidden' }}>
+    <Layout style={{ height: '100dvh', overflow: 'hidden' }}>
       <Sider
         width={228}
         collapsedWidth={64}
@@ -428,29 +476,31 @@ export default function AppLayout() {
         trigger={null}
         style={{
           background: '#ffffff',
-          borderRight: '1px solid #eef0f3',
+          borderRight: '1px solid var(--border-soft)',
           overflow: 'hidden',
-          height: '100vh',
+          height: '100dvh',
         }}
       >
         <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
           <div
             style={{
-              height: 60,
+              height: 56,
               flexShrink: 0,
-              padding: collapsed ? '0' : '0 20px',
+              padding: collapsed ? '0' : '0 18px',
               display: 'flex',
               alignItems: 'center',
               justifyContent: collapsed ? 'center' : 'flex-start',
               gap: 10,
-              borderBottom: '1px solid #eef0f3',
+              borderBottom: '1px solid var(--border-soft)',
+              cursor: 'pointer',
             }}
+            onClick={() => navigate('/overview')}
           >
             <div
               style={{
                 width: 28,
                 height: 28,
-                borderRadius: 6,
+                borderRadius: 7,
                 background: '#18181b',
                 display: 'flex',
                 alignItems: 'center',
@@ -470,7 +520,7 @@ export default function AppLayout() {
               </span>
             )}
           </div>
-          <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px 0 16px' }}>
+          <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '10px 0 12px' }}>
             <Menu
               mode="inline"
               selectedKeys={[selectedKey]}
@@ -483,15 +533,46 @@ export default function AppLayout() {
               style={{ background: 'transparent', borderInlineEnd: 'none', padding: '0 8px' }}
             />
           </div>
+          {!collapsed && gate === 'authenticated' && (
+            <div
+              style={{
+                padding: '10px 14px',
+                borderTop: '1px solid var(--border-soft)',
+                flexShrink: 0,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                fontSize: 12,
+                color: '#64748b',
+              }}
+            >
+              <span>{uiMode === 'full' ? '完整高级模式' : '精简交付模式'}</span>
+              <button
+                type="button"
+                onClick={() => navigate('/settings')}
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: '#2563eb',
+                  fontSize: 12,
+                  cursor: 'pointer',
+                  padding: '2px 4px',
+                  borderRadius: 4,
+                }}
+              >
+                切换
+              </button>
+            </div>
+          )}
         </div>
       </Sider>
-      <Layout style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
+      <Layout style={{ height: '100dvh', display: 'flex', flexDirection: 'column' }}>
         <Header
           style={{
-            height: 60,
+            height: 56,
             flexShrink: 0,
             background: '#ffffff',
-            borderBottom: activeSectionTabs ? 'none' : '1px solid #eef0f3',
+            borderBottom: activeSectionTabs ? 'none' : '1px solid var(--border-soft)',
             padding: '0 24px',
             display: 'flex',
             alignItems: 'center',
@@ -501,45 +582,36 @@ export default function AppLayout() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <button
               type="button"
+              className="opsx-icon-btn"
               onClick={toggleCollapsed}
               title={collapsed ? '展开侧边栏' : '收起侧边栏'}
-              style={{
-                width: 32,
-                height: 32,
-                borderRadius: 8,
-                border: '1px solid #eef0f3',
-                background: '#fff',
-                color: '#6b7280',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
+              aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
             >
               {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
             </button>
-            <span style={{ fontSize: 16, fontWeight: 600, letterSpacing: '-0.01em', color: '#18181b' }}>
+            <span style={{ fontSize: 15, fontWeight: 600, letterSpacing: '-0.01em', color: '#18181b' }}>
               {resolvePageTitle(pathname, selectedKey)}
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {gate === 'authenticated' && (
+              <button
+                type="button"
+                className="opsx-cmd-trigger"
+                onClick={() => setCmdOpen(true)}
+                title="快速跳转页面、服务器或应用 (Ctrl+K)"
+              >
+                <Search size={14} />
+                <span>快速跳转…</span>
+                <span className="opsx-kbd">Ctrl K</span>
+              </button>
+            )}
             {agentEnabled && (
               <button
                 type="button"
-                style={{
-                  width: 36,
-                  height: 36,
-                  borderRadius: 8,
-                  border: '1px solid #eef0f3',
-                  background: '#fff',
-                  color: '#6b7280',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  position: 'relative',
-                }}
+                className="opsx-icon-btn"
                 title={firing > 0 ? `${firing} 条活跃告警` : '告警管理'}
+                aria-label="告警管理"
                 onClick={() => navigate('/alerts')}
               >
                 <Bell size={16} />
@@ -547,8 +619,8 @@ export default function AppLayout() {
                   <span
                     style={{
                       position: 'absolute',
-                      top: 8,
-                      right: 9,
+                      top: 6,
+                      right: 7,
                       width: 6,
                       height: 6,
                       borderRadius: '50%',
@@ -575,25 +647,14 @@ export default function AppLayout() {
                 },
               }}
             >
-              <div
-                style={{
-                  width: 32,
-                  height: 32,
-                  borderRadius: '50%',
-                  background: '#f1f5f9',
-                  border: '1px solid #e2e8f0',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  fontSize: 13,
-                  fontWeight: 600,
-                  color: '#334155',
-                  cursor: 'pointer',
-                }}
+              <button
+                type="button"
+                className="opsx-avatar-btn"
                 title={username || '当前用户'}
+                aria-label="用户菜单"
               >
                 {(username || 'A').slice(0, 1).toUpperCase()}
-              </div>
+              </button>
             </Dropdown>
           </div>
         </Header>
@@ -601,7 +662,7 @@ export default function AppLayout() {
           <div
             style={{
               background: '#ffffff',
-              borderBottom: '1px solid #eef0f3',
+              borderBottom: '1px solid var(--border-soft)',
               padding: '0 24px',
               flexShrink: 0,
             }}
@@ -626,9 +687,12 @@ export default function AppLayout() {
           </div>
         )}
         <Content style={{ padding: 24, flex: 1, minHeight: 0, overflowY: 'auto' }}>
-          <Outlet />
+          <div style={{ maxWidth: 1480, margin: '0 auto', width: '100%' }}>
+            <Outlet />
+          </div>
         </Content>
       </Layout>
+      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} routes={paletteRoutes} />
     </Layout>
   )
 }

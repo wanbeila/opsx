@@ -96,31 +96,40 @@ export default function Login() {
   }
 
   return (
-    <div
-      style={{
-        minHeight: '100vh',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 16,
-        background: 'linear-gradient(180deg, #f1f3f8 0%, #f7f8fa 360px)',
-      }}
-    >
+    <div className="opsx-auth-backdrop">
       {contextHolder}
       <Card
         style={{
           width: '100%',
           maxWidth: 400,
           borderRadius: 12,
-          border: '1px solid #eef0f3',
+          border: '1px solid var(--border)',
           background: '#ffffff',
-          boxShadow: '0 4px 24px rgba(16, 24, 40, 0.08)',
+          boxShadow: '0 8px 30px rgba(15, 23, 42, 0.08)',
         }}
-        styles={{ body: { padding: 40 } }}
+        styles={{ body: { padding: '36px 36px 40px' } }}
       >
-        <div style={{ textAlign: 'center', marginBottom: 32 }}>
-          <h1 style={{ margin: 0, fontSize: 28, fontWeight: 600, color: '#18181b' }}>opsx</h1>
-          <p style={{ margin: '8px 0 0', fontSize: 14, color: '#6b7280' }}>服务器管理系统</p>
+        <div style={{ textAlign: 'center', marginBottom: 28 }}>
+          <div
+            style={{
+              width: 40,
+              height: 40,
+              borderRadius: 10,
+              background: '#18181b',
+              color: '#ffffff',
+              fontFamily: 'var(--mono)',
+              fontWeight: 700,
+              fontSize: 20,
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              marginBottom: 12,
+            }}
+          >
+            o
+          </div>
+          <h1 style={{ margin: 0, fontSize: 24, fontWeight: 650, color: '#18181b' }}>opsx</h1>
+          <p style={{ margin: '6px 0 0', fontSize: 13, color: '#64748b' }}>服务器管理与应用交付控制台</p>
         </div>
         {notice ? <Alert type="error" showIcon message={notice} style={{ marginBottom: 16 }} /> : null}
         {challenge === '' ? (
@@ -133,7 +142,7 @@ export default function Login() {
             </Form.Item>
             <Form.Item style={{ marginBottom: 0, marginTop: 8 }}>
               <Button type="primary" htmlType="submit" block loading={submitting}>
-                {ldapMode ? 'LDAP 登录' : '登 录'}
+                {ldapMode ? 'LDAP 登录' : '登录'}
               </Button>
             </Form.Item>
             {providers.oidc ? (
@@ -160,13 +169,28 @@ export default function Login() {
               name="code"
               rules={[{ required: true, message: '请输入 6 位动态码' }]}
             >
-              <Input placeholder="6 位动态码" inputMode="numeric" autoComplete="one-time-code" autoFocus maxLength={6} />
+              <Input
+                placeholder="6 位动态码"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                autoFocus
+                maxLength={6}
+                style={{ fontFamily: 'var(--mono)', letterSpacing: '0.18em' }}
+              />
             </Form.Item>
             <Form.Item style={{ marginBottom: 0, marginTop: 8 }}>
               <Button type="primary" htmlType="submit" block loading={submitting}>
-                验 证
+                验证并登录
               </Button>
             </Form.Item>
+            <Button
+              type="link"
+              block
+              style={{ marginTop: 8 }}
+              onClick={() => setChallenge('')}
+            >
+              返回重新输入账号密码
+            </Button>
           </Form>
         )}
       </Card>

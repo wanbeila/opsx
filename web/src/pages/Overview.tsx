@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Badge, Button, Card, Col, Empty, Row, Space, Table, Tag, Typography } from 'antd'
+import { Badge, Button, Card, Col, Empty, Row, Skeleton, Space, Table, Tag, Typography } from 'antd'
 import {
   getSettings,
   listAlerts,
@@ -278,14 +278,31 @@ export default function Overview() {
           <Col key={card.label} xs={24} sm={12} lg={6}>
             <Card
               hoverable
-              style={{ borderRadius: 8, border: '1px solid #e5e7eb' }}
+              style={{ borderRadius: 10, border: '1px solid var(--border)' }}
+              styles={{ body: { padding: '18px 20px' } }}
               onClick={() => navigate(card.to)}
             >
-              <div style={{ fontSize: 13, color: '#6b7280' }}>{card.label}</div>
-              <div style={{ marginTop: 6, fontSize: 28, fontWeight: 650, color: card.accent }}>
-                {card.value}
-              </div>
-              <div style={{ marginTop: 4, fontSize: 12, color: '#9ca3af' }}>{card.sub}</div>
+              {loading && !updatedAt ? (
+                <Skeleton active paragraph={{ rows: 1 }} title={{ width: '50%' }} />
+              ) : (
+                <>
+                  <div style={{ fontSize: 13, fontWeight: 500, color: '#64748b' }}>{card.label}</div>
+                  <div
+                    className="tabular-nums"
+                    style={{
+                      marginTop: 6,
+                      fontSize: 28,
+                      lineHeight: 1.2,
+                      fontWeight: 650,
+                      letterSpacing: '-0.02em',
+                      color: card.accent,
+                    }}
+                  >
+                    {card.value}
+                  </div>
+                  <div style={{ marginTop: 6, fontSize: 12, color: '#64748b' }}>{card.sub}</div>
+                </>
+              )}
             </Card>
           </Col>
         ))}
@@ -296,7 +313,7 @@ export default function Overview() {
           <Card
             title="最近任务动态"
             size="small"
-            style={{ borderRadius: 12, border: '1px solid #eef0f3', height: '100%' }}
+            style={{ borderRadius: 10, border: '1px solid var(--border)', height: '100%' }}
             extra={
               <Button type="link" size="small" onClick={() => navigate('/tasks')}>
                 全部任务 →
@@ -363,15 +380,15 @@ export default function Overview() {
           <Card
             title={`服务器快览（${onlineCount}/${nodes.length} 在线）`}
             size="small"
-            style={{ borderRadius: 12, border: '1px solid #eef0f3', height: '100%' }}
+            style={{ borderRadius: 10, border: '1px solid var(--border)', height: '100%' }}
             extra={
               <Space size={4}>
                 <Button
                   type="link"
                   size="small"
-                  onClick={() => navigate('/port-forwards?tab=ssh&bootstrap=1')}
+                  onClick={() => navigate('/nodes?add_ssh=1')}
                 >
-                  SSH 纳管
+                  添加 SSH 主机
                 </Button>
                 <Button type="link" size="small" onClick={() => navigate('/nodes')}>
                   全部 →
@@ -388,46 +405,62 @@ export default function Overview() {
                 <Button
                   size="small"
                   type="primary"
-                  onClick={() => navigate('/port-forwards?tab=ssh&bootstrap=1')}
+                  onClick={() => navigate('/nodes?add_ssh=1')}
                 >
-                  SSH 纳管
+                  添加 SSH 主机
                 </Button>
               </Empty>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {nodes.slice(0, 6).map((n) => (
-                  <div
-                    key={n.id}
-                    onClick={() => navigate(`/nodes/${encodeURIComponent(n.id)}`)}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      padding: '8px 10px',
-                      borderRadius: 8,
-                      border: '1px solid #f1f5f9',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <Space size={8}>
-                      <Badge
-                        status={n.status === 'online' ? 'success' : n.status === 'stopped' ? 'warning' : 'error'}
-                      />
-                      <div>
-                        <div style={{ fontWeight: 500, fontSize: 13 }}>{n.hostname}</div>
-                        <div style={{ fontSize: 11, color: '#9ca3af', fontFamily: 'monospace' }}>
-                          {n.last_addr || n.id.slice(0, 12)}
+                {nodes.slice(0, 6).map((n) => {
+                  const isSSH = n.access_mode === 'ssh'
+                  const isPendingSSH = isSSH && n.status === 'pending'
+                  const badgeStatus =
+                    n.status === 'online'
+                      ? 'success'
+                      : isPendingSSH
+                        ? 'default'
+                        : n.status === 'stopped'
+                          ? 'warning'
+                          : 'error'
+                  const statusLabel =
+                    n.status === 'online'
+                      ? '在线'
+                      : isPendingSSH
+                        ? '待测连通'
+                        : n.status === 'stopped'
+                          ? '已停止'
+                          : '离线'
+                  return (
+                    <div
+                      key={n.id}
+                      className="opsx-list-row"
+                      onClick={() => navigate(`/nodes/${encodeURIComponent(n.id)}`)}
+                    >
+                      <Space size={8}>
+                        <Badge status={badgeStatus} />
+                        <div>
+                          <div style={{ fontWeight: 500, fontSize: 13, color: '#18181b' }}>{n.hostname}</div>
+                          <div style={{ fontSize: 11, color: '#64748b', fontFamily: 'var(--mono)' }}>
+                            {n.ssh?.host || n.last_addr || n.id.slice(0, 12)}
+                          </div>
                         </div>
-                      </div>
-                    </Space>
-                    <Space size={4}>
-                      {n.group && <Tag style={{ margin: 0 }}>{n.group}</Tag>}
-                      <Tag color={n.status === 'online' ? 'green' : 'default'} style={{ margin: 0 }}>
-                        {n.status === 'online' ? '在线' : '离线'}
-                      </Tag>
-                    </Space>
-                  </div>
-                ))}
+                      </Space>
+                      <Space size={4}>
+                        <Tag color={isSSH ? 'blue' : 'green'} style={{ margin: 0 }}>
+                          {isSSH ? 'SSH' : 'Agent'}
+                        </Tag>
+                        {n.group && <Tag style={{ margin: 0 }}>{n.group}</Tag>}
+                        <Tag
+                          color={n.status === 'online' ? 'success' : isPendingSSH ? 'default' : 'warning'}
+                          style={{ margin: 0 }}
+                        >
+                          {statusLabel}
+                        </Tag>
+                      </Space>
+                    </div>
+                  )
+                })}
               </div>
             )}
           </Card>
@@ -435,7 +468,7 @@ export default function Overview() {
       </Row>
 
       <Card
-        style={{ borderRadius: 12, border: '1px solid #eef0f3' }}
+        style={{ borderRadius: 10, border: '1px solid var(--border)' }}
         title="快速上手指南"
         size="small"
         extra={
