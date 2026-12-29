@@ -1,1 +1,1 @@
-{"data-root": "{{ .Params.data_root }}", "registry-mirrors": {{ toJson .Params.registry_mirrors }}, "log-driver": "json-file", "log-opts": {"max-size": "{{ .Params.log_max_size }}", "max-file": "{{ .Params.log_max_file }}"}}
+{"data-root": {{ printf "%v" .Params.data_root | toJson }}, "registry-mirrors": {{ toJson .Params.registry_mirrors }}, "log-driver": "json-file", "log-opts": {"max-size": {{ printf "%v" .Params.log_max_size | toJson }}, "max-file": {{ printf "%v" .Params.log_max_file | toJson }}}}

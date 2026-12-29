@@ -1,12 +1,12 @@
 services:
   postgres:
-    image: {{ .Params.image }}
+    image: {{ .Params.image | replace "$" "$$" | toJson }}
     restart: unless-stopped
     ports:
-      - "{{ .Params.bind }}:{{ .Params.port }}:5432"
+      - {{ if or (eq .Params.bind "") (eq .Params.bind "0.0.0.0") (eq .Params.bind "::") }}"{{ .Params.port }}:5432"{{ else }}{{ printf "%s:5432" (hostport .Params.bind .Params.port) | toJson }}{{ end }}
     environment:
-      POSTGRES_DB: "{{ .Params.database }}"
-      POSTGRES_USER: "{{ .Params.username }}"
-      POSTGRES_PASSWORD: "{{ .Params.password }}"
+      POSTGRES_DB: {{ .Params.database | replace "$" "$$" | toJson }}
+      POSTGRES_USER: {{ .Params.username | replace "$" "$$" | toJson }}
+      POSTGRES_PASSWORD: {{ .Params.password | replace "$" "$$" | toJson }}
     volumes:
-      - "{{ .Params.data_dir }}:/var/lib/postgresql/data"
+      - {{ printf "%s:/var/lib/postgresql/data" .Params.data_dir | replace "$" "$$" | toJson }}

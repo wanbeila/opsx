@@ -1,6 +1,11 @@
 bind {{ .Params.bind }}
 port {{ .Params.port }}
 dir {{ .Params.data_dir }}
+{{- if .Params.password }}
+requirepass {{ quote .Params.password }}
+protected-mode yes
+{{- else }}
 protected-mode no
+{{- end }}
 daemonize no
 appendonly yes

@@ -191,6 +191,17 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 		composeFile = path.Join(instanceDir, "docker-compose.yml")
 	}
 
+	// Record compose project & file metadata so status/logs/lifecycle/rollback
+	// always target the exact same project even when instanceDir basename differs.
+	relCompose := strings.TrimPrefix(strings.TrimPrefix(composeFile, instanceDir), "/")
+	if relCompose == "" {
+		relCompose = "docker-compose.yml"
+	}
+	metaContent := fmt.Sprintf("OPSX_COMPOSE_PROJECT=%s\nOPSX_COMPOSE_FILE=%s\n", instance, relCompose)
+	if _, err := c.UploadFile(ctx, path.Join(instanceDir, ".opsx-compose.env"), strings.NewReader(metaContent), "", 0o600); err != nil {
+		return wrapErr(fmt.Errorf("sshdeploy: write compose metadata: %w", err))
+	}
+
 	// 3. Upload offline artifacts & load Docker image tarballs.
 	for _, art := range in.OfflineArtifacts {
 		name := strings.TrimSpace(art.Name)
@@ -411,6 +422,40 @@ func (r rawComposePS) toContainerStatus() ContainerStatus {
 	}
 }
 
+// composeMetaCommand builds a POSIX shell command that reads optional
+// .opsx-compose.env metadata (without sourcing/eval) and invokes
+// `docker compose [-p <project>] [-f <file>] <subcmd>`.
+func composeMetaCommand(instanceDir, subcmd string) string {
+	return fmt.Sprintf(
+		`cd %s && OPSX_P=""; OPSX_F=""; if [ -f .opsx-compose.env ]; then OPSX_P=$(sed -n 's/^OPSX_COMPOSE_PROJECT=//p' .opsx-compose.env | head -n 1); OPSX_F=$(sed -n 's/^OPSX_COMPOSE_FILE=//p' .opsx-compose.env | head -n 1); fi; if [ -n "$OPSX_P" ] || [ -n "$OPSX_F" ]; then set --; [ -n "$OPSX_P" ] && set -- "$@" -p "$OPSX_P"; [ -n "$OPSX_F" ] && set -- "$@" -f "$OPSX_F"; docker compose "$@" %s; else docker compose %s; fi`,
+		shellQuote(instanceDir), subcmd, subcmd,
+	)
+}
+
+var protectedSystemDirs = map[string]bool{
+	"/": true, "/bin": true, "/boot": true, "/dev": true, "/etc": true,
+	"/home": true, "/lib": true, "/lib64": true, "/opt": true, "/proc": true,
+	"/root": true, "/run": true, "/sbin": true, "/srv": true, "/sys": true,
+	"/tmp": true, "/usr": true, "/var": true,
+}
+
+// validateRemovableInstanceDir guards destructive `rm -rf` operations during
+// uninstall so root or top-level system directories can never be deleted.
+func validateRemovableInstanceDir(dir string) error {
+	if err := validateRemotePath(dir); err != nil {
+		return err
+	}
+	cleaned := path.Clean(strings.TrimSpace(dir))
+	if !path.IsAbs(cleaned) || protectedSystemDirs[cleaned] {
+		return fmt.Errorf("sshdeploy: refusing destructive action on protected path %q", dir)
+	}
+	parts := strings.Split(strings.Trim(cleaned, "/"), "/")
+	if len(parts) < 2 {
+		return fmt.Errorf("sshdeploy: refusing destructive action on top-level directory %q", dir)
+	}
+	return nil
+}
+
 // ComposeStatus inspects container status under instanceDir via
 // `docker compose ps -a --format json`, parsing both JSON-lines (Compose v2.21+)
 // and JSON-array output formats.
@@ -421,7 +466,7 @@ func (c *Client) ComposeStatus(ctx context.Context, instanceDir string) ([]Conta
 	if err := validateRemotePath(instanceDir); err != nil {
 		return nil, err
 	}
-	cmd := fmt.Sprintf("cd %s && docker compose ps -a --format json", shellQuote(instanceDir))
+	cmd := composeMetaCommand(instanceDir, "ps -a --format json")
 	stdout, stderr, err := c.runPrivSplit(ctx, cmd)
 	if err != nil {
 		detail := strings.TrimSpace(stderr)
@@ -476,7 +521,7 @@ func (c *Client) ComposeLogs(ctx context.Context, instanceDir string, tail int) 
 	if tail <= 0 {
 		tail = 200
 	}
-	cmd := fmt.Sprintf("cd %s && docker compose logs --no-color --tail %d", shellQuote(instanceDir), tail)
+	cmd := composeMetaCommand(instanceDir, fmt.Sprintf("logs --no-color --tail %d", tail))
 	out, err := c.RunPriv(ctx, cmd)
 	if err != nil {
 		return out, fmt.Errorf("sshdeploy: compose logs %s: %w", instanceDir, err)
@@ -499,16 +544,21 @@ func (c *Client) ComposeAction(ctx context.Context, instanceDir, action string, 
 	var cmd string
 	switch strings.ToLower(strings.TrimSpace(action)) {
 	case "start":
-		cmd = fmt.Sprintf("cd %s && docker compose up -d", qDir)
+		cmd = composeMetaCommand(instanceDir, "up -d")
 	case "stop":
-		cmd = fmt.Sprintf("cd %s && docker compose stop", qDir)
+		cmd = composeMetaCommand(instanceDir, "stop")
 	case "restart":
-		cmd = fmt.Sprintf("cd %s && docker compose restart", qDir)
+		cmd = composeMetaCommand(instanceDir, "restart")
 	case "uninstall":
 		if removeVolumes {
-			cmd = fmt.Sprintf("if [ -d %s ]; then (cd %s && docker compose down -v --remove-orphans || true); rm -rf %s; fi", qDir, qDir, qDir)
+			if err := validateRemovableInstanceDir(instanceDir); err != nil {
+				return "", err
+			}
+			downCmd := composeMetaCommand(instanceDir, "down -v --remove-orphans")
+			cmd = fmt.Sprintf("if [ -d %s ]; then (%s || true); rm -rf %s; fi", qDir, downCmd, qDir)
 		} else {
-			cmd = fmt.Sprintf("if [ -d %s ]; then (cd %s && docker compose down --remove-orphans || true); rm -rf %s/.opsx-prev %s/docker-compose.yml %s/docker-compose.yaml %s/compose.yml %s/compose.yaml; fi", qDir, qDir, qDir, qDir, qDir, qDir, qDir)
+			downCmd := composeMetaCommand(instanceDir, "down --remove-orphans")
+			cmd = fmt.Sprintf("if [ -d %s ]; then (%s || true); rm -rf %s/.opsx-prev %s/.opsx-compose.env %s/docker-compose.yml %s/docker-compose.yaml %s/compose.yml %s/compose.yaml; fi", qDir, downCmd, qDir, qDir, qDir, qDir, qDir, qDir)
 		}
 	default:
 		return "", fmt.Errorf("sshdeploy: unsupported compose action %q", action)
@@ -530,9 +580,10 @@ func (c *Client) RollbackCompose(ctx context.Context, instanceDir string) (strin
 		return "", err
 	}
 	qDir := shellQuote(instanceDir)
+	upCmd := composeMetaCommand(instanceDir, "up -d")
 	cmd := fmt.Sprintf(
-		`set -e; DIR=%s; if [ ! -d "$DIR/.opsx-prev" ]; then echo "no previous snapshot found at $DIR/.opsx-prev" >&2; exit 1; fi; for f in "$DIR/.opsx-prev"/*; do [ -f "$f" ] && cp -p "$f" "$DIR/$(basename "$f")"; done; cd "$DIR" && docker compose up -d`,
-		qDir,
+		`set -e; DIR=%s; if [ ! -d "$DIR/.opsx-prev" ]; then echo "no previous snapshot found at $DIR/.opsx-prev" >&2; exit 1; fi; for f in "$DIR/.opsx-prev"/*; do [ -f "$f" ] && cp -p "$f" "$DIR/$(basename "$f")"; done; %s`,
+		qDir, upCmd,
 	)
 	out, err := c.RunPriv(ctx, cmd)
 	if err != nil {

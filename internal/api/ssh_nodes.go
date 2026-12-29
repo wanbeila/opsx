@@ -278,6 +278,12 @@ func validateSSHPort(port, fallback int) (int, error) {
 	return port, nil
 }
 
+var forbiddenDeployRoots = map[string]bool{
+	"/": true, "/bin": true, "/boot": true, "/dev": true, "/etc": true,
+	"/lib": true, "/lib64": true, "/proc": true, "/root": true, "/run": true,
+	"/sbin": true, "/sys": true, "/usr": true, "/var": true,
+}
+
 func validateDeployRoot(raw, fallback string) (string, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
@@ -292,6 +298,9 @@ func validateDeployRoot(raw, fallback string) (string, error) {
 	cleaned := path.Clean(v)
 	if !path.IsAbs(cleaned) {
 		return "", errors.New("deploy_root must be an absolute path")
+	}
+	if forbiddenDeployRoots[cleaned] {
+		return "", errors.New("deploy_root must not be root or a system directory")
 	}
 	return cleaned, nil
 }

@@ -1,9 +1,9 @@
 services:
   redis:
-    image: {{ .Params.image }}
+    image: {{ .Params.image | replace "$" "$$" | toJson }}
     restart: unless-stopped
     ports:
-      - "{{ .Params.bind }}:{{ .Params.port }}:6379"
+      - {{ if or (eq .Params.bind "") (eq .Params.bind "0.0.0.0") (eq .Params.bind "::") }}"{{ .Params.port }}:6379"{{ else }}{{ printf "%s:6379" (hostport .Params.bind .Params.port) | toJson }}{{ end }}
     volumes:
-      - "{{ .Params.data_dir }}:/data"
-    command: ["redis-server", "--appendonly", "yes"{{ if .Params.password }}, "--requirepass", "{{ .Params.password }}"{{ end }}]
+      - {{ printf "%s:/data" .Params.data_dir | replace "$" "$$" | toJson }}
+    command: ["redis-server", "--appendonly", "yes"{{ if .Params.password }}, "--requirepass", {{ .Params.password | replace "$" "$$" | toJson }}{{ end }}]

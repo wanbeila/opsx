@@ -94,10 +94,11 @@ type BundleSummary struct {
 }
 
 var reservedBundlePaths = map[string]bool{
-	"install.sh":  true,
-	"upgrade.sh":  true,
-	"rollback.sh": true,
-	"status.sh":   true,
+	"install.sh":        true,
+	"upgrade.sh":        true,
+	"rollback.sh":       true,
+	"status.sh":         true,
+	".opsx-compose.env": true,
 	"README.txt":  true,
 	"SHA256SUMS":  true,
 }
@@ -272,6 +273,13 @@ func BuildDeliveryDir(ctx context.Context, opts BundleOptions, dir string) (Bund
 			return BundleSummary{}, err
 		}
 		filesByRel[relPath] = bf
+	}
+
+	metaContent := fmt.Sprintf("OPSX_COMPOSE_PROJECT=%s\nOPSX_COMPOSE_FILE=%s\n", layout.Instance, composeFile)
+	if bf, err := writeBundleBytes(dir, ".opsx-compose.env", []byte(metaContent), 0o600); err != nil {
+		return BundleSummary{}, err
+	} else {
+		filesByRel[".opsx-compose.env"] = bf
 	}
 
 	bundledImages := make([]string, 0)

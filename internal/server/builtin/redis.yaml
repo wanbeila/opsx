@@ -13,7 +13,7 @@ params:
     image:    { type: string, default: "redis:7.4-alpine" }
     port:     { type: integer, default: 6379 }
     bind:     { type: string, default: 127.0.0.1 }
-    password: { type: string, default: "" }
+    password: { type: string, default: "", secret: true }
     data_dir: { type: string, default: /var/lib/opsx-redis }
 
 runtimes:
@@ -42,7 +42,7 @@ preflight:
 
 health:
   readiness:
-    tcp: { addr: "{{ if or (eq .Params.bind \"\") (eq .Params.bind \"0.0.0.0\") (eq .Params.bind \"::\") }}127.0.0.1{{ else }}{{ .Params.bind }}{{ end }}:{{ .Params.port }}" }
+    tcp: { addr: "{{ if or (eq .Params.bind \"\") (eq .Params.bind \"0.0.0.0\") (eq .Params.bind \"::\") }}127.0.0.1:{{ .Params.port }}{{ else }}{{ hostport .Params.bind .Params.port }}{{ end }}" }
     period: 3s
     failures: 20
 

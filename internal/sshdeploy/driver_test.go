@@ -913,3 +913,22 @@ func TestSSHInstallDockerOnline(t *testing.T) {
 	err = client.InstallDockerOnline(context.Background(), "huaweicloud", "/data/../etc", nil)
 	require.Error(t, err)
 }
+
+func TestValidateRemovableInstanceDirRejectsProtectedPaths(t *testing.T) {
+	for _, bad := range []string{"/", "/opt", "/var", "/etc", "/tmp", "/foo", "relative/path", "/opt/../etc"} {
+		require.Error(t, validateRemovableInstanceDir(bad), "expected error for %q", bad)
+	}
+	for _, good := range []string{"/opt/apps/nginx", "/srv/opsx/mysql"} {
+		require.NoError(t, validateRemovableInstanceDir(good), "expected ok for %q", good)
+	}
+}
+
+func TestComposeMetaCommandReadsProjectAndFile(t *testing.T) {
+	cmd := composeMetaCommand("/srv/custom-dir", "ps -a --format json")
+	require.Contains(t, cmd, ".opsx-compose.env")
+	require.Contains(t, cmd, "OPSX_COMPOSE_PROJECT")
+	require.Contains(t, cmd, "OPSX_COMPOSE_FILE")
+	require.Contains(t, cmd, `-p "$OPSX_P"`)
+	require.Contains(t, cmd, `-f "$OPSX_F"`)
+	require.Contains(t, cmd, "docker compose ps -a --format json")
+}

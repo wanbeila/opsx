@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/suaniao-tech/opsx/internal/deploy"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
@@ -353,4 +354,90 @@ func TestRedisAndMySQLPackagesBuild(t *testing.T) {
 		require.Contains(t, modules, "systemd.install")
 		require.Contains(t, modules, "health.wait")
 	}
+}
+
+func TestBuiltinTemplatesEscapeSpecialCharsAndIPv6(t *testing.T) {
+	hostilePass := `p"a\ss$HOME` + "\n" + `injected: true`
+
+	// 1. MySQL, Postgres, Redis compose templates produce valid YAML with escaped secrets and IPv6/empty bind.
+	for _, tc := range []struct {
+		name     string
+		tmpl     string
+		params   map[string]any
+		wantPort string
+	}{
+		{
+			name: "mysql ipv6",
+			tmpl: string(mysqlComposeTemplate),
+			params: map[string]any{
+				"image":         "mysql:8.0.40",
+				"bind":          "::1",
+				"port":          3306,
+				"root_password": hostilePass,
+				"database":      `app"db`,
+				"data_dir":      "/var/lib/opsx-mysql",
+			},
+			wantPort: "[::1]:3306:3306",
+		},
+		{
+			name: "postgres wildcard bind",
+			tmpl: string(postgresComposeTemplate),
+			params: map[string]any{
+				"image":    "postgres:16-alpine",
+				"bind":     "0.0.0.0",
+				"port":     5432,
+				"database": "app",
+				"username": "postgres",
+				"password": hostilePass,
+				"data_dir": "/data/opsx-postgres",
+			},
+			wantPort: "5432:5432",
+		},
+		{
+			name: "redis empty bind with password",
+			tmpl: string(redisComposeTemplate),
+			params: map[string]any{
+				"image":    "redis:7.4-alpine",
+				"bind":     "",
+				"port":     6379,
+				"password": hostilePass,
+				"data_dir": "/var/lib/opsx-redis",
+			},
+			wantPort: "6379:6379",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := render.Render(tc.tmpl, map[string]any{"Params": tc.params})
+			require.NoError(t, err)
+			var parsed map[string]any
+			require.NoError(t, yaml.Unmarshal([]byte(out), &parsed), "rendered YAML must be valid:\n%s", out)
+			require.Contains(t, out, tc.wantPort)
+			require.Contains(t, out, "$$HOME")
+		})
+	}
+
+	// 2. Redis systemd template honors password via requirepass and protected-mode yes.
+	outWithPass, err := render.Render(string(redisConfTemplate), map[string]any{
+		"Params": map[string]any{
+			"bind":     "127.0.0.1",
+			"port":     6379,
+			"data_dir": "/var/lib/opsx-redis",
+			"password": `s3cr"et`,
+		},
+	})
+	require.NoError(t, err)
+	require.Contains(t, outWithPass, `requirepass "s3cr\"et"`)
+	require.Contains(t, outWithPass, "protected-mode yes")
+
+	// 3. Docker daemon.json template produces valid JSON even with special characters.
+	daemonOut, err := render.Render(string(daemonJSONTemplate), map[string]any{
+		"Params": map[string]any{
+			"data_root":        `/data/"docker"`,
+			"registry_mirrors": []string{"https://mirror.example.com"},
+			"log_max_size":     "100m",
+			"log_max_file":     "3",
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, json.Valid([]byte(daemonOut)), "daemon.json must be valid JSON: %s", daemonOut)
 }

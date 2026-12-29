@@ -1,11 +1,11 @@
 services:
   mysql:
-    image: {{ .Params.image }}
+    image: {{ .Params.image | replace "$" "$$" | toJson }}
     restart: unless-stopped
     ports:
-      - "{{ .Params.bind }}:{{ .Params.port }}:3306"
+      - {{ if or (eq .Params.bind "") (eq .Params.bind "0.0.0.0") (eq .Params.bind "::") }}"{{ .Params.port }}:3306"{{ else }}{{ printf "%s:3306" (hostport .Params.bind .Params.port) | toJson }}{{ end }}
     environment:
-      MYSQL_ROOT_PASSWORD: "{{ .Params.root_password }}"
-      MYSQL_DATABASE: "{{ .Params.database }}"
+      MYSQL_ROOT_PASSWORD: {{ .Params.root_password | replace "$" "$$" | toJson }}
+      MYSQL_DATABASE: {{ .Params.database | replace "$" "$$" | toJson }}
     volumes:
-      - "{{ .Params.data_dir }}:/var/lib/mysql"
+      - {{ printf "%s:/var/lib/mysql" .Params.data_dir | replace "$" "$$" | toJson }}
