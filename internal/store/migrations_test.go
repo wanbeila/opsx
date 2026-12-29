@@ -200,15 +200,15 @@ func TestLegacyMetadataMigration(t *testing.T) {
 			VALUES ('b1', 's1', '/old/pg.dump', 'abc', 123)`)
 	require.NoError(t, err)
 	require.NoError(t, s.migrate())
-	var kind, path, deployment, node, pkg, database, dest string
+	var kind, path, deployment, node, pkg, database, dest, identity string
 	var size int64
-	require.NoError(t, db.QueryRow(`SELECT kind, path, deployment_id, node_id, package_id, database_name, dest_kind, size_bytes
-		FROM instance_backups WHERE id='b1'`).Scan(&kind, &path, &deployment, &node, &pkg, &database, &dest, &size))
+	require.NoError(t, db.QueryRow(`SELECT kind, path, deployment_id, node_id, package_id, database_name, dest_kind, size_bytes, source_identity
+		FROM instance_backups WHERE id='b1'`).Scan(&kind, &path, &deployment, &node, &pkg, &database, &dest, &size, &identity))
 	require.Equal(t, "metadata", kind)
 	require.Equal(t, "/old/pg.dump", path)
-	require.Empty(t, deployment+node+pkg+database+dest)
+	require.Empty(t, deployment+node+pkg+database+dest+identity)
 	require.Zero(t, size)
-	require.NoError(t, db.QueryRow(`SELECT deployment_id, node_id, package_id, database_name FROM backup_schedules WHERE id='s1'`).
-		Scan(&deployment, &node, &pkg, &database))
-	require.Empty(t, deployment+node+pkg+database)
+	require.NoError(t, db.QueryRow(`SELECT deployment_id, node_id, package_id, database_name, source_identity FROM backup_schedules WHERE id='s1'`).
+		Scan(&deployment, &node, &pkg, &database, &identity))
+	require.Empty(t, deployment+node+pkg+database+identity)
 }

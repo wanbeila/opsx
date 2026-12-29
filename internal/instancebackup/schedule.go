@@ -39,17 +39,18 @@ var ErrSameDiskAckRequired = errors.New("备份位置与业务数据同盘，需
 
 // Schedule is one deployment's backup plan.
 type Schedule struct {
-	ID           string
-	Deployment   string
-	DeploymentID string
-	NodeID       string
-	PackageID    string
-	Database     string
-	Every        time.Duration
-	Keep         int
-	Dest         Dest
-	Verify       bool
-	SameDiskAck  bool
+	ID             string
+	Deployment     string
+	DeploymentID   string
+	NodeID         string
+	PackageID      string
+	Database       string
+	SourceIdentity string
+	Every          time.Duration
+	Keep           int
+	Dest           Dest
+	Verify         bool
+	SameDiskAck    bool
 }
 
 // Dest is where a successful archive is stored.
@@ -66,18 +67,19 @@ const (
 
 // Backup records the archive and its source at the time of capture.
 type Backup struct {
-	ID           string
-	ScheduleID   string
-	Kind         string
-	DeploymentID string
-	NodeID       string
-	PackageID    string
-	Database     string
-	DestKind     string
-	SizeBytes    int64
-	Path         string
-	SHA256       string
-	CreatedAt    time.Time
+	ID             string
+	ScheduleID     string
+	Kind           string
+	DeploymentID   string
+	NodeID         string
+	PackageID      string
+	Database       string
+	SourceIdentity string
+	DestKind       string
+	SizeBytes      int64
+	Path           string
+	SHA256         string
+	CreatedAt      time.Time
 }
 
 // Options supplies the package lookup and the writer that produces an
@@ -147,7 +149,7 @@ func (s *Service) SaveSchedule(ctx context.Context, sch Schedule, sameDiskAck bo
 		return err
 	}
 	if s.resolve != nil {
-		if err := s.pinSource(ctx, &sch); err != nil {
+		if err := s.pinSource(ctx, &sch, old); err != nil {
 			return err
 		}
 	}
@@ -187,16 +189,18 @@ func (s *Service) SaveSchedule(ctx context.Context, sch Schedule, sameDiskAck bo
 	// between scope validation and this upsert.
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO backup_schedules (`+scheduleColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			deployment=excluded.deployment, every_ms=excluded.every_ms, keep=excluded.keep,
 			dest_kind=excluded.dest_kind, dest_path=excluded.dest_path, dest_endpoint=excluded.dest_endpoint,
 			verify=excluded.verify, same_disk_ack=excluded.same_disk_ack,
 			deployment_id=excluded.deployment_id, node_id=excluded.node_id,
-			package_id=excluded.package_id, database_name=excluded.database_name
-		WHERE backup_schedules.id=? AND backup_schedules.deployment_id=? AND backup_schedules.node_id=?`,
+			package_id=excluded.package_id, database_name=excluded.database_name,
+			source_identity=excluded.source_identity
+		WHERE backup_schedules.id=? AND backup_schedules.deployment_id=? AND backup_schedules.node_id=?
+			AND backup_schedules.source_identity=?`,
 		sch.ID, sch.Deployment, sch.Every.Milliseconds(), sch.Keep, sch.Dest.Kind, sch.Dest.Path, sch.Dest.Endpoint, verify, ack,
-		sch.DeploymentID, sch.NodeID, sch.PackageID, sch.Database, old.ID, old.DeploymentID, old.NodeID)
+		sch.DeploymentID, sch.NodeID, sch.PackageID, sch.Database, sch.SourceIdentity, old.ID, old.DeploymentID, old.NodeID, old.SourceIdentity)
 	if err != nil {
 		return fmt.Errorf("保存备份调度: %w", err)
 	}
@@ -343,13 +347,13 @@ func (s *Service) DeleteSchedule(ctx context.Context, id string) error {
 }
 
 const backupColumns = `id, schedule_id, path, sha256, created_at, kind,
-	deployment_id, node_id, package_id, database_name, dest_kind, size_bytes`
+	deployment_id, node_id, package_id, database_name, source_identity, dest_kind, size_bytes`
 
 func (s *Service) insertBackup(ctx context.Context, b Backup) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO instance_backups (`+backupColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		b.ID, b.ScheduleID, b.Path, b.SHA256, b.CreatedAt.UnixMilli(), b.Kind,
-		b.DeploymentID, b.NodeID, b.PackageID, b.Database, b.DestKind, b.SizeBytes)
+		b.DeploymentID, b.NodeID, b.PackageID, b.Database, b.SourceIdentity, b.DestKind, b.SizeBytes)
 	return err
 }
 
@@ -357,7 +361,7 @@ func scanBackup(row interface{ Scan(...any) error }) (Backup, error) {
 	var b Backup
 	var createdMs int64
 	err := row.Scan(&b.ID, &b.ScheduleID, &b.Path, &b.SHA256, &createdMs, &b.Kind,
-		&b.DeploymentID, &b.NodeID, &b.PackageID, &b.Database, &b.DestKind, &b.SizeBytes)
+		&b.DeploymentID, &b.NodeID, &b.PackageID, &b.Database, &b.SourceIdentity, &b.DestKind, &b.SizeBytes)
 	if err != nil {
 		return Backup{}, err
 	}
@@ -448,14 +452,14 @@ func (s *Service) load(ctx context.Context, id string) (Schedule, error) {
 }
 
 const scheduleColumns = `id, deployment, every_ms, keep, dest_kind, dest_path, dest_endpoint, verify, same_disk_ack,
-	deployment_id, node_id, package_id, database_name`
+	deployment_id, node_id, package_id, database_name, source_identity`
 
 func scanSchedule(row interface{ Scan(...any) error }) (Schedule, error) {
 	var sch Schedule
 	var every int64
 	var verify, ack int
 	err := row.Scan(&sch.ID, &sch.Deployment, &every, &sch.Keep, &sch.Dest.Kind, &sch.Dest.Path, &sch.Dest.Endpoint, &verify, &ack,
-		&sch.DeploymentID, &sch.NodeID, &sch.PackageID, &sch.Database)
+		&sch.DeploymentID, &sch.NodeID, &sch.PackageID, &sch.Database, &sch.SourceIdentity)
 	if err != nil {
 		return Schedule{}, err
 	}

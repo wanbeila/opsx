@@ -24,7 +24,7 @@ import (
 // Source carries the pinned identity and the current Compose directory.
 // SSH credentials never leave the server's connection setup.
 type Source struct {
-	DeploymentID, NodeID, PackageID, Database, ReleaseDir string
+	DeploymentID, NodeID, PackageID, Database, ReleaseDir, DataDir, Identity string
 }
 
 var ErrForbidden = errors.New("无权访问该备份来源")
@@ -65,39 +65,52 @@ func (s *Service) resolveSource(ctx context.Context, id string) (Source, error) 
 
 // Names are accepted only while explicitly saving a schedule. An execution
 // always resolves the original ID and compares all persisted identities.
-func (s *Service) pinSource(ctx context.Context, sch *Schedule) error {
+func (s *Service) pinSource(ctx context.Context, sch *Schedule, old Schedule) error {
 	id := sch.Deployment
-	if _, err := s.st.GetDeployment(ctx, id); errors.Is(err, store.ErrNotFound) {
-		if dep, err := s.st.GetDeploymentByName(ctx, id); err == nil {
-			id = dep.ID
-		} else if !errors.Is(err, store.ErrNotFound) {
+	// A previously pinned ID must never be interpreted as a name, even
+	// during a retention-only update after the original deployment vanished.
+	if id != old.DeploymentID {
+		if _, err := s.st.GetDeployment(ctx, id); errors.Is(err, store.ErrNotFound) {
+			if dep, err := s.st.GetDeploymentByName(ctx, id); err == nil {
+				id = dep.ID
+			} else if !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		} else if err != nil {
 			return err
 		}
-	} else if err != nil {
-		return err
 	}
 	src, err := s.resolveSource(ctx, id)
 	if err != nil {
 		return err
 	}
-	if src.DeploymentID != id || src.NodeID == "" || src.PackageID == "" || src.Database == "" {
+	if src.DeploymentID != id || src.NodeID == "" || src.PackageID == "" || src.Database == "" || src.Identity == "" {
 		return errors.New("备份来源无效")
 	}
+	if old.DeploymentID == id && old.SourceIdentity != "" && !old.matches(src) {
+		return errors.New("原部署的备份来源已变更，请新建计划")
+	}
+	sch.SourceIdentity = src.Identity
 	sch.Deployment, sch.DeploymentID = id, id
 	sch.NodeID, sch.PackageID, sch.Database = src.NodeID, src.PackageID, src.Database
 	return nil
 }
 
 func (s *Service) resolveSchedule(ctx context.Context, sch Schedule) (Source, error) {
-	if sch.DeploymentID == "" || sch.NodeID == "" || sch.PackageID == "" || sch.Database == "" {
+	if sch.DeploymentID == "" || sch.NodeID == "" || sch.PackageID == "" || sch.Database == "" || sch.SourceIdentity == "" {
 		return Source{}, errors.New("旧计划未固定备份来源，请重新确认并保存计划")
 	}
 	src, err := s.resolveSource(ctx, sch.DeploymentID)
 	if err != nil {
 		return Source{}, err
 	}
-	if src.DeploymentID != sch.DeploymentID || src.NodeID != sch.NodeID || src.PackageID != sch.PackageID || src.Database != sch.Database {
-		return Source{}, errors.New("备份来源已变更，请重新确认并保存计划")
+	if !sch.matches(src) {
+		return Source{}, errors.New("备份来源已变更，请新建计划")
 	}
 	return src, nil
+}
+
+func (sch Schedule) matches(src Source) bool {
+	return src.DeploymentID == sch.DeploymentID && src.NodeID == sch.NodeID && src.PackageID == sch.PackageID &&
+		src.Database == sch.Database && src.Identity == sch.SourceIdentity
 }

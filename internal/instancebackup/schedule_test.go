@@ -160,3 +160,12 @@ func testServiceDeclared(t *testing.T, pkg *pkgformat.Package, write func(n int,
 	})
 	return svc, dir
 }
+
+func TestBackupSourceIdentitySurvivesScheduleDeletion(t *testing.T) {
+	svc, _ := testService(t, pkgWithHook(), nil)
+	ctx := t.Context()
+	require.NoError(t, svc.insertBackup(ctx, Backup{ID: "saved", ScheduleID: "removed", Kind: KindPostgresCustom, SourceIdentity: "pinned"}))
+	b, err := svc.GetBackup(ctx, "saved")
+	require.NoError(t, err)
+	require.Equal(t, "pinned", b.SourceIdentity)
+}

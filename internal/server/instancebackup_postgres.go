@@ -16,6 +16,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,9 +87,13 @@ func (s *Server) resolvePostgresBackupSource(ctx context.Context, id string) (in
 	var values struct {
 		Database string `json:"database"`
 		Image    string `json:"image"`
+		DataDir  string `json:"data_dir"`
 	}
 	if json.Unmarshal([]byte(dep.Values), &values) != nil || !postgresDatabase.MatchString(values.Database) {
 		return zero, errors.New("部署缺少有效的 PostgreSQL 数据库名")
+	}
+	if !path.IsAbs(values.DataDir) || path.Clean(values.DataDir) != values.DataDir || values.DataDir == "/" || strings.ContainsAny(values.DataDir, ":\r\n\x00") {
+		return zero, errors.New("部署缺少有效的 PostgreSQL 数据目录")
 	}
 	if values.Image != "" && !postgres16Image.MatchString(values.Image) {
 		return zero, errors.New("仅支持 PostgreSQL 16 镜像")
@@ -103,8 +108,18 @@ func (s *Server) resolvePostgresBackupSource(ctx context.Context, id string) (in
 		strings.Contains(dn.ReleaseDir, "..") || dn.ReleaseDir != path.Join(root, dep.Name) {
 		return zero, errors.New("实际部署目录与 SSH 实例目录不一致")
 	}
-	if _, err := api.StoredSSHConnParams(node, s.masterKey); err != nil {
+	conn, err := api.StoredSSHConnParams(node, s.masterKey)
+	if err != nil {
 		return zero, err
 	}
-	return instancebackup.Source{DeploymentID: dep.ID, NodeID: node.ID, PackageID: dep.PackageID, Database: values.Database, ReleaseDir: dn.ReleaseDir}, nil
+	// Use an unambiguous, fixed-order encoding of nonsecret fields only.
+	// Rotating credentials should not change the identity of the database.
+	identity, err := json.Marshal([]string{dn.ReleaseDir, values.DataDir, conn.HostKeyFP})
+	if err != nil {
+		return zero, err
+	}
+	return instancebackup.Source{
+		DeploymentID: dep.ID, NodeID: node.ID, PackageID: dep.PackageID, Database: values.Database,
+		ReleaseDir: dn.ReleaseDir, DataDir: values.DataDir, Identity: fmt.Sprintf("%x", sha256.Sum256(identity)),
+	}, nil
 }

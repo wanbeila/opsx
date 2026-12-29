@@ -131,7 +131,7 @@ func TestBackupScope(t *testing.T) {
 		if id == "prod" {
 			return instancebackup.Source{}, errors.New("sensitive configuration error")
 		}
-		return instancebackup.Source{DeploymentID: id, NodeID: id, PackageID: "pkg", Database: "app", ReleaseDir: "/srv/apps/" + id}, nil
+		return instancebackup.Source{DeploymentID: id, NodeID: id, PackageID: "pkg", Database: "app", Identity: "identity-" + id, ReleaseDir: "/srv/apps/" + id}, nil
 	}})
 	h := NewRouter(st, RouterOptions{CSRFEnabled: true, InstanceBackups: svc})
 	const base = "/api/v1/instance-backups"

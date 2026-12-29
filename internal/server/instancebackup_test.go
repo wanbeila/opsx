@@ -47,7 +47,7 @@ func backupTestServer(t *testing.T) *Server {
 	}))
 	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{
 		ID: "d1", Name: "pg-main", PackageID: builtin.PostgresPackageID, Runtime: "compose", Replicas: 1,
-		Targets: `{"nodes":["n1"]}`, Values: `{"database":"app","image":"postgres:16-alpine"}`,
+		Targets: `{"nodes":["n1"]}`, Values: `{"database":"app","image":"postgres:16-alpine","data_dir":"/srv/data/pg"}`,
 	}))
 	require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{
 		DeploymentID: "d1", NodeID: "n1", Status: store.DeploymentNodeStatusRunning, CurrentVersion: "16.6.0", ReleaseDir: "/srv/apps/pg-main",
@@ -70,7 +70,8 @@ func TestPostgresBackupSource(t *testing.T) {
 
 	src, err := s.resolvePostgresBackupSource(ctx, "d1")
 	require.NoError(t, err)
-	require.Equal(t, instancebackup.Source{DeploymentID: "d1", NodeID: "n1", PackageID: builtin.PostgresPackageID, Database: "app", ReleaseDir: "/srv/apps/pg-main"}, src)
+	require.NotEmpty(t, src.Identity)
+	require.Equal(t, instancebackup.Source{Identity: src.Identity, DataDir: "/srv/data/pg", DeploymentID: "d1", NodeID: "n1", PackageID: builtin.PostgresPackageID, Database: "app", ReleaseDir: "/srv/apps/pg-main"}, src)
 	svc := s.newInstanceBackupService()
 	sch := instancebackup.Schedule{ID: "nightly", Deployment: "pg-main", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: t.TempDir()}}
 	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
@@ -81,8 +82,9 @@ func TestPostgresBackupSource(t *testing.T) {
 	require.Equal(t, "n1", saved.NodeID)
 	require.Equal(t, builtin.PostgresPackageID, saved.PackageID)
 	require.Equal(t, "app", saved.Database)
+	require.Equal(t, src.Identity, saved.SourceIdentity)
 
-	require.NoError(t, s.store.UpdateDeploymentValues(ctx, "d1", `{"database":"changed"}`))
+	require.NoError(t, s.store.UpdateDeploymentValues(ctx, "d1", `{"database":"changed","data_dir":"/srv/data/pg"}`))
 	_, err = svc.Run(ctx, "nightly", time.Now())
 	require.ErrorContains(t, err, "来源")
 	require.NoError(t, s.store.DeleteDeployment(ctx, "d1"))
@@ -130,7 +132,8 @@ func TestBackupUnsupportedSource(t *testing.T) {
 		"custom":           `UPDATE packages SET trust='signed'`,
 		"missing_hooks":    `UPDATE packages SET manifest=replace(CAST(manifest AS TEXT),'postgres.restore','other')`,
 		"invalid_database": `UPDATE deployments SET "values"='{"database":"host=remote"}'`,
-		"image":            `UPDATE deployments SET "values"='{"image":"postgres:15","database":"app"}'`,
+		"image":            `UPDATE deployments SET "values"='{"image":"postgres:15","database":"app","data_dir":"/srv/data/pg"}'`,
+		"invalid_data_dir": `UPDATE deployments SET "values"='{"database":"app","data_dir":"../pg"}'`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := backupTestServer(t)
@@ -143,4 +146,55 @@ func TestBackupUnsupportedSource(t *testing.T) {
 			require.Zero(t, dials.Load())
 		})
 	}
+}
+
+func TestBackupSourceInPlaceRedeploy(t *testing.T) {
+	for name, stmt := range map[string]string{
+		"data":     `UPDATE deployments SET "values"='{"database":"app","image":"postgres:16-alpine","data_dir":"/srv/data/other"}'`,
+		"release":  `UPDATE nodes SET deploy_root='/srv/new'; UPDATE deployment_nodes SET release_dir='/srv/new/pg-main'`,
+		"host_key": `UPDATE nodes SET ssh_host_key_fp='SHA256:new'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			s := backupTestServer(t)
+			svc := s.newInstanceBackupService()
+			sch := instancebackup.Schedule{ID: "nightly", Deployment: "d1", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: t.TempDir()}}
+			require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+			_, err := s.store.DB().Exec(stmt)
+			require.NoError(t, err)
+			_, err = s.resolvePostgresBackupSource(ctx, "d1")
+			require.NoError(t, err)
+			require.ErrorContains(t, svc.RunDue(ctx, time.Now()), "来源")
+			sch.Keep = 2
+			require.ErrorContains(t, svc.SaveSchedule(ctx, sch, true), "来源")
+		})
+	}
+}
+
+func TestBackupSourceEditDoesNotRebindMissingID(t *testing.T) {
+	ctx := t.Context()
+	s := backupTestServer(t)
+	svc := s.newInstanceBackupService()
+	sch := instancebackup.Schedule{ID: "nightly", Deployment: "d1", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: t.TempDir()}}
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	dep, err := s.store.GetDeployment(ctx, "d1")
+	require.NoError(t, err)
+	dn, err := s.store.GetDeploymentNode(ctx, "d1", "n1")
+	require.NoError(t, err)
+	require.NoError(t, s.store.DeleteDeployment(ctx, "d1"))
+	dep.ID, dep.Name = "replacement", "d1"
+	dn.DeploymentID, dn.ReleaseDir = dep.ID, "/srv/apps/d1"
+	require.NoError(t, s.store.CreateDeployment(ctx, dep))
+	require.NoError(t, s.store.UpsertDeploymentNode(ctx, dn))
+	sch.Keep = 2
+	require.Error(t, svc.SaveSchedule(ctx, sch, true))
+	saved, err := svc.GetSchedule(ctx, "nightly")
+	require.NoError(t, err)
+	require.Equal(t, "d1", saved.DeploymentID)
+	require.Equal(t, 1, saved.Keep)
+	sch.Deployment = "replacement"
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	saved, err = svc.GetSchedule(ctx, "nightly")
+	require.NoError(t, err)
+	require.Equal(t, "replacement", saved.DeploymentID)
 }
