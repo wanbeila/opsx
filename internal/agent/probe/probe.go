@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -119,20 +120,36 @@ func runItem(ctx context.Context, item *agentv1.ProbeItem, policyMode string, al
 // listener is closed immediately so the probe itself does not occupy it.
 func probePortFree(raw json.RawMessage) (bool, string) {
 	var a struct {
-		Port int `json:"port"`
+		Port any `json:"port"`
 	}
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return false, fmt.Sprintf("port_free: parse args: %v", err)
 	}
-	if a.Port < 1 || a.Port > 65535 {
-		return false, fmt.Sprintf("port_free: invalid port %d", a.Port)
+	var port int
+	switch v := a.Port.(type) {
+	case float64:
+		if v != float64(int(v)) {
+			return false, fmt.Sprintf("port_free: invalid port %v", a.Port)
+		}
+		port = int(v)
+	case string:
+		p, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return false, fmt.Sprintf("port_free: invalid port %q", v)
+		}
+		port = p
+	default:
+		return false, fmt.Sprintf("port_free: invalid port %v", a.Port)
 	}
-	ln, err := net.Listen("tcp", ":"+strconv.Itoa(a.Port))
+	if port < 1 || port > 65535 {
+		return false, fmt.Sprintf("port_free: invalid port %d", port)
+	}
+	ln, err := net.Listen("tcp", ":"+strconv.Itoa(port))
 	if err != nil {
-		return false, fmt.Sprintf("port %d is in use: %v", a.Port, err)
+		return false, fmt.Sprintf("port %d is in use: %v", port, err)
 	}
 	_ = ln.Close()
-	return true, fmt.Sprintf("port %d is free", a.Port)
+	return true, fmt.Sprintf("port %d is free", port)
 }
 
 // probeDiskFree passes when the filesystem containing path has at least
@@ -188,29 +205,46 @@ func formatHumanBytes(b uint64) string {
 	}
 }
 
-// parseSize parses a byte size with an optional Ki/Mi/Gi/Ti suffix
-// (1024-based); a bare number is bytes. Fractional values are allowed.
+// parseSize parses a human-readable byte size (5Gi, 512Mi, 10G, 1TiB, 1024,
+// etc.) using 1024-based binary units. Fractional values are allowed.
 func parseSize(s string) (uint64, error) {
 	orig := s
 	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("invalid size %q", orig)
+	}
+	upper := strings.ToUpper(s)
 	mult := float64(1)
 	for _, u := range []struct {
 		suffix string
 		mult   float64
 	}{
-		{"Ti", 1024 * 1024 * 1024 * 1024},
-		{"Gi", 1024 * 1024 * 1024},
-		{"Mi", 1024 * 1024},
-		{"Ki", 1024},
+		{"TIB", 1024 * 1024 * 1024 * 1024},
+		{"GIB", 1024 * 1024 * 1024},
+		{"MIB", 1024 * 1024},
+		{"KIB", 1024},
+		{"TI", 1024 * 1024 * 1024 * 1024},
+		{"GI", 1024 * 1024 * 1024},
+		{"MI", 1024 * 1024},
+		{"KI", 1024},
+		{"TB", 1024 * 1024 * 1024 * 1024},
+		{"GB", 1024 * 1024 * 1024},
+		{"MB", 1024 * 1024},
+		{"KB", 1024},
+		{"T", 1024 * 1024 * 1024 * 1024},
+		{"G", 1024 * 1024 * 1024},
+		{"M", 1024 * 1024},
+		{"K", 1024},
+		{"B", 1},
 	} {
-		if strings.HasSuffix(s, u.suffix) {
+		if strings.HasSuffix(upper, u.suffix) {
 			mult = u.mult
-			s = strings.TrimSpace(strings.TrimSuffix(s, u.suffix))
+			s = strings.TrimSpace(s[:len(s)-len(u.suffix)])
 			break
 		}
 	}
 	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || v < 0 {
+	if err != nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0, fmt.Errorf("invalid size %q", orig)
 	}
 	return uint64(v * mult), nil

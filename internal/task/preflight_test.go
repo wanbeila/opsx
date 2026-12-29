@@ -194,7 +194,7 @@ func TestPreflightRendersTemplates(t *testing.T) {
 	require.Len(t, reqs, 1)
 	got := reqs[0].GetItems()
 	require.Len(t, got, 2)
-	require.JSONEq(t, `{"port":"9090"}`, string(got[0].GetArgs()))
+	require.JSONEq(t, `{"port":9090}`, string(got[0].GetArgs()))
 	require.JSONEq(t, `{"url":"http://127.0.0.1:9090/healthz"}`, string(got[1].GetArgs()))
 
 	// A missing template key is an error (missingkey=error).

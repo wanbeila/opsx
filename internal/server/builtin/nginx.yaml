@@ -27,7 +27,7 @@ runtimes:
 
 preflight:
   - port_free: "{{ .Params.http_port }}"
-  - disk_free: { path: /data, min: 256Mi }
+  - disk_free: { path: "{{ .Params.data_dir }}", min: 256Mi }
 
 health:
   readiness:

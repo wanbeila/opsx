@@ -138,16 +138,34 @@ function buildDefaultParams(props: [string, SchemaProperty][]): Record<string, u
   return out
 }
 
-function preflightRemediation(type: string): string {
+function preflightRemediation(type: string, detail?: string): string {
+  const low = (detail ?? '').toLowerCase()
+  if (
+    low.includes('parse args') ||
+    low.includes('invalid port') ||
+    low.includes('invalid size') ||
+    low.includes('unknown probe')
+  ) {
+    return '预检参数或格式校验异常，请检查应用包的预检配置（编辑应用）或确认控制面与 Agent 版本兼容。'
+  }
   switch (type) {
     case 'docker_ready':
+      if (low.includes('compose')) {
+        return '目标主机已安装 Docker，但缺少 docker compose v2 插件，请安装 docker-compose-plugin 后重试。'
+      }
       return '目标主机未安装 Docker 或服务未运行。请先从应用商店安装「Docker 引擎」。'
     case 'policy_manage':
-      return '目标节点未开启部署管理模式（mode: manage），请通过 SSH 纳管重新启用或手动编辑 /etc/opsx/policy.yaml。'
+      return '目标节点未开启部署管理模式（mode: manage）或本地策略未放行所需模块，请通过 SSH 纳管重新启用或编辑 /etc/opsx/policy.yaml。'
     case 'disk_free':
-      return '目标挂载分区剩余磁盘空间不足。可尝试修改上方数据目录到空闲磁盘，或在目标主机清理空间后重新预检。'
+      if (low.includes('低于') || low.includes('insufficient') || low.includes('below')) {
+        return '目标挂载分区剩余磁盘空间不足。可尝试修改上方数据目录到空闲磁盘，或在目标主机清理空间后重新预检。'
+      }
+      return '磁盘空间检测异常，请确认上方数据目录路径有效且 Agent 具备访问权限。'
     case 'port_free':
-      return '目标端口已被占用。请直接修改上方监听端口参数后点击「环境预检」重新校验。'
+      if (low.includes('in use') || low.includes('already in use') || low.includes('占用')) {
+        return '目标端口已被占用。请直接修改上方监听端口参数后点击「环境预检」重新校验。'
+      }
+      return '端口检测异常，请根据上方错误信息检查监听端口配置或主机网络状态。'
     case 'conflicts':
       return '检测到冲突的系统软件包，请在目标主机卸载冲突旧包后重试。'
     case 'kernel':
@@ -1311,7 +1329,7 @@ export default function DeployPackageModal({
                         </div>
                         {!item.ok && (
                           <div style={{ color: '#b45309', marginTop: 2, paddingLeft: 52 }}>
-                            建议：{preflightRemediation(item.type)}
+                            建议：{preflightRemediation(item.type, item.message)}
                           </div>
                         )}
                       </div>

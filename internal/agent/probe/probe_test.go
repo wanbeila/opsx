@@ -90,6 +90,9 @@ func TestPortFree(t *testing.T) {
 	if out := runProbe(t, "port_free", args); !out.Ok {
 		t.Errorf("released port %d: ok=false, want true (message %q)", port, out.Message)
 	}
+	if out := runProbe(t, "port_free", fmt.Sprintf(`{"port":"%d"}`, port)); !out.Ok {
+		t.Errorf("string port %d: ok=false, want true (message %q)", port, out.Message)
+	}
 
 	for _, bad := range []string{`{"port":0}`, `{"port":70000}`, `{"port":`, `{}`} {
 		if out := runProbe(t, "port_free", bad); out.Ok {
@@ -114,6 +117,10 @@ func TestDiskFreeParsesUnits(t *testing.T) {
 		{"Ki short", 1023, "1Ki", false, false},
 		{"Mi boundary", 1024 * 1024, "1Mi", true, false},
 		{"Gi boundary", gi, "1Gi", true, false},
+		{"G alias", gi, "1G", true, false},
+		{"GB alias", gi, "1GB", true, false},
+		{"GiB alias", gi, "1GiB", true, false},
+		{"lowercase m alias", 512 * 1024 * 1024, "512m", true, false},
 		{"Ti boundary", 1024 * gi, "1Ti", true, false},
 		{"plain bytes", 512, "512", true, false},
 		{"plain bytes short", 511, "512", false, false},

@@ -387,7 +387,7 @@ func deployPreviewHandler(svc *task.Service, st *store.Store, key seal.Key) http
 			if inPlaceRedeploy && item.Type == "port_free" {
 				continue
 			}
-			args, err := renderDeployPreflightArgs(item.Args, ctxData)
+			args, err := renderDeployPreflightArgs(item.Type, item.Args, ctxData)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
@@ -445,7 +445,7 @@ func deployPreviewHandler(svc *task.Service, st *store.Store, key seal.Key) http
 				body["preflight_ok"] = false
 				body["preflight_error"] = "task service not configured"
 			} else {
-				checkItems := effectivePreflightItems(dp.preflight, rt, steps, true)
+				checkItems := filterInPlacePreflight(effectivePreflightItems(dp.preflight, rt, steps, true), inPlaceRedeploy)
 				outcomes, perr := svc.EvaluatePreflight(r.Context(), req.NodeID, checkItems, ctxData)
 				if perr != nil {
 					body["preflight_ok"] = false
@@ -736,7 +736,7 @@ func deployRenderContext(p *pkgformat.Package, arch string, merged map[string]an
 // renderDeployPreflightArgs renders one preflight item's args JSON once
 // and re-validates the result as JSON (same rule as the task preflight
 // runner), so a rendered value that breaks the JSON structure is rejected.
-func renderDeployPreflightArgs(args json.RawMessage, ctxData any) (json.RawMessage, error) {
+func renderDeployPreflightArgs(typ string, args json.RawMessage, ctxData any) (json.RawMessage, error) {
 	rendered, err := render.Render(string(args), ctxData)
 	if err != nil {
 		return nil, fmt.Errorf("render preflight args: %w", err)
@@ -745,7 +745,11 @@ func renderDeployPreflightArgs(args json.RawMessage, ctxData any) (json.RawMessa
 	if err := json.Unmarshal([]byte(rendered), &v); err != nil {
 		return nil, fmt.Errorf("rendered preflight args are not valid JSON: %w", err)
 	}
-	return json.RawMessage(rendered), nil
+	norm, err := pkgformat.NormalizeRenderedPreflightArgs(typ, []byte(rendered))
+	if err != nil {
+		return nil, fmt.Errorf("normalize preflight args: %w", err)
+	}
+	return json.RawMessage(norm), nil
 }
 
 func resolveDeployRuntime(pkg *pkgformat.Package, arch, requested string) (string, error) {
@@ -815,6 +819,23 @@ func effectivePreflightItems(declared []pkgformat.PreflightItem, runtime string,
 	return out
 }
 
+// filterInPlacePreflight drops port_free checks when re-deploying or upgrading
+// an already-installed instance on the same node, so the instance's own
+// listening socket does not block its own upgrade.
+func filterInPlacePreflight(items []pkgformat.PreflightItem, inPlaceRedeploy bool) []pkgformat.PreflightItem {
+	if !inPlaceRedeploy {
+		return items
+	}
+	out := make([]pkgformat.PreflightItem, 0, len(items))
+	for _, it := range items {
+		if it.Type == "port_free" {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
 // deployToNode builds and creates the deployment task of one node. Every
 // failure is captured in the returned result so the batch continues:
 // unsupported platform, step build error, missing artifact, instance lock
@@ -864,8 +885,9 @@ func deployToNode(
 		res.Error = err.Error()
 		return res
 	}
+	inPlaceRedeploy := isInPlaceInstanceRedeploy(ctx, st, node.ID, instance)
 	ctxData := deployRenderContext(dp.pkg, arch, merged, instance)
-	items := effectivePreflightItems(dp.preflight, rt, steps, false)
+	items := filterInPlacePreflight(effectivePreflightItems(dp.preflight, rt, steps, false), inPlaceRedeploy)
 	if ignoreSoftPreflight {
 		filtered := make([]pkgformat.PreflightItem, 0, len(items))
 		for _, it := range items {
@@ -1586,7 +1608,7 @@ func deployToSSHNode(
 		if ignoreSoftPreflight && isSoftPreflightType(it.Type) {
 			continue
 		}
-		args, rerr := renderDeployPreflightArgs(it.Args, ctxData)
+		args, rerr := renderDeployPreflightArgs(it.Type, it.Args, ctxData)
 		if rerr != nil {
 			res.Error = rerr.Error()
 			return res

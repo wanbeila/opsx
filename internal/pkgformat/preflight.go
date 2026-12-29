@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -145,6 +146,81 @@ func parsePreflightItem(n *yaml.Node) (PreflightItem, error) {
 		return PreflightItem{}, fmt.Errorf("%s: marshal args: %w", typ, err)
 	}
 	return PreflightItem{Type: typ, Args: b}, nil
+}
+
+// NormalizeRenderedPreflightArgs coerces rendered JSON preflight arguments to
+// the exact JSON types and formats expected by agent probes (including older
+// agents already deployed on remote nodes):
+//   - port_free: stringified integers ({"port":"8080"}) -> int ({"port":8080})
+//   - disk_free: human size aliases (1G/500M/2GB/1GiB) -> Ki/Mi/Gi/Ti
+func NormalizeRenderedPreflightArgs(typ string, raw []byte) ([]byte, error) {
+	switch typ {
+	case "port_free":
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return raw, nil
+		}
+		if s, ok := obj["port"].(string); ok {
+			if port, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+				obj["port"] = port
+				return json.Marshal(obj)
+			}
+		}
+	case "disk_free":
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return raw, nil
+		}
+		if s, ok := obj["min"].(string); ok {
+			if canon, changed := canonicalDiskSize(s); changed {
+				obj["min"] = canon
+				return json.Marshal(obj)
+			}
+		}
+	}
+	return raw, nil
+}
+
+// canonicalDiskSize rewrites common unit aliases (e.g. 1G, 500M, 2GB, 1GiB)
+// into the Ki/Mi/Gi/Ti forms accepted by all agent versions.
+func canonicalDiskSize(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return raw, false
+	}
+	upper := strings.ToUpper(s)
+	for _, u := range []struct {
+		suffix string
+		canon  string
+	}{
+		{"TIB", "Ti"},
+		{"GIB", "Gi"},
+		{"MIB", "Mi"},
+		{"KIB", "Ki"},
+		{"TI", "Ti"},
+		{"GI", "Gi"},
+		{"MI", "Mi"},
+		{"KI", "Ki"},
+		{"TB", "Ti"},
+		{"GB", "Gi"},
+		{"MB", "Mi"},
+		{"KB", "Ki"},
+		{"T", "Ti"},
+		{"G", "Gi"},
+		{"M", "Mi"},
+		{"K", "Ki"},
+		{"B", ""},
+	} {
+		if strings.HasSuffix(upper, u.suffix) {
+			numPart := strings.TrimSpace(s[:len(s)-len(u.suffix)])
+			if _, err := strconv.ParseFloat(numPart, 64); err != nil {
+				return raw, false
+			}
+			out := numPart + u.canon
+			return out, out != raw
+		}
+	}
+	return raw, false
 }
 
 // normalizePort turns a port_free value into a JSON number when it is a

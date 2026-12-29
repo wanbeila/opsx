@@ -27,11 +27,11 @@ runtimes:
 
 preflight:
   - port_free: "{{ .Params.port }}"
-  - disk_free: { path: /data, min: 1Gi }
+  - disk_free: { path: "{{ .Params.data_dir }}", min: 1Gi }
 
 health:
   readiness:
-    tcp: { addr: "127.0.0.1:{{ .Params.port }}" }
+    tcp: { addr: "{{ if or (eq .Params.bind \"\") (eq .Params.bind \"0.0.0.0\") (eq .Params.bind \"::\") }}127.0.0.1{{ else }}{{ .Params.bind }}{{ end }}:{{ .Params.port }}" }
     period: 3s
     failures: 30
 

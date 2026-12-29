@@ -78,7 +78,7 @@ func (s *Service) EvaluatePreflight(ctx context.Context, nodeID string, items []
 
 	req := &agentv1.ProbeRequest{Items: make([]*agentv1.ProbeItem, 0, len(items))}
 	for i, item := range items {
-		args, err := renderPreflightArgs(item.Args, ctxData)
+		args, err := renderPreflightArgs(item.Type, item.Args, ctxData)
 		if err != nil {
 			return nil, fmt.Errorf("task: preflight[%d] (%s): %w", i, item.Type, err)
 		}
@@ -158,7 +158,7 @@ func (s *Service) RunPreflight(ctx context.Context, nodeID string, items []pkgfo
 // sit inside string values) and re-validates the result as JSON, so a
 // rendered value that breaks the JSON structure is rejected before the
 // probe runs.
-func renderPreflightArgs(args json.RawMessage, ctxData any) ([]byte, error) {
+func renderPreflightArgs(typ string, args json.RawMessage, ctxData any) ([]byte, error) {
 	rendered, err := render.Render(string(args), ctxData)
 	if err != nil {
 		return nil, fmt.Errorf("render args: %w", err)
@@ -167,7 +167,7 @@ func renderPreflightArgs(args json.RawMessage, ctxData any) ([]byte, error) {
 	if err := json.Unmarshal([]byte(rendered), &v); err != nil {
 		return nil, fmt.Errorf("rendered args are not valid JSON: %w", err)
 	}
-	return []byte(rendered), nil
+	return pkgformat.NormalizeRenderedPreflightArgs(typ, []byte(rendered))
 }
 
 // CreateWithPreflight creates a pending task, runs the preflight checks
