@@ -101,7 +101,8 @@ func TestPostgresStreamCancellation(t *testing.T) {
 
 // Exercise both shells with local test doubles. Never invoke the host's
 // Docker daemon or a real database.
-func TestPostgresStreamChecksLiveSource(t *testing.T) {
+func postgresShell(t *testing.T) (string, string) {
+	t.Helper()
 	if _, err := os.Stat("/bin/sh"); err != nil {
 		t.Skip("needs POSIX sh")
 	}
@@ -129,6 +130,11 @@ esac`,
 	} {
 		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0700))
 	}
+	return bin, dir
+}
+
+func TestPostgresStreamChecksLiveSource(t *testing.T) {
+	bin, dir := postgresShell(t)
 	cmd, err := (&Client{}).ForPostgres("app", "/data/pg").postgresCommand(dir, "exec cat")
 	require.NoError(t, err)
 	for _, key := range []string{"", "PROJECT", "SERVICE", "MOUNT", "POSTGRES_DB", "MAJOR", "HOSTID", "LIVE"} {
@@ -217,5 +223,74 @@ func TestPostgresStreamCheckDump(t *testing.T) {
 		require.NotContains(t, calls[1].Cmd, "synthetic")
 		require.NotContains(t, calls[1].Cmd, "payload")
 		require.Equal(t, "synthetic\n"+body, string(calls[1].Stdin))
+	}
+}
+
+func TestRestorePostgresNewDatabase(t *testing.T) {
+	for _, scenario := range []string{"success", "existing", "partial", "empty"} {
+		t.Run(scenario, func(t *testing.T) {
+			bin, dir := postgresShell(t)
+			const archive = "PGDMP\x00\xff\x01binary"
+			for name, script := range map[string]string{
+				"createdb": `echo "$@" >created
+ cat >/dev/null
+ [ "$CASE" != existing ]`,
+				"pg_restore": `echo "$@" >restored
+ cat >archive
+ [ "$CASE" != partial ]`,
+				"psql": `case "$5" in
+ app) echo 'app|16|/var/lib/postgresql/data' ;;
+ copy1) echo "$@" >checked
+ if [ "$CASE" = empty ]; then echo 'copy1|f'; else echo 'copy1|t'; fi ;;
+ *) exit 99 ;;
+ esac`,
+			} {
+				require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0700))
+			}
+			srv := startMockSSHServerSplit(t, "root", "test", func(cmd string, in []byte) (string, string, uint32) {
+				shell := exec.CommandContext(t.Context(), "/bin/sh", "-c", cmd)
+				shell.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "PROJECT=pg-main", "SERVICE=postgres", "MOUNT=/data/pg", "POSTGRES_USER=test", "POSTGRES_DB=app", "HOSTID=0123456789ab", "CASE=" + scenario}
+				shell.Stdin = bytes.NewReader(in)
+				out, err := shell.Output()
+				if err != nil {
+					return string(out), "secret", uint32(shell.ProcessState.ExitCode())
+				}
+				return string(out), "", 0
+			})
+			c, _, err := Dial(t.Context(), ConnParams{Host: srv.host, Port: srv.port, User: "root", Password: "test", HostKeyFP: srv.hostFP})
+			require.NoError(t, err)
+			defer c.Close()
+			bound := c.ForPostgres("app", "/data/pg")
+			for _, target := range []string{"app", "postgres", "template0", "template1", "-d", "x;bad", "A", strings.Repeat("a", 64)} {
+				require.Error(t, bound.RestorePostgres(t.Context(), dir, target, strings.NewReader(archive)))
+			}
+			require.Empty(t, srv.recordedCalls())
+			err = bound.RestorePostgres(t.Context(), dir, "copy1", strings.NewReader(archive))
+			if scenario == "success" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				require.NotContains(t, err.Error(), "secret")
+			}
+			read := func(file string) string {
+				body, err := os.ReadFile(filepath.Join(dir, file))
+				require.NoError(t, err)
+				return string(body)
+			}
+			require.Equal(t, "-w -U test --template=template0 copy1\n", read("created"))
+			if scenario == "existing" {
+				require.ErrorContains(t, err, "建库失败")
+				require.NoFileExists(t, filepath.Join(dir, "restored"))
+				return
+			}
+			require.Equal(t, "--exit-on-error --single-transaction --no-owner --no-privileges --format=custom -w -U test -d copy1\n", read("restored"))
+			require.Equal(t, archive, read("archive"))
+			if scenario == "partial" {
+				require.ErrorContains(t, err, "导入失败")
+				require.NoFileExists(t, filepath.Join(dir, "checked"))
+			} else {
+				require.Contains(t, read("checked"), "pg_class")
+			}
+		})
 	}
 }

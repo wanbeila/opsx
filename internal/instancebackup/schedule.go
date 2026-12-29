@@ -101,7 +101,7 @@ type Options struct {
 	Write           func(dest string) (declaredSHA string, err error)
 	WriteDeployment func(ctx context.Context, deployment, dest string) (declaredSHA string, err error)
 	SameDisk        func(dest string) bool
-	InstanceDir     func(deployment string) string
+	RestoreNew      func(context.Context, Source, string, io.Reader) error
 	S3Key           string
 	S3Secret        string
 }
@@ -120,7 +120,7 @@ type Service struct {
 	write          func(string) (string, error)
 	writeDep       func(context.Context, string, string) (string, error)
 	sameDisk       func(dest string) bool
-	instanceDir    func(deployment string) string
+	restoreNew     func(context.Context, Source, string, io.Reader) error
 	s3Key          string
 	s3Secret       string
 }
@@ -140,7 +140,7 @@ func New(st *store.Store, opts Options) *Service {
 		write:          opts.Write,
 		writeDep:       opts.WriteDeployment,
 		sameDisk:       opts.SameDisk,
-		instanceDir:    opts.InstanceDir,
+		restoreNew:     opts.RestoreNew,
 		s3Key:          opts.S3Key,
 		s3Secret:       opts.S3Secret,
 	}
@@ -461,7 +461,11 @@ func (s *Service) listBackups(ctx context.Context, clause string, args ...any) (
 
 // GetBackup loads one backup record by id.
 func (s *Service) GetBackup(ctx context.Context, backupID string) (Backup, error) {
-	b, err := scanBackup(s.db.QueryRowContext(ctx, `SELECT `+backupColumns+` FROM instance_backups WHERE id=?`, backupID))
+	return getBackup(ctx, s.db, backupID)
+}
+
+func getBackup(ctx context.Context, db *sql.DB, backupID string) (Backup, error) {
+	b, err := scanBackup(db.QueryRowContext(ctx, `SELECT `+backupColumns+` FROM instance_backups WHERE id=?`, backupID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Backup{}, store.ErrNotFound
 	}

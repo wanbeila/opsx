@@ -506,7 +506,7 @@ func (c *Client) runPrivStream(ctx context.Context, cmd string, in io.Reader, ou
 	if err != nil {
 		var exit *ssh.ExitError
 		if errors.As(err, &exit) {
-			return fmt.Errorf("sshdeploy: PostgreSQL 操作失败，退出码 %d", exit.ExitStatus())
+			return postgresExit(exit.ExitStatus())
 		}
 		return errors.New("sshdeploy: PostgreSQL 传输中断")
 	}

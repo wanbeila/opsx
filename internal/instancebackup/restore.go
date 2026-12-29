@@ -18,20 +18,128 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
+
+	"github.com/suaniao-tech/opsx/internal/approval"
+	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/authz"
+	"github.com/suaniao-tech/opsx/internal/change"
+	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 // ErrMetadataOnly means the snapshot contains no restorable application data.
 var ErrMetadataOnly = errors.New("部署元数据不包含可恢复的业务数据")
 
-// Restore takes a fresh backup of the same schedule, then replaces the
-// instance marker with the chosen archive. An empty approval id does not
-// touch the instance. A failed fresh backup leaves the instance as it was.
+// ErrRestoreApproval indicates that no matching single-use grant is available.
+var ErrRestoreApproval = errors.New("恢复批准不可用或与本次请求不符")
+var targetName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+
+// ValidateRestoreTarget excludes the original and PostgreSQL system databases.
+func ValidateRestoreTarget(b Backup, target string) error {
+	if b.Kind != KindPostgresCustom {
+		return ErrMetadataOnly
+	}
+	if !targetName.MatchString(target) || target == b.Database || target == "postgres" || target == "template0" || target == "template1" {
+		return errors.New("请指定与源库和系统库不同的新库名，以小写字母开头，仅含小写字母、数字和下划线，最长 63 个字符")
+	}
+	return nil
+}
+
+type restoreRequest struct {
+	BackupID     string `json:"backup_id"`
+	SHA256       string `json:"sha256"`
+	DeploymentID string `json:"deployment_id"`
+	NodeID       string `json:"node_id"`
+	Target       string `json:"target_database"`
+}
+
+// RestorePayload is the exact string shown to the reviewer and consumed once.
+func RestorePayload(b Backup, target string) string {
+	data, _ := json.Marshal(restoreRequest{b.ID, b.SHA256, b.DeploymentID, b.NodeID, target})
+	return string(data)
+}
+
+// RestoreAllowed verifies even generic approval requests against the immutable
+// archive record. Old backup-ID-only approvals cannot identify the target.
+func RestoreAllowed(ctx context.Context, st *store.Store, payload string, users ...store.User) bool {
+	var req restoreRequest
+	if json.Unmarshal([]byte(payload), &req) != nil {
+		return false
+	}
+	b, err := getBackup(ctx, st.DB(), req.BackupID)
+	return err == nil && payload == RestorePayload(b, req.Target) && ValidateRestoreTarget(b, req.Target) == nil && mayRestore(ctx, st, b, users...)
+}
+
+func mayRestore(ctx context.Context, st *store.Store, b Backup, users ...store.User) bool {
+	action, ok := approval.ActionFor("instance.restore")
+	if !ok || len(users) == 0 {
+		return false
+	}
+	if b.DeploymentID == "" || b.PackageID == "" || b.NodeID == "" || b.Database == "" || b.SourceIdentity == "" || b.DestKind != "local" {
+		return false
+	}
+	dep, err := st.GetDeployment(ctx, b.DeploymentID)
+	if err != nil || dep.PackageID != b.PackageID {
+		return false
+	}
+	nodes, err := st.ListDeploymentNodes(ctx, b.DeploymentID)
+	if err != nil || len(nodes) != 1 || nodes[0].NodeID != b.NodeID {
+		return false
+	}
+	node, err := st.GetNode(ctx, b.NodeID)
+	if err != nil {
+		return false
+	}
+	resource := authz.Resource{DeploymentID: dep.ID, Env: dep.Environment, Group: node.Group}
+	for _, user := range users {
+		if !authz.Allows(user.Role, action) || (user.ExpiresAt != nil && !user.ExpiresAt.After(time.Now())) ||
+			(user.Role != "admin" && len(user.Scope.Groups) > 0 && node.Group == "") || !authz.ScopeAllows(user.Role, user.Scope, resource) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) checkRestoreApproval(ctx context.Context, b Backup, payload, id, actor string) error {
+	current, err := s.GetBackup(ctx, b.ID)
+	if err != nil {
+		return err
+	}
+	if current != b {
+		return ErrRestoreApproval
+	}
+	rec, err := s.st.GetApproval(ctx, id)
+	if err != nil || id == "" || rec.Status != "approved" || rec.Operation != "instance.restore" || rec.Payload != payload ||
+		rec.Requester != actor || rec.Approver == "" || rec.Approver == actor || !rec.ExpiresAt.After(time.Now()) {
+		return ErrRestoreApproval
+	}
+	requester, err := s.st.GetUser(ctx, actor)
+	if err != nil {
+		return ErrForbidden
+	}
+	reviewer, err := s.st.GetUser(ctx, rec.Approver)
+	if err != nil || !mayRestore(ctx, s.st, b, requester, reviewer) {
+		return ErrForbidden
+	}
+	return nil
+}
+
+// Restore never infers a database for callers of the old API.
 func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor string) error {
+	return s.RestoreTo(ctx, backupID, "", approvalID, actor)
+}
+
+// RestoreTo holds the same task lock as deployment and scheduled backups.
+// A failed or interrupted import never authorizes cleanup of a named database.
+func (s *Service) RestoreTo(ctx context.Context, backupID, database, approvalID, actor string) (err error) {
 	b, err := s.GetBackup(ctx, backupID)
 	if err != nil {
 		return err
@@ -39,43 +147,104 @@ func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor strin
 	if b.Kind != KindPostgresCustom {
 		return ErrMetadataOnly
 	}
-	if s.resolve != nil || s.dump != nil {
+	if s.resolve == nil || s.restoreNew == nil {
 		return errors.New("未配置 PostgreSQL 新库恢复")
 	}
-	if approvalID == "" {
-		return fmt.Errorf("恢复需要批准")
+	if err := ValidateRestoreTarget(b, database); err != nil {
+		return err
 	}
-	rec, err := s.st.GetApproval(ctx, approvalID)
-	if err != nil || rec.Status != "approved" || rec.Operation != "instance.restore" || rec.Payload != backupID || rec.Requester != actor || !rec.ExpiresAt.After(time.Now()) {
-		return fmt.Errorf("批准不可用")
+	payload := RestorePayload(b, database)
+	var protection Backup
+	logRestore := func(action, result string, failure error) error {
+		params := map[string]string{
+			"backup_id": b.ID, "deployment_id": b.DeploymentID, "node_id": b.NodeID,
+			"target_database": database, "approval_id": approvalID, "protection_backup_id": protection.ID,
+		}
+		if failure != nil {
+			params["reason"] = failure.Error()
+		}
+		data, _ := json.Marshal(params)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return audit.Log(cleanup, s.st, audit.Entry{Timestamp: time.Now(), Actor: actor, Action: action, TargetType: "instance_backup", TargetID: b.ID, Params: string(data), Result: result})
 	}
-	sch, err := s.load(ctx, b.ScheduleID)
+	defer func() {
+		result := "success"
+		if err != nil {
+			result = "failed"
+		}
+		if auditErr := logRestore("instance.restore", result, err); auditErr != nil {
+			err = errors.Join(err, auditErr)
+		}
+	}()
+
+	// Every published M1 archive already required same-disk consent. Carry
+	// that consent only to the same local destination. Never borrow a new
+	// plan's retention policy or prune other recovery points during restore.
+	sch := Schedule{ID: b.ScheduleID, Deployment: b.DeploymentID, DeploymentID: b.DeploymentID, NodeID: b.NodeID, PackageID: b.PackageID,
+		Database: b.Database, SourceIdentity: b.SourceIdentity, Dest: Dest{Kind: b.DestKind, Path: PostgresDestination}, SameDiskAck: true, Keep: math.MaxInt}
+	src, err := s.resolveSchedule(ctx, sch)
 	if err != nil {
 		return err
 	}
-	data, err := readLocalArchive(b)
-	if err != nil {
-		return err
-	}
-	got := sha256.Sum256(data)
-	if hex.EncodeToString(got[:]) != b.SHA256 {
-		return fmt.Errorf("备份校验失败")
-	}
-	if _, err := s.Run(ctx, b.ScheduleID, time.Now()); err != nil {
-		return fmt.Errorf("恢复前备份失败")
-	}
-	if err := s.st.ConsumeApproval(ctx, approvalID, actor, "instance.restore", backupID, time.Now()); err != nil {
-		return err
-	}
-	if s.instanceDir == nil {
-		return fmt.Errorf("实例目录未知")
-	}
-	dir := s.instanceDir(sch.Deployment)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	marker := filepath.Join(dir, "marker")
-	return os.WriteFile(marker, data, 0o644)
+	return s.withInstanceTask(ctx, src, func(ctx context.Context) error {
+		if err := s.checkRestoreApproval(ctx, b, payload, approvalID, actor); err != nil {
+			return err
+		}
+		root, err := s.openArchiveRoot()
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		name, err := s.archiveName(b)
+		if err != nil {
+			return err
+		}
+		file, err := openPostgresFile(root, name, b.SizeBytes)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		if err := verifyPostgresFile(file, b.SHA256, nil); err != nil {
+			return err
+		}
+		protection, err = s.runLocked(ctx, sch, src, time.Now(), b.ID)
+		if err != nil {
+			return fmt.Errorf("恢复前备份失败，%w", err)
+		}
+
+		// Recheck the bytes after the potentially long dump, then stream from
+		// that same open file, even if its pathname is subsequently replaced.
+		if err := verifyPostgresFile(file, b.SHA256, nil); err != nil {
+			return err
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		current, err := s.resolveSource(ctx, b.DeploymentID)
+		if err != nil {
+			return err
+		}
+		if current != src {
+			return errors.New("备份来源已变更，请重试")
+		}
+		if err := change.CheckOverride(ctx, s.st, time.Now()); err != nil {
+			return err
+		}
+		if err := s.checkRestoreApproval(ctx, b, payload, approvalID, actor); err != nil {
+			return err
+		}
+		if err := s.st.ConsumeApproval(ctx, approvalID, actor, "instance.restore", payload, time.Now()); err != nil {
+			return ErrRestoreApproval
+		}
+		if err := logRestore("instance.restore.create", "started", nil); err != nil {
+			return err
+		}
+		if err := s.restoreNew(ctx, src, database, file); err != nil {
+			return fmt.Errorf("恢复失败，目标库 %s 可能已存在或残留，请人工核查，%w", database, err)
+		}
+		return nil
+	})
 }
 
 // Verify checks file integrity independently of the current schedule.

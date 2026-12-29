@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -325,8 +326,8 @@ func verifyInstanceBackupHandler(svc *instancebackup.Service) http.HandlerFunc {
 
 // restoreInstanceBackupHandler serves POST /api/v1/instance-backups/{id}/restore.
 // Instance restore always requires an approved instance.restore approval
-// bound to the backup id; without X-Approval-Id it creates/reuses an open
-// approval request and responds 202 so the UI can retry once approved.
+// bound to the source, archive digest and exact new database. Without
+// X-Approval-Id it creates/reuses an open request and responds 202.
 func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
@@ -360,12 +361,34 @@ func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) 
 			})
 			return
 		}
-		approvalID := strings.TrimSpace(r.Header.Get("X-Approval-Id"))
-		if approvalID == "" {
-			writePendingApproval(w, r, st, sess.Username, "instance.restore", id, time.Now())
+		var body struct {
+			Target string `json:"target_database"`
+		}
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&body) != nil || decoder.Decode(new(any)) != io.EOF {
+			writeError(w, http.StatusBadRequest, "请指定目标新库 target_database")
 			return
 		}
-		if err := svc.Restore(r.Context(), id, approvalID, sess.Username); err != nil {
+		if err := instancebackup.ValidateRestoreTarget(b, body.Target); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		approvalID := strings.TrimSpace(r.Header.Get("X-Approval-Id"))
+		if approvalID == "" {
+			payload := instancebackup.RestorePayload(b, body.Target)
+			user, ok := loadActionUser(w, r, st)
+			if !ok {
+				return
+			}
+			if !instancebackup.RestoreAllowed(r.Context(), st, payload, user) {
+				writeError(w, http.StatusForbidden, "forbidden")
+				return
+			}
+			writePendingApproval(w, r, st, sess.Username, "instance.restore", payload, time.Now())
+			return
+		}
+		if err := svc.RestoreTo(r.Context(), id, body.Target, approvalID, sess.Username); err != nil {
 			if backupForbidden(w, err) {
 				return
 			}
@@ -374,13 +397,13 @@ func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) 
 				writeError(w, http.StatusNotFound, "backup not found")
 				return
 			}
-			if strings.Contains(err.Error(), "批准") {
+			if errors.Is(err, instancebackup.ErrRestoreApproval) {
 				writeError(w, http.StatusConflict, err.Error())
 				return
 			}
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"id": id, "restored": true})
+		writeJSON(w, http.StatusOK, map[string]any{"id": id, "target_database": body.Target, "restored": true})
 	}
 }

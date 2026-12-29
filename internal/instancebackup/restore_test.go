@@ -16,151 +16,163 @@ package instancebackup
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
-func TestRestoreNeedsApproval(t *testing.T) {
-	inst := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(inst, "marker"), []byte("old"), 0o644))
-	svc, backupID := restoredService(t, inst, func(_ int, dest string) error {
-		return os.WriteFile(dest, []byte("new"), 0o644)
-	})
-	err := svc.Restore(context.Background(), backupID, "", "admin")
-	require.Error(t, err)
-	got, err := os.ReadFile(filepath.Join(inst, "marker"))
+func restoreFixture(t *testing.T) (*Service, Backup) {
+	t.Helper()
+	ctx := t.Context()
+	svc, sch := postgresService(t)
+	svc.sameDisk = func(string) bool { return true }
+	require.NoError(t, svc.st.CreateNode(ctx, store.Node{ID: "n", Hostname: "test", Group: "blue", Status: store.StatusOnline, Role: "agent"}))
+	require.NoError(t, svc.st.CreateDeployment(ctx, store.DeploymentRecord{ID: "d", Name: "db", PackageID: "pg"}))
+	require.NoError(t, svc.st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: "d", NodeID: "n"}))
+	for _, user := range []string{"actor", "reviewer"} {
+		require.NoError(t, svc.st.CreateUser(ctx, store.User{Username: user, PasswordHash: []byte("test"), Role: "ops"}))
+	}
+	b, err := svc.Run(ctx, sch.ID, time.Now())
 	require.NoError(t, err)
-	require.Equal(t, "old", string(got))
+	svc.restoreNew = func(context.Context, Source, string, io.Reader) error { t.Fatal("unexpected restore"); return nil }
+	return svc, b
+}
+
+func approveRestore(t *testing.T, svc *Service, id, payload string, now time.Time) {
+	t.Helper()
+	require.NoError(t, svc.st.CreateApproval(t.Context(), id, "instance.restore", payload, "actor", now))
+	require.NoError(t, svc.st.ApproveApproval(t.Context(), id, "reviewer", now))
+}
+
+func TestRestoreApprovalAndTarget(t *testing.T) {
+	ctx := t.Context()
+	svc, b := restoreFixture(t)
+	payload := RestorePayload(b, "copy1")
+	approveRestore(t, svc, "ok", payload, time.Now())
+	approveRestore(t, svc, "old", b.ID, time.Now())
+	approveRestore(t, svc, "expired", payload, time.Now().Add(-time.Hour))
+	require.NoError(t, svc.st.CreateApproval(ctx, "no", "instance.restore", payload, "actor", time.Now()))
+	require.NoError(t, svc.st.RejectApproval(ctx, "no", time.Now()))
+	for _, id := range []string{"", "old", "expired", "no", "missing"} {
+		require.ErrorIs(t, svc.RestoreTo(ctx, b.ID, "copy1", id, "actor"), ErrRestoreApproval)
+	}
+	require.Error(t, svc.Restore(ctx, b.ID, "ok", "actor"))
+	require.ErrorIs(t, svc.RestoreTo(ctx, b.ID, "copy1", "ok", "reviewer"), ErrRestoreApproval)
+	for _, target := range []string{"", b.Database, "postgres", "template0", "template1", "New", "1new", "new-db", "a;", " db", "a\n", strings.Repeat("a", 64), "changed"} {
+		require.Error(t, svc.RestoreTo(ctx, b.ID, target, "ok", "actor"))
+	}
+	require.NoError(t, os.WriteFile(b.Path, []byte(testDump+"x"), 0600))
+	require.Error(t, svc.Verify(ctx, b.ID))
+	require.Error(t, svc.RestoreTo(ctx, b.ID, "copy1", "ok", "actor"))
+	backups, err := svc.List(ctx, b.ScheduleID)
+	require.NoError(t, err)
+	require.Len(t, backups, 1)
 }
 
 func TestRestoreStopsWhenPreBackupFails(t *testing.T) {
-	inst := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(inst, "marker"), []byte("old"), 0o644))
-	n := 0
-	svc, backupID := restoredService(t, inst, func(call int, dest string) error {
-		n = call
-		if n > 1 {
-			return os.ErrPermission
-		}
-		return os.WriteFile(dest, []byte("new"), 0o644)
-	})
-	now := time.Now()
-	require.NoError(t, svc.st.CreateApproval(context.Background(), "appr-1", "instance.restore", backupID, "admin", now))
-	require.NoError(t, svc.st.ApproveApproval(context.Background(), "appr-1", "sec", now))
-	err := svc.Restore(context.Background(), backupID, "appr-1", "admin")
-	require.EqualError(t, err, "恢复前备份失败")
-	got, err := os.ReadFile(filepath.Join(inst, "marker"))
+	svc, b := restoreFixture(t)
+	approveRestore(t, svc, "ok", RestorePayload(b, "copy1"), time.Now())
+	svc.dump = func(context.Context, Source, io.Writer) error { return io.ErrShortWrite }
+	require.ErrorContains(t, svc.RestoreTo(t.Context(), b.ID, "copy1", "ok", "actor"), "恢复前备份失败")
+	rec, err := svc.st.GetApproval(t.Context(), "ok")
 	require.NoError(t, err)
-	require.Equal(t, "old", string(got))
+	require.Equal(t, "approved", rec.Status)
+	require.NoError(t, svc.Verify(t.Context(), b.ID))
 }
 
-func TestRestoreReplacesAfterPreBackup(t *testing.T) {
-	inst := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(inst, "marker"), []byte("old"), 0o644))
-	svc, backupID := restoredService(t, inst, func(_ int, dest string) error {
-		return os.WriteFile(dest, []byte("new"), 0o644)
-	})
-	now := time.Now()
-	require.NoError(t, svc.st.CreateApproval(context.Background(), "appr-1", "instance.restore", backupID, "admin", now))
-	require.NoError(t, svc.st.ApproveApproval(context.Background(), "appr-1", "sec", now))
-	require.NoError(t, svc.Restore(context.Background(), backupID, "appr-1", "admin"))
-	got, err := os.ReadFile(filepath.Join(inst, "marker"))
-	require.NoError(t, err)
-	require.Equal(t, "new", string(got))
-}
-
-func TestVerifyChecksIntegrityOnly(t *testing.T) {
-	inst := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(inst, "marker"), []byte("old"), 0o644))
-	svc, backupID := restoredService(t, inst, func(_ int, dest string) error {
-		return os.WriteFile(dest, []byte("snap"), 0o644)
-	})
-	require.NoError(t, svc.Verify(context.Background(), backupID))
-	require.NoError(t, os.WriteFile(mustBackupPath(t, svc, backupID), []byte("bad!"), 0600))
-	require.Error(t, svc.Verify(context.Background(), backupID))
-	live, err := os.ReadFile(filepath.Join(inst, "marker"))
-	require.NoError(t, err)
-	require.Equal(t, "old", string(live))
-}
-
-func TestRestoreKeepOneKeepsBytes(t *testing.T) {
-	inst := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(inst, "marker"), []byte("live"), 0o644))
-	n := 0
-	svc, backupID := restoredService(t, inst, func(call int, dest string) error {
-		n = call
-		body := "kept"
-		if n > 1 {
-			body = "pre"
-		}
-		return os.WriteFile(dest, []byte(body), 0o644)
-	})
-	// Shrink retention to 1 after the first copy exists.
-	require.NoError(t, svc.SaveSchedule(context.Background(), Schedule{
-		ID: "s1", Deployment: "dep", Every: time.Hour, Keep: 1,
-		Dest: Dest{Kind: "local", Path: filepath.Dir(mustBackupPath(t, svc, backupID))},
-	}, true))
-	now := time.Now()
-	require.NoError(t, svc.st.CreateApproval(context.Background(), "appr-k", "instance.restore", backupID, "admin", now))
-	require.NoError(t, svc.st.ApproveApproval(context.Background(), "appr-k", "sec", now))
-	require.NoError(t, svc.Restore(context.Background(), backupID, "appr-k", "admin"))
-	got, err := os.ReadFile(filepath.Join(inst, "marker"))
-	require.NoError(t, err)
-	require.Equal(t, "kept", string(got))
-}
-
-func TestRejectedApprovalDoesNotBackup(t *testing.T) {
-	inst := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(inst, "marker"), []byte("old"), 0o644))
-	svc, backupID := restoredService(t, inst, func(_ int, dest string) error {
-		return os.WriteFile(dest, []byte("new"), 0o644)
-	})
-	now := time.Now()
-	require.NoError(t, svc.st.CreateApproval(context.Background(), "appr-r", "instance.restore", backupID, "admin", now))
-	require.NoError(t, svc.st.RejectApproval(context.Background(), "appr-r", now))
-	err := svc.Restore(context.Background(), backupID, "appr-r", "admin")
-	require.Error(t, err)
-	list, err := svc.List(context.Background(), "s1")
-	require.NoError(t, err)
-	require.Len(t, list, 1)
-}
-
-func mustBackupPath(t *testing.T, svc *Service, id string) string {
-	t.Helper()
-	list, err := svc.List(context.Background(), "s1")
-	require.NoError(t, err)
-	for _, b := range list {
-		if b.ID == id {
-			return b.Path
-		}
+func TestRestoreRechecksAfterBackup(t *testing.T) {
+	for _, scenario := range []string{"requester", "approver", "drift", "archive", "expires"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			svc, b := restoreFixture(t)
+			approveRestore(t, svc, "ok", RestorePayload(b, "copy1"), time.Now())
+			dump := svc.dump
+			svc.dump = func(ctx context.Context, src Source, w io.Writer) error {
+				switch scenario {
+				case "requester":
+					require.NoError(t, svc.st.UpdateUserRole(ctx, "actor", "readonly", authz.Scope{}))
+				case "approver":
+					require.NoError(t, svc.st.UpdateUserRole(ctx, "reviewer", "ops", authz.Scope{Groups: []string{"red"}}))
+				case "drift":
+					src.Identity = "changed"
+					svc.resolve = func(context.Context, string) (Source, error) { return src, nil }
+				case "archive":
+					require.NoError(t, os.WriteFile(b.Path, []byte(testDump+"x"), 0600))
+				case "expires":
+					_, err := svc.db.Exec("UPDATE approvals SET expires_at=1 WHERE id='ok'")
+					require.NoError(t, err)
+				}
+				return dump(ctx, src, w)
+			}
+			require.Error(t, svc.RestoreTo(ctx, b.ID, "copy1", "ok", "actor"))
+			rec, err := svc.st.GetApproval(ctx, "ok")
+			require.NoError(t, err)
+			require.Equal(t, "approved", rec.Status)
+		})
 	}
-	t.Fatal("missing backup")
-	return ""
 }
 
-func restoredService(t *testing.T, inst string, write func(int, string) error) (*Service, string) {
-	t.Helper()
-	svc, dir := testService(t, pkgWithHook(), write)
-	svc.instanceDir = func(string) string { return inst }
-	require.NoError(t, svc.SaveSchedule(context.Background(), Schedule{
-		ID: "s1", Deployment: "dep", Every: time.Hour, Keep: 3,
-		Dest: Dest{Kind: "local", Path: dir},
-	}, true))
-	b, err := svc.Run(context.Background(), "s1", time.Unix(1_700_000_000, 0))
-	require.NoError(t, err)
-	// Only these marker fixtures exercise the approval and pre-backup path.
-	_, err = svc.db.Exec("UPDATE instance_backups SET kind='postgres_custom' WHERE id=?", b.ID)
-	require.NoError(t, err)
-	return svc, b.ID
+func TestRestoreAfterPlanDeletionAndPartialFailure(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		ctx := t.Context()
+		svc, b := restoreFixture(t)
+		approveRestore(t, svc, "ok", RestorePayload(b, "copy1"), time.Now())
+		require.NoError(t, svc.DeleteSchedule(ctx, b.ScheduleID))
+		calls := 0
+		svc.restoreNew = func(ctx context.Context, src Source, target string, r io.Reader) error {
+			calls++
+			require.Equal(t, "copy1", target)
+			require.Equal(t, b.Database, src.Database)
+			data, err := io.ReadAll(r)
+			require.NoError(t, err)
+			require.Equal(t, testDump, string(data))
+			rec, err := svc.st.GetApproval(ctx, "ok")
+			require.NoError(t, err)
+			require.Equal(t, "consumed", rec.Status)
+			if partial {
+				return io.ErrUnexpectedEOF
+			}
+			return nil
+		}
+		err := svc.RestoreTo(ctx, b.ID, "copy1", "ok", "actor")
+		result := "success"
+		if partial {
+			require.ErrorContains(t, err, "copy1")
+			result = "failed"
+		} else {
+			require.NoError(t, err)
+		}
+		_, err = svc.GetSchedule(ctx, b.ScheduleID)
+		require.ErrorIs(t, err, store.ErrNotFound)
+		backups, err := svc.List(ctx, b.ScheduleID)
+		require.NoError(t, err)
+		require.Len(t, backups, 2)
+		created, err := audit.ListAction(ctx, svc.st, "instance.restore.create", time.Time{})
+		require.NoError(t, err)
+		require.Len(t, created, 1)
+		require.Contains(t, created[0].Params, "copy1")
+		logs, err := audit.ListAction(ctx, svc.st, "instance.restore", time.Time{})
+		require.NoError(t, err)
+		require.NotEmpty(t, logs)
+		require.Equal(t, result, logs[len(logs)-1].Result)
+		for _, entry := range backups {
+			require.NoError(t, svc.Verify(ctx, entry.ID))
+			require.Contains(t, logs[len(logs)-1].Params, entry.ID)
+		}
+		require.ErrorIs(t, svc.RestoreTo(ctx, b.ID, "copy1", "ok", "actor"), ErrRestoreApproval)
+		require.Equal(t, 1, calls)
+	}
 }
 
 func TestLegacyMetadataNotRestorable(t *testing.T) {
@@ -274,4 +286,38 @@ func TestVerifyFailureUnknownRemoteDestination(t *testing.T) {
 		require.Error(t, svc.Verify(ctx, b.ID))
 	}
 	require.Zero(t, gets.Load())
+}
+
+func TestRestoreRepointedPlanUsesOnlyArchivedSource(t *testing.T) {
+	ctx := t.Context()
+	svc, selected := restoreFixture(t)
+	sch, err := svc.GetSchedule(ctx, selected.ScheduleID)
+	require.NoError(t, err)
+	sch.Keep = 2
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	second, err := svc.Run(ctx, sch.ID, time.Now())
+	require.NoError(t, err)
+	_, err = svc.db.Exec(`UPDATE backup_schedules SET deployment='other', deployment_id='other', node_id='red', keep=1,
+		dest_kind='s3', dest_path='foreign', same_disk_ack=0 WHERE id=?`, sch.ID)
+	require.NoError(t, err)
+	svc.resolve = func(_ context.Context, id string) (Source, error) {
+		require.Equal(t, selected.DeploymentID, id)
+		return Source{DeploymentID: id, NodeID: selected.NodeID, PackageID: selected.PackageID, Database: selected.Database, Identity: selected.SourceIdentity}, nil
+	}
+	approveRestore(t, svc, "ok", RestorePayload(selected, "copy1"), time.Now())
+	svc.restoreNew = func(ctx context.Context, src Source, _ string, in io.Reader) error {
+		require.Equal(t, selected.DeploymentID, src.DeploymentID)
+		_, err := io.Copy(io.Discard, in)
+		return err
+	}
+	ctx = WithScope(ctx, func(dep, node string) bool { return dep == selected.DeploymentID && node == selected.NodeID })
+	require.NoError(t, svc.RestoreTo(ctx, selected.ID, "copy1", "ok", "actor"))
+	backups, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Len(t, backups, 3)
+	require.NoError(t, svc.Verify(ctx, selected.ID))
+	require.NoError(t, svc.Verify(ctx, second.ID))
+	for _, b := range backups {
+		require.True(t, b.sameSource(selected))
+	}
 }

@@ -29,6 +29,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/approval"
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/authz"
+	"github.com/suaniao-tech/opsx/internal/instancebackup"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -142,7 +143,7 @@ func createApprovalHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "unknown operation")
 			return
 		}
-		if !authz.Allows(user.Role, action) {
+		if !authz.Allows(user.Role, action) || (body.Operation == "instance.restore" && !instancebackup.RestoreAllowed(r.Context(), st, body.Payload, user)) {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -190,9 +191,15 @@ func listApprovalsHandler(st *store.Store) http.HandlerFunc {
 		}
 		out := make([]approvalView, 0)
 		for _, rec := range rows {
-			if rec.Requester == user.Username || (rec.Status == "pending" && callerMayApprove(user, rec)) {
-				out = append(out, newApprovalView(rec))
+			if rec.Requester == user.Username {
+				if rec.Operation == "instance.restore" && !instancebackup.RestoreAllowed(r.Context(), st, rec.Payload, user) {
+					continue
+				}
+			} else if rec.Status != "pending" || !callerMayApprove(r.Context(), st, user, rec) {
+				continue
 			}
+
+			out = append(out, newApprovalView(rec))
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"approvals": out})
 	}
@@ -220,7 +227,7 @@ func approveApprovalHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusConflict, "approval is not pending")
 			return
 		}
-		if !callerMayApprove(user, rec) {
+		if !callerMayApprove(r.Context(), st, user, rec) {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -247,7 +254,7 @@ func rejectApprovalHandler(st *store.Store) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if rec.Requester != user.Username && !callerMayApprove(user, rec) {
+		if rec.Requester != user.Username && !callerMayApprove(r.Context(), st, user, rec) {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
 		}
@@ -356,7 +363,11 @@ func loadApproval(w http.ResponseWriter, r *http.Request, st *store.Store) (stor
 	return rec, true
 }
 
-func callerMayApprove(user store.User, rec store.Approval) bool {
+func callerMayApprove(ctx context.Context, st *store.Store, user store.User, rec store.Approval) bool {
+	if rec.Operation == "instance.restore" {
+		requester, err := st.GetUser(ctx, rec.Requester)
+		return err == nil && instancebackup.RestoreAllowed(ctx, st, rec.Payload, user, requester)
+	}
 	action, ok := approval.ActionFor(rec.Operation)
 	if !ok || !authz.Allows(user.Role, action) {
 		return false

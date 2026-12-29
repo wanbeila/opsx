@@ -17,6 +17,7 @@ package sshdeploy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"path"
 	"regexp"
@@ -92,4 +93,45 @@ func (c *Client) CheckPostgresDump(ctx context.Context, dir string, in io.Reader
 		return err
 	}
 	return c.runPrivStream(ctx, cmd, in, io.Discard)
+}
+
+var postgresTarget = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+
+// RestorePostgres runs in the original service. createdb is the exclusive
+// creation gate. Neither --create nor --clean may be passed to pg_restore.
+// Keep stdin exclusively for the archive, including during createdb.
+func (c *Client) RestorePostgres(ctx context.Context, dir, database string, in io.Reader) error {
+	if c == nil || in == nil || !postgresTarget.MatchString(database) || database == c.postgresDB || database == "postgres" || database == "template0" || database == "template1" {
+		return errors.New("sshdeploy: invalid PostgreSQL restore target or archive")
+	}
+	cmd, err := c.postgresCommand(dir, `target=`+shellQuote(database)+`
+createdb -w -U "$POSTGRES_USER" --template=template0 "$target" </dev/null || exit 71
+pg_restore --exit-on-error --single-transaction --no-owner --no-privileges --format=custom -w -U "$POSTGRES_USER" -d "$target" || exit 72
+check=$(psql -XAtw -U "$POSTGRES_USER" -d "$target" -c "SELECT current_database(), EXISTS (
+  SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND c.relkind IN ('r','p','v','m','S','f')
+)" </dev/null) || exit 73
+[ "$check" = "$target|t" ] || exit 73`)
+	if err != nil {
+		return err
+	}
+	err = c.runPrivStream(ctx, cmd, in, io.Discard)
+	var status postgresExit
+	if errors.As(err, &status) {
+		switch status {
+		case 71:
+			return errors.New("PostgreSQL 建库失败，请检查目标库是否已存在以及建库权限")
+		case 72:
+			return errors.New("PostgreSQL 新库已创建，归档导入失败")
+		case 73:
+			return errors.New("PostgreSQL 新库已创建，无法读取新库或未发现用户关系对象")
+		}
+	}
+	return err
+}
+
+type postgresExit int
+
+func (status postgresExit) Error() string {
+	return fmt.Sprintf("sshdeploy: PostgreSQL 操作失败，退出码 %d", status)
 }

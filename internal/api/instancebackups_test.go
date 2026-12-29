@@ -23,6 +23,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -32,6 +33,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/suaniao-tech/opsx/internal/auth"
+	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/instancebackup"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
@@ -53,12 +56,9 @@ func loginAdminCookie(t *testing.T, st *store.Store, h http.Handler) *http.Cooki
 	return nil
 }
 
-func TestInstanceBackupAPILifecycleAndRestoreApproval(t *testing.T) {
+func TestInstanceBackupAPILifecycle(t *testing.T) {
 	st := openTestStore(t)
 	destDir := t.TempDir()
-	instDir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(instDir, "marker"), []byte("old-state"), 0o644))
-
 	pkg, err := pkgformat.ParsePackage([]byte("apiVersion: opsx.suaniao.tech/v1alpha1\nkind: Package\nmetadata: { name: pg, version: 16.0.0, revision: 1 }\nhooks:\n  backup: { builtin: postgres.dump }\n"))
 	require.NoError(t, err)
 
@@ -73,8 +73,7 @@ func TestInstanceBackupAPILifecycleAndRestoreApproval(t *testing.T) {
 			sum := sha256.Sum256(data)
 			return hex.EncodeToString(sum[:]), nil
 		},
-		SameDisk:    func(p string) bool { return p == sameDiskPath },
-		InstanceDir: func(string) string { return instDir },
+		SameDisk: func(p string) bool { return p == sameDiskPath },
 	})
 	h := NewRouter(st, RouterOptions{InstanceBackups: svc})
 	cookie := loginAdminCookie(t, st, h)
@@ -140,11 +139,6 @@ func TestInstanceBackupAPILifecycleAndRestoreApproval(t *testing.T) {
 	require.Equal(t, "local", runResp.Backup.DestKind)
 	require.Equal(t, int64(len("snapshot-payload")), runResp.Backup.SizeBytes)
 
-	// Explicit archive fixture for the approval and marker workflow.
-	_, err = st.DB().Exec(`UPDATE instance_backups SET kind='postgres_custom', deployment_id='dep1',
-		node_id='node1', package_id='pg16', database_name='app' WHERE id=?`, backupID)
-	require.NoError(t, err)
-
 	// List backups.
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/instance-backups?schedule_id=sch-1", nil)
 	req.AddCookie(cookie)
@@ -157,11 +151,7 @@ func TestInstanceBackupAPILifecycleAndRestoreApproval(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &backupsResp))
 	require.Len(t, backupsResp.Backups, 1)
 	b := backupsResp.Backups[0]
-	require.Equal(t, "postgres_custom", b.Kind)
-	require.Equal(t, "dep1", b.DeploymentID)
-	require.Equal(t, "node1", b.NodeID)
-	require.Equal(t, "pg16", b.PackageID)
-	require.Equal(t, "app", b.Database)
+	require.Equal(t, "metadata", b.Kind)
 
 	// Verify backup.
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/instance-backups/"+backupID+"/verify", nil)
@@ -169,34 +159,6 @@ func TestInstanceBackupAPILifecycleAndRestoreApproval(t *testing.T) {
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-
-	// Restore without approval returns 202 and opens an approval request.
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/instance-backups/"+backupID+"/restore", nil)
-	req.AddCookie(cookie)
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-	require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
-	var apprResp struct {
-		ApprovalRequired bool   `json:"approval_required"`
-		ID               string `json:"id"`
-		Operation        string `json:"operation"`
-	}
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &apprResp))
-	require.True(t, apprResp.ApprovalRequired)
-	require.Equal(t, "instance.restore", apprResp.Operation)
-
-	// Approve by a second user, then retry restore with X-Approval-Id.
-	require.NoError(t, st.ApproveApproval(context.Background(), apprResp.ID, "sec-reviewer", time.Now()))
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/instance-backups/"+backupID+"/restore", nil)
-	req.AddCookie(cookie)
-	req.Header.Set("X-Approval-Id", apprResp.ID)
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-
-	gotMarker, err := os.ReadFile(filepath.Join(instDir, "marker"))
-	require.NoError(t, err)
-	require.Equal(t, "snapshot-payload", string(gotMarker))
 
 	// Delete schedule.
 	req = httptest.NewRequest(http.MethodDelete, "/api/v1/instance-backups/schedules/sch-1", nil)
@@ -282,4 +244,84 @@ func TestLegacyRestoreAPI(t *testing.T) {
 	approvals, err := st.ListApprovals(context.Background())
 	require.NoError(t, err)
 	require.Empty(t, approvals)
+}
+
+func TestRestoreApprovalBoundToTarget(t *testing.T) {
+	ctx := t.Context()
+	st := openTestStore(t)
+	createTestNode(t, st, testAPINode("n", store.StatusOnline, "blue"))
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "d", Name: "pg", PackageID: "pg16"}))
+	require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: "d", NodeID: "n"}))
+	calls := 0
+	svc := instancebackup.New(st, instancebackup.Options{
+		ArchiveRoot: filepath.Join(t.TempDir(), "instance-backups"),
+		Resolve: func(context.Context, string) (instancebackup.Source, error) {
+			return instancebackup.Source{DeploymentID: "d", NodeID: "n", PackageID: "pg16", Database: "app", Identity: "stable"}, nil
+		},
+		Dump: func(_ context.Context, _ instancebackup.Source, w io.Writer) error {
+			_, err := io.WriteString(w, "PGDMP\x01\x0f\x00\x04\x08\x01payload")
+			return err
+		},
+		CheckDump: func(_ context.Context, _ instancebackup.Source, r io.Reader) error {
+			_, err := io.Copy(io.Discard, r)
+			return err
+		},
+		RestoreNew: func(_ context.Context, _ instancebackup.Source, target string, r io.Reader) error {
+			calls++
+			require.Equal(t, "copy1", target)
+			_, err := io.Copy(io.Discard, r)
+			return err
+		},
+	})
+	require.NoError(t, svc.SaveSchedule(ctx, instancebackup.Schedule{ID: "s", Deployment: "d", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Kind: "local", Path: "instance-backups"}}, true))
+	b, err := svc.Run(ctx, "s", time.Now())
+	require.NoError(t, err)
+	h := NewRouter(st, RouterOptions{InstanceBackups: svc})
+	login := func(name, group, role string) *auth.Session {
+		require.NoError(t, st.CreateUser(ctx, store.User{Username: name, Role: role, PasswordHash: []byte("test"), Scope: authz.Scope{Groups: []string{group}, Deployments: []string{"d"}, Envs: []string{"default"}}}))
+		sess, err := auth.CreateSession(ctx, st, name)
+		require.NoError(t, err)
+		return sess
+	}
+	actor, reviewer, other, reader := login("actor", "blue", "ops"), login("reviewer", "blue", "release"), login("other", "red", "ops"), login("reader", "blue", "readonly")
+	restore := func(target, id string) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(map[string]string{"target_database": target})
+		require.NoError(t, err)
+		req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/instance-backups/"+b.ID+"/restore", bytes.NewReader(raw)), actor)
+		req.Header.Set("X-Approval-Id", id)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	for _, target := range []string{"", "app", "postgres", "a b"} {
+		require.Equal(t, http.StatusBadRequest, restore(target, "").Code)
+	}
+	pending := restore("copy1", "")
+	require.Equal(t, http.StatusAccepted, pending.Code, pending.Body.String())
+	var response struct{ ID string }
+	require.NoError(t, json.Unmarshal(pending.Body.Bytes(), &response))
+	rec, err := st.GetApproval(ctx, response.ID)
+	require.NoError(t, err)
+	require.Equal(t, instancebackup.RestorePayload(b, "copy1"), rec.Payload)
+	require.Contains(t, rec.Payload, "copy1")
+	const path = "/api/v1/approvals"
+	require.NoError(t, st.CreateApproval(ctx, "old", "instance.restore", b.ID, "actor", time.Now()))
+	require.Equal(t, http.StatusForbidden, doAuthedJSON(t, h, reviewer, http.MethodPost, path+"/old/approve", nil).Code)
+	require.Equal(t, http.StatusForbidden, doAuthedJSON(t, h, other, http.MethodPost, path, map[string]string{"operation": "instance.restore", "payload": rec.Payload}).Code)
+	for _, u := range []*auth.Session{other, reader, actor} {
+		require.Equal(t, http.StatusForbidden, doAuthedJSON(t, h, u, http.MethodPost, path+"/"+response.ID+"/approve", nil).Code)
+	}
+	require.NotContains(t, doAuthedJSON(t, h, other, http.MethodGet, path, nil).Body.String(), response.ID)
+	require.Contains(t, doAuthedJSON(t, h, reviewer, http.MethodGet, path, nil).Body.String(), "copy1")
+	require.Equal(t, http.StatusOK, doAuthedJSON(t, h, reviewer, http.MethodPost, path+"/"+response.ID+"/approve", nil).Code)
+	require.Equal(t, http.StatusConflict, restore("copy2", response.ID).Code)
+	require.NoError(t, st.UpdateUserRole(ctx, "reviewer", "readonly", authz.Scope{}))
+	require.Equal(t, http.StatusForbidden, restore("copy1", response.ID).Code)
+	require.Zero(t, calls)
+	require.NoError(t, st.UpdateUserRole(ctx, "reviewer", "release", authz.Scope{}))
+	ok := restore("copy1", response.ID)
+	require.Equal(t, http.StatusOK, ok.Code, ok.Body.String())
+	require.Contains(t, ok.Body.String(), "copy1")
+	require.Equal(t, http.StatusConflict, restore("copy1", response.ID).Code)
+	require.Equal(t, 1, calls)
 }

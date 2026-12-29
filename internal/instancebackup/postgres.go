@@ -147,25 +147,43 @@ func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now t
 	return b, s.prunePostgres(ctx, root, sch, b, protectedID)
 }
 
+const postgresHeader = "PGDMP\x01\x0f\x00\x04\x08\x01"
+
 // Reopen the closed file and validate the PG16 custom-format header, size,
 // and independent digest. This is an integrity check, not a restore drill.
 func verifyPostgres(root *os.Root, name, wantSHA string, size int64, check func(io.Reader) error) error {
-	fi, err := root.Lstat(name)
-	if err != nil {
-		return err
-	}
-	const header = "PGDMP\x01\x0f\x00\x04\x08\x01"
-	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0077 != 0 || fi.Size() != size || size <= int64(len(header)) {
-		return errors.New("无效的 PostgreSQL 归档文件")
-	}
-	f, err := root.Open(name)
+	f, err := openPostgresFile(root, name, size)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	return verifyPostgresFile(f, wantSHA, check)
+}
+
+func openPostgresFile(root *os.Root, name string, size int64) (*os.File, error) {
+	fi, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0077 != 0 || fi.Size() != size || size <= int64(len(postgresHeader)) {
+		return nil, errors.New("无效的 PostgreSQL 归档文件")
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !os.SameFile(fi, info) {
+		_ = f.Close()
+		return nil, errors.New("PostgreSQL 归档已更换")
+	}
+	return f, nil
+}
+
+func verifyPostgresFile(f *os.File, wantSHA string, check func(io.Reader) error) error {
 	h := sha256.New()
-	var prefix [len(header)]byte
-	if _, err := io.ReadFull(f, prefix[:]); err != nil || string(prefix[:]) != header {
+	var prefix [len(postgresHeader)]byte
+	if _, err := f.ReadAt(prefix[:], 0); err != nil || string(prefix[:]) != postgresHeader {
 		return errors.New("PostgreSQL 归档格式错误")
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {

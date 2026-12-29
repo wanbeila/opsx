@@ -4269,12 +4269,27 @@ const openAPISpec = `{
     "/api/v1/instance-backups/{id}/restore": {
       "post": {
         "tags": ["instance-backups"],
-        "summary": "批准后恢复实例备份（恢复前先自动再备一份）",
+        "summary": "双人审批后将 PostgreSQL 归档恢复到同实例新库，恢复前自动保护备份",
         "operationId": "restoreInstanceBackup",
         "security": [{ "sessionCookie": [], "csrfToken": [] }],
+        "parameters": [
+          { "in": "path", "name": "id", "required": true, "schema": { "type": "string" } },
+          { "in": "header", "name": "X-Approval-Id", "description": "另一人批准后，携带批准 ID 和相同请求体重试", "schema": { "type": "string" } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": {
+          "type": "object", "required": ["target_database"], "additionalProperties": false,
+          "properties": { "target_database": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$", "example": "opsx_check_restore" } }
+        } } } },
         "responses": {
-          "200": { "description": "恢复完成" },
-          "202": { "description": "等待两人批准" },
+          "200": { "description": "已导入新库并检查用户对象", "content": { "application/json": { "example": {
+            "id": "backup-id", "target_database": "opsx_check_restore", "restored": true
+          } } } },
+          "202": { "description": "等待另一人批准或携带已批准的 ID 重试", "content": { "application/json": { "example": {
+            "id": "approval-id", "approval_required": true, "operation": "instance.restore", "status": "pending"
+          } } } },
+          "400": { "description": "新库名无效、目标已存在或恢复失败。请检查是否残留目标库。" },
+          "403": { "description": "申请人或审批人无相应权限" },
+          "404": { "$ref": "#/components/responses/NotFound" },
           "409": {
             "description": "批准不可用，或归档仅含部署元数据（metadata_only，不创建审批）。",
             "content": { "application/json": { "schema": {
