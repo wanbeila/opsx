@@ -28,6 +28,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/suaniao-tech/opsx/internal/agent"
+	"github.com/suaniao-tech/opsx/internal/crypto/pki"
+	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 func stageForTest(ctx context.Context, currentPath, nextPath string, sigOK bool, now time.Time) error {
@@ -119,4 +121,50 @@ func TestUpgradeWithNoNodesIsNotSuccess(t *testing.T) {
 	h.ServeHTTP(w, req)
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	require.NotContains(t, w.Body.String(), "completed")
+}
+
+func TestUpgradeDynamicStoreNodesAndDispatcher(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	// Seed an artifact and mixed nodes: 2 online agents, 1 offline agent, 1 online SSH node.
+	const artSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	require.NoError(t, st.PutArtifactMeta(ctx, store.ArtifactMeta{
+		SHA256:    artSHA,
+		Size:      1024,
+		Name:      "opsx-agent-linux-amd64",
+		CreatedAt: time.Now(),
+	}))
+	for _, n := range []store.Node{
+		{ID: "agent-1", Hostname: "a1", Role: pki.RoleAgent, Group: "prod", Status: store.StatusOnline, AccessMode: store.AccessModeAgent, CreatedAt: time.Now()},
+		{ID: "agent-2", Hostname: "a2", Role: pki.RoleAgent, Group: "prod", Status: store.StatusOnline, AccessMode: store.AccessModeAgent, CreatedAt: time.Now()},
+		{ID: "agent-off", Hostname: "a3", Role: pki.RoleAgent, Group: "prod", Status: store.StatusOffline, AccessMode: store.AccessModeAgent, CreatedAt: time.Now()},
+		{ID: "ssh-1", Hostname: "s1", Role: pki.RoleAgent, Group: "prod", Status: store.StatusOnline, AccessMode: store.AccessModeSSH, CreatedAt: time.Now()},
+	} {
+		require.NoError(t, st.CreateNode(ctx, n))
+	}
+
+	var upgraded []string
+	up := NewAgentUpgrader(time.Now, nil)
+	up.SetStoreAndDispatcher(st, func(_ context.Context, node store.Node, artifactID string) error {
+		require.Equal(t, artSHA, artifactID)
+		upgraded = append(upgraded, node.ID)
+		return nil
+	})
+
+	h := NewRouter(st, RouterOptions{AgentUpgrade: up})
+	sess := newSession(t, st)
+
+	body := bytes.NewBufferString(`{"artifact_id":"` + artSHA + `","batch":1,"max_failures":0}`)
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/agents/upgrade", body), sess)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	var resp map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, "completed", resp["status"])
+	require.Equal(t, float64(0), resp["failed"])
+	require.ElementsMatch(t, []string{"agent-1", "agent-2"}, upgraded)
 }

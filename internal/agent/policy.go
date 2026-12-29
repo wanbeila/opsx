@@ -166,8 +166,12 @@ func EnableManagePolicy(path string) error {
 		if p.Systemd.UnitPrefix == "" {
 			p.Systemd.UnitPrefix = "opsx-"
 		}
-		if len(p.Modules.Allow) > 0 && !slices.Contains(p.Modules.Allow, "agent.uninstall") {
-			p.Modules.Allow = append(p.Modules.Allow, "agent.uninstall")
+		if len(p.Modules.Allow) > 0 {
+			for _, m := range []string{"agent.uninstall", "agent.upgrade"} {
+				if !slices.Contains(p.Modules.Allow, m) {
+					p.Modules.Allow = append(p.Modules.Allow, m)
+				}
+			}
 		}
 	})
 }

@@ -204,7 +204,7 @@ func newAgentJoinCommand() *cobra.Command {
 	cmd.Flags().StringVar(&configPath, "config", defaultAgentConfig, "配置文件写入路径")
 	cmd.Flags().StringVar(&pkiDir, "pki-dir", defaultAgentPKIDir, "PKI 材料目录")
 	cmd.Flags().StringVar(&policyPath, "policy", agent.DefaultPolicyFile, "本机策略文件路径")
-	cmd.Flags().BoolVar(&enableTerminal, "enable-terminal", false, "在本机策略中打开 Web 终端（terminal: true）")
+	cmd.Flags().BoolVar(&enableTerminal, "enable-terminal", false, "已废弃（Web 终端已禁用，保留参数兼容）")
 	cmd.Flags().BoolVar(&enablePortForward, "enable-port-forward", false, "在本机策略中打开端口转发（port_forward: true）")
 	cmd.Flags().BoolVar(&enableManage, "enable-manage", false, "在本机策略中启用部署管理模式（mode: manage，允许平台下发安装与运维任务）")
 	_ = cmd.MarkFlagRequired("server")

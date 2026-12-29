@@ -150,5 +150,5 @@ func TestEnableManagePolicyAllowsAgentUninstall(t *testing.T) {
 	p, err = LoadPolicy(restricted)
 	require.NoError(t, err)
 	require.Equal(t, ModeManage, p.Mode)
-	require.Equal(t, []string{"file.write", "agent.uninstall"}, p.Modules.Allow)
+	require.Equal(t, []string{"file.write", "agent.uninstall", "agent.upgrade"}, p.Modules.Allow)
 }

@@ -18,11 +18,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/suaniao-tech/opsx/internal/store"
 )
+
+// NodeUpgradeFunc dispatches an agent binary upgrade to one live node.
+type NodeUpgradeFunc func(ctx context.Context, node store.Node, artifactID string) error
 
 // AgentStageFunc replaces one node's binary. The control plane passes
 // agent.Stage here. api does not import agent: agent tests already import
@@ -43,21 +49,33 @@ type AgentUpgradeNode struct {
 // moves the injected clock. No binary changes until Start, which is what
 // POST /api/v1/agents/upgrade calls.
 type AgentUpgrader struct {
-	mu    sync.Mutex
-	now   func() time.Time
-	stage AgentStageFunc
-	nodes []AgentUpgradeNode
-	state map[string]string
+	mu       sync.Mutex
+	now      func() time.Time
+	stage    AgentStageFunc
+	nodes    []AgentUpgradeNode
+	state    map[string]string
+	st       *store.Store
+	dispatch NodeUpgradeFunc
 }
 
 // NewAgentUpgrader returns an upgrader that reads the time from now and
 // stages binaries with stage. A nil now uses time.Now. A nil stage makes
-// Start refuse to run.
+// Start refuse to run unless SetStoreAndDispatcher is configured.
 func NewAgentUpgrader(now func() time.Time, stage AgentStageFunc) *AgentUpgrader {
 	if now == nil {
 		now = time.Now
 	}
 	return &AgentUpgrader{now: now, stage: stage, state: map[string]string{}}
+}
+
+// SetStoreAndDispatcher configures dynamic production target resolution from st
+// and remote per-node upgrade execution via dispatch. Static nodes set via
+// SetNodes still take precedence (used by unit tests).
+func (u *AgentUpgrader) SetStoreAndDispatcher(st *store.Store, dispatch NodeUpgradeFunc) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.st = st
+	u.dispatch = dispatch
 }
 
 // SetNodes replaces the servers that a later Start will upgrade, in batch
@@ -122,34 +140,75 @@ func (u *AgentUpgrader) Start(ctx context.Context, artifactID string, batch, max
 	nodes := append([]AgentUpgradeNode(nil), u.nodes...)
 	now := u.now()
 	stage := u.stage
+	st := u.st
+	dispatch := u.dispatch
 	u.mu.Unlock()
+
+	// Production remote-dispatch path when no static test nodes are pinned.
+	if len(nodes) == 0 && st != nil && dispatch != nil {
+		if _, err := st.GetArtifactMeta(ctx, strings.TrimSpace(artifactID)); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return AgentUpgradeResult{}, fmt.Errorf("artifact %q not found in artifact store", artifactID)
+			}
+			return AgentUpgradeResult{}, fmt.Errorf("lookup artifact %q: %w", artifactID, err)
+		}
+		allNodes, err := st.ListNodes(ctx)
+		if err != nil {
+			return AgentUpgradeResult{}, fmt.Errorf("list nodes: %w", err)
+		}
+		var targets []store.Node
+		for _, n := range allNodes {
+			if n.AccessMode == store.AccessModeSSH || n.Status != store.StatusOnline {
+				continue
+			}
+			targets = append(targets, n)
+		}
+		if len(targets) == 0 {
+			return AgentUpgradeResult{}, errors.New("no online agent nodes to upgrade")
+		}
+		return u.runBatches(ctx, len(targets), batch, maxFailures, func(idx int) (string, error) {
+			n := targets[idx]
+			return n.ID, dispatch(ctx, n, strings.TrimSpace(artifactID))
+		})
+	}
+
 	if len(nodes) == 0 {
 		return AgentUpgradeResult{}, errors.New("no upgrade targets")
 	}
 	if stage == nil {
 		return AgentUpgradeResult{}, errors.New("agent stage is not configured")
 	}
+	return u.runBatches(ctx, len(nodes), batch, maxFailures, func(idx int) (string, error) {
+		node := nodes[idx]
+		return node.ID, stage(ctx, node.CurrentPath, node.NextPath, node.SigOK, now)
+	})
+}
 
+func (u *AgentUpgrader) runBatches(ctx context.Context, total, batch, maxFailures int, runOne func(idx int) (string, error)) (AgentUpgradeResult, error) {
 	failed := 0
 	stopped := false
-	for i := 0; i < len(nodes); i += batch {
+	for i := 0; i < total; i += batch {
 		if err := ctx.Err(); err != nil {
 			return AgentUpgradeResult{}, err
 		}
 		end := i + batch
-		if end > len(nodes) {
-			end = len(nodes)
+		if end > total {
+			end = total
 		}
 		failures := 0
-		for _, node := range nodes[i:end] {
-			u.setState(node.ID, "upgrading")
-			if err := stage(ctx, node.CurrentPath, node.NextPath, node.SigOK, now); err != nil {
-				u.setState(node.ID, "failed")
+		for j := i; j < end; j++ {
+			id, err := runOne(j)
+			if err != nil {
+				if id != "" {
+					u.setState(id, "failed")
+				}
 				failures++
 				failed++
 				continue
 			}
-			u.setState(node.ID, "upgraded")
+			if id != "" {
+				u.setState(id, "upgraded")
+			}
 		}
 		if failures > maxFailures {
 			stopped = true

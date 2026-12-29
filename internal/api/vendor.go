@@ -15,6 +15,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,14 +24,51 @@ import (
 	"strings"
 	"time"
 
+	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
-// VendorRecorder is the terminal recorder passed into vendor account
-// creation. It stays nil until the terminal plan supplies one. A nil
-// recorder is refused once that check is in place.
+// VendorRecorder is the session recorder passed into vendor account
+// creation. When nil, createVendorAccountHandler defaults to an audit-backed
+// recorder so vendor accounts work out of the box even with Web Terminal disabled.
 var VendorRecorder auth.Recorder
+
+type auditVendorRecorder struct {
+	st *store.Store
+}
+
+func (r auditVendorRecorder) Open(sessionID, nodeID, actor string) error {
+	return r.write("vendor.session.open", sessionID, nodeID, actor, 0)
+}
+
+func (r auditVendorRecorder) Append(sessionID string, p []byte) error {
+	return r.write("vendor.session.append", sessionID, "", "vendor", len(p))
+}
+
+func (r auditVendorRecorder) Close(sessionID string) error {
+	return r.write("vendor.session.close", sessionID, "", "vendor", 0)
+}
+
+func (r auditVendorRecorder) write(action, sessionID, nodeID, actor string, bytes int) error {
+	if r.st == nil {
+		return nil
+	}
+	params, _ := json.Marshal(map[string]any{
+		"session_id": sessionID,
+		"node_id":    nodeID,
+		"bytes":      bytes,
+	})
+	return audit.Log(context.Background(), r.st, audit.Entry{
+		Timestamp:  time.Now(),
+		Actor:      actor,
+		Action:     action,
+		TargetType: "vendor_session",
+		TargetID:   sessionID,
+		Params:     string(params),
+		Result:     "success",
+	})
+}
 
 type vendorAccountRequest struct {
 	Username   string `json:"username"`
@@ -79,7 +117,11 @@ func createVendorAccountHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := auth.CreateVendorAccount(r.Context(), st, VendorRecorder, req.ApprovalID, sess.Username, req.Username, expires); err != nil {
+		rec := VendorRecorder
+		if rec == nil {
+			rec = auditVendorRecorder{st: st}
+		}
+		if err := auth.CreateVendorAccount(r.Context(), st, rec, req.ApprovalID, sess.Username, req.Username, expires); err != nil {
 			if errors.Is(err, auth.ErrVendorExpiryRequired) {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return

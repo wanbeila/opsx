@@ -37,7 +37,7 @@ const LABELS: Record<string, string> = {
   'site_secret.clear_previous': '清除旧密钥',
   'package.script': '执行带钩子的包',
   'backup.restore': '恢复备份',
-  'terminal.open': '打开终端',
+  'terminal.open': '端口转发 / 临时隧道',
   'command.exec': '临时批量命令',
   'vendor.assist': '厂商远程协助',
 }

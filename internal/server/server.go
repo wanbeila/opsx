@@ -22,6 +22,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -54,6 +55,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/external"
 	"github.com/suaniao-tech/opsx/internal/gateway"
 	"github.com/suaniao-tech/opsx/internal/ha"
+	"github.com/suaniao-tech/opsx/internal/install"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
 	"github.com/suaniao-tech/opsx/internal/product"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
@@ -453,10 +455,8 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	// SPA fallback below never sees /api/ paths. Built before the artifact
 	// routes so the exact artifact path and DELETE under the download
 	// prefix share this router's session, CSRF and RBAC middleware.
-	var agentUpgrade *api.AgentUpgrader
-	if o.AgentStage != nil {
-		agentUpgrade = api.NewAgentUpgrader(time.Now, o.AgentStage)
-	}
+	agentUpgrade := api.NewAgentUpgrader(time.Now, o.AgentStage)
+	agentUpgrade.SetStoreAndDispatcher(st, s.dispatchAgentUpgrade)
 	instBackups := s.newInstanceBackupService()
 	go s.runInstanceBackups(instBackups)
 	s.portForwards = api.NewPortForwardManager(taskSessionLookup{srv: s})
@@ -1024,4 +1024,75 @@ func (s *Server) setNodeStatus(ctx context.Context, nodeID, status string, seen 
 		Seen:     seen,
 		Outdated: n.Outdated,
 	})
+}
+
+// dispatchAgentUpgrade pushes a verified opsx-agent binary artifact to node
+// over the live gRPC task stream and runs agent.upgrade to atomically replace
+// the binary and schedule a detached service restart.
+func (s *Server) dispatchAgentUpgrade(ctx context.Context, node store.Node, artifactID string) error {
+	art, err := s.store.GetArtifactMeta(ctx, artifactID)
+	if err != nil {
+		return fmt.Errorf("agent upgrade: lookup artifact %q: %w", artifactID, err)
+	}
+	binPath := path.Join(install.DefaultBinDir, "opsx-agent")
+	nextPath := path.Join(install.DefaultBinDir, ".opsx-agent.next")
+
+	fetchArgs, err := json.Marshal(map[string]any{
+		"sha256": art.SHA256,
+		"size":   art.Size,
+		"dest":   nextPath,
+	})
+	if err != nil {
+		return fmt.Errorf("agent upgrade: marshal fetch args: %w", err)
+	}
+	upgradeArgs, err := json.Marshal(map[string]any{
+		"bin_path":      binPath,
+		"next_path":     nextPath,
+		"delay_seconds": 2,
+	})
+	if err != nil {
+		return fmt.Errorf("agent upgrade: marshal upgrade args: %w", err)
+	}
+
+	steps := []*agentv1.Step{
+		{
+			Id:             "fetch-agent",
+			IdempotencyKey: fmt.Sprintf("agent-upgrade-fetch-%s-%d", artifactID[:min(12, len(artifactID))], time.Now().UnixNano()),
+			Module:         "artifact.fetch",
+			Args:           fetchArgs,
+		},
+		{
+			Id:             "apply-agent",
+			IdempotencyKey: fmt.Sprintf("agent-upgrade-apply-%s-%d", artifactID[:min(12, len(artifactID))], time.Now().UnixNano()),
+			Module:         "agent.upgrade",
+			Args:           upgradeArgs,
+		},
+	}
+
+	tRec, err := s.tasks.Create(ctx, node.ID, "agent-upgrade", steps)
+	if err != nil {
+		return fmt.Errorf("agent upgrade: create task on %s: %w", node.ID, err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		cur, gerr := s.store.GetTask(waitCtx, tRec.ID)
+		if gerr != nil {
+			return fmt.Errorf("agent upgrade: poll task %s: %w", tRec.ID, gerr)
+		}
+		switch cur.Status {
+		case store.TaskStatusSucceeded:
+			return nil
+		case store.TaskStatusFailed, store.TaskStatusCancelled:
+			return fmt.Errorf("agent upgrade task %s %s", tRec.ID, cur.Status)
+		}
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("agent upgrade task %s timed out: %w", tRec.ID, waitCtx.Err())
+		case <-ticker.C:
+		}
+	}
 }
