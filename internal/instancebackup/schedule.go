@@ -526,14 +526,52 @@ func (s *Service) pruneMetadata(ctx context.Context, current Backup, keep int) e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := os.Remove(b.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		root, err := os.OpenRoot(filepath.Dir(b.Path))
+		if err != nil {
 			return err
 		}
-		if err := s.finishPrune(ctx, b.ID); err != nil {
+		err = s.pruneLocal(ctx, root, filepath.Base(b.Path), b)
+		root.Close()
+		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// The metadata store may be shared between leaders with separate disks.
+// An empty directory beside the dump records a local deletion in progress.
+// Only that disk may retry a missing file after a failed database cleanup.
+func (s *Service) pruneLocal(ctx context.Context, root *os.Root, name string, b Backup) error {
+	pending := fmt.Sprintf(".pruning-%x", sha256.Sum256([]byte(b.ID+"\x00"+b.SHA256)))
+	mark, err := root.Lstat(pending)
+	retry := err == nil
+	if retry && !mark.IsDir() {
+		return errors.New("归档裁剪标记无效")
+	}
+	if !retry && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	fi, err := root.Lstat(name)
+	if err == nil {
+		if !fi.Mode().IsRegular() || fi.Size() != b.SizeBytes {
+			return errors.New("待裁剪归档不是原备份文件")
+		}
+		if !retry {
+			if err := root.Mkdir(pending, 0700); err != nil {
+				return err
+			}
+		}
+		if err := root.Remove(name); err != nil {
+			return errors.Join(err, root.Remove(pending))
+		}
+	} else if !retry || !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := s.finishPrune(ctx, b.ID); err != nil {
+		return err
+	}
+	return root.Remove(pending)
 }
 
 // Once the file has gone, finish the matching row even on cancellation.

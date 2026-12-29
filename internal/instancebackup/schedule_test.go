@@ -475,6 +475,9 @@ func TestPruneRetriesRecordAfterDeleteFailure(t *testing.T) {
 	require.Len(t, backups, 1)
 	require.Equal(t, next.ID, backups[0].ID)
 	require.FileExists(t, next.Path)
+	files, err := os.ReadDir(svc.archiveRoot)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
 }
 
 func TestPruneCompletesRecordAfterCancellation(t *testing.T) {
@@ -487,4 +490,23 @@ func TestPruneCompletesRecordAfterCancellation(t *testing.T) {
 	require.NoError(t, svc.finishPrune(ctx, old.ID))
 	_, err = svc.GetBackup(t.Context(), old.ID)
 	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+func TestPruneMissingOnNewLeaderKeepsRecord(t *testing.T) {
+	svc, sch := postgresService(t)
+	ctx := t.Context()
+	now := time.Now()
+	old, err := svc.Run(ctx, sch.ID, now)
+	require.NoError(t, err)
+
+	// Same path on a different leader, with the same metadata store but
+	// a fresh local filesystem. The original dump still exists elsewhere.
+	previousRoot := svc.archiveRoot + "-previous"
+	require.NoError(t, os.Rename(svc.archiveRoot, previousRoot))
+	next, err := svc.Run(ctx, sch.ID, now.Add(time.Minute))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.FileExists(t, next.Path)
+	require.FileExists(t, filepath.Join(previousRoot, filepath.Base(old.Path)))
+	_, err = svc.GetBackup(ctx, old.ID)
+	require.NoError(t, err)
 }

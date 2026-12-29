@@ -206,12 +206,7 @@ func (s *Service) prunePostgres(ctx context.Context, root *os.Root, sch Schedule
 		if err != nil {
 			return err
 		}
-		// The previous attempt may have unlinked the file but failed to
-		// delete its row. Any other filesystem failure retains the record.
-		if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		if err := s.finishPrune(ctx, b.ID); err != nil {
+		if err := s.pruneLocal(ctx, root, name, b); err != nil {
 			return err
 		}
 	}
