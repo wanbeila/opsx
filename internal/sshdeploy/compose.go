@@ -596,10 +596,31 @@ func (c *Client) RollbackCompose(ctx context.Context, instanceDir string) (strin
 	return redactText(out, c.password), nil
 }
 
+// DockerInstallOptions configures online or offline Docker Engine installation
+// over SSH.
+type DockerInstallOptions struct {
+	Mirror          string
+	DataRoot        string
+	RegistryMirrors []string
+	LogMaxSize      string
+	LogMaxFile      string
+}
+
 // InstallDockerOnline installs Docker Engine and the Docker Compose v2 plugin
 // on the remote Linux host from a curated mirror, configures /etc/docker/daemon.json
 // with dataRoot, and enables/starts docker.service.
 func (c *Client) InstallDockerOnline(ctx context.Context, mirror, dataRoot string, emit func(string)) error {
+	return c.InstallDockerOnlineWithOptions(ctx, DockerInstallOptions{
+		Mirror:   mirror,
+		DataRoot: dataRoot,
+	}, emit)
+}
+
+// InstallDockerOnlineWithOptions installs Docker Engine + Compose v2 using a
+// curated mirror and applies full daemon.json options (data-root, registry
+// mirrors, log rotation). It adapts RPM repo baseurls for openEuler, Kylin V10,
+// UOS, and Anolis/Alinux where raw $releasever is non-numeric.
+func (c *Client) InstallDockerOnlineWithOptions(ctx context.Context, opts DockerInstallOptions, emit func(string)) error {
 	if c == nil || c.ssh == nil {
 		return errors.New("sshdeploy: client is not connected")
 	}
@@ -607,24 +628,18 @@ func (c *Client) InstallDockerOnline(ctx context.Context, mirror, dataRoot strin
 		ctx = context.Background()
 	}
 
-	m := strings.ToLower(strings.TrimSpace(mirror))
+	m := strings.ToLower(strings.TrimSpace(opts.Mirror))
 	if m == "" {
 		m = "huaweicloud"
 	}
 	mirrorURL, ok := dockerMirrorURLs[m]
 	if !ok {
-		return fmt.Errorf("sshdeploy: unsupported docker mirror %q (want huaweicloud|aliyun|tencent|official)", mirror)
+		return fmt.Errorf("sshdeploy: unsupported docker mirror %q (want huaweicloud|aliyun|tencent|official)", opts.Mirror)
 	}
 
-	dr := strings.TrimSpace(dataRoot)
-	if dr == "" {
-		dr = "/data/docker"
-	}
-	if err := validateRemotePath(dr); err != nil {
+	dr, err := normalizeDockerDataRoot(opts.DataRoot)
+	if err != nil {
 		return err
-	}
-	if !strings.HasPrefix(dr, "/") || strings.ContainsAny(dr, " \t;") {
-		return fmt.Errorf("sshdeploy: invalid docker dataRoot %q", dataRoot)
 	}
 
 	log := func(msg string) {
@@ -636,7 +651,18 @@ func (c *Client) InstallDockerOnline(ctx context.Context, mirror, dataRoot strin
 	log(fmt.Sprintf("准备使用 %s 镜像源安装 Docker CE + Compose v2 (%s)", m, mirrorURL))
 
 	installScript := fmt.Sprintf(`set -eu
-if command -v apt-get >/dev/null 2>&1; then
+ARCH_UNAME=$(uname -m)
+if [ "$ARCH_UNAME" = "loongarch64" ] || [ "$ARCH_UNAME" = "loong64" ]; then
+  if command -v apt-get >/dev/null 2>&1 && apt-cache show docker.io >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq && apt-get install -y -qq docker.io
+  elif command -v dnf >/dev/null 2>&1 && dnf info docker >/dev/null 2>&1; then
+    dnf install -y docker
+  else
+    echo "loongarch64/loong64 暂未提供官方 Docker CE 在线源，请切换为 install_mode=offline 并导入离线静态包" >&2
+    exit 1
+  fi
+elif command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -y -qq ca-certificates curl gnupg
@@ -654,10 +680,27 @@ elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
   PM=yum
   if command -v dnf >/dev/null 2>&1; then PM=dnf; fi
   "$PM" install -y -q curl ca-certificates
-  cat > /etc/yum.repos.d/docker-ce.repo <<'EOF'
+  OS_ID=$(. /etc/os-release 2>/dev/null && echo "${ID:-}" | tr '[:upper:]' '[:lower:]')
+  OS_VER=$(. /etc/os-release 2>/dev/null && echo "${VERSION_ID:-}")
+  CENTOS_VER='$releasever'
+  case "$OS_ID" in
+    openeuler|kylin|uos|uniontechos)
+      case "$OS_VER" in
+        24.*|23.*|V11*) CENTOS_VER=9 ;;
+        *) CENTOS_VER=8 ;;
+      esac
+      ;;
+    anolis|alinux)
+      case "$OS_VER" in
+        23*|3*) CENTOS_VER=9 ;;
+        *) CENTOS_VER=8 ;;
+      esac
+      ;;
+  esac
+  cat > /etc/yum.repos.d/docker-ce.repo <<EOF
 [docker-ce-stable]
-name=Docker CE Stable - $basearch
-baseurl=%s/linux/centos/$releasever/$basearch/stable
+name=Docker CE Stable - \$basearch
+baseurl=%s/linux/centos/${CENTOS_VER}/\$basearch/stable
 enabled=1
 gpgcheck=1
 gpgkey=%s/linux/centos/gpg
@@ -674,13 +717,139 @@ fi`, shellQuote(mirrorURL), mirrorURL, mirrorURL, mirrorURL)
 		return fmt.Errorf("sshdeploy: install docker-ce: %w", err)
 	}
 
+	return c.writeDaemonJSONAndStart(ctx, dr, opts, log)
+}
+
+// InstallDockerOffline uploads a verified Docker static binary tarball
+// (docker-<ver>-<arch>.tgz) over SSH, installs dockerd/containerd binaries
+// under /usr/local/bin, writes systemd units and /etc/docker/daemon.json, and
+// starts docker.service without internet access.
+func (c *Client) InstallDockerOffline(ctx context.Context, art ArtifactUpload, opts DockerInstallOptions, emit func(string)) error {
+	if c == nil || c.ssh == nil {
+		return errors.New("sshdeploy: client is not connected")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if art.Open == nil || strings.TrimSpace(art.Name) == "" {
+		return errors.New("sshdeploy: offline docker artifact is required")
+	}
+	dr, err := normalizeDockerDataRoot(opts.DataRoot)
+	if err != nil {
+		return err
+	}
+	log := func(msg string) {
+		if emit != nil {
+			emit(redactText(msg, c.password))
+		}
+	}
+
+	remoteTar := path.Join("/tmp", "opsx-docker-offline-"+path.Base(strings.TrimSpace(art.Name)))
+	log(fmt.Sprintf("上传离线 Docker 静态二进制包 %s -> %s", art.Name, remoteTar))
+	rc, err := art.Open()
+	if err != nil {
+		return fmt.Errorf("sshdeploy: open offline docker artifact: %w", err)
+	}
+	_, upErr := c.UploadFile(ctx, remoteTar, rc, art.SHA256, 0o644)
+	_ = rc.Close()
+	if upErr != nil {
+		return fmt.Errorf("sshdeploy: upload offline docker artifact: %w", upErr)
+	}
+
+	extractCmd := fmt.Sprintf(`set -eu
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD" %s' EXIT INT TERM
+tar -xzf %s -C "$TMPD"
+if [ -d "$TMPD/docker" ]; then
+  install -m 0755 "$TMPD/docker"/* /usr/local/bin/
+elif [ -d "$TMPD/bin" ]; then
+  install -m 0755 "$TMPD/bin"/* /usr/local/bin/
+else
+  find "$TMPD" -maxdepth 2 -type f -perm -u+x -exec install -m 0755 {} /usr/local/bin/ \;
+fi
+if [ -x /usr/local/bin/containerd ] && [ ! -f /etc/systemd/system/containerd.service ]; then
+  cat > /etc/systemd/system/containerd.service <<'EOF'
+[Unit]
+Description=containerd container runtime
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/containerd
+Restart=always
+RestartSec=5
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+fi
+if [ ! -f /etc/systemd/system/docker.service ]; then
+  cat > /etc/systemd/system/docker.service <<'EOF'
+[Unit]
+Description=Docker Application Container Engine
+After=network-online.target containerd.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/dockerd
+ExecReload=/bin/kill -s HUP $MAINPID
+TimeoutStartSec=0
+RestartSec=2
+Restart=always
+LimitNOFILE=1048576
+LimitNPROC=infinity
+LimitCORE=infinity
+
+[Install]
+WantedBy=multi-user.target
+EOF
+fi
+systemctl daemon-reload
+if [ -f /etc/systemd/system/containerd.service ]; then systemctl enable --now containerd; fi
+`, shellQuote(remoteTar), shellQuote(remoteTar))
+
+	out, err := c.RunPriv(ctx, extractCmd)
+	emitLines(out, log)
+	if err != nil {
+		return fmt.Errorf("sshdeploy: extract offline docker binaries: %w", err)
+	}
+	return c.writeDaemonJSONAndStart(ctx, dr, opts, log)
+}
+
+func normalizeDockerDataRoot(dataRoot string) (string, error) {
+	dr := strings.TrimSpace(dataRoot)
+	if dr == "" {
+		dr = "/data/docker"
+	}
+	if err := validateRemotePath(dr); err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(dr, "/") || strings.ContainsAny(dr, " \t;") {
+		return "", fmt.Errorf("sshdeploy: invalid docker dataRoot %q", dataRoot)
+	}
+	return dr, nil
+}
+
+func (c *Client) writeDaemonJSONAndStart(ctx context.Context, dr string, opts DockerInstallOptions, log func(string)) error {
+	maxSize := strings.TrimSpace(opts.LogMaxSize)
+	if maxSize == "" {
+		maxSize = "100m"
+	}
+	maxFile := strings.TrimSpace(opts.LogMaxFile)
+	if maxFile == "" {
+		maxFile = "3"
+	}
 	daemonCfg := map[string]any{
 		"data-root":  dr,
 		"log-driver": "json-file",
 		"log-opts": map[string]string{
-			"max-size": "100m",
-			"max-file": "3",
+			"max-size": maxSize,
+			"max-file": maxFile,
 		},
+	}
+	if len(opts.RegistryMirrors) > 0 {
+		daemonCfg["registry-mirrors"] = opts.RegistryMirrors
 	}
 	daemonBytes, err := json.MarshalIndent(daemonCfg, "", "  ")
 	if err != nil {

@@ -522,6 +522,7 @@ func newServerRunCommand() *cobra.Command {
 		tlsCertFile           string
 		tlsKeyFile            string
 		trustedProxies        []string
+		binDir                string
 	)
 	cmd := &cobra.Command{
 		Use:   "server",
@@ -575,6 +576,7 @@ func newServerRunCommand() *cobra.Command {
 				TLSCertFile:    tlsCertFile,
 				TLSKeyFile:     tlsKeyFile,
 				TrustedProxies: trustedProxies,
+				BinDir:         binDir,
 			})
 			if err != nil {
 				return err
@@ -617,6 +619,7 @@ func newServerRunCommand() *cobra.Command {
 	cmd.Flags().StringVar(&tlsCertFile, "tls-cert", "", "可选：Web 控制台外部 HTTPS 证书 PEM 文件路径（支持热重载；配 --agent-listen 时 Agent 端口仍使用内部 CA 证书）")
 	cmd.Flags().StringVar(&tlsKeyFile, "tls-key", "", "可选：Web 控制台外部 HTTPS 私钥 PEM 文件路径（需与 --tls-cert 同时指定）")
 	cmd.Flags().StringSliceVar(&trustedProxies, "trusted-proxies", nil, "可选：受信任反向代理 IP 或 CIDR 列表（仅信任来自这些代理的 X-Forwarded-For / X-Real-IP）")
+	cmd.Flags().StringVar(&binDir, "bin-dir", os.Getenv("OPSX_BIN_DIR"), "可选：多架构 opsx / opsx-agent 二进制目录（用于离线导出与 SSH 安装 Agent，默认读取 OPSX_BIN_DIR）")
 	_ = cmd.Flags().MarkHidden("deny-sweep-interval")
 	_ = cmd.Flags().MarkHidden("heartbeat-interval")
 	_ = cmd.MarkFlagRequired("advertise")
@@ -893,7 +896,7 @@ func newVersionCommand(name string) *cobra.Command {
 		Use:   "version",
 		Short: "显示版本",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", name, version.Version)
+			fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", name, version.Full())
 			return nil
 		},
 	}

@@ -1179,29 +1179,42 @@ func yamlMapSetScalar(m *yaml.Node, key, val string) {
 
 func resolveOpsxBinaries(binDir, arch string) (string, string, error) {
 	candidates := []string{}
-	if strings.TrimSpace(binDir) != "" {
-		candidates = append(candidates, binDir)
+	for _, dir := range []string{binDir, os.Getenv("OPSX_BIN_DIR"), os.Getenv("OPSX_AGENT_BIN_DIR")} {
+		if strings.TrimSpace(dir) != "" {
+			candidates = append(candidates, strings.TrimSpace(dir))
+		}
 	}
 	if exe, err := os.Executable(); err == nil {
 		candidates = append(candidates, filepath.Dir(exe))
 	}
 	candidates = append(candidates, "bin", ".")
 
-	opsxName := "opsx-linux-" + arch
-	agentName := "opsx-agent-linux-" + arch
+	opsxRelPaths := []string{
+		"opsx-linux-" + arch,
+		filepath.Join("linux-"+arch, "opsx"),
+	}
+	agentRelPaths := []string{
+		"opsx-agent-linux-" + arch,
+		filepath.Join("linux-"+arch, "opsx-agent"),
+	}
 
 	for _, dir := range candidates {
-		p := filepath.Join(dir, opsxName)
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			agentPath := ""
-			ap := filepath.Join(dir, agentName)
-			if afi, aerr := os.Stat(ap); aerr == nil && !afi.IsDir() {
-				agentPath = ap
+		for i, rel := range opsxRelPaths {
+			p := filepath.Join(dir, rel)
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+				agentPath := ""
+				for _, aRel := range []string{agentRelPaths[i], agentRelPaths[1-i]} {
+					ap := filepath.Join(dir, aRel)
+					if afi, aerr := os.Stat(ap); aerr == nil && !afi.IsDir() {
+						agentPath = ap
+						break
+					}
+				}
+				return p, agentPath, nil
 			}
-			return p, agentPath, nil
 		}
 	}
-	return "", "", fmt.Errorf("未找到目标架构的离线 opsx 二进制文件 %s（请在控制面 bin 目录准备 %s 后再勾选「附带离线版 opsx 安装器」）", opsxName, opsxName)
+	return "", "", fmt.Errorf("未找到目标架构的离线 opsx 二进制文件 opsx-linux-%s（请在控制面 --bin-dir 或 bin 目录准备 opsx-linux-%s 后再勾选「附带离线版 opsx 安装器」）", arch, arch)
 }
 
 func renderInstallOfflineScript(arch, bundleName string) string {

@@ -13,13 +13,14 @@
 | **Host A（直连/非 root sudo）** | 2C4G，普通用户 `ops`（加入 `sudo` 组），已开启主机安全/云镜 | 验证非 root sudo、SSH 无 Agent 部署、HIDS 零告警、SSH ↔ Agent 双向切换 |
 | **Host B（隔离内网 + 跳板机）** | 2C4G，仅允许从跳板机 `bastion` 访问 22 端口，无外网访问 | 验证 ProxyJump 跳板机连通、仅推包与离线 `.tar.gz` `install.sh` 交付 |
 
-启动控制面示例（生产建议使用 HTTPS 证书并配置定期数据目录备份）：
+启动控制面示例（生产建议使用 `opsx install` 注册 systemd 服务、配置正式 HTTPS 证书并开启定期数据目录备份）：
 ```bash
-./opsx server \
+sudo ./opsx install \
   --listen 0.0.0.0:8443 \
   --advertise <控制面可达地址>:8443 \
-  --data-dir /var/lib/opsx \
-  --master-key-file /etc/opsx/master.key
+  --data-dir /var/lib/opsx/server \
+  --master-key-file /etc/opsx/server/master.key
+sudo systemctl start opsx
 ```
 
 ---
@@ -71,14 +72,14 @@
 1. **SSH 节点升级安装监控 Agent**：在 Host A 点击「安装监控 Agent」，安装完成后确认：
    - Host A 的 `node_id` 保持不变（未产生重复节点），接入方式切换为「常驻 Agent」。
    - 监控看板、实时日志、主机信息正常上报。
-2. **远程卸载 Agent（零残留验收）**：
-   - 点击「远程卸载 Agent」（勾选清理数据与配置），确认节点状态切换回 `SSH 无 Agent` 或按选项删除。
-   - 登录 Host A 验证零残留：
+2. **远程卸载 Agent（零残留 & 同机保护验收）**：
+   - 点击「远程卸载 Agent」（勾选清理数据与配置），确认节点状态切换回 `SSH 无 Agent` 或按选项删除，且原证书立即被拒绝重连（`403`）。
+   - 登录 Host A 验证零残留（若为同机控制面宿主机，同时确认 `/var/lib/opsx/server` 与 `/etc/opsx/server/master.key` 完好无损）：
      ```bash
      systemctl status opsx-agent       # 应提示 Unit opsx-agent.service could not be found
      ps aux | grep opsx-agent          # 无进程
-     ls /usr/local/bin/opsx-agent      # 文件不存在
-     ls /etc/opsx /var/lib/opsx        # 目录已清理
+     ls /opt/opsx/bin/opsx-agent       # 文件不存在
+     ls /etc/opsx/agent.yaml /etc/opsx/pki /var/lib/opsx/agent  # 已清理
      ```
 
 ---
@@ -89,13 +90,13 @@
    - 验证左侧菜单即时隐藏「监控与告警」「实时日志」。
    - 验证 API 调用 `POST /api/v1/tokens`、`POST /api/v1/nodes/{id}/install-agent` 返回 `403 Forbidden`。
 2. **仅允许导出离线包**：将「允许的应用交付方式」设为仅「导出离线交付包」，验证部署弹窗禁用直接部署与推包，且 `POST /api/v1/packages/deploy` 返回 `403`。
-3. **精简交付模式 vs 完整高级模式**：在「系统设置 → 控制台界面模式」切换 `精简交付模式` / `完整高级模式`，验证菜单和子标签页即时生效且无页面报错。
+3. **控制台界面模式切换**：在「系统设置 → 控制台界面模式」切换 `标准` / `全部（含高级配置）`，验证菜单和子标签页即时生效且无页面报错。
 
 ---
 
 ## 5. 场景五：生产控制面安全与备份基线核查
 
-- [ ] 控制面已配置正式 TLS 证书（非自签或客户端已信任 CA），且主密钥文件 `/etc/opsx/master.key` 权限为 `0600` 并独立离线托管备份。
-- [ ] 已在「系统设置 → 控制面备份」执行一次手动备份并在测试机演练恢复，确认 SQLite 数据库与审计哈希链校验通过（`POST /api/v1/audit/verify` 返回 `ok: true`）。
+- [ ] 控制面已通过 `opsx install --advertise ...` 注册 systemd 服务并稳定运行，`/readyz` 返回 `200 ready`，正式 TLS 证书（支持热重载）已就绪，主密钥 `/etc/opsx/server/master.key` 权限为 `0600` 并已完成口令加密离线备份。
+- [ ] 已在「系统设置 → 控制面备份」执行一次手动备份并在测试机演练恢复，确认 SQLite 数据库、`artifacts/` 与审计哈希链校验通过（`POST /api/v1/audit/verify` 返回 `ok: true`）。
 - [ ] 管理员账号已开启 TOTP 二次验证，普通运维账号按节点分组配置最小权限范围（`scope`）。
 - [ ] 审计日志检索确认所有 SSH 节点创建/修改/部署/推包/回滚/启停/卸载均有记录，且**不包含任何密码、私钥或密文片段**。

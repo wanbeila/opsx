@@ -129,6 +129,11 @@ type Options struct {
 	// X-Forwarded-For / X-Real-IP headers are trusted for real client IP
 	// resolution. Empty ignores forwarded headers (secure default).
 	TrustedProxies []string
+
+	// BinDir optionally points to the directory holding cross-arch
+	// opsx-linux-<arch> and opsx-agent-linux-<arch> binaries for offline
+	// store export and SSH agent bootstrap.
+	BinDir string
 }
 
 // withDefaults fills zero-valued options.
@@ -498,8 +503,9 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		InstanceBackups: instBackups,
 		CA:              ca,
 		PortForwards:    s.portForwards,
-		SSHTunnels:      s.sshTunnels,
-		TrustedProxies:  o.TrustedProxies,
+		SSHTunnels:        s.sshTunnels,
+		TrustedProxies:    o.TrustedProxies,
+		StoreBundleBinDir: o.BinDir,
 	})
 
 	// Content-addressed artifact downloads (mTLS + Range). GET and HEAD

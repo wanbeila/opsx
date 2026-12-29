@@ -91,6 +91,8 @@ type sshDeployClient interface {
 	ComposeAction(ctx context.Context, instanceDir, action string, removeVolumes bool) (string, error)
 	RollbackCompose(ctx context.Context, instanceDir string) (string, error)
 	InstallDockerOnline(ctx context.Context, mirror, dataRoot string, emit func(string)) error
+	InstallDockerOnlineWithOptions(ctx context.Context, opts sshdeploy.DockerInstallOptions, emit func(string)) error
+	InstallDockerOffline(ctx context.Context, art sshdeploy.ArtifactUpload, opts sshdeploy.DockerInstallOptions, emit func(string)) error
 }
 
 // sshDeployDialFn opens an agentless SSH deployment session; overridden in
@@ -1467,10 +1469,13 @@ type sshDeployJob struct {
 	instance        string
 	conn            sshdeploy.ConnParams
 	preflight       []pkgformat.PreflightItem
-	isDockerInstall bool
-	dockerMirror    string
-	dockerDataRoot  string
-	composeInput    sshdeploy.DeployInput
+	isDockerInstall     bool
+	isDockerOffline     bool
+	dockerMirror        string
+	dockerDataRoot      string
+	dockerInstallOpts   sshdeploy.DockerInstallOptions
+	dockerOfflineArt    sshdeploy.ArtifactUpload
+	composeInput        sshdeploy.DeployInput
 	secrets         []string
 	dp              *deployPackage
 	runtime         string
@@ -1526,10 +1531,6 @@ func deployToSSHNode(
 	switch {
 	case dp.pkg.Metadata.Name == "docker-engine" && rt == "systemd":
 		installMode, _ := merged["install_mode"].(string)
-		if strings.EqualFold(strings.TrimSpace(installMode), "offline") {
-			res.Error = "SSH 无 Agent 模式暂仅支持在线镜像源安装 Docker（请将 install_mode 设为 online，或安装 Agent 后离线部署）"
-			return res
-		}
 		mirror, _ := merged["mirror"].(string)
 		if strings.TrimSpace(mirror) == "" {
 			mirror = "huaweicloud"
@@ -1538,19 +1539,77 @@ func deployToSSHNode(
 		if strings.TrimSpace(dataRoot) == "" {
 			dataRoot = "/data/docker"
 		}
+		var regMirrors []string
+		switch rawMirrors := merged["registry_mirrors"].(type) {
+		case []string:
+			regMirrors = rawMirrors
+		case []any:
+			for _, item := range rawMirrors {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					regMirrors = append(regMirrors, strings.TrimSpace(s))
+				}
+			}
+		}
+		logMaxSize, _ := merged["log_max_size"].(string)
+		logMaxFile := ""
+		if v, ok := merged["log_max_file"]; ok && v != nil {
+			logMaxFile = fmt.Sprintf("%v", v)
+		}
+		dOpts := sshdeploy.DockerInstallOptions{
+			Mirror:          mirror,
+			DataRoot:        dataRoot,
+			RegistryMirrors: regMirrors,
+			LogMaxSize:      logMaxSize,
+			LogMaxFile:      logMaxFile,
+		}
+		ctxData = deployRenderContext(dp.pkg, arch, merged, instance)
+		job.isDockerInstall = true
+		job.dockerMirror = mirror
+		job.dockerDataRoot = dataRoot
+		job.dockerInstallOpts = dOpts
+
+		if strings.EqualFold(strings.TrimSpace(installMode), "offline") {
+			artName := fmt.Sprintf("docker-%s-%s.tgz", dp.pkg.Metadata.Version, arch)
+			if dp.lock == nil {
+				res.Error = fmt.Sprintf("离线安装 Docker 缺少制品清单 (%s)，请先通过离线商店导入该架构的 Docker 静态包", artName)
+				return res
+			}
+			entry, ok := dp.lock.Artifacts[artName]
+			if !ok || strings.TrimSpace(entry.SHA256) == "" {
+				res.Error = fmt.Sprintf("离线安装 Docker 缺少制品 %s，请先导入对应架构的离线 Docker 包", artName)
+				return res
+			}
+			if arts == nil {
+				res.Error = "artifact service not configured; cannot upload offline docker tarball over SSH"
+				return res
+			}
+			has, herr := st.HasArtifact(ctx, entry.SHA256)
+			if herr != nil || !has {
+				res.Error = fmt.Sprintf("离线 Docker 制品 %s (%s) 不在本地制品库中", artName, entry.SHA256)
+				return res
+			}
+			sha := entry.SHA256
+			job.isDockerOffline = true
+			job.dockerOfflineArt = sshdeploy.ArtifactUpload{
+				Name:   artName,
+				SHA256: sha,
+				Open: func() (io.ReadCloser, error) {
+					f, _, openErr := arts.Open(sha)
+					return f, openErr
+				},
+			}
+		}
+
 		rawArgs, _ := json.Marshal(map[string]any{
-			"mirror":    mirror,
-			"data_root": dataRoot,
+			"install_mode": installMode,
+			"mirror":       mirror,
+			"data_root":    dataRoot,
 		})
 		steps = []*agentv1.Step{{
 			Id:     "docker.install",
 			Module: "docker.install",
 			Args:   rawArgs,
 		}}
-		ctxData = deployRenderContext(dp.pkg, arch, merged, instance)
-		job.isDockerInstall = true
-		job.dockerMirror = mirror
-		job.dockerDataRoot = dataRoot
 
 	case rt == "compose":
 		var files []deploy.RenderedFile
@@ -1787,14 +1846,25 @@ func runSSHDeployTask(st *store.Store, job sshDeployJob) {
 	}
 
 	if job.isDockerInstall {
-		emitter.emit(bgCtx, "step_started", "docker.install", fmt.Sprintf("在线安装 Docker 引擎 (mirror=%s, data_root=%s)", job.dockerMirror, job.dockerDataRoot), 0)
-		if err := client.InstallDockerOnline(bgCtx, job.dockerMirror, job.dockerDataRoot, func(line string) {
-			emitter.emit(bgCtx, "log", "docker.install", line, 0)
-		}); err != nil {
-			failTask("docker.install", err.Error(), "Docker 在线安装失败: "+err.Error())
-			return
+		if job.isDockerOffline {
+			emitter.emit(bgCtx, "step_started", "docker.install", fmt.Sprintf("离线安装 Docker 引擎 (artifact=%s, data_root=%s)", job.dockerOfflineArt.Name, job.dockerDataRoot), 0)
+			if err := client.InstallDockerOffline(bgCtx, job.dockerOfflineArt, job.dockerInstallOpts, func(line string) {
+				emitter.emit(bgCtx, "log", "docker.install", line, 0)
+			}); err != nil {
+				failTask("docker.install", err.Error(), "Docker 离线安装失败: "+err.Error())
+				return
+			}
+			emitter.emit(bgCtx, "step_succeeded", "docker.install", "Docker 引擎离线安装完成", 0)
+		} else {
+			emitter.emit(bgCtx, "step_started", "docker.install", fmt.Sprintf("在线安装 Docker 引擎 (mirror=%s, data_root=%s)", job.dockerMirror, job.dockerDataRoot), 0)
+			if err := client.InstallDockerOnlineWithOptions(bgCtx, job.dockerInstallOpts, func(line string) {
+				emitter.emit(bgCtx, "log", "docker.install", line, 0)
+			}); err != nil {
+				failTask("docker.install", err.Error(), "Docker 在线安装失败: "+err.Error())
+				return
+			}
+			emitter.emit(bgCtx, "step_succeeded", "docker.install", "Docker 引擎与 Compose v2 安装完成", 0)
 		}
-		emitter.emit(bgCtx, "step_succeeded", "docker.install", "Docker 引擎与 Compose v2 安装完成", 0)
 	} else {
 		var (
 			stepMu      sync.Mutex

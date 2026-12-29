@@ -27,7 +27,9 @@ function resolveOpsxBinary(): string {
   const candidates =
     process.platform === 'win32'
       ? [path.join(repoRoot, 'bin', 'opsx.exe')]
-      : [path.join(repoRoot, 'bin', 'opsx-linux-amd64'), path.join(repoRoot, 'bin', 'opsx')]
+      : process.platform === 'darwin'
+        ? [path.join(repoRoot, 'bin', 'opsx'), path.join(repoRoot, 'bin', 'opsx-darwin-arm64')]
+        : [path.join(repoRoot, 'bin', 'opsx-linux-amd64'), path.join(repoRoot, 'bin', 'opsx')]
   for (const p of candidates) {
     if (fs.existsSync(p)) return p
   }

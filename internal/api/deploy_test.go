@@ -989,16 +989,34 @@ func (f *fakeSSHDeployClient) RollbackCompose(_ context.Context, _ string) (stri
 }
 
 func (f *fakeSSHDeployClient) InstallDockerOnline(_ context.Context, mirror, dataRoot string, emit func(string)) error {
+	return f.InstallDockerOnlineWithOptions(context.Background(), sshdeploy.DockerInstallOptions{Mirror: mirror, DataRoot: dataRoot}, emit)
+}
+
+func (f *fakeSSHDeployClient) InstallDockerOnlineWithOptions(_ context.Context, opts sshdeploy.DockerInstallOptions, emit func(string)) error {
 	f.mu.Lock()
 	f.dockerInstalls = append(f.dockerInstalls, struct {
 		mirror   string
 		dataRoot string
-	}{mirror: mirror, dataRoot: dataRoot})
+	}{mirror: opts.Mirror, dataRoot: opts.DataRoot})
 	err := f.dockerErr
 	f.mu.Unlock()
 	if emit != nil {
-		emit("安装 Docker CE (" + mirror + ")")
+		emit("安装 Docker CE (" + opts.Mirror + ")")
 		emit("Docker 27.1.0 / Compose 2.29.1 安装并启动完成")
+	}
+	return err
+}
+
+func (f *fakeSSHDeployClient) InstallDockerOffline(_ context.Context, art sshdeploy.ArtifactUpload, opts sshdeploy.DockerInstallOptions, emit func(string)) error {
+	f.mu.Lock()
+	f.dockerInstalls = append(f.dockerInstalls, struct {
+		mirror   string
+		dataRoot string
+	}{mirror: "offline:" + art.Name, dataRoot: opts.DataRoot})
+	err := f.dockerErr
+	f.mu.Unlock()
+	if emit != nil {
+		emit("离线安装 Docker (" + art.Name + ")")
 	}
 	return err
 }

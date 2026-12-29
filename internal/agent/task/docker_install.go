@@ -176,17 +176,44 @@ apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-buildx-plugi
 		}
 	} else if pkgMgr := detectRPMPkgMgr(); pkgMgr != "" {
 		script := fmt.Sprintf(`
-%s install -y -q curl ca-certificates
-cat > /etc/yum.repos.d/docker-ce.repo <<'EOF'
+ARCH_UNAME=$(uname -m)
+if [ "$ARCH_UNAME" = "loongarch64" ] || [ "$ARCH_UNAME" = "loong64" ]; then
+  if %s info docker >/dev/null 2>&1; then
+    %s install -y docker
+  else
+    echo "loongarch64/loong64 暂未提供官方 Docker CE 在线源，请使用离线静态包方式安装 Docker" >&2
+    exit 1
+  fi
+else
+  %s install -y -q curl ca-certificates
+  OS_ID=$(. /etc/os-release 2>/dev/null && echo "${ID:-}" | tr '[:upper:]' '[:lower:]')
+  OS_VER=$(. /etc/os-release 2>/dev/null && echo "${VERSION_ID:-}")
+  CENTOS_VER='$releasever'
+  case "$OS_ID" in
+    openeuler|kylin|uos|uniontechos)
+      case "$OS_VER" in
+        24.*|23.*|V11*) CENTOS_VER=9 ;;
+        *) CENTOS_VER=8 ;;
+      esac
+      ;;
+    anolis|alinux)
+      case "$OS_VER" in
+        23*|3*) CENTOS_VER=9 ;;
+        *) CENTOS_VER=8 ;;
+      esac
+      ;;
+  esac
+  cat > /etc/yum.repos.d/docker-ce.repo <<EOF
 [docker-ce-stable]
-name=Docker CE Stable - $basearch
-baseurl=%s/linux/centos/$releasever/$basearch/stable
+name=Docker CE Stable - \$basearch
+baseurl=%s/linux/centos/${CENTOS_VER}/\$basearch/stable
 enabled=1
 gpgcheck=1
 gpgkey=%s/linux/centos/gpg
 EOF
-%s install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-`, pkgMgr, mirrorURL, mirrorURL, pkgMgr)
+  %s install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+fi
+`, pkgMgr, pkgMgr, pkgMgr, mirrorURL, mirrorURL, pkgMgr)
 		if err := runShell(script); err != nil {
 			return "", "", fmt.Errorf("%s 安装 docker-ce 失败: %w", pkgMgr, err)
 		}
