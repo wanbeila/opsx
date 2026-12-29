@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -168,4 +169,127 @@ func TestBackupSourceIdentitySurvivesScheduleDeletion(t *testing.T) {
 	b, err := svc.GetBackup(ctx, "saved")
 	require.NoError(t, err)
 	require.Equal(t, "pinned", b.SourceIdentity)
+}
+
+const testDump = "PGDMP\x01\x0f\x00\x04\x08\x01\x00payload"
+
+func postgresService(t *testing.T) (*Service, Schedule) {
+	t.Helper()
+	svc, dir := testService(t, pkgWithHook(), nil)
+	svc = New(svc.st, Options{
+		ArchiveRoot: filepath.Join(dir, PostgresDestination),
+		Resolve: func(context.Context, string) (Source, error) {
+			return Source{DeploymentID: "d", NodeID: "n", PackageID: "pg", Database: "app", Identity: "identity"}, nil
+		},
+		Dump: func(_ context.Context, _ Source, w io.Writer) error {
+			_, err := io.WriteString(w, testDump)
+			return err
+		},
+	})
+	sch := Schedule{ID: "s1", Deployment: "d", Every: time.Minute, Keep: 1, Dest: Dest{Kind: "local", Path: PostgresDestination}}
+	require.NoError(t, svc.SaveSchedule(t.Context(), sch, true))
+	return svc, sch
+}
+
+func TestInterruptedDumpKeepsLastGood(t *testing.T) {
+	ctx := t.Context()
+	svc, sch := postgresService(t)
+	now := time.Now()
+	first, err := svc.Run(ctx, sch.ID, now)
+	require.NoError(t, err)
+	b, err := svc.GetBackup(ctx, first.ID)
+	require.NoError(t, err)
+	require.Equal(t, KindPostgresCustom, b.Kind)
+	require.Equal(t, []string{"d", "n", "pg", "app", "identity", "local"}, []string{b.DeploymentID, b.NodeID, b.PackageID, b.Database, b.SourceIdentity, b.DestKind})
+	require.Equal(t, int64(len(testDump)), b.SizeBytes)
+	sum := sha256.Sum256([]byte(testDump))
+	require.Equal(t, hex.EncodeToString(sum[:]), b.SHA256)
+	require.Equal(t, svc.archiveRoot, filepath.Dir(b.Path))
+	for path, mode := range map[string]os.FileMode{svc.archiveRoot: 0700, b.Path: 0600} {
+		fi, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, mode, fi.Mode().Perm())
+	}
+	require.NoError(t, svc.Verify(ctx, b.ID))
+	require.ErrorContains(t, svc.Restore(ctx, b.ID, "approval", "admin"), "未配置")
+	for name, body := range map[string]string{"empty": "", "invalid": "warning" + testDump, "partial": "PGDMP", "interrupted": testDump, "corrupt": testDump, "insert": testDump} {
+		t.Run(name, func(t *testing.T) {
+			svc.dump = func(_ context.Context, _ Source, w io.Writer) error {
+				_, err := io.WriteString(w, body)
+				require.NoError(t, err)
+				switch name {
+				case "interrupted":
+					return io.ErrUnexpectedEOF
+				case "corrupt":
+					files, err := os.ReadDir(svc.archiveRoot)
+					require.NoError(t, err)
+					for _, f := range files {
+						if f.Name() != filepath.Base(first.Path) {
+							return os.WriteFile(filepath.Join(svc.archiveRoot, f.Name()), []byte(testDump+"bad"), 0600)
+						}
+					}
+					t.Fatal("partial file missing")
+				case "insert":
+					_, err = svc.db.Exec("CREATE TRIGGER fail BEFORE INSERT ON instance_backups BEGIN SELECT RAISE(FAIL,'failed'); END")
+					require.NoError(t, err)
+				}
+				return nil
+			}
+			_, err = svc.Run(ctx, sch.ID, now.Add(time.Minute))
+			require.Error(t, err)
+			if name == "insert" {
+				_, err = svc.db.Exec("DROP TRIGGER fail")
+				require.NoError(t, err)
+			}
+			remaining, err := svc.List(ctx, sch.ID)
+			require.NoError(t, err)
+			require.Equal(t, []Backup{b}, remaining)
+			files, err := os.ReadDir(svc.archiveRoot)
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			data, err := os.ReadFile(b.Path)
+			require.NoError(t, err)
+			require.Equal(t, testDump, string(data))
+		})
+	}
+}
+
+func TestPostgresDestination(t *testing.T) {
+	ctx := t.Context()
+	svc, sch := postgresService(t)
+	for _, id := range []string{"../target", "a/b", "a\\b", ".."} {
+		bad := sch
+		bad.ID = id
+		require.Error(t, svc.SaveSchedule(ctx, bad, true))
+	}
+	for _, dest := range []Dest{{Path: "../outside"}, {Path: t.TempDir()}, {Kind: "s3", Path: "a", Endpoint: "https://example.invalid"}, {Path: PostgresDestination, Endpoint: "outside"}} {
+		bad := sch
+		bad.Dest = dest
+		require.Error(t, svc.SaveSchedule(ctx, bad, true))
+	}
+	outside := t.TempDir()
+	require.NoError(t, os.Symlink(outside, svc.archiveRoot))
+	_, err := svc.Run(ctx, sch.ID, time.Now())
+	require.Error(t, err)
+	require.NoDirExists(t, filepath.Join(outside, "instance-backups"))
+	files, err := os.ReadDir(outside)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
+
+func TestPostgresRejectsForgedArchivePath(t *testing.T) {
+	ctx := t.Context()
+	svc, sch := postgresService(t)
+	now := time.Now()
+	b, err := svc.Run(ctx, sch.ID, now)
+	require.NoError(t, err)
+	other := filepath.Join(t.TempDir(), filepath.Base(b.Path))
+	require.NoError(t, os.WriteFile(other, []byte(testDump), 0600))
+	_, err = svc.db.Exec("UPDATE instance_backups SET path=? WHERE id=?", other, b.ID)
+	require.NoError(t, err)
+	require.Error(t, svc.Verify(ctx, b.ID))
+	_, err = svc.Run(ctx, sch.ID, now.Add(time.Minute))
+	require.Error(t, err)
+	require.FileExists(t, other)
+	require.FileExists(t, b.Path)
 }

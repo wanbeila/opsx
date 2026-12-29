@@ -41,6 +41,9 @@ func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor strin
 	if b.Kind != KindPostgresCustom {
 		return ErrMetadataOnly
 	}
+	if s.resolve != nil || s.dump != nil {
+		return errors.New("未配置 PostgreSQL 新库恢复")
+	}
 	if approvalID == "" {
 		return fmt.Errorf("恢复需要批准")
 	}
@@ -83,6 +86,18 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 	b, err := s.GetBackup(ctx, backupID)
 	if err != nil {
 		return err
+	}
+	if b.Kind == KindPostgresCustom && s.archiveRoot != "" {
+		root, err := s.openArchiveRoot()
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		name, err := s.archiveName(b)
+		if err != nil {
+			return err
+		}
+		return verifyPostgres(root, name, b.SHA256, b.SizeBytes)
 	}
 	// A local archive is self-contained. Its schedule may now be assigned
 	// to a different deployment outside the archive owner's scope.

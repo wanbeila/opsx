@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -87,6 +88,8 @@ type Backup struct {
 // written. The service hashes the file again and rejects a mismatch.
 // SameDisk reports whether the destination sits on the data disk.
 type Options struct {
+	Dump            func(context.Context, Source, io.Writer) error
+	ArchiveRoot     string
 	Resolve         func(context.Context, string) (Source, error)
 	Package         func(deployment string) (*pkgformat.Package, error)
 	Write           func(dest string) (declaredSHA string, err error)
@@ -100,6 +103,8 @@ type Options struct {
 
 // Service stores schedules and runs them.
 type Service struct {
+	dump        func(context.Context, Source, io.Writer) error
+	archiveRoot string
 	resolve     func(context.Context, string) (Source, error)
 	st          *store.Store
 	db          *sql.DB
@@ -117,6 +122,8 @@ type Service struct {
 func New(st *store.Store, opts Options) *Service {
 	return &Service{
 		resolve:     opts.Resolve,
+		dump:        opts.Dump,
+		archiveRoot: opts.ArchiveRoot,
 		st:          st,
 		db:          st.DB(),
 		pkg:         opts.Package,
@@ -130,6 +137,10 @@ func New(st *store.Store, opts Options) *Service {
 	}
 }
 
+func unsafeScheduleID(id string) bool {
+	return id == "." || id == ".." || strings.ContainsAny(id, "/\\\x00\r\n")
+}
+
 // SaveSchedule inserts or replaces a schedule. The interval cannot be
 // shorter than one minute, and at least one copy is kept.
 func (s *Service) SaveSchedule(ctx context.Context, sch Schedule, sameDiskAck bool) error {
@@ -138,6 +149,9 @@ func (s *Service) SaveSchedule(ctx context.Context, sch Schedule, sameDiskAck bo
 	sch.Dest.Kind = strings.TrimSpace(sch.Dest.Kind)
 	sch.Dest.Path = strings.TrimSpace(sch.Dest.Path)
 	sch.Dest.Endpoint = strings.TrimSpace(sch.Dest.Endpoint)
+	if unsafeScheduleID(sch.ID) {
+		return errors.New("调度 ID 不能包含路径")
+	}
 	if sch.ID == "" {
 		return fmt.Errorf("调度 ID 不能为空")
 	}
@@ -174,7 +188,14 @@ func (s *Service) SaveSchedule(ctx context.Context, sch Schedule, sameDiskAck bo
 	if sch.Keep < 1 {
 		return fmt.Errorf("保留份数至少为 1")
 	}
-	if sch.Dest.Kind != "s3" && s.sameDisk != nil && s.sameDisk(sch.Dest.Path) && !sameDiskAck {
+	dest := sch.Dest.Path
+	if s.dump != nil {
+		if err := validatePostgresDestination(sch); err != nil {
+			return err
+		}
+		dest = s.archiveRoot
+	}
+	if sch.Dest.Kind != "s3" && s.sameDisk != nil && s.sameDisk(dest) && !sameDiskAck {
 		return ErrSameDiskAckRequired
 	}
 	ack := 0
@@ -220,10 +241,14 @@ func (s *Service) Run(ctx context.Context, scheduleID string, now time.Time) (Ba
 		return Backup{}, err
 	}
 	if s.resolve != nil {
-		if _, err := s.resolveSchedule(ctx, sch); err != nil {
+		src, err := s.resolveSchedule(ctx, sch)
+		if err != nil {
 			return Backup{}, err
 		}
-		return Backup{}, errors.New("未配置 PostgreSQL 备份写入器")
+		return s.runPostgres(ctx, sch, src, now)
+	}
+	if unsafeScheduleID(sch.ID) {
+		return Backup{}, errors.New("调度 ID 不能包含路径")
 	}
 	if s.pkg == nil {
 		return Backup{}, errors.New("未配置实例备份来源")

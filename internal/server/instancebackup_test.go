@@ -52,7 +52,9 @@ func backupTestServer(t *testing.T) *Server {
 	require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{
 		DeploymentID: "d1", NodeID: "n1", Status: store.DeploymentNodeStatusRunning, CurrentVersion: "16.6.0", ReleaseDir: "/srv/apps/pg-main",
 	}))
-	return &Server{store: st, masterKey: key}
+	s := &Server{store: st, masterKey: key}
+	s.opts.DataDir = t.TempDir()
+	return s
 }
 
 func TestPostgresBackupSource(t *testing.T) {
@@ -73,7 +75,7 @@ func TestPostgresBackupSource(t *testing.T) {
 	require.NotEmpty(t, src.Identity)
 	require.Equal(t, instancebackup.Source{Identity: src.Identity, DataDir: "/srv/data/pg", DeploymentID: "d1", NodeID: "n1", PackageID: builtin.PostgresPackageID, Database: "app", ReleaseDir: "/srv/apps/pg-main"}, src)
 	svc := s.newInstanceBackupService()
-	sch := instancebackup.Schedule{ID: "nightly", Deployment: "pg-main", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: t.TempDir()}}
+	sch := instancebackup.Schedule{ID: "nightly", Deployment: "pg-main", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: instancebackup.PostgresDestination}}
 	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
 	saved, err := svc.GetSchedule(ctx, "nightly")
 	require.NoError(t, err)
@@ -141,7 +143,7 @@ func TestBackupUnsupportedSource(t *testing.T) {
 			require.NoError(t, err)
 			_, err = s.store.DB().Exec(stmt)
 			require.NoError(t, err)
-			sch := instancebackup.Schedule{ID: "daily", Deployment: "d1", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: t.TempDir()}}
+			sch := instancebackup.Schedule{ID: "daily", Deployment: "d1", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: instancebackup.PostgresDestination}}
 			require.Error(t, s.newInstanceBackupService().SaveSchedule(t.Context(), sch, true))
 			require.Zero(t, dials.Load())
 		})
@@ -158,7 +160,7 @@ func TestBackupSourceInPlaceRedeploy(t *testing.T) {
 			ctx := t.Context()
 			s := backupTestServer(t)
 			svc := s.newInstanceBackupService()
-			sch := instancebackup.Schedule{ID: "nightly", Deployment: "d1", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: t.TempDir()}}
+			sch := instancebackup.Schedule{ID: "nightly", Deployment: "d1", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: instancebackup.PostgresDestination}}
 			require.NoError(t, svc.SaveSchedule(ctx, sch, true))
 			_, err := s.store.DB().Exec(stmt)
 			require.NoError(t, err)
@@ -175,7 +177,7 @@ func TestBackupSourceEditDoesNotRebindMissingID(t *testing.T) {
 	ctx := t.Context()
 	s := backupTestServer(t)
 	svc := s.newInstanceBackupService()
-	sch := instancebackup.Schedule{ID: "nightly", Deployment: "d1", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: t.TempDir()}}
+	sch := instancebackup.Schedule{ID: "nightly", Deployment: "d1", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: instancebackup.PostgresDestination}}
 	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
 	dep, err := s.store.GetDeployment(ctx, "d1")
 	require.NoError(t, err)
@@ -197,4 +199,21 @@ func TestBackupSourceEditDoesNotRebindMissingID(t *testing.T) {
 	saved, err = svc.GetSchedule(ctx, "nightly")
 	require.NoError(t, err)
 	require.Equal(t, "replacement", saved.DeploymentID)
+}
+
+func TestPostgresBackupDestination(t *testing.T) {
+	s := backupTestServer(t)
+	ctx := t.Context()
+	svc := s.newInstanceBackupService()
+	sch := instancebackup.Schedule{ID: "pg", Deployment: "d1", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: t.TempDir()}}
+	require.Error(t, svc.SaveSchedule(ctx, sch, true))
+	sch.Dest.Path = instancebackup.PostgresDestination
+	require.ErrorIs(t, svc.SaveSchedule(ctx, sch, false), instancebackup.ErrSameDiskAckRequired)
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	src, err := s.resolvePostgresBackupSource(ctx, "d1")
+	require.NoError(t, err)
+	_, err = s.store.DB().Exec("UPDATE nodes SET ssh_host_key_fp='SHA256:other'")
+	require.NoError(t, err)
+	_, err = s.dialPostgres(ctx, src)
+	require.ErrorContains(t, err, "身份")
 }

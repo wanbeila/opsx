@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"regexp"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/instancebackup"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
+	"github.com/suaniao-tech/opsx/internal/sshdeploy"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -112,14 +114,47 @@ func (s *Server) resolvePostgresBackupSource(ctx context.Context, id string) (in
 	if err != nil {
 		return zero, err
 	}
-	// Use an unambiguous, fixed-order encoding of nonsecret fields only.
-	// Rotating credentials should not change the identity of the database.
-	identity, err := json.Marshal([]string{dn.ReleaseDir, values.DataDir, conn.HostKeyFP})
-	if err != nil {
-		return zero, err
-	}
 	return instancebackup.Source{
 		DeploymentID: dep.ID, NodeID: node.ID, PackageID: dep.PackageID, Database: values.Database,
-		ReleaseDir: dn.ReleaseDir, DataDir: values.DataDir, Identity: fmt.Sprintf("%x", sha256.Sum256(identity)),
+		ReleaseDir: dn.ReleaseDir, DataDir: values.DataDir, Identity: postgresIdentity(dn.ReleaseDir, values.DataDir, conn.HostKeyFP),
 	}, nil
+}
+
+// Use a fixed-order encoding of nonsecret fields. Credential rotation
+// should not change the identity of the database.
+func postgresIdentity(dir, dataDir, hostKey string) string {
+	identity, _ := json.Marshal([]string{dir, dataDir, hostKey})
+	return fmt.Sprintf("%x", sha256.Sum256(identity))
+}
+
+func (s *Server) dialPostgres(ctx context.Context, src instancebackup.Source) (*sshdeploy.Client, error) {
+	node, err := s.store.GetNode(ctx, src.NodeID)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := api.StoredSSHConnParams(node, s.masterKey)
+	if err != nil {
+		return nil, err
+	}
+	if postgresIdentity(src.ReleaseDir, src.DataDir, conn.HostKeyFP) != src.Identity {
+		return nil, errors.New("PostgreSQL 节点身份已变更")
+	}
+	client, observed, err := sshdeploy.Dial(ctx, conn)
+	if err != nil {
+		return nil, errors.New("无法建立 PostgreSQL 节点 SSH 连接，请检查节点、凭据和指纹")
+	}
+	if observed != conn.HostKeyFP || (conn.Jump != nil && client.JumpHostKeyFP() != conn.Jump.HostKeyFP) {
+		_ = client.Close()
+		return nil, errors.New("PostgreSQL 节点指纹已变更")
+	}
+	return client.ForPostgres(src.Database, src.DataDir), nil
+}
+
+func (s *Server) dumpPostgres(ctx context.Context, src instancebackup.Source, out io.Writer) error {
+	client, err := s.dialPostgres(ctx, src)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return client.DumpPostgres(ctx, src.ReleaseDir, src.Database, out)
 }

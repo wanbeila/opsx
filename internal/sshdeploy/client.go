@@ -70,11 +70,12 @@ type ConnParams struct {
 // Client wraps an authenticated ssh.Client with privilege elevation and
 // secret-safe execution helpers.
 type Client struct {
-	ssh           *ssh.Client
-	jumpClient    *ssh.Client
-	jumpHostKeyFP string
-	user          string
-	password      string // retained solely for sudo -S fallback; never logged or returned
+	postgresDB, postgresDataDir string
+	ssh                         *ssh.Client
+	jumpClient                  *ssh.Client
+	jumpHostKeyFP               string
+	user                        string
+	password                    string // retained solely for sudo -S fallback; never logged or returned
 }
 
 // JumpHostKeyFP returns the SHA-256 fingerprint observed for the jump host
@@ -419,6 +420,74 @@ func (c *Client) runPrivSplit(ctx context.Context, innerCmd string) (stdout, std
 		return "", "", redactError(fmt.Errorf("sshdeploy: passwordless sudo failed and no password supplied: %w", err), c.password)
 	}
 	return c.execSplit(ctx, "sudo -k -S -p '' sh -c "+shellQuote(innerCmd), strings.NewReader(c.password+"\n"))
+}
+
+// runPrivStream keeps archive bytes on stdout. Neither stderr nor remote
+// exit messages are safe to log (they can include database secrets). Drain
+// stderr without retaining it, even when the remote process is noisy.
+func (c *Client) runPrivStream(ctx context.Context, cmd string, in io.Reader, out io.Writer) error {
+	if c == nil || c.ssh == nil || out == nil {
+		return errors.New("sshdeploy: invalid stream")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// This client is dedicated to one operation. Closing the transport also
+	// unblocks session setup and reads when a peer ignores channel close.
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
+	if c.user != "root" {
+		if _, err := c.Exec(ctx, "sudo -n true", nil); err == nil {
+			cmd = "sudo -n sh -c " + shellQuote(cmd)
+		} else if ctx.Err() != nil {
+			return ctx.Err()
+		} else if c.password == "" || strings.ContainsAny(c.password, "\r\n") {
+			return errors.New("sshdeploy: passwordless sudo required")
+		} else {
+			cmd = "sudo -k -S -p '' sh -c " + shellQuote(cmd)
+			if in == nil {
+				in = strings.NewReader("")
+			}
+			in = io.MultiReader(strings.NewReader(c.password+"\n"), in)
+		}
+	}
+	sess, err := c.ssh.NewSession()
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("sshdeploy: cannot open stream")
+	}
+	defer sess.Close()
+	sess.Stdin, sess.Stderr = in, io.Discard
+	// Copy synchronously so a failed destination closes the channel immediately
+	// instead of waiting for a pg_dump blocked on the SSH window.
+	stdout, err := sess.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err = sess.Start(cmd); err == nil {
+		if _, err = io.Copy(out, stdout); err != nil {
+			_ = sess.Close()
+			_ = sess.Wait()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return redactError(err, c.password)
+		}
+		err = sess.Wait()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		var exit *ssh.ExitError
+		if errors.As(err, &exit) {
+			return fmt.Errorf("sshdeploy: PostgreSQL 操作失败，退出码 %d", exit.ExitStatus())
+		}
+		return errors.New("sshdeploy: PostgreSQL 传输中断")
+	}
+	return nil
 }
 
 // runPrivWithStdin runs innerCmd with privileged permissions while streaming
