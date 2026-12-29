@@ -420,6 +420,7 @@ func cancelTaskHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 				}
 			}
 		}
+		cancelSSHTask(id)
 		err := svc.Cancel(r.Context(), id)
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "task not found")

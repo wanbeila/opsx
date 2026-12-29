@@ -144,6 +144,7 @@ func isInsideDir(baseDir, target string) bool {
 }
 
 func (s *Server) runInstanceBackups(svc *instancebackup.Service) {
+	defer s.wg.Done()
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {

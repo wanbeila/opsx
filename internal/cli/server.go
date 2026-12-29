@@ -542,6 +542,17 @@ func newServerRunCommand() *cobra.Command {
 			defer stop()
 
 			logger := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil))
+			cleanedAdv := make([]string, 0, len(advertise))
+			for _, a := range advertise {
+				if s := strings.TrimSpace(a); s != "" {
+					cleanedAdv = append(cleanedAdv, s)
+				}
+			}
+			if len(cleanedAdv) == 0 {
+				return errors.New("--advertise 不能为空")
+			}
+			advertise = cleanedAdv
+
 			srv, err := server.New(ctx, server.Options{
 				DataDir:               dataDir,
 				Listen:                listen,
@@ -581,7 +592,7 @@ func newServerRunCommand() *cobra.Command {
 			// First startup: the users table is empty, so print the
 			// one-time initialization token and point the operator at
 			// the /init wizard to set the admin password.
-			if token := srv.InitToken(); token != "" {
+			if token := srv.InitToken(); token != "" && len(advertise) > 0 {
 				fmt.Fprintf(cmd.OutOrStdout(), "Initialization token: %s\n", token)
 				fmt.Fprintf(cmd.OutOrStdout(), "请访问 https://%s/init 完成初始化（设置管理员密码）\n", advertise[0])
 			}

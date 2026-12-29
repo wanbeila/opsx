@@ -25,6 +25,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -264,10 +265,12 @@ func BuildDeliveryDir(ctx context.Context, opts BundleOptions, dir string) (Bund
 		if reservedBundlePaths[relPath] || strings.HasPrefix(relPath, "images/") {
 			return BundleSummary{}, fmt.Errorf("deliver: rendered file %q conflicts with reserved bundle path", relPath)
 		}
+		defaultMode := os.FileMode(0o644)
 		if composeFileNames[path.Base(relPath)] {
 			composeFile = relPath
+			defaultMode = 0o600
 		}
-		mode := parseFileMode(rf.Mode, 0o644)
+		mode := parseFileMode(rf.Mode, defaultMode)
 		bf, err := writeBundleBytes(dir, relPath, []byte(rf.Content), mode)
 		if err != nil {
 			return BundleSummary{}, err
@@ -1040,6 +1043,12 @@ func redactRegistryError(err error, creds []deploy.RegistryCredential) error {
 	for _, c := range creds {
 		if c.Password != "" {
 			redacted = strings.ReplaceAll(redacted, c.Password, "***")
+		}
+		if c.Username != "" || c.Password != "" {
+			b64 := base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Password))
+			if b64 != "" {
+				redacted = strings.ReplaceAll(redacted, b64, "***")
+			}
 		}
 	}
 	if redacted == msg {

@@ -708,6 +708,15 @@ func collectOneShotSSHSecrets(creds map[string]sshOneShotCred) []string {
 		if c.Passphrase != "" {
 			out = append(out, c.Passphrase)
 		}
+		if c.JumpPassword != "" {
+			out = append(out, c.JumpPassword)
+		}
+		if c.JumpPrivateKeyPEM != "" {
+			out = append(out, c.JumpPrivateKeyPEM)
+		}
+		if c.JumpPassphrase != "" {
+			out = append(out, c.JumpPassphrase)
+		}
 	}
 	return out
 }

@@ -237,7 +237,7 @@ func TestBuildDeliveryBundleContainsScriptsComposeAndChecksums(t *testing.T) {
 	// 1. docker-compose.yml & shared/redis.conf exist with portable relative paths.
 	composeEntry, ok := entries["docker-compose.yml"]
 	require.True(t, ok, "docker-compose.yml must be present")
-	require.Equal(t, os.FileMode(0o644), composeEntry.mode)
+	require.Equal(t, os.FileMode(0o600), composeEntry.mode)
 	composeText := string(composeEntry.data)
 	require.Contains(t, composeText, "./shared/redis.conf:/etc/redis/redis.conf:ro")
 	require.Contains(t, composeText, "./shared/data:/data")

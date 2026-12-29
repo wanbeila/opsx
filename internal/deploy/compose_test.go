@@ -126,10 +126,10 @@ func TestComposeStepsSequence(t *testing.T) {
 	load := stepArgs(t, steps[1])
 	require.Equal(t, composeRelease+"/images/"+composeTar, load["path"])
 
-	// compose file → Release dir, rendered once.
+	// compose file → Release dir, rendered once (0600 because compose may carry secrets).
 	compose := stepArgs(t, steps[2])
 	require.Equal(t, composeRelease+"/docker-compose.yml", compose["path"])
-	require.Equal(t, "0644", compose["mode"])
+	require.Equal(t, "0600", compose["mode"])
 	content := compose["content"].(string)
 	require.Contains(t, content, "image: redis:7.2.5")
 	require.Contains(t, content, composeShared+"/redis.conf:/etc/redis/redis.conf:ro")

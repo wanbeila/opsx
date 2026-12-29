@@ -178,7 +178,11 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 		if err := validateRemotePath(targetPath); err != nil {
 			return wrapErr(fmt.Errorf("sshdeploy: target %q: %w", targetPath, err))
 		}
-		mode := parseOctalMode(f.Mode, 0o644)
+		defaultMode := os.FileMode(0o644)
+		if composeFileNames[path.Base(targetPath)] {
+			defaultMode = 0o600
+		}
+		mode := parseOctalMode(f.Mode, defaultMode)
 		emit("file.write:"+path.Base(targetPath), fmt.Sprintf("写入配置文件 %s", targetPath))
 		if _, err := c.UploadFile(ctx, targetPath, strings.NewReader(f.Content), "", mode); err != nil {
 			return wrapErr(fmt.Errorf("sshdeploy: write %s: %w", targetPath, err))

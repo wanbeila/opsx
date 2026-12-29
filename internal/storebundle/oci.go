@@ -199,11 +199,28 @@ func (p *OCIPuller) PullToDockerTar(
 		return "", 0, fmt.Errorf("镜像 %s 清单缺少 config 或 layers", imageRef)
 	}
 
-	// Fetch config blob.
+	// Fetch and verify config blob (digest + architecture check).
 	cfgURL := fmt.Sprintf("%s://%s/v2/%s/blobs/%s", p.scheme(), parsed.Host, parsed.Repo, manifest.Config.Digest)
 	cfgBytes, token, err := p.doRegistryGet(ctx, cfgURL, "*/*", username, password, token)
 	if err != nil {
 		return "", 0, fmt.Errorf("拉取镜像 %s config 失败: %w", imageRef, err)
+	}
+	if err := verifyDigest(manifest.Config.Digest, cfgBytes); err != nil {
+		return "", 0, fmt.Errorf("镜像 %s config 校验失败: %w", imageRef, err)
+	}
+	if targetArch != "" {
+		var imgCfg struct {
+			OS           string `json:"os"`
+			Architecture string `json:"architecture"`
+		}
+		if err := json.Unmarshal(cfgBytes, &imgCfg); err == nil {
+			if imgCfg.OS != "" && !strings.EqualFold(imgCfg.OS, "linux") {
+				return "", 0, fmt.Errorf("镜像 %s 操作系统不匹配: got %s, want linux", imageRef, imgCfg.OS)
+			}
+			if imgCfg.Architecture != "" && !strings.EqualFold(imgCfg.Architecture, targetArch) {
+				return "", 0, fmt.Errorf("镜像 %s 架构不匹配: got %s, want %s", imageRef, imgCfg.Architecture, targetArch)
+			}
+		}
 	}
 	cfgHex := trimDigestPrefix(manifest.Config.Digest)
 	cfgFilename := cfgHex + ".json"
@@ -223,15 +240,24 @@ func (p *OCIPuller) PullToDockerTar(
 	cw := &countingWriter{w: io.MultiWriter(outFile, hasher)}
 	tw := tar.NewWriter(cw)
 
-	now := time.Now().UTC()
+	// Use a deterministic tar ModTime so identical OCI layers produce identical
+	// tarball SHA-256 hashes across repeated offline exports and SSH pushes.
+	now := time.Unix(0, 0).UTC()
 	if err = writeTarBytes(tw, cfgFilename, cfgBytes, now); err != nil {
 		return "", 0, err
 	}
 
 	layerNames := make([]string, 0, len(manifest.Layers))
+	writtenLayers := make(map[string]bool, len(manifest.Layers))
 	for i, layer := range manifest.Layers {
 		layerHex := trimDigestPrefix(layer.Digest)
 		layerName := fmt.Sprintf("%s/layer.tar", layerHex)
+		layerNames = append(layerNames, layerName)
+		if writtenLayers[layerName] {
+			continue
+		}
+		writtenLayers[layerName] = true
+
 		blobURL := fmt.Sprintf("%s://%s/v2/%s/blobs/%s", p.scheme(), parsed.Host, parsed.Repo, layer.Digest)
 		resp, nextTok, berr := p.openRegistryStream(ctx, blobURL, "*/*", username, password, token)
 		if berr != nil {
@@ -239,6 +265,7 @@ func (p *OCIPuller) PullToDockerTar(
 		}
 		token = nextTok
 
+		blobHasher := sha256.New()
 		blobSize := layer.Size
 		if resp.ContentLength > 0 {
 			blobSize = resp.ContentLength
@@ -254,7 +281,7 @@ func (p *OCIPuller) PullToDockerTar(
 				resp.Body.Close()
 				return "", 0, err
 			}
-			if _, err = io.Copy(tw, resp.Body); err != nil {
+			if _, err = io.Copy(tw, io.TeeReader(resp.Body, blobHasher)); err != nil {
 				resp.Body.Close()
 				return "", 0, err
 			}
@@ -266,7 +293,7 @@ func (p *OCIPuller) PullToDockerTar(
 				resp.Body.Close()
 				return "", 0, terr
 			}
-			n, cerr := io.Copy(tmpBlob, resp.Body)
+			n, cerr := io.Copy(tmpBlob, io.TeeReader(resp.Body, blobHasher))
 			resp.Body.Close()
 			if cerr != nil {
 				tmpBlob.Close()
@@ -287,16 +314,19 @@ func (p *OCIPuller) PullToDockerTar(
 				return "", 0, err
 			}
 		}
-		layerNames = append(layerNames, layerName)
+		if err = verifyDigestHash(layer.Digest, blobHasher.Sum(nil)); err != nil {
+			return "", 0, fmt.Errorf("镜像 %s 第 %d 层校验失败: %w", imageRef, i+1, err)
+		}
 	}
 
-	dockerManifest := []map[string]any{
-		{
-			"Config":   cfgFilename,
-			"RepoTags": []string{parsed.Original},
-			"Layers":   layerNames,
-		},
+	entry := map[string]any{
+		"Config": cfgFilename,
+		"Layers": layerNames,
 	}
+	if repoTag := dockerLoadRepoTag(parsed.Original); repoTag != "" {
+		entry["RepoTags"] = []string{repoTag}
+	}
+	dockerManifest := []map[string]any{entry}
 	dmBytes, err := json.Marshal(dockerManifest)
 	if err != nil {
 		return "", 0, err
@@ -378,17 +408,7 @@ func (p *OCIPuller) openRegistryStream(ctx context.Context, rawURL, accept, user
 }
 
 func (p *OCIPuller) fetchToken(ctx context.Context, challenge, username, password string) (string, error) {
-	params := map[string]string{}
-	rest := strings.TrimSpace(challenge)
-	if idx := strings.IndexByte(rest, ' '); idx > 0 {
-		rest = strings.TrimSpace(rest[idx+1:])
-	}
-	for _, part := range strings.Split(rest, ",") {
-		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if ok {
-			params[strings.ToLower(strings.TrimSpace(k))] = strings.Trim(strings.TrimSpace(v), `"`)
-		}
-	}
+	params := parseOCIAuthChallenge(challenge)
 	realm := params["realm"]
 	if realm == "" {
 		return "", errors.New("registry auth challenge missing realm")
@@ -396,6 +416,9 @@ func (p *OCIPuller) fetchToken(ctx context.Context, challenge, username, passwor
 	u, err := url.Parse(realm)
 	if err != nil {
 		return "", err
+	}
+	if p.scheme() != "http" && !strings.EqualFold(u.Scheme, "https") && (username != "" || password != "") {
+		return "", fmt.Errorf("registry auth realm %q must use https when sending credentials", realm)
 	}
 	q := u.Query()
 	if svc := params["service"]; svc != "" {
@@ -502,4 +525,92 @@ func writeTarBytes(tw *tar.Writer, name string, data []byte, mod time.Time) erro
 	}
 	_, err := tw.Write(data)
 	return err
+}
+
+func verifyDigest(expected string, data []byte) error {
+	sum := sha256.Sum256(data)
+	return verifyDigestHash(expected, sum[:])
+}
+
+func verifyDigestHash(expected string, gotSum []byte) error {
+	alg, hexWant, ok := strings.Cut(strings.TrimSpace(expected), ":")
+	if !ok {
+		return fmt.Errorf("invalid digest format %q", expected)
+	}
+	if !strings.EqualFold(alg, "sha256") {
+		return nil // non-sha256 digest algorithms are not verified here
+	}
+	gotHex := hex.EncodeToString(gotSum)
+	if !strings.EqualFold(gotHex, hexWant) {
+		return fmt.Errorf("digest mismatch: want %s, got sha256:%s", expected, gotHex)
+	}
+	return nil
+}
+
+// dockerLoadRepoTag converts an image reference into a valid docker-load
+// RepoTags entry. Pure digest references (repo@sha256:...) are omitted because
+// `docker load` rejects digests inside RepoTags; tag+digest refs drop the digest.
+func dockerLoadRepoTag(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	if at := strings.IndexByte(ref, '@'); at >= 0 {
+		before := ref[:at]
+		// Only keep when a tag (colon after the last slash) is present before '@'.
+		lastSlash := strings.LastIndexByte(before, '/')
+		if strings.IndexByte(before[lastSlash+1:], ':') < 0 {
+			return ""
+		}
+		return before
+	}
+	return ref
+}
+
+func parseOCIAuthChallenge(header string) map[string]string {
+	out := map[string]string{}
+	rest := strings.TrimSpace(header)
+	if idx := strings.IndexByte(rest, ' '); idx > 0 {
+		rest = strings.TrimSpace(rest[idx+1:])
+	}
+	for i := 0; i < len(rest); {
+		for i < len(rest) && (rest[i] == ' ' || rest[i] == ',') {
+			i++
+		}
+		start := i
+		for i < len(rest) && rest[i] != '=' && rest[i] != ',' {
+			i++
+		}
+		if i >= len(rest) || rest[i] != '=' {
+			break
+		}
+		key := strings.ToLower(strings.TrimSpace(rest[start:i]))
+		i++
+		var val string
+		if i < len(rest) && rest[i] == '"' {
+			i++
+			var sb strings.Builder
+			for i < len(rest) && rest[i] != '"' {
+				if rest[i] == '\\' && i+1 < len(rest) {
+					i++
+				}
+				sb.WriteByte(rest[i])
+				i++
+			}
+			if i < len(rest) && rest[i] == '"' {
+				i++
+			}
+			val = sb.String()
+		} else {
+			vStart := i
+			for i < len(rest) && rest[i] != ',' {
+				i++
+			}
+			val = strings.TrimSpace(rest[vStart:i])
+		}
+		if key != "" {
+			out[key] = val
+		}
+	}
+	return out
 }

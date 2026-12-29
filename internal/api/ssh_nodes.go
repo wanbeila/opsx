@@ -659,6 +659,7 @@ func updateSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 			PrivateKeyPEM     string  `json:"private_key_pem"`
 			Passphrase        string  `json:"passphrase"`
 			ClearCredential   bool    `json:"clear_credential"`
+			ClearHostKeyFP    bool    `json:"clear_host_key_fp"`
 			HostKeyFP         string  `json:"host_key_fp"`
 			DeployRoot        string  `json:"deploy_root"`
 			JumpHost          *string `json:"jump_host"`
@@ -676,12 +677,14 @@ func updateSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 		}
 
 		cfg := existing.SSH
+		hostChanged := false
 		if strings.TrimSpace(req.Host) != "" {
 			host, err := validateSSHHost(req.Host)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
+			hostChanged = host != existing.SSH.Host
 			cfg.Host = host
 		} else if cfg.Host == "" {
 			writeError(w, http.StatusBadRequest, "host is required")
@@ -745,10 +748,14 @@ func updateSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 		}
 		cfg.DeployRoot = deployRoot
 
+		if req.ClearHostKeyFP || (hostChanged && strings.TrimSpace(req.HostKeyFP) == "") {
+			cfg.HostKeyFP = ""
+		}
 		if fp := strings.TrimSpace(req.HostKeyFP); fp != "" {
 			cfg.HostKeyFP = fp
 		}
 
+		jumpHostChanged := false
 		if req.JumpHost != nil {
 			jh := strings.TrimSpace(*req.JumpHost)
 			if jh == "" {
@@ -762,28 +769,35 @@ func updateSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 					writeError(w, http.StatusBadRequest, "invalid jump_host")
 					return
 				}
+				jumpHostChanged = jh != existing.SSH.JumpHost
 				cfg.JumpHost = jh
-				jp, jerr := validateSSHPort(req.JumpPort, cfg.JumpPort)
-				if jerr != nil {
-					writeError(w, http.StatusBadRequest, "jump_"+jerr.Error())
-					return
-				}
-				cfg.JumpPort = jp
-				ju := strings.TrimSpace(req.JumpUser)
-				if ju != "" && hasSpaceOrControl(ju) {
+			}
+		}
+		if cfg.JumpHost != "" {
+			jp, jerr := validateSSHPort(req.JumpPort, cfg.JumpPort)
+			if jerr != nil {
+				writeError(w, http.StatusBadRequest, "jump_"+jerr.Error())
+				return
+			}
+			cfg.JumpPort = jp
+			if ju := strings.TrimSpace(req.JumpUser); ju != "" {
+				if hasSpaceOrControl(ju) {
 					writeError(w, http.StatusBadRequest, "invalid jump_user")
 					return
 				}
 				cfg.JumpUser = ju
-				ja, jerr := validateSSHAuthType(req.JumpAuthType, cfg.JumpAuthType)
-				if jerr != nil {
-					writeError(w, http.StatusBadRequest, "jump_"+jerr.Error())
-					return
-				}
-				cfg.JumpAuthType = ja
-				if jfp := strings.TrimSpace(req.JumpHostKeyFP); jfp != "" {
-					cfg.JumpHostKeyFP = jfp
-				}
+			}
+			ja, jerr := validateSSHAuthType(req.JumpAuthType, cfg.JumpAuthType)
+			if jerr != nil {
+				writeError(w, http.StatusBadRequest, "jump_"+jerr.Error())
+				return
+			}
+			cfg.JumpAuthType = ja
+			if jumpHostChanged && strings.TrimSpace(req.JumpHostKeyFP) == "" {
+				cfg.JumpHostKeyFP = ""
+			}
+			if jfp := strings.TrimSpace(req.JumpHostKeyFP); jfp != "" {
+				cfg.JumpHostKeyFP = jfp
 			}
 		}
 
@@ -800,9 +814,13 @@ func updateSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 			case hasNewCred || hasNewJumpCred:
 				var payload sshSecretPayload
 				if len(existing.SSH.SecretSealed) > 0 {
-					if opened, oerr := openNodeSSHSecret(master, existing.ID, existing.SSH.SecretSealed); oerr == nil {
-						payload = opened
+					opened, oerr := openNodeSSHSecret(master, existing.ID, existing.SSH.SecretSealed)
+					if oerr != nil {
+						slog.Error("api: open existing ssh secret during partial update", "node_id", existing.ID, "error", oerr)
+						writeError(w, http.StatusInternalServerError, "failed to decrypt existing ssh credentials")
+						return
 					}
+					payload = opened
 				}
 				if hasNewCred {
 					switch authType {

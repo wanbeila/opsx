@@ -1059,6 +1059,9 @@ type sshComposeQueryRequest struct {
 	Passphrase         string `json:"passphrase"`
 	HostKeyFP          string `json:"host_key_fp"`
 	HostKeyFingerprint string `json:"host_key_fingerprint"`
+	JumpPassword       string `json:"jump_password"`
+	JumpPrivateKeyPEM  string `json:"jump_private_key_pem"`
+	JumpPassphrase     string `json:"jump_passphrase"`
 }
 
 func parseSSHComposeQuery(r *http.Request) (instance string, tail int, oneShot sshOneShotCred, err error) {
@@ -1093,6 +1096,9 @@ func parseSSHComposeQuery(r *http.Request) (instance string, tail int, oneShot s
 				Passphrase:         req.Passphrase,
 				HostKeyFP:          req.HostKeyFP,
 				HostKeyFingerprint: req.HostKeyFingerprint,
+				JumpPassword:       req.JumpPassword,
+				JumpPrivateKeyPEM:  req.JumpPrivateKeyPEM,
+				JumpPassphrase:     req.JumpPassphrase,
 			}
 		}
 	}

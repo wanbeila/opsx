@@ -337,7 +337,8 @@ func probeOCIRegistry(ctx context.Context, server, username, password string) (b
 	if resp.StatusCode == http.StatusUnauthorized {
 		challenge := resp.Header.Get("WWW-Authenticate")
 		if strings.HasPrefix(strings.ToLower(challenge), "bearer ") {
-			token, status, err := fetchBearerToken(ctx, challenge, username, password)
+			allowHTTP := strings.HasPrefix(strings.ToLower(v2URL), "http://")
+			token, status, err := fetchBearerToken(ctx, challenge, username, password, allowHTTP)
 			if err != nil {
 				return false, status, fmt.Sprintf("认证失败: %v", err)
 			}
@@ -362,7 +363,7 @@ func probeOCIRegistry(ctx context.Context, server, username, password string) (b
 	return false, resp.StatusCode, fmt.Sprintf("仓库 %s 返回状态码 %d", server, resp.StatusCode)
 }
 
-func fetchBearerToken(ctx context.Context, challenge, username, password string) (string, int, error) {
+func fetchBearerToken(ctx context.Context, challenge, username, password string, allowHTTP bool) (string, int, error) {
 	params := parseAuthChallengeParams(challenge)
 	realm := params["realm"]
 	if realm == "" {
@@ -384,6 +385,9 @@ func fetchBearerToken(ctx context.Context, challenge, username, password string)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return "", 0, err
+	}
+	if !allowHTTP && (username != "" || password != "") && !strings.EqualFold(u.Scheme, "https") {
+		return "", 0, fmt.Errorf("令牌服务地址 %q 必须使用 https 才可发送认证凭据", realm)
 	}
 	if username != "" || password != "" {
 		req.SetBasicAuth(username, password)
@@ -419,13 +423,44 @@ func parseAuthChallengeParams(header string) map[string]string {
 	if idx := strings.IndexByte(rest, ' '); idx > 0 {
 		rest = strings.TrimSpace(rest[idx+1:])
 	}
-	for _, part := range strings.Split(rest, ",") {
-		part = strings.TrimSpace(part)
-		k, v, ok := strings.Cut(part, "=")
-		if !ok {
-			continue
+	for i := 0; i < len(rest); {
+		for i < len(rest) && (rest[i] == ' ' || rest[i] == ',') {
+			i++
 		}
-		out[strings.ToLower(strings.TrimSpace(k))] = strings.Trim(strings.TrimSpace(v), `"`)
+		start := i
+		for i < len(rest) && rest[i] != '=' && rest[i] != ',' {
+			i++
+		}
+		if i >= len(rest) || rest[i] != '=' {
+			break
+		}
+		key := strings.ToLower(strings.TrimSpace(rest[start:i]))
+		i++ // skip '='
+		var val string
+		if i < len(rest) && rest[i] == '"' {
+			i++ // skip opening quote
+			var sb strings.Builder
+			for i < len(rest) && rest[i] != '"' {
+				if rest[i] == '\\' && i+1 < len(rest) {
+					i++
+				}
+				sb.WriteByte(rest[i])
+				i++
+			}
+			if i < len(rest) && rest[i] == '"' {
+				i++
+			}
+			val = sb.String()
+		} else {
+			vStart := i
+			for i < len(rest) && rest[i] != ',' {
+				i++
+			}
+			val = strings.TrimSpace(rest[vStart:i])
+		}
+		if key != "" {
+			out[key] = val
+		}
 	}
 	return out
 }

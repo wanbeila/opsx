@@ -261,34 +261,92 @@ func verifyStagedFiles(stageDir string, m Manifest) error {
 	return nil
 }
 
-// replaceData replaces DataDir/opsx.db and DataDir/tsdb/ with the verified
-// staged content. It must only be called after verifyStagedFiles passed.
+// replaceData replaces DataDir/opsx.db, DataDir/tsdb/, and DataDir/artifacts/
+// with the verified staged content using same-filesystem staging + atomic
+// rename swaps so a copy error (such as ENOSPC) never destroys live data.
 func replaceData(stageDir, dataDir string) error {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return fmt.Errorf("restore: create data dir: %w", err)
 	}
-	// Remove the old database and any stale WAL sidecars so the restored
-	// snapshot is the single source of truth.
-	for _, suffix := range []string{"", "-wal", "-shm"} {
-		p := filepath.Join(dataDir, "opsx.db"+suffix)
-		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("restore: remove %s: %w", p, err)
-		}
+
+	// 1. Copy every file onto the target filesystem first before touching live data.
+	localStage, err := os.MkdirTemp(dataDir, ".opsx-restore-stage-*")
+	if err != nil {
+		return fmt.Errorf("restore: create local staging dir: %w", err)
 	}
-	if err := copyRegularFile(filepath.Join(stageDir, "opsx.db"), filepath.Join(dataDir, "opsx.db")); err != nil {
+	defer os.RemoveAll(localStage)
+
+	newDB := filepath.Join(localStage, "opsx.db")
+	if err := copyRegularFile(filepath.Join(stageDir, "opsx.db"), newDB); err != nil {
 		return err
 	}
-	// Replace tsdb wholesale so the data directory matches the backup
-	// exactly; a backup without tsdb leaves no tsdb behind.
-	tsdbDir := filepath.Join(dataDir, "tsdb")
-	if err := os.RemoveAll(tsdbDir); err != nil {
-		return fmt.Errorf("restore: remove old tsdb: %w", err)
-	}
-	stagedTSDB := filepath.Join(stageDir, "tsdb")
-	if _, err := os.Stat(stagedTSDB); err == nil {
-		return copyTree(stagedTSDB, tsdbDir)
+
+	hasNewTSDB := false
+	newTSDB := filepath.Join(localStage, "tsdb")
+	if _, err := os.Stat(filepath.Join(stageDir, "tsdb")); err == nil {
+		if err := copyTree(filepath.Join(stageDir, "tsdb"), newTSDB); err != nil {
+			return err
+		}
+		hasNewTSDB = true
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("restore: stat staged tsdb: %w", err)
+	}
+
+	hasNewArtifacts := false
+	newArtifacts := filepath.Join(localStage, "artifacts")
+	if _, err := os.Stat(filepath.Join(stageDir, "artifacts")); err == nil {
+		if err := copyTree(filepath.Join(stageDir, "artifacts"), newArtifacts); err != nil {
+			return err
+		}
+		hasNewArtifacts = true
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("restore: stat staged artifacts: %w", err)
+	}
+
+	// 2. Swap DB atomically on the same filesystem, removing stale WAL sidecars.
+	liveDB := filepath.Join(dataDir, "opsx.db")
+	prevDB := filepath.Join(localStage, "opsx.db.prev")
+	hadPrevDB := false
+	if _, err := os.Stat(liveDB); err == nil {
+		if err := os.Rename(liveDB, prevDB); err != nil {
+			return fmt.Errorf("restore: move existing db aside: %w", err)
+		}
+		hadPrevDB = true
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		_ = os.Remove(liveDB + suffix)
+	}
+	if err := os.Rename(newDB, liveDB); err != nil {
+		if hadPrevDB {
+			_ = os.Rename(prevDB, liveDB)
+		}
+		return fmt.Errorf("restore: install restored db: %w", err)
+	}
+
+	// 3. Swap tsdb directory.
+	liveTSDB := filepath.Join(dataDir, "tsdb")
+	if _, err := os.Stat(liveTSDB); err == nil {
+		if err := os.Rename(liveTSDB, filepath.Join(localStage, "tsdb.prev")); err != nil {
+			return fmt.Errorf("restore: move old tsdb aside: %w", err)
+		}
+	}
+	if hasNewTSDB {
+		if err := os.Rename(newTSDB, liveTSDB); err != nil {
+			return fmt.Errorf("restore: install restored tsdb: %w", err)
+		}
+	}
+
+	// 4. Swap artifacts directory when present in archive.
+	if hasNewArtifacts {
+		liveArts := filepath.Join(dataDir, "artifacts")
+		if _, err := os.Stat(liveArts); err == nil {
+			if err := os.Rename(liveArts, filepath.Join(localStage, "artifacts.prev")); err != nil {
+				return fmt.Errorf("restore: move old artifacts aside: %w", err)
+			}
+		}
+		if err := os.Rename(newArtifacts, liveArts); err != nil {
+			return fmt.Errorf("restore: install restored artifacts: %w", err)
+		}
 	}
 	return nil
 }

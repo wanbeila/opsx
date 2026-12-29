@@ -21,7 +21,9 @@ package backup
 import (
 	"archive/tar"
 	"compress/gzip"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,6 +66,12 @@ func Create(opts BackupOptions) (string, error) {
 	if opts.OutputDir == "" {
 		return "", errors.New("backup: OutputDir is required")
 	}
+	if dsn := strings.TrimSpace(os.Getenv("OPSX_META_DSN")); dsn != "" {
+		low := strings.ToLower(dsn)
+		if strings.HasPrefix(low, "postgres://") || strings.HasPrefix(low, "postgresql://") {
+			return "", errors.New("backup: external PostgreSQL metadata store (OPSX_META_DSN) is configured; back up metadata with pg_dump instead of SQLite backup")
+		}
+	}
 	dbPath := filepath.Join(opts.DataDir, "opsx.db")
 	if _, err := os.Stat(dbPath); err != nil {
 		return "", fmt.Errorf("backup: stat database: %w", err)
@@ -87,11 +95,18 @@ func Create(opts BackupOptions) (string, error) {
 	entries := []FileEntry{dbEntry}
 
 	// 2. TSDB directory (optional).
-	tsdbEntries, err := collectTSDB(opts.DataDir, stageDir)
+	tsdbEntries, err := collectSubdir(opts.DataDir, stageDir, "tsdb")
 	if err != nil {
 		return "", err
 	}
 	entries = append(entries, tsdbEntries...)
+
+	// 2b. Artifacts directory (optional).
+	artEntries, err := collectSubdir(opts.DataDir, stageDir, "artifacts")
+	if err != nil {
+		return "", err
+	}
+	entries = append(entries, artEntries...)
 
 	// 3. Manifest with per-file checksums.
 	m := Manifest{
@@ -107,12 +122,18 @@ func Create(opts BackupOptions) (string, error) {
 		return "", fmt.Errorf("backup: write manifest: %w", err)
 	}
 
-	// 4. tar.gz archive.
+	// 4. tar.gz archive: keep canonical YYYYMMDD-HHmmss name, appending a
+	// short random suffix only if a same-second archive already exists.
 	if err := os.MkdirAll(opts.OutputDir, 0o755); err != nil {
 		return "", fmt.Errorf("backup: create output dir: %w", err)
 	}
-	name := fmt.Sprintf("opsx-backup-%s.tar.gz", time.Now().Format("20060102-150405"))
-	outPath := filepath.Join(opts.OutputDir, name)
+	ts := time.Now().Format("20060102-150405")
+	outPath := filepath.Join(opts.OutputDir, fmt.Sprintf("opsx-backup-%s.tar.gz", ts))
+	if _, statErr := os.Stat(outPath); statErr == nil {
+		var rnd [4]byte
+		_, _ = rand.Read(rnd[:])
+		outPath = filepath.Join(opts.OutputDir, fmt.Sprintf("opsx-backup-%s-%s.tar.gz", ts, hex.EncodeToString(rnd[:])))
+	}
 	if err := writeArchive(stageDir, outPath); err != nil {
 		os.Remove(outPath)
 		return "", err
@@ -152,18 +173,17 @@ func vacuumInto(srcPath, destPath string) error {
 	return nil
 }
 
-// collectTSDB copies DataDir/tsdb into the staging directory, preserving
+// collectSubdir copies DataDir/<subName> into the staging directory, preserving
 // paths relative to DataDir. A missing directory is skipped. Files that
-// cannot be read (locked, or removed by a running TSDB mid-walk) are logged
-// as warnings and skipped; WAL replay restores consistency after restore.
-func collectTSDB(dataDir, stageDir string) ([]FileEntry, error) {
-	srcDir := filepath.Join(dataDir, "tsdb")
+// cannot be read (locked, or removed mid-walk) are logged as warnings and skipped.
+func collectSubdir(dataDir, stageDir, subName string) ([]FileEntry, error) {
+	srcDir := filepath.Join(dataDir, subName)
 	info, err := os.Stat(srcDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("backup: stat tsdb dir: %w", err)
+		return nil, fmt.Errorf("backup: stat %s dir: %w", subName, err)
 	}
 	if !info.IsDir() {
 		return nil, fmt.Errorf("backup: %s is not a directory", srcDir)
@@ -171,7 +191,7 @@ func collectTSDB(dataDir, stageDir string) ([]FileEntry, error) {
 	var entries []FileEntry
 	walkErr := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			slog.Warn("backup: skipping unreadable tsdb path", "path", path, "error", err)
+			slog.Warn("backup: skipping unreadable path", "subdir", subName, "path", path, "error", err)
 			return nil
 		}
 		rel, err := filepath.Rel(dataDir, path)
@@ -186,12 +206,12 @@ func collectTSDB(dataDir, stageDir string) ([]FileEntry, error) {
 			return nil
 		}
 		if !d.Type().IsRegular() {
-			slog.Warn("backup: skipping non-regular tsdb file", "path", path)
+			slog.Warn("backup: skipping non-regular file", "subdir", subName, "path", path)
 			return nil
 		}
 		entry, err := copyFile(filepath.ToSlash(rel), path, dest)
 		if err != nil {
-			slog.Warn("backup: skipping unreadable tsdb file", "path", path, "error", err)
+			slog.Warn("backup: skipping unreadable file", "subdir", subName, "path", path, "error", err)
 			return nil
 		}
 		entries = append(entries, entry)

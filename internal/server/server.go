@@ -253,7 +253,11 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		return nil, fmt.Errorf("server: create master key dir: %w", err)
 	}
 
-	st, err := store.Open(ctx, filepath.Join(o.DataDir, "opsx.db"), os.Getenv("OPSX_META_DSN"))
+	metaDSN := strings.TrimSpace(o.MetaDSN)
+	if metaDSN == "" {
+		metaDSN = strings.TrimSpace(os.Getenv("OPSX_META_DSN"))
+	}
+	st, err := store.Open(ctx, filepath.Join(o.DataDir, "opsx.db"), metaDSN)
 	if err != nil {
 		return nil, err
 	}
@@ -280,6 +284,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	ev := alert.NewEvaluator(st, db, alert.NewNotifier(st), o.Logger)
 	s.OnSeriesDrop = ev.NoteSeriesDrop
+	s.wg.Add(1)
 	go s.runAlerts(ev)
 	s.tasks = task.NewService(st, taskSessionLookup{srv: s}, o.Logger, task.WithReconcileWindow(o.ReconcileWindow))
 	s.artifacts = artifact.NewService(filepath.Join(o.DataDir, "artifacts"), st)
@@ -458,6 +463,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	agentUpgrade := api.NewAgentUpgrader(time.Now, o.AgentStage)
 	agentUpgrade.SetStoreAndDispatcher(st, s.dispatchAgentUpgrade)
 	instBackups := s.newInstanceBackupService()
+	s.wg.Add(1)
 	go s.runInstanceBackups(instBackups)
 	s.portForwards = api.NewPortForwardManager(taskSessionLookup{srv: s})
 	s.sshTunnels = sshtunnel.NewManager(s.localDialAddr)
@@ -745,7 +751,15 @@ func (s *Server) leaseLoop() {
 				}
 				continue
 			}
+			wasLeader := s.leader.Load()
 			s.leader.Store(leader)
+			if !wasLeader && leader {
+				if nTasks, nDeps, rerr := s.store.RecoverOrphanSSHTasks(s.ctx, now); rerr != nil {
+					s.logger.Warn("server: recover orphan ssh tasks on leadership acquire", "err", rerr)
+				} else if nTasks > 0 || nDeps > 0 {
+					s.logger.Warn("server: recovered orphan ssh tasks on leadership acquire", "tasks", nTasks, "deployments", nDeps)
+				}
+			}
 		}
 	}
 }
@@ -812,6 +826,7 @@ func (s *Server) InitToken() string {
 // The interval is read each round from settings key alert_interval (seconds,
 // minimum 15) and defaults to 30.
 func (s *Server) runAlerts(ev *alert.Evaluator) {
+	defer s.wg.Done()
 	timer := time.NewTimer(s.alertInterval())
 	defer timer.Stop()
 	for {
@@ -829,7 +844,10 @@ func (s *Server) runAlerts(ev *alert.Evaluator) {
 
 func (s *Server) alertInterval() time.Duration {
 	const fallback = 30 * time.Second
-	raw, err := s.store.GetSetting(context.Background(), "alert_interval")
+	if s.ctx.Err() != nil {
+		return fallback
+	}
+	raw, err := s.store.GetSetting(s.ctx, "alert_interval")
 	if err != nil || raw == "" {
 		return fallback
 	}
@@ -926,12 +944,18 @@ func (s *Server) Close() error {
 		s.sshTunnels.Close()
 	}
 	s.sessions.closeAll()
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if httpSrv != nil {
-		httpSrv.Close()
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			_ = httpSrv.Close()
+		}
 	}
 	if agentHTTPSrv != nil {
-		agentHTTPSrv.Close()
+		if err := agentHTTPSrv.Shutdown(shutCtx); err != nil {
+			_ = agentHTTPSrv.Close()
+		}
 	}
+	shutCancel()
 	s.wg.Wait()
 	var leaseErr error
 	if s.leaseDB != nil {

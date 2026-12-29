@@ -209,7 +209,7 @@ type deployPackage struct {
 // package.deploy audit entry directly.
 func deployHandler(svc *task.Service, st *store.Store, arts *artifact.Service, key seal.Key) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		raw, err := io.ReadAll(r.Body)
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
@@ -1707,12 +1707,32 @@ func (e *sshTaskEventEmitter) emit(ctx context.Context, evType, stepID, msg stri
 	}
 }
 
+var sshTaskCancels sync.Map // map[string]context.CancelFunc
+
+// cancelSSHTask cancels an in-flight SSH deploy task if one is running.
+func cancelSSHTask(taskID string) bool {
+	if v, ok := sshTaskCancels.Load(taskID); ok {
+		if fn, ok := v.(context.CancelFunc); ok {
+			fn()
+			return true
+		}
+	}
+	return false
+}
+
 func runSSHDeployTask(st *store.Store, job sshDeployJob) {
 	bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-	defer cancel()
+	sshTaskCancels.Store(job.taskID, cancel)
+	defer func() {
+		sshTaskCancels.Delete(job.taskID)
+		cancel()
+	}()
 
 	emitter := &sshTaskEventEmitter{st: st, taskID: job.taskID, secrets: job.secrets}
 	failTask := func(stepID, stepErr, summary string) {
+		if errors.Is(bgCtx.Err(), context.Canceled) {
+			return
+		}
 		if stepID != "" {
 			emitter.emit(bgCtx, "step_failed", stepID, stepErr, 1)
 		}
@@ -1816,6 +1836,9 @@ func runSSHDeployTask(st *store.Store, job sshDeployJob) {
 		}
 	}
 
+	if errors.Is(bgCtx.Err(), context.Canceled) {
+		return
+	}
 	emitter.emit(bgCtx, task.EventTaskSucceeded, "", fmt.Sprintf("实例 %s 已通过 SSH 成功部署", job.instance), 0)
 	if err := st.UpdateTaskStatus(bgCtx, job.taskID, store.TaskStatusSucceeded, time.Now()); err != nil {
 		slog.Error("api: mark ssh deploy task succeeded", "task_id", job.taskID, "error", err)

@@ -167,13 +167,15 @@ func BuildComposeSteps(pkg *pkgformat.Package, lock *pkgformat.Lock, templates m
 		if !ok {
 			return nil, nil, fmt.Errorf("deploy: files[%d]: template %q not provided", i, f.Template)
 		}
+		mode := "0644"
 		if f.Dest == composeDest {
+			mode = "0600"
 			content, err = injectComposeLimits(content, res)
 			if err != nil {
 				return nil, nil, err
 			}
 		}
-		if err := sb.writeFile("file.write:"+f.Dest, resolveDest(layout, f.Dest), content, "0644"); err != nil {
+		if err := sb.writeFile("file.write:"+f.Dest, resolveDest(layout, f.Dest), content, mode); err != nil {
 			return nil, nil, err
 		}
 	}
