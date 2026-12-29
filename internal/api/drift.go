@@ -137,6 +137,10 @@ func overwriteDriftHandler(svc *drift.Service, deps *deployment.Service, st *sto
 		if dep, err := st.GetDeployment(r.Context(), rec.DeploymentID); err == nil {
 			r = requestInEnvironment(r, dep.Environment)
 		}
+		if !isDeliveryModeAllowed(r.Context(), st, "direct") {
+			writeError(w, http.StatusForbidden, "direct delivery is disabled by control-plane delivery policy")
+			return
+		}
 		ctx, ok := authorizeChange(w, r, st, gate, "deployment", rec.DeploymentID)
 		if !ok {
 			return

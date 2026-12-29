@@ -926,6 +926,10 @@ type fakeSSHDeployClient struct {
 
 func (f *fakeSSHDeployClient) Close() error { return nil }
 
+func (f *fakeSSHDeployClient) RunPriv(_ context.Context, _ string) (string, error) {
+	return "", nil
+}
+
 func (f *fakeSSHDeployClient) Probe(_ context.Context, items []pkgformat.PreflightItem) ([]sshdeploy.PreflightResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1516,7 +1520,10 @@ func TestSSHDeploymentLifecycleActionsRollbackAndSync(t *testing.T) {
 	require.Empty(t, dn.PreviousVersion)
 	require.Equal(t, store.DeploymentNodeStatusRolledBack, dn.Status)
 
-	// 5. Uninstall action tears down stack and deletes empty deployment.
+	// 5. Uninstall action requires deployment.delete approval when enabled, and tears down stack once allowed.
+	wAppr := postTask(t, h, sess, "/api/v1/deployments/"+dep.ID+"/actions", map[string]any{"action": "uninstall", "remove_volumes": true})
+	require.Equal(t, http.StatusAccepted, wAppr.Code, wAppr.Body.String())
+	require.NoError(t, st.PutSetting(ctx, store.ApprovalOperationsSetting, ""))
 	wUninst := postTask(t, h, sess, "/api/v1/deployments/"+dep.ID+"/actions", map[string]any{"action": "uninstall", "remove_volumes": true})
 	require.Equal(t, http.StatusOK, wUninst.Code, wUninst.Body.String())
 	_, err = st.GetDeployment(ctx, dep.ID)

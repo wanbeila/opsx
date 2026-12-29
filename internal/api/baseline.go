@@ -205,13 +205,17 @@ func baselineParamsHandler(svc *task.Service, st *store.Store) http.HandlerFunc 
 			writeError(w, http.StatusBadRequest, "node_id is required")
 			return
 		}
-		if _, err := st.GetNode(r.Context(), nodeID); err != nil {
+		node, err := st.GetNode(r.Context(), nodeID)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "node not found")
 				return
 			}
 			slog.Error("api: get node for baseline params", "node_id", nodeID, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if !hideOutOfScope(w, r, st, node.Group) {
 			return
 		}
 		rec, p, err := loadBaselinePackage(r.Context(), st)

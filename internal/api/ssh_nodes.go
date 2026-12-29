@@ -1305,10 +1305,11 @@ func installAgentHandler(
 }
 
 // uninstallAgentHandler serves POST /api/v1/nodes/{id}/uninstall-agent:
-// dispatches the agent.uninstall task step, revokes the node cert serial if
+// dispatches the agent.uninstall task step (falling back to SSH when the agent
+// is offline and SSH config is present), revokes the node cert serial if
 // present, and either downgrades the node to access_mode="ssh" (preserving
 // node.ID), deletes the node (when delete_node=true), or marks it stopped.
-func uninstallAgentHandler(st *store.Store, tasks *task.Service) http.HandlerFunc {
+func uninstallAgentHandler(st *store.Store, tasks *task.Service, master seal.Key) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
 		n, err := st.GetNode(r.Context(), id)
@@ -1326,16 +1327,22 @@ func uninstallAgentHandler(st *store.Store, tasks *task.Service) http.HandlerFun
 		}
 
 		var req struct {
-			Purge      bool `json:"purge"`
-			DeleteNode bool `json:"delete_node"`
+			Purge          bool           `json:"purge"`
+			DeleteNode     bool           `json:"delete_node"`
+			Force          bool           `json:"force"`
+			SSHCredentials sshOneShotCred `json:"ssh_credentials"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
 
-		var taskID string
-		if tasks != nil {
+		var (
+			taskID       string
+			sshFallback  bool
+			remoteFailed error
+		)
+		if tasks != nil && n.Status == store.StatusOnline {
 			stepArgs, _ := json.Marshal(map[string]any{
 				"purge":         req.Purge,
 				"delay_seconds": 2,
@@ -1349,15 +1356,51 @@ func uninstallAgentHandler(st *store.Store, tasks *task.Service) http.HandlerFun
 			}}
 			createdTask, taskErr := tasks.Create(r.Context(), n.ID, "agent-uninstall", steps)
 			if taskErr != nil {
-				if errors.Is(taskErr, store.ErrTaskLocked) && n.Status == store.StatusOnline {
+				if errors.Is(taskErr, store.ErrTaskLocked) {
 					writeError(w, http.StatusConflict, "node already has an active uninstall task")
 					return
 				}
-				// Tolerate offline agent or non-fatal dispatch errors while proceeding
-				// with control-plane mode transition / cleanup.
+				remoteFailed = taskErr
 				slog.Warn("api: create agent.uninstall task failed", "node_id", n.ID, "error", taskErr)
 			} else {
 				taskID = createdTask.ID
+			}
+		}
+
+		// When the agent is offline (or task dispatch failed) and SSH config
+		// exists, fall back to SSH-based uninstall so the remote service is
+		// actually removed rather than silently leaving opsx-agent running.
+		if taskID == "" && n.SSH.Host != "" {
+			conn, secrets, _, cerr := resolveSSHConnParams(n, master, req.SSHCredentials)
+			if cerr != nil {
+				remoteFailed = cerr
+			} else {
+				dialCtx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+				client, _, derr := sshDeployDialFn(dialCtx, conn)
+				if derr != nil {
+					cancel()
+					remoteFailed = errors.New(scrubSecretsFromMessage(derr.Error(), secrets...))
+				} else {
+					uninstallCmd := buildSSHAgentUninstallCmd(req.Purge)
+					out, rerr := client.RunPriv(dialCtx, uninstallCmd)
+					_ = client.Close()
+					cancel()
+					if rerr != nil {
+						remoteFailed = fmt.Errorf("%s (%s)", scrubSecretsFromMessage(rerr.Error(), secrets...), strings.TrimSpace(scrubSecretsFromMessage(out, secrets...)))
+					} else {
+						sshFallback = true
+						remoteFailed = nil
+					}
+				}
+			}
+			if remoteFailed != nil && !req.Force {
+				writeNodeSSHAudit(r, st, "node.agent_uninstall", n.ID, "failed", map[string]any{
+					"purge":       req.Purge,
+					"delete_node": req.DeleteNode,
+					"error":       remoteFailed.Error(),
+				})
+				writeError(w, http.StatusBadGateway, "agent offline and SSH uninstall fallback failed (pass force=true to revoke on control plane only): "+remoteFailed.Error())
+				return
 			}
 		}
 
@@ -1401,14 +1444,17 @@ func uninstallAgentHandler(st *store.Store, tasks *task.Service) http.HandlerFun
 			"purge":               req.Purge,
 			"delete_node":         req.DeleteNode,
 			"task_id":             taskID,
+			"ssh_fallback":        sshFallback,
+			"force":               req.Force,
 			"new_access_mode":     newAccessMode,
 			"new_status":          newStatus,
 			"revoked_cert_serial": revokedCert != "",
 		})
 
 		resp := map[string]any{
-			"task_id": taskID,
-			"deleted": req.DeleteNode,
+			"task_id":      taskID,
+			"ssh_fallback": sshFallback,
+			"deleted":      req.DeleteNode,
 		}
 		if !req.DeleteNode {
 			if updated, err := st.GetNode(r.Context(), n.ID); err == nil {
@@ -1417,4 +1463,15 @@ func uninstallAgentHandler(st *store.Store, tasks *task.Service) http.HandlerFun
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}
+}
+
+// buildSSHAgentUninstallCmd builds an idempotent shell command to uninstall
+// opsx-agent over SSH when the agent session is offline. When purge is true it
+// removes only agent-owned state/config so co-located control-plane data is
+// never touched.
+func buildSSHAgentUninstallCmd(purge bool) string {
+	if purge {
+		return `if [ -x /opt/opsx/bin/opsx-agent ]; then /opt/opsx/bin/opsx-agent uninstall --purge-data --yes; else systemctl stop opsx-agent >/dev/null 2>&1 || true; systemctl disable opsx-agent >/dev/null 2>&1 || true; rm -f /etc/systemd/system/opsx-agent.service /opt/opsx/bin/opsx-agent; systemctl daemon-reload >/dev/null 2>&1 || true; rm -rf /var/lib/opsx/agent /etc/opsx/agent /etc/opsx/agent.yaml /etc/opsx/policy.yaml /etc/opsx/pki; fi`
+	}
+	return `if [ -x /opt/opsx/bin/opsx-agent ]; then /opt/opsx/bin/opsx-agent uninstall --yes; else systemctl stop opsx-agent >/dev/null 2>&1 || true; systemctl disable opsx-agent >/dev/null 2>&1 || true; rm -f /etc/systemd/system/opsx-agent.service /opt/opsx/bin/opsx-agent; systemctl daemon-reload >/dev/null 2>&1 || true; fi`
 }

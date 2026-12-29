@@ -354,6 +354,10 @@ func applyConfigGroupHandler(svc *config.Service, depSvc *deployment.Service, st
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		if !isDeliveryModeAllowed(r.Context(), st, "direct") {
+			writeError(w, http.StatusForbidden, "direct delivery is disabled by control-plane delivery policy")
+			return
+		}
 		ctx, ok := authorizeChange(w, r, st, depSvc.CheckChange, "config_group", name)
 		if !ok {
 			return

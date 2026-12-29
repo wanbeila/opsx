@@ -27,6 +27,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 )
@@ -229,22 +230,45 @@ func createTaskHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 
 // listTasksHandler serves GET /api/v1/tasks. The optional node_id and
 // status query parameters filter the list by exact match; without them
-// every task is returned, newest first. When no task service is
+// every in-scope task is returned, newest first. When no task service is
 // configured the endpoint reports 501.
-func listTasksHandler(svc *task.Service) http.HandlerFunc {
+func listTasksHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "task service not configured")
 			return
 		}
-		tasks, err := svc.List(r.Context(), r.URL.Query().Get("node_id"), r.URL.Query().Get("status"))
+		nodeID := r.URL.Query().Get("node_id")
+		if nodeID != "" && st != nil {
+			if n, err := st.GetNode(r.Context(), nodeID); err == nil {
+				if !hideOutOfScope(w, r, st, n.Group) {
+					return
+				}
+			}
+		}
+		tasks, err := svc.List(r.Context(), nodeID, r.URL.Query().Get("status"))
 		if err != nil {
 			slog.Error("api: list tasks", "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
+		role, scope, hasScope := userScopeFromRequest(r, st)
+		nodeGroups := map[string]string{}
+		if hasScope && st != nil {
+			if nodes, lerr := st.ListNodes(r.Context()); lerr == nil {
+				for _, n := range nodes {
+					nodeGroups[n.ID] = n.Group
+				}
+			}
+		}
 		views := make([]taskView, 0, len(tasks))
 		for _, t := range tasks {
+			if hasScope {
+				grp, ok := nodeGroups[t.NodeID]
+				if !ok || !authz.ScopeAllows(role, scope, authz.Resource{Group: grp}) {
+					continue
+				}
+			}
 			view, err := newTaskView(t)
 			if err != nil {
 				slog.Error("api: decode task spec", "task_id", t.ID, "error", err)
@@ -257,10 +281,44 @@ func listTasksHandler(svc *task.Service) http.HandlerFunc {
 	}
 }
 
+// userScopeFromRequest returns the caller's role and group scope when it
+// restricts node visibility. Unscoped users and admins return ("", zero, false).
+func userScopeFromRequest(r *http.Request, st *store.Store) (string, authz.Scope, bool) {
+	if st == nil {
+		return "", authz.Scope{}, false
+	}
+	sess := SessionFromContext(r.Context())
+	if sess == nil {
+		return "", authz.Scope{}, false
+	}
+	u, err := st.GetUser(r.Context(), sess.Username)
+	if err != nil || u.Role == "admin" || len(u.Scope.Groups) == 0 {
+		return "", authz.Scope{}, false
+	}
+	return u.Role, u.Scope, true
+}
+
+// taskNodeInScope checks whether the task's node is visible to the caller's
+// group scope. Out-of-scope nodes are hidden as 404 via hideOutOfScope.
+func taskNodeInScope(w http.ResponseWriter, r *http.Request, st *store.Store, nodeID string) bool {
+	if st == nil {
+		return true
+	}
+	if _, _, restricted := userScopeFromRequest(r, st); !restricted {
+		return true
+	}
+	n, err := st.GetNode(r.Context(), nodeID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "task not found")
+		return false
+	}
+	return hideOutOfScope(w, r, st, n.Group)
+}
+
 // getTaskHandler serves GET /api/v1/tasks/{id}: the task together with
 // its events in ascending seq order. Unknown ids yield 404. When no task
 // service is configured the endpoint reports 501.
-func getTaskHandler(svc *task.Service) http.HandlerFunc {
+func getTaskHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "task service not configured")
@@ -275,6 +333,9 @@ func getTaskHandler(svc *task.Service) http.HandlerFunc {
 		if err != nil {
 			slog.Error("api: get task", "id", id, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if !taskNodeInScope(w, r, st, t.NodeID) {
 			return
 		}
 		view, err := newTaskView(t)
@@ -345,13 +406,20 @@ func redactDriftResult(raw []byte) []byte {
 //
 // The AuditLog middleware already records task.cancel for this route;
 // the handler must not write an audit entry itself.
-func cancelTaskHandler(svc *task.Service) http.HandlerFunc {
+func cancelTaskHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "task service not configured")
 			return
 		}
 		id := chi.URLParam(r, "id")
+		if st != nil {
+			if t, _, gerr := svc.Get(r.Context(), id); gerr == nil {
+				if !taskNodeInScope(w, r, st, t.NodeID) {
+					return
+				}
+			}
+		}
 		err := svc.Cancel(r.Context(), id)
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "task not found")

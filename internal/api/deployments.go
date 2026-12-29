@@ -1383,6 +1383,10 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 			writeError(w, http.StatusBadRequest, "action must be one of start, stop, restart, uninstall")
 			return
 		}
+		if !isDeliveryModeAllowed(r.Context(), st, "direct") {
+			writeError(w, http.StatusForbidden, "direct deployment lifecycle actions are disabled by control-plane delivery policy")
+			return
+		}
 
 		id := chi.URLParam(r, "id")
 		rec, err := st.GetDeployment(r.Context(), id)
@@ -1394,6 +1398,19 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 			slog.Error("api: get deployment for action", "id", id, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
+		}
+		r = requestInEnvironment(r, rec.Environment)
+		var checkChange func(context.Context) error
+		if svc != nil {
+			checkChange = svc.CheckChange
+		}
+		if _, ok := authorizeChange(w, r, st, checkChange, "deployment", id); !ok {
+			return
+		}
+		if action == "uninstall" {
+			if !requireReadyApproval(w, r, st, "deployment.delete", r.URL.Path) {
+				return
+			}
 		}
 		allNodes, err := st.ListDeploymentNodes(r.Context(), id)
 		if err != nil {

@@ -83,6 +83,7 @@ func (c sshOneShotCred) toCreds() sshOneShotCreds {
 // logs handlers can be exercised with fake SSH backends in unit tests.
 type sshDeployClient interface {
 	Close() error
+	RunPriv(ctx context.Context, cmd string) (string, error)
 	Probe(ctx context.Context, items []pkgformat.PreflightItem) ([]sshdeploy.PreflightResult, error)
 	DeployCompose(ctx context.Context, in sshdeploy.DeployInput) error
 	ComposeStatus(ctx context.Context, instanceDir string) ([]sshdeploy.ContainerStatus, error)

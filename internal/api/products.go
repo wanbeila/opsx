@@ -337,6 +337,10 @@ func installProductHandler(svc *product.Service, st *store.Store) http.HandlerFu
 		if envName == "" {
 			envName = "default"
 		}
+		if !isDeliveryModeAllowed(r.Context(), st, "direct") {
+			writeError(w, http.StatusForbidden, "direct delivery is disabled by control-plane delivery policy")
+			return
+		}
 		r = requestInEnvironment(r, envName)
 		ctx, ok := authorizeChange(w, r, st, svc.CheckChange, "product", "")
 		if !ok {

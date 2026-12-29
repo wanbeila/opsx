@@ -513,6 +513,13 @@ func authenticateStoreSubmitter(r *http.Request, st *store.Store, sessionAction 
 	if err != nil || sess == nil {
 		return "", false, http.StatusUnauthorized, "unauthorized"
 	}
+	if auth.SessionIdleTimeout > 0 && time.Since(sess.LastActiveAt) > auth.SessionIdleTimeout {
+		return "", false, http.StatusUnauthorized, "unauthorized"
+	}
+	if sess.Purpose == "enroll" {
+		return "", false, http.StatusForbidden, "totp enrollment required"
+	}
+	_ = sess.Touch(r.Context(), st)
 	if requireCSRF {
 		var cookieValue string
 		if csrfCookie, cerr := r.Cookie(auth.CSRFCookieName); cerr == nil {

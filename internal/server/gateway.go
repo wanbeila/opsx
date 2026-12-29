@@ -73,13 +73,20 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "node revoked", http.StatusForbidden)
 		return
 	}
-	if _, err := s.store.GetNode(ctx, nodeID); err != nil {
+	node, err := s.store.GetNode(ctx, nodeID)
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			http.Error(w, "node revoked", http.StatusForbidden)
 			return
 		}
 		s.logger.Error("server: get node", "node", nodeID, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	// Reject certificates belonging to nodes downgraded to SSH agentless mode
+	// or whose recorded certificate serial was cleared/rotated on uninstall.
+	if node.AccessMode == store.AccessModeSSH || node.CertSerial == "" || node.CertSerial != cert.SerialNumber.String() {
+		http.Error(w, "node revoked", http.StatusForbidden)
 		return
 	}
 
@@ -261,6 +268,9 @@ func (s *Server) sweepOrphanedOnline() {
 	now := time.Now()
 	limit := s.offlineAfter()
 	for _, n := range nodes {
+		if n.AccessMode == store.AccessModeSSH {
+			continue
+		}
 		if n.Status != store.StatusOnline {
 			continue
 		}
@@ -273,7 +283,7 @@ func (s *Server) sweepOrphanedOnline() {
 			continue
 		}
 		cur, err := s.store.GetNode(ctx, n.ID)
-		stale := err == nil && cur.Status == store.StatusOnline && (cur.LastSeen == nil || now.Sub(*cur.LastSeen) > limit)
+		stale := err == nil && cur.AccessMode != store.AccessModeSSH && cur.Status == store.StatusOnline && (cur.LastSeen == nil || now.Sub(*cur.LastSeen) > limit)
 		if !stale {
 			s.statusMu.Unlock()
 			continue
