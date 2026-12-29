@@ -78,6 +78,8 @@ type Service struct {
 	// and removed once a task reaches a terminal status.
 	secretsMu   sync.Mutex
 	taskSecrets map[string][]string
+
+	localCancels sync.Map // task ID -> context.CancelFunc
 }
 
 // NewService creates a task service. A nil logger falls back to
@@ -262,12 +264,23 @@ func (s *Service) IngestEvents(nodeID string, evs []*agentv1.TaskEvent) error {
 	return nil
 }
 
+// RegisterLocalCancel lets a control-plane worker stop its operation before
+// it releases the instance lock. Register before publishing the task row.
+func (s *Service) RegisterLocalCancel(id string, cancel context.CancelFunc) func() {
+	s.localCancels.Store(id, cancel)
+	return func() { s.localCancels.Delete(id) }
+}
+
 // Cancel cancels a task. When the node is online the agent is asked to
 // cancel via CancelTask and the task's task_cancelled event sets the final
 // status; when offline the status is set to cancelled directly (the agent
 // may still finish, but idempotency keys protect re-execution). Cancelling
 // an already terminal task is a no-op.
 func (s *Service) Cancel(ctx context.Context, taskID string) error {
+	if cancel, ok := s.localCancels.Load(taskID); ok {
+		cancel.(context.CancelFunc)()
+		return nil
+	}
 	t, err := s.store.GetTask(ctx, taskID)
 	if err != nil {
 		return err

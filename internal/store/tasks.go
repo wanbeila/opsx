@@ -86,6 +86,15 @@ func (s *Store) CreateTask(ctx context.Context, t Task) error {
 	}
 	defer tx.Rollback()
 
+	// PostgreSQL can run concurrent transactions on different connections.
+	// Serialize check-and-insert per node, including node-wide requests.
+	// SQLite already uses a single connection.
+	if _, pg := s.db.Driver().(pgDialectDriver); pg {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", "opsx-task:"+t.NodeID); err != nil {
+			return fmt.Errorf("store: lock task node %q: %w", t.NodeID, err)
+		}
+	}
+
 	var active int
 	if err := tx.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM tasks

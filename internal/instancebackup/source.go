@@ -24,7 +24,7 @@ import (
 // Source carries the pinned identity and the current Compose directory.
 // SSH credentials never leave the server's connection setup.
 type Source struct {
-	DeploymentID, NodeID, PackageID, Database, ReleaseDir, DataDir, Identity string
+	DeploymentID, NodeID, PackageID, Database, ReleaseDir, DataDir, Identity, Environment string
 }
 
 var ErrForbidden = errors.New("无权访问该备份来源")

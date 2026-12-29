@@ -4256,7 +4256,7 @@ const openAPISpec = `{
     "/api/v1/instance-backups/{id}/verify": {
       "post": {
         "tags": ["instance-backups"],
-        "summary": "在临时目录校验实例备份",
+        "summary": "校验实例备份文件完整性",
         "operationId": "verifyInstanceBackup",
         "security": [{ "sessionCookie": [], "csrfToken": [] }],
         "responses": {

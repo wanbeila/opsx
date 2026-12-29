@@ -115,7 +115,7 @@ func (s *Server) resolvePostgresBackupSource(ctx context.Context, id string) (in
 		return zero, err
 	}
 	return instancebackup.Source{
-		DeploymentID: dep.ID, NodeID: node.ID, PackageID: dep.PackageID, Database: values.Database,
+		DeploymentID: dep.ID, Environment: dep.Environment, NodeID: node.ID, PackageID: dep.PackageID, Database: values.Database,
 		ReleaseDir: dn.ReleaseDir, DataDir: values.DataDir, Identity: postgresIdentity(dn.ReleaseDir, values.DataDir, conn.HostKeyFP),
 	}, nil
 }

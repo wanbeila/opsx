@@ -88,6 +88,10 @@ type Backup struct {
 // written. The service hashes the file again and rejects a mismatch.
 // SameDisk reports whether the destination sits on the data disk.
 type Options struct {
+	// LeaderContext returns the current leadership term, or nil on a standby.
+	LeaderContext func() context.Context
+	// RegisterCancel connects a local task to the task cancellation API.
+	RegisterCancel func(string, context.CancelFunc) func()
 	// CheckDump must parse the entire saved archive without executing its SQL.
 	CheckDump       func(context.Context, Source, io.Reader) error
 	Dump            func(context.Context, Source, io.Writer) error
@@ -98,46 +102,47 @@ type Options struct {
 	WriteDeployment func(ctx context.Context, deployment, dest string) (declaredSHA string, err error)
 	SameDisk        func(dest string) bool
 	InstanceDir     func(deployment string) string
-	VerifyRoot      string
 	S3Key           string
 	S3Secret        string
 }
 
 // Service stores schedules and runs them.
 type Service struct {
-	checkDump   func(context.Context, Source, io.Reader) error
-	dump        func(context.Context, Source, io.Writer) error
-	archiveRoot string
-	resolve     func(context.Context, string) (Source, error)
-	st          *store.Store
-	db          *sql.DB
-	pkg         func(string) (*pkgformat.Package, error)
-	write       func(string) (string, error)
-	writeDep    func(context.Context, string, string) (string, error)
-	sameDisk    func(dest string) bool
-	instanceDir func(deployment string) string
-	verifyRoot  string
-	s3Key       string
-	s3Secret    string
+	leaderContext  func() context.Context
+	registerCancel func(string, context.CancelFunc) func()
+	checkDump      func(context.Context, Source, io.Reader) error
+	dump           func(context.Context, Source, io.Writer) error
+	archiveRoot    string
+	resolve        func(context.Context, string) (Source, error)
+	st             *store.Store
+	db             *sql.DB
+	pkg            func(string) (*pkgformat.Package, error)
+	write          func(string) (string, error)
+	writeDep       func(context.Context, string, string) (string, error)
+	sameDisk       func(dest string) bool
+	instanceDir    func(deployment string) string
+	s3Key          string
+	s3Secret       string
 }
 
 // New binds the service to the control-plane store.
 func New(st *store.Store, opts Options) *Service {
 	return &Service{
-		resolve:     opts.Resolve,
-		checkDump:   opts.CheckDump,
-		dump:        opts.Dump,
-		archiveRoot: opts.ArchiveRoot,
-		st:          st,
-		db:          st.DB(),
-		pkg:         opts.Package,
-		write:       opts.Write,
-		writeDep:    opts.WriteDeployment,
-		sameDisk:    opts.SameDisk,
-		instanceDir: opts.InstanceDir,
-		verifyRoot:  opts.VerifyRoot,
-		s3Key:       opts.S3Key,
-		s3Secret:    opts.S3Secret,
+		leaderContext:  opts.LeaderContext,
+		registerCancel: opts.RegisterCancel,
+		resolve:        opts.Resolve,
+		checkDump:      opts.CheckDump,
+		dump:           opts.Dump,
+		archiveRoot:    opts.ArchiveRoot,
+		st:             st,
+		db:             st.DB(),
+		pkg:            opts.Package,
+		write:          opts.Write,
+		writeDep:       opts.WriteDeployment,
+		sameDisk:       opts.SameDisk,
+		instanceDir:    opts.InstanceDir,
+		s3Key:          opts.S3Key,
+		s3Secret:       opts.S3Secret,
 	}
 }
 
@@ -244,12 +249,34 @@ func (s *Service) Run(ctx context.Context, scheduleID string, now time.Time) (Ba
 	if err != nil {
 		return Backup{}, err
 	}
+	return s.runSchedule(ctx, sch, now, false)
+}
+
+func (s *Service) runSchedule(ctx context.Context, sch Schedule, now time.Time, scheduled bool) (Backup, error) {
 	if s.resolve != nil {
 		src, err := s.resolveSchedule(ctx, sch)
 		if err != nil {
 			return Backup{}, err
 		}
-		return s.runPostgres(ctx, sch, src, now)
+		var b Backup
+		err = s.withInstanceTask(ctx, src, func(ctx context.Context) error {
+			current, err := s.load(ctx, sch.ID)
+			if err != nil {
+				return err
+			}
+			if current != sch {
+				return errors.New("备份计划已变更，请重试")
+			}
+			// A manual run may have finished since the scheduler first checked.
+			if scheduled {
+				if due, err := s.due(ctx, sch, now); err != nil || !due {
+					return err
+				}
+			}
+			b, err = s.runLocked(ctx, sch, src, now, "")
+			return err
+		})
+		return b, err
 	}
 	if unsafeScheduleID(sch.ID) {
 		return Backup{}, errors.New("调度 ID 不能包含路径")
@@ -305,18 +332,21 @@ func (s *Service) Run(ctx context.Context, scheduleID string, now time.Time) (Ba
 		ID: id, ScheduleID: sch.ID, Path: path, SHA256: got, CreatedAt: now.UTC(),
 		Kind: KindMetadata, DestKind: sch.Dest.Kind, SizeBytes: int64(len(data)),
 	}
+	// Only the writer still has the original S3 endpoint. Do not resolve a
+	// historic object against a later revision of the schedule.
+	if sch.Verify && b.DestKind == "s3" {
+		stored, err := NewS3(sch.Dest.Endpoint, s.s3Key, s.s3Secret).Get(ctx, b.Path)
+		if err != nil {
+			return Backup{}, err
+		}
+		if sha256.Sum256(stored) != sum {
+			return Backup{}, errors.New("备份校验失败")
+		}
+	}
 	if err := s.insertBackup(ctx, b); err != nil {
 		return Backup{}, err
 	}
-	if err := s.prune(ctx, sch.ID, sch.Keep); err != nil {
-		return Backup{}, err
-	}
-	if sch.Verify {
-		if err := s.Verify(ctx, id); err != nil {
-			return b, err
-		}
-	}
-	return b, nil
+	return b, s.pruneMetadata(ctx, b, sch.Keep)
 }
 
 func (s *Service) writeArchive(ctx context.Context, deployment, dest string) (string, error) {
@@ -441,34 +471,6 @@ func (s *Service) GetBackup(ctx context.Context, backupID string) (Backup, error
 	return b, err
 }
 
-// RunDue executes any schedule whose interval has elapsed since its last
-// recorded backup (or that has not run yet). Failures are collected and
-// returned without stopping other due schedules.
-func (s *Service) RunDue(ctx context.Context, now time.Time) error {
-	schedules, err := s.ListSchedules(ctx)
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, sch := range schedules {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		var latestMs sql.NullInt64
-		if err := s.db.QueryRowContext(ctx, `SELECT MAX(created_at) FROM instance_backups WHERE schedule_id=?`, sch.ID).Scan(&latestMs); err != nil {
-			errs = append(errs, fmt.Errorf("schedule %s: %w", sch.ID, err))
-			continue
-		}
-		if latestMs.Valid && now.Sub(time.UnixMilli(latestMs.Int64)) < sch.Every {
-			continue
-		}
-		if _, err := s.Run(ctx, sch.ID, now); err != nil {
-			errs = append(errs, fmt.Errorf("schedule %s: %w", sch.ID, err))
-		}
-	}
-	return errors.Join(errs...)
-}
-
 func (s *Service) load(ctx context.Context, id string) (Schedule, error) {
 	sch, err := scanSchedule(s.db.QueryRowContext(ctx, `SELECT `+scheduleColumns+` FROM backup_schedules WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -498,17 +500,32 @@ func scanSchedule(row interface{ Scan(...any) error }) (Schedule, error) {
 	return sch, nil
 }
 
-func (s *Service) prune(ctx context.Context, scheduleID string, keep int) error {
-	list, err := s.List(ctx, scheduleID)
+func (b Backup) sameSource(other Backup) bool {
+	return b.Kind == other.Kind && b.DestKind == other.DestKind && b.DeploymentID == other.DeploymentID &&
+		b.NodeID == other.NodeID && b.PackageID == other.PackageID && b.Database == other.Database &&
+		b.SourceIdentity == other.SourceIdentity
+}
+
+func (s *Service) pruneMetadata(ctx context.Context, current Backup, keep int) error {
+	// Unpinned legacy paths and remote object keys cannot safely be removed.
+	if current.DestKind != "local" {
+		return nil
+	}
+	list, err := s.List(ctx, current.ScheduleID)
 	if err != nil {
 		return err
 	}
+	list = slices.DeleteFunc(list, func(b Backup) bool {
+		return !current.sameSource(b)
+	})
 	if len(list) <= keep {
 		return nil
 	}
 	drop := list[:len(list)-keep]
 	for _, b := range drop {
-		os.Remove(b.Path)
+		if err := os.Remove(b.Path); err != nil {
+			return err
+		}
 		if _, err := s.db.ExecContext(ctx, `DELETE FROM instance_backups WHERE id=?`, b.ID); err != nil {
 			return err
 		}

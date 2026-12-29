@@ -16,12 +16,17 @@ package instancebackup
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 func TestRestoreNeedsApproval(t *testing.T) {
@@ -73,18 +78,15 @@ func TestRestoreReplacesAfterPreBackup(t *testing.T) {
 	require.Equal(t, "new", string(got))
 }
 
-func TestVerifyRestoresAside(t *testing.T) {
+func TestVerifyChecksIntegrityOnly(t *testing.T) {
 	inst := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(inst, "marker"), []byte("old"), 0o644))
 	svc, backupID := restoredService(t, inst, func(_ int, dest string) error {
 		return os.WriteFile(dest, []byte("snap"), 0o644)
 	})
-	root := t.TempDir()
-	svc.verifyRoot = root
 	require.NoError(t, svc.Verify(context.Background(), backupID))
-	matches, err := filepath.Glob(filepath.Join(root, "*", "marker"))
-	require.NoError(t, err)
-	require.Empty(t, matches)
+	require.NoError(t, os.WriteFile(mustBackupPath(t, svc, backupID), []byte("bad!"), 0600))
+	require.Error(t, svc.Verify(context.Background(), backupID))
 	live, err := os.ReadFile(filepath.Join(inst, "marker"))
 	require.NoError(t, err)
 	require.Equal(t, "old", string(live))
@@ -214,4 +216,62 @@ func TestBackupSourceSurvivesScheduleEditAndDelete(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, list, all)
 	}
+}
+
+func TestKeepOnePinsRestoreSource(t *testing.T) {
+	ctx := t.Context()
+	svc, plan := postgresService(t)
+	now := time.Now()
+	selected, err := svc.Run(ctx, plan.ID, now)
+	require.NoError(t, err)
+	sch, err := svc.GetSchedule(ctx, plan.ID)
+	require.NoError(t, err)
+	src, err := svc.resolveSchedule(ctx, sch)
+	require.NoError(t, err)
+	var protection Backup
+	err = svc.withInstanceTask(ctx, src, func(ctx context.Context) error {
+		var err error
+		protection, err = svc.runLocked(ctx, sch, src, now.Add(time.Minute), selected.ID)
+		if err != nil {
+			return err
+		}
+		_, err = svc.Run(ctx, sch.ID, now.Add(2*time.Minute))
+		require.ErrorIs(t, err, store.ErrTaskLocked)
+		return nil
+	})
+	require.NoError(t, err)
+	list, err := svc.List(ctx, plan.ID)
+	require.NoError(t, err)
+	var retainedIDs []string
+	for _, b := range list {
+		retainedIDs = append(retainedIDs, b.ID)
+		require.FileExists(t, b.Path)
+	}
+	require.ElementsMatch(t, []string{selected.ID, protection.ID}, retainedIDs)
+	next, err := svc.Run(ctx, plan.ID, now.Add(3*time.Minute))
+	require.NoError(t, err)
+	list, err = svc.List(ctx, plan.ID)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.Equal(t, next.ID, list[0].ID)
+	require.NoFileExists(t, selected.Path)
+	require.NoFileExists(t, protection.Path)
+}
+
+func TestVerifyFailureUnknownRemoteDestination(t *testing.T) {
+	svc, _ := testService(t, pkgWithHook(), nil)
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+	}))
+	defer srv.Close()
+	ctx := t.Context()
+	sch := Schedule{ID: "s1", Deployment: "other", Every: time.Hour, Keep: 1, Dest: Dest{Kind: "s3", Endpoint: srv.URL, Path: "bucket"}}
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	for _, kind := range []string{"", "s3"} {
+		b := Backup{ID: "old" + kind, ScheduleID: sch.ID, Kind: KindMetadata, DestKind: kind, Path: "bucket/old"}
+		require.NoError(t, svc.insertBackup(ctx, b))
+		require.Error(t, svc.Verify(ctx, b.ID))
+	}
+	require.Zero(t, gets.Load())
 }

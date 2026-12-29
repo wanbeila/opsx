@@ -17,7 +17,6 @@ package server
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -26,19 +25,46 @@ import (
 )
 
 func (s *Server) newInstanceBackupService() *instancebackup.Service {
+	return instancebackup.New(s.store, s.instanceBackupOptions())
+}
+
+func (s *Server) instanceBackupOptions() instancebackup.Options {
 	dataDir := s.opts.DataDir
-	return instancebackup.New(s.store, instancebackup.Options{
-		Resolve:     s.resolvePostgresBackupSource,
-		Dump:        s.dumpPostgres,
-		CheckDump:   s.checkPostgresDump,
-		ArchiveRoot: filepath.Join(dataDir, instancebackup.PostgresDestination),
+	return instancebackup.Options{
+		LeaderContext:  s.backupLeaderContext,
+		RegisterCancel: s.tasks.RegisterLocalCancel,
+		Resolve:        s.resolvePostgresBackupSource,
+		Dump:           s.dumpPostgres,
+		CheckDump:      s.checkPostgresDump,
+		ArchiveRoot:    filepath.Join(dataDir, instancebackup.PostgresDestination),
 		SameDisk: func(dest string) bool {
 			return isInsideDir(dataDir, dest)
 		},
-		VerifyRoot: filepath.Join(dataDir, "instance-backups", "verify"),
-		S3Key:      os.Getenv("OPSX_BACKUP_S3_KEY"),
-		S3Secret:   os.Getenv("OPSX_BACKUP_S3_SECRET"),
-	})
+	}
+}
+
+// Each leadership term has its own cancellation signal. Renewals must not
+// restart work, and a quick re-election must not revive a demoted task.
+func (s *Server) setLeader(leader bool) {
+	s.leaderMu.Lock()
+	defer s.leaderMu.Unlock()
+	if leader && s.leaderCtx == nil {
+		s.leaderCtx, s.endTerm = context.WithCancel(s.ctx)
+	}
+	if !leader && s.leaderCtx != nil {
+		s.endTerm()
+		s.leaderCtx, s.endTerm = nil, nil
+	}
+	s.leader.Store(leader)
+}
+
+func (s *Server) backupLeaderContext() context.Context {
+	s.leaderMu.Lock()
+	defer s.leaderMu.Unlock()
+	if !s.leader.Load() {
+		return nil
+	}
+	return s.leaderCtx
 }
 
 func isInsideDir(baseDir, target string) bool {

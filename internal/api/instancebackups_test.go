@@ -57,7 +57,6 @@ func TestInstanceBackupAPILifecycleAndRestoreApproval(t *testing.T) {
 	st := openTestStore(t)
 	destDir := t.TempDir()
 	instDir := t.TempDir()
-	verifyDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(instDir, "marker"), []byte("old-state"), 0o644))
 
 	pkg, err := pkgformat.ParsePackage([]byte("apiVersion: opsx.suaniao.tech/v1alpha1\nkind: Package\nmetadata: { name: pg, version: 16.0.0, revision: 1 }\nhooks:\n  backup: { builtin: postgres.dump }\n"))
@@ -76,7 +75,6 @@ func TestInstanceBackupAPILifecycleAndRestoreApproval(t *testing.T) {
 		},
 		SameDisk:    func(p string) bool { return p == sameDiskPath },
 		InstanceDir: func(string) string { return instDir },
-		VerifyRoot:  verifyDir,
 	})
 	h := NewRouter(st, RouterOptions{InstanceBackups: svc})
 	cookie := loginAdminCookie(t, st, h)

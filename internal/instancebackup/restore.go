@@ -23,8 +23,6 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-
-	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 // ErrMetadataOnly means the snapshot contains no restorable application data.
@@ -55,7 +53,7 @@ func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor strin
 	if err != nil {
 		return err
 	}
-	data, err := s.readArchive(ctx, sch, b)
+	data, err := readLocalArchive(b)
 	if err != nil {
 		return err
 	}
@@ -80,8 +78,7 @@ func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor strin
 	return os.WriteFile(marker, data, 0o644)
 }
 
-// Verify extracts the archive into a fresh directory and checks its
-// sha256. It does not replace the instance and does not listen.
+// Verify checks file integrity independently of the current schedule.
 func (s *Service) Verify(ctx context.Context, backupID string) error {
 	b, err := s.GetBackup(ctx, backupID)
 	if err != nil {
@@ -99,49 +96,22 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 		}
 		return verifyPostgres(root, name, b.SHA256, b.SizeBytes, nil)
 	}
-	// A local archive is self-contained. Its schedule may now be assigned
-	// to a different deployment outside the archive owner's scope.
-	var sch Schedule
-	if b.DestKind != "local" {
-		sch, err = s.load(ctx, b.ScheduleID)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
-	}
-	data, err := s.readArchive(ctx, sch, b)
+	data, err := readLocalArchive(b)
 	if err != nil {
 		return err
 	}
 	got := sha256.Sum256(data)
-	if hex.EncodeToString(got[:]) != b.SHA256 {
-		return fmt.Errorf("备份校验失败")
-	}
-	if s.verifyRoot != "" {
-		if err := os.MkdirAll(s.verifyRoot, 0o700); err != nil {
-			return err
-		}
-	}
-	dir, err := os.MkdirTemp(s.verifyRoot, "verify-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	if err := os.WriteFile(filepath.Join(dir, "marker"), data, 0o644); err != nil {
-		return err
-	}
-	back, err := os.ReadFile(filepath.Join(dir, "marker"))
-	if err != nil {
-		return err
-	}
-	if string(back) != string(data) {
-		return fmt.Errorf("备份校验失败")
+	if hex.EncodeToString(got[:]) != b.SHA256 || (b.SizeBytes > 0 && int64(len(data)) != b.SizeBytes) {
+		return errors.New("备份校验失败")
 	}
 	return nil
 }
 
-func (s *Service) readArchive(ctx context.Context, sch Schedule, b Backup) ([]byte, error) {
-	if b.DestKind == "s3" || (b.DestKind == "" && sch.Dest.Kind == "s3") {
-		return NewS3(sch.Dest.Endpoint, s.s3Key, s.s3Secret).Get(ctx, b.Path)
+func readLocalArchive(b Backup) ([]byte, error) {
+	// Legacy rows do not identify an endpoint. Never use a mutable plan
+	// to select a remote host, or treat an S3 key as a local file.
+	if b.DestKind == "s3" || (b.DestKind == "" && !filepath.IsAbs(b.Path)) {
+		return nil, errors.New("旧归档未记录原始存储位置，无法安全校验")
 	}
 	return os.ReadFile(b.Path)
 }

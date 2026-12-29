@@ -21,11 +21,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
@@ -326,4 +328,125 @@ func TestInterruptedDumpRequiresFullCheck(t *testing.T) {
 	list, err := svc.List(ctx, sch.ID)
 	require.NoError(t, err)
 	require.Empty(t, list)
+}
+
+func TestManualAndScheduledShareLock(t *testing.T) {
+	svc, sch := postgresService(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var active, peak atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	dump := svc.dump
+	svc.dump = func(ctx context.Context, src Source, out io.Writer) error {
+		n := active.Add(1)
+		defer active.Add(-1)
+		peak.Store(n)
+		if n == 1 {
+			close(entered)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-release:
+			}
+		}
+		return dump(ctx, src, out)
+	}
+	now := time.Now()
+	done := make(chan error, 1)
+	go func() { _, err := svc.Run(ctx, sch.ID, now); done <- err }()
+	select {
+	case err := <-done:
+		t.Fatalf("manual backup did not start: %v", err)
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	err := svc.RunDue(ctx, now)
+	close(release)
+	require.NoError(t, <-done)
+	require.EqualValues(t, 1, peak.Load())
+	require.ErrorIs(t, err, store.ErrTaskLocked)
+	require.NoError(t, svc.RunDue(ctx, now))
+	list, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+}
+
+func TestVerifyFailurePreservesPrevious(t *testing.T) {
+	svc, sch := postgresService(t)
+	ctx := t.Context()
+	now := time.Now()
+	previous, err := svc.Run(ctx, sch.ID, now)
+	require.NoError(t, err)
+	svc.checkDump = func(context.Context, Source, io.Reader) error { return io.ErrUnexpectedEOF }
+	_, verifyErr := svc.Run(ctx, sch.ID, now.Add(time.Minute))
+	require.ErrorIs(t, verifyErr, io.ErrUnexpectedEOF)
+	require.FileExists(t, previous.Path)
+	require.NoError(t, svc.Verify(ctx, previous.ID))
+	list, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+}
+
+func TestScheduledFailureAuditedAndContinues(t *testing.T) {
+	svc, sch := postgresService(t)
+	ctx := t.Context()
+	sch.ID = "s2"
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	_, err := svc.db.Exec("UPDATE backup_schedules SET source_identity='changed' WHERE id='s1'")
+	require.NoError(t, err)
+	now := time.Now()
+	err = svc.RunDue(ctx, now)
+	require.ErrorContains(t, err, "s1")
+	require.ErrorContains(t, err, "node n")
+	bs, err := svc.List(ctx, "s2")
+	require.NoError(t, err)
+	require.Len(t, bs, 1)
+	logs, err := audit.ListAction(ctx, svc.st, "instancebackup.scheduled", time.Time{})
+	require.NoError(t, err)
+	require.Len(t, logs, 2)
+	require.Equal(t, "s1", logs[0].TargetID)
+	require.Contains(t, logs[0].Params, `"node_id":"n"`)
+	require.Contains(t, logs[0].Params, "来源")
+	require.Equal(t, "failed", logs[0].Result)
+	require.Equal(t, "success", logs[1].Result)
+	require.Contains(t, logs[1].Params, bs[0].ID)
+	require.NoError(t, audit.VerifyChain(ctx, svc.st))
+}
+
+func TestPruneFailureKeepsRecord(t *testing.T) {
+	svc, sch := postgresService(t)
+	ctx := t.Context()
+	now := time.Now()
+	old, err := svc.Run(ctx, sch.ID, now)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(old.Path))
+	_, err = svc.Run(ctx, sch.ID, now.Add(time.Minute))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = svc.GetBackup(ctx, old.ID)
+	require.NoError(t, err)
+}
+
+func TestScheduledAndPruneMatchOriginalSourceAndFormat(t *testing.T) {
+	svc, sch := postgresService(t)
+	ctx := t.Context()
+	now := time.Now()
+	first, err := svc.Run(ctx, sch.ID, now)
+	require.NoError(t, err)
+	_, err = svc.db.Exec("UPDATE instance_backups SET source_identity='previous' WHERE id=?", first.ID)
+	require.NoError(t, err)
+	metadata := first
+	metadata.ID, metadata.Kind, metadata.Path = "metadata", KindMetadata, filepath.Join(t.TempDir(), "old.json")
+	require.NoError(t, os.WriteFile(metadata.Path, []byte("{}"), 0600))
+	require.NoError(t, svc.insertBackup(ctx, metadata))
+	require.NoError(t, svc.RunDue(ctx, now.Add(time.Second)))
+	backups, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Len(t, backups, 3)
+	require.NoError(t, svc.RunDue(ctx, now.Add(2*time.Second)))
+	unchanged, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Equal(t, backups, unchanged)
+	require.FileExists(t, first.Path)
+	require.FileExists(t, metadata.Path)
 }

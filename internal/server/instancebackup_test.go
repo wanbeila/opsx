@@ -15,6 +15,8 @@
 package server
 
 import (
+	"context"
+	"io"
 	"net"
 	"path/filepath"
 	"sync/atomic"
@@ -28,6 +30,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/instancebackup"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
 	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/task"
 )
 
 func backupTestServer(t *testing.T) *Server {
@@ -52,7 +55,8 @@ func backupTestServer(t *testing.T) *Server {
 	require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{
 		DeploymentID: "d1", NodeID: "n1", Status: store.DeploymentNodeStatusRunning, CurrentVersion: "16.6.0", ReleaseDir: "/srv/apps/pg-main",
 	}))
-	s := &Server{store: st, masterKey: key}
+	s := &Server{store: st, masterKey: key, ctx: ctx, tasks: task.NewService(st, nil, nil)}
+	s.setLeader(true)
 	s.opts.DataDir = t.TempDir()
 	return s
 }
@@ -73,7 +77,7 @@ func TestPostgresBackupSource(t *testing.T) {
 	src, err := s.resolvePostgresBackupSource(ctx, "d1")
 	require.NoError(t, err)
 	require.NotEmpty(t, src.Identity)
-	require.Equal(t, instancebackup.Source{Identity: src.Identity, DataDir: "/srv/data/pg", DeploymentID: "d1", NodeID: "n1", PackageID: builtin.PostgresPackageID, Database: "app", ReleaseDir: "/srv/apps/pg-main"}, src)
+	require.Equal(t, instancebackup.Source{Environment: "default", Identity: src.Identity, DataDir: "/srv/data/pg", DeploymentID: "d1", NodeID: "n1", PackageID: builtin.PostgresPackageID, Database: "app", ReleaseDir: "/srv/apps/pg-main"}, src)
 	svc := s.newInstanceBackupService()
 	sch := instancebackup.Schedule{ID: "nightly", Deployment: "pg-main", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: instancebackup.PostgresDestination}}
 	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
@@ -216,4 +220,117 @@ func TestPostgresBackupDestination(t *testing.T) {
 	require.NoError(t, err)
 	_, err = s.dialPostgres(ctx, src)
 	require.ErrorContains(t, err, "身份")
+}
+
+func TestStandbySkipsDueBackup(t *testing.T) {
+	s := backupTestServer(t)
+	ctx := t.Context()
+	s.opts.Standby = true
+	s.setLeader(false)
+	opts := s.instanceBackupOptions()
+	var dumps atomic.Int32
+	entered := make(chan struct{})
+	opts.Dump = func(ctx context.Context, _ instancebackup.Source, _ io.Writer) error {
+		dumps.Add(1)
+		close(entered)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	svc := instancebackup.New(s.store, opts)
+	sch := instancebackup.Schedule{ID: "pg", Deployment: "d1", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: instancebackup.PostgresDestination}}
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	now := time.Now()
+	require.NoError(t, svc.RunDue(ctx, now))
+	require.Zero(t, dumps.Load())
+	s.setLeader(true)
+	require.NoError(t, s.store.PutSetting(ctx, "change_freeze", `{"frozen":true,"reason":"frozen"}`))
+	require.ErrorContains(t, svc.RunDue(ctx, now), "frozen")
+	require.NoError(t, s.store.DeleteSetting(ctx, "change_freeze"))
+	require.Zero(t, dumps.Load())
+	work, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- svc.RunDue(work, now) }()
+	select {
+	case err := <-done:
+		t.Fatalf("did not start: %v", err)
+	case <-entered:
+	case <-work.Done():
+		t.Fatal(work.Err())
+	}
+	task := store.Task{ID: "deploy", NodeID: "n1", Instance: "pg-main", CreatedAt: now, UpdatedAt: now}
+	require.ErrorIs(t, s.store.CreateTask(ctx, task), store.ErrTaskLocked)
+	s.setLeader(false)
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.NoError(t, s.store.CreateTask(ctx, task))
+	s.setLeader(true)
+	_, err := svc.Run(ctx, sch.ID, now)
+	require.ErrorIs(t, err, store.ErrTaskLocked)
+	require.EqualValues(t, 1, dumps.Load())
+	tasks, err := s.store.ListTasks(ctx, "n1", store.TaskStatusCancelled)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+}
+
+func TestBackupTaskCancelHoldsLockUntilExit(t *testing.T) {
+	s := backupTestServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	entered, stopping, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	opts := s.instanceBackupOptions()
+	opts.Dump = func(work context.Context, _ instancebackup.Source, _ io.Writer) error {
+		close(entered)
+		<-work.Done()
+		close(stopping)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return work.Err()
+	}
+	svc := instancebackup.New(s.store, opts)
+	sch := instancebackup.Schedule{ID: "pg", Deployment: "d1", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: instancebackup.PostgresDestination}}
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	done := make(chan error, 1)
+	go func() { _, err := svc.Run(ctx, sch.ID, time.Now()); done <- err }()
+	select {
+	case err := <-done:
+		t.Fatalf("did not start: %v", err)
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	active, err := s.store.ListTasks(ctx, "n1", store.TaskStatusRunning)
+	require.NoError(t, err)
+	require.Len(t, active, 1)
+	require.Equal(t, "pg-main", active[0].Instance)
+	require.NoError(t, s.tasks.Cancel(ctx, active[0].ID))
+	select {
+	case <-stopping:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	deploy := store.Task{ID: "deploy", NodeID: "n1", Instance: "pg-main"}
+	require.ErrorIs(t, s.store.CreateTask(ctx, deploy), store.ErrTaskLocked)
+	close(release)
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.NoError(t, s.store.CreateTask(ctx, deploy))
+	archives, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Empty(t, archives)
+}
+
+func TestBackupLeaderRenewAndDemote(t *testing.T) {
+	s := backupTestServer(t)
+	s.setLeader(false)
+	s.leaseDB, s.instanceID = s.store.DB(), "backup-test"
+	now := time.Now()
+	require.NoError(t, s.refreshLeadership(now))
+	term := s.backupLeaderContext()
+	require.NotNil(t, term)
+	require.NoError(t, s.refreshLeadership(now))
+	require.Same(t, term, s.backupLeaderContext())
+	require.ErrorIs(t, s.refreshLeadership(now.Add(-time.Minute)), context.DeadlineExceeded)
+	require.ErrorIs(t, term.Err(), context.Canceled)
+	require.Nil(t, s.backupLeaderContext())
 }

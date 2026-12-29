@@ -228,7 +228,7 @@ export default function InstanceBackups() {
     setVerifyingID(id)
     try {
       await verifyInstanceBackup(id)
-      messageApi.success('归档文件完整性校验通过')
+      messageApi.success('归档文件完整性通过')
     } catch (err) {
       notifyError(messageApi, err, '备份校验失败')
     } finally {
@@ -421,7 +421,7 @@ export default function InstanceBackups() {
             loading={verifyingID === b.id}
             onClick={() => void handleVerify(b.id)}
           >
-            临时校验
+            校验完整性
           </Button>
           {b.kind === 'postgres_custom' && (
             <Popconfirm
@@ -607,7 +607,7 @@ export default function InstanceBackups() {
               }
             />
           </Form.Item>
-          <Form.Item name="verify" label="每次备份后自动临时目录校验" valuePropName="checked">
+          <Form.Item name="verify" label="每次备份后自动校验文件完整性" valuePropName="checked">
             <Switch />
           </Form.Item>
           {needsSameDiskAck && (

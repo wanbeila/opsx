@@ -75,7 +75,12 @@ func (s *Service) archiveName(b Backup) (string, error) {
 	return name, nil
 }
 
-func (s *Service) runPostgres(ctx context.Context, sch Schedule, src Source, now time.Time) (Backup, error) {
+// runLocked requires the caller to hold the instance task through pruning.
+// During restore, protectedID is the archive about to be imported.
+func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now time.Time, protectedID string) (Backup, error) {
+	if !sch.matches(src) {
+		return Backup{}, errors.New("备份来源已变更")
+	}
 	if s.dump == nil {
 		return Backup{}, errors.New("未配置 PostgreSQL 备份写入器")
 	}
@@ -139,7 +144,7 @@ func (s *Service) runPostgres(ctx context.Context, sch Schedule, src Source, now
 		_ = root.Remove(name)
 		return Backup{}, err
 	}
-	return b, s.prunePostgres(ctx, root, sch, src)
+	return b, s.prunePostgres(ctx, root, sch, b, protectedID)
 }
 
 // Reopen the closed file and validate the PG16 custom-format header, size,
@@ -181,16 +186,22 @@ func verifyPostgres(root *os.Root, name, wantSHA string, size int64, check func(
 	return nil
 }
 
-func (s *Service) prunePostgres(ctx context.Context, root *os.Root, sch Schedule, src Source) error {
+func (s *Service) prunePostgres(ctx context.Context, root *os.Root, sch Schedule, current Backup, protectedID string) error {
 	list, err := s.List(ctx, sch.ID)
 	if err != nil {
 		return err
 	}
+	// Count the just-written copy even if the control-plane clock moved back.
 	list = slices.DeleteFunc(list, func(b Backup) bool {
-		return b.Kind != KindPostgresCustom || b.DeploymentID != src.DeploymentID || b.NodeID != src.NodeID ||
-			b.PackageID != src.PackageID || b.Database != src.Database || b.SourceIdentity != src.Identity
+		return b.ID == current.ID || !current.sameSource(b)
 	})
-	for _, b := range list[:max(0, len(list)-sch.Keep)] {
+	for _, b := range list[:max(0, len(list)-(sch.Keep-1))] {
+		if b.ID == protectedID {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		name, err := s.archiveName(b)
 		if err != nil {
 			return err

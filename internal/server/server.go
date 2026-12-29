@@ -227,6 +227,9 @@ type Server struct {
 	leaseDB    *sql.DB
 	instanceID string
 	leader     atomic.Bool
+	leaderMu   sync.Mutex
+	leaderCtx  context.Context
+	endTerm    context.CancelFunc
 
 	mu           sync.Mutex // guards started/closed/addr/httpSrv/agentAddr/agentHTTPSrv
 	started      bool
@@ -716,7 +719,7 @@ func (s *Server) Start() error {
 // --standby the process is the only control plane and stays the leader.
 func (s *Server) acquireLease() error {
 	if !s.opts.Standby {
-		s.leader.Store(true)
+		s.setLeader(true)
 		return nil
 	}
 	id, err := ha.InstanceID(s.opts.DataDir)
@@ -729,11 +732,9 @@ func (s *Server) acquireLease() error {
 	}
 	s.instanceID = id
 	s.leaseDB = db
-	leader, err := ha.Acquire(s.ctx, db, id, time.Now())
-	if err != nil {
+	if err := s.refreshLeadership(time.Now()); err != nil {
 		return err
 	}
-	s.leader.Store(leader)
 	s.handler = ha.Guard(s.leader.Load, s.handler)
 	return nil
 }
@@ -749,25 +750,31 @@ func (s *Server) leaseLoop() {
 		case <-s.ctx.Done():
 			return
 		case now := <-ticker.C:
-			leader, err := ha.Acquire(s.ctx, s.leaseDB, s.instanceID, now)
-			if err != nil {
-				s.leader.Store(false)
-				if s.ctx.Err() == nil {
-					s.logger.Error("server: lease", "err", err)
-				}
-				continue
-			}
-			wasLeader := s.leader.Load()
-			s.leader.Store(leader)
-			if !wasLeader && leader {
-				if nTasks, nDeps, rerr := s.store.RecoverOrphanSSHTasks(s.ctx, now); rerr != nil {
-					s.logger.Warn("server: recover orphan ssh tasks on leadership acquire", "err", rerr)
-				} else if nTasks > 0 || nDeps > 0 {
-					s.logger.Warn("server: recovered orphan ssh tasks on leadership acquire", "tasks", nTasks, "deployments", nDeps)
-				}
+			if err := s.refreshLeadership(now); err != nil && s.ctx.Err() == nil {
+				s.logger.Error("server: lease", "err", err)
 			}
 		}
 	}
+}
+
+// Bound a stalled renewal so a disconnected leader cancels ongoing work
+// before its lease expires. Recover orphans before admitting any new work.
+func (s *Server) refreshLeadership(now time.Time) error {
+	ctx, cancel := context.WithDeadline(s.ctx, now.Add(ha.LeaseRefresh))
+	defer cancel()
+	leader, err := ha.Acquire(ctx, s.leaseDB, s.instanceID, now)
+	if !s.leader.Load() && leader && err == nil {
+		var nTasks, nDeps int
+		nTasks, nDeps, err = s.store.RecoverOrphanSSHTasks(ctx, now)
+		if nTasks > 0 || nDeps > 0 {
+			s.logger.Warn("server: recovered orphan ssh tasks on leadership acquire", "tasks", nTasks, "deployments", nDeps)
+		}
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	s.setLeader(leader && err == nil)
+	return err
 }
 
 // auditMaintainLoop writes the audit chain head and forwards new records
