@@ -452,7 +452,12 @@ func pushBundleHandler(
 		// Build the bundle staging directory ONCE per architecture before dialing
 		// any remote host so rendering or OCI pull errors fail fast and images are
 		// pulled at most once per architecture across all target nodes.
-		archOpts := make(map[string]deliver.BundleOptions, len(uniqueArches))
+		type stagedArchBundle struct {
+			opts    deliver.BundleOptions
+			dir     string
+			summary deliver.BundleSummary
+		}
+		archBundles := make(map[string]stagedArchBundle, len(uniqueArches))
 		for _, arch := range uniqueArches {
 			merged := mergeDeployParams(dp.pkg, arch, req.Params)
 			allSecrets = append(allSecrets, collectSecretParams(merged)...)
@@ -469,7 +474,8 @@ func pushBundleHandler(
 				ArtifactOpener: opener,
 			}
 			stageDir := filepath.Join(cacheRoot, "stage-"+arch)
-			if _, err := deliver.BuildDeliveryDir(r.Context(), opts, stageDir); err != nil {
+			summary, err := deliver.BuildDeliveryDir(r.Context(), opts, stageDir)
+			if err != nil {
 				safeErr := scrubSecretsFromMessage(err.Error(), allSecrets...)
 				writeDeliverAudit(r, st, "deliver.push_bundle", req.PackageID, "failure", map[string]any{
 					"package_id":     req.PackageID,
@@ -485,7 +491,7 @@ func pushBundleHandler(
 				writeError(w, http.StatusBadRequest, safeErr)
 				return
 			}
-			archOpts[arch] = opts
+			archBundles[arch] = stagedArchBundle{opts: opts, dir: stageDir, summary: summary}
 		}
 
 		results := make([]pushBundleNodeResult, 0, len(plans))
@@ -520,7 +526,8 @@ func pushBundleHandler(
 				_ = st.UpdateNodeSSH(r.Context(), plan.node.ID, cfg)
 			}
 
-			pushRes, pushErr := deliver.PushBundleToHost(r.Context(), client, plan.remoteDir, archOpts[plan.arch])
+			staged := archBundles[plan.arch]
+			pushRes, pushErr := deliver.PushStagedBundleToHost(r.Context(), client, plan.remoteDir, staged.dir, staged.summary, staged.opts.Registries)
 			_ = client.Close()
 			if pushErr != nil {
 				res.Error = scrubSecretsFromMessage(pushErr.Error(), allSecrets...)
@@ -537,7 +544,7 @@ func pushBundleHandler(
 				res.SkippedFiles = pushRes.SkippedFiles
 			}
 			res.RunCommand = pushRes.RunCommand
-			recordInstalledApp(r.Context(), st, instance, dp, plan.node.ID, "compose", pushRes.RemoteDir, store.DeploymentNodeStatusPushed, archOpts[plan.arch].Params)
+			recordInstalledApp(r.Context(), st, instance, dp, plan.node.ID, "compose", pushRes.RemoteDir, store.DeploymentNodeStatusPushed, staged.opts.Params)
 			succeeded++
 			results = append(results, res)
 		}

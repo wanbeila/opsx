@@ -932,3 +932,33 @@ func TestComposeMetaCommandReadsProjectAndFile(t *testing.T) {
 	require.Contains(t, cmd, `-f "$OPSX_F"`)
 	require.Contains(t, cmd, "docker compose ps -a --format json")
 }
+
+func TestSSHPreflightIgnoresSudoStderrAndRejectsMissingPortTools(t *testing.T) {
+	srv := startMockSSHServerSplit(t, "root", "pass123", func(cmd string, _ []byte) (string, string, uint32) {
+		switch {
+		case strings.Contains(cmd, "OPSX_NO_PORT_TOOL") && strings.Contains(cmd, "8080"):
+			// Free port, but sudo/PAM prints warning to stderr.
+			return "", "sudo: unable to resolve host app-01: Name or service not known\n", 0
+		case strings.Contains(cmd, "OPSX_NO_PORT_TOOL") && strings.Contains(cmd, "9090"):
+			// Host lacks both ss and netstat.
+			return "OPSX_NO_PORT_TOOL\n", "", 0
+		default:
+			return "", "", 0
+		}
+	})
+	client, _, err := Dial(context.Background(), ConnParams{
+		Host: srv.host, Port: srv.port, User: "root", AuthType: "password", Password: "pass123",
+	})
+	require.NoError(t, err)
+	defer client.Close()
+
+	res, err := client.Probe(context.Background(), []pkgformat.PreflightItem{
+		{Type: "port_free", Args: []byte(`{"port":8080}`)},
+		{Type: "port_free", Args: []byte(`{"port":9090}`)},
+	})
+	require.NoError(t, err)
+	require.Len(t, res, 2)
+	require.True(t, res[0].OK, "stderr warning must not trigger false port-in-use: %s", res[0].Message)
+	require.False(t, res[1].OK, "missing ss/netstat must fail instead of false-passing")
+	require.Contains(t, res[1].Message, "ss and netstat")
+}

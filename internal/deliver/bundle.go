@@ -651,8 +651,12 @@ func renderHealthCheckFunc(probe *readinessProbe) string {
     fi
     sleep 2
   done
-  echo "WARNING: HTTP readiness check timed out for ${url}; inspect with ./status.sh" >&2
-  return 0
+  if [ "${OPSX_SKIP_HEALTH:-0}" = "1" ]; then
+    echo "WARNING: HTTP readiness check timed out for ${url} (OPSX_SKIP_HEALTH=1); inspect with ./status.sh" >&2
+    return 0
+  fi
+  echo "ERROR: HTTP readiness check timed out for ${url}; inspect with ./status.sh" >&2
+  return 1
 }
 `, shellQuote(probe.URL), probe.Failures)
 	case "tcp":
@@ -669,15 +673,24 @@ func renderHealthCheckFunc(probe *readinessProbe) string {
   local retries=%d
   echo "==> Waiting for TCP readiness: ${host}:${port}"
   for ((i=1; i<=retries; i++)); do
-    if (exec 3<>"/dev/tcp/${host}/${port}") >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1; then
+      if timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "${host}" "${port}" >/dev/null 2>&1; then
+        echo "==> Readiness check passed."
+        return 0
+      fi
+    elif (exec 3<>"/dev/tcp/${host}/${port}") >/dev/null 2>&1; then
       exec 3>&- 2>/dev/null || true
       echo "==> Readiness check passed."
       return 0
     fi
     sleep 2
   done
-  echo "WARNING: TCP readiness check timed out for ${host}:${port}; inspect with ./status.sh" >&2
-  return 0
+  if [ "${OPSX_SKIP_HEALTH:-0}" = "1" ]; then
+    echo "WARNING: TCP readiness check timed out for ${host}:${port} (OPSX_SKIP_HEALTH=1); inspect with ./status.sh" >&2
+    return 0
+  fi
+  echo "ERROR: TCP readiness check timed out for ${host}:${port}; inspect with ./status.sh" >&2
+  return 1
 }
 `, shellQuote(host), shellQuote(port), probe.Failures)
 	default:
@@ -758,6 +771,12 @@ snapshot_backup() {
   fi
   mkdir -p "${backup_dir}"
   cp -p "${src}" "${backup_dir}/${COMPOSE_FILE}"
+  if [ -f "${SCRIPT_DIR}/.env" ]; then
+    cp -p "${SCRIPT_DIR}/.env" "${backup_dir}/.env"
+  fi
+  if [ -d "${SCRIPT_DIR}/shared" ]; then
+    cp -a "${SCRIPT_DIR}/shared" "${backup_dir}/shared"
+  fi
   "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${src}" images > "${backup_dir}/images.txt" 2>/dev/null || true
   echo "==> Snapshot saved to / 已备份当前配置至: ${backup_dir}"
 }
@@ -888,6 +907,20 @@ fi
 echo "==> Restoring snapshot / 恢复快照: ${LATEST_BACKUP}"
 cp -p "${LATEST_BACKUP}/${COMPOSE_FILE}" "${SCRIPT_DIR}/${COMPOSE_FILE}"
 cp -p "${SCRIPT_DIR}/${COMPOSE_FILE}" "${SCRIPT_DIR}/.opsx-active-compose.yml"
+if [ -f "${LATEST_BACKUP}/.env" ]; then
+  cp -p "${LATEST_BACKUP}/.env" "${SCRIPT_DIR}/.env"
+fi
+if [ -d "${LATEST_BACKUP}/shared" ]; then
+  mkdir -p "${SCRIPT_DIR}/shared"
+  cp -a "${LATEST_BACKUP}/shared/." "${SCRIPT_DIR}/shared/"
+fi
+if [ -f "${SCRIPT_DIR}/SHA256SUMS" ]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "${SCRIPT_DIR}" && awk '{print $2}' SHA256SUMS | while IFS= read -r f; do [ -f "$f" ] && sha256sum "$f"; done > SHA256SUMS.tmp && mv -f SHA256SUMS.tmp SHA256SUMS)
+  elif command -v shasum >/dev/null 2>&1; then
+    (cd "${SCRIPT_DIR}" && awk '{print $2}' SHA256SUMS | while IFS= read -r f; do [ -f "$f" ] && shasum -a 256 "$f"; done > SHA256SUMS.tmp && mv -f SHA256SUMS.tmp SHA256SUMS)
+  fi
+fi
 
 cd "${SCRIPT_DIR}"
 "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" up -d

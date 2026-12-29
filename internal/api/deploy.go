@@ -906,7 +906,9 @@ func deployToNode(
 	if t.ID != "" {
 		res.TaskID = t.ID
 		res.Status = t.Status
-		recordInstalledApp(ctx, st, instance, dp, node.ID, rt, deploy.NewLayout(dp.pkg, instance).Release, store.DeploymentNodeStatusDeploying, merged)
+		if t.Status != store.TaskStatusFailed {
+			recordInstalledApp(ctx, st, instance, dp, node.ID, rt, deploy.NewLayout(dp.pkg, instance).Release, store.DeploymentNodeStatusDeploying, merged)
+		}
 	}
 	return res
 }
@@ -1460,16 +1462,20 @@ func writeDeployAudit(r *http.Request, st *store.Store, req deployRequest, insta
 }
 
 type sshDeployJob struct {
-	taskID        string
-	node          store.Node
-	instance      string
-	conn          sshdeploy.ConnParams
-	preflight     []pkgformat.PreflightItem
+	taskID          string
+	node            store.Node
+	instance        string
+	conn            sshdeploy.ConnParams
+	preflight       []pkgformat.PreflightItem
 	isDockerInstall bool
-	dockerMirror  string
-	dockerDataRoot string
-	composeInput  sshdeploy.DeployInput
-	secrets       []string
+	dockerMirror    string
+	dockerDataRoot  string
+	composeInput    sshdeploy.DeployInput
+	secrets         []string
+	dp              *deployPackage
+	runtime         string
+	releaseDir      string
+	mergedParams    map[string]any
 }
 
 // deployToSSHNode validates and creates a tracked store.Task for an agentless
@@ -1653,9 +1659,19 @@ func deployToSSHNode(
 	if job.isDockerInstall && job.dockerDataRoot != "" {
 		sshDir = job.dockerDataRoot
 	}
-	recordInstalledApp(ctx, st, instance, dp, node.ID, rt, sshDir, store.DeploymentNodeStatusDeploying, merged)
+	// Only record initial deploying row on fresh installs; on in-place upgrades
+	// defer updating deployments.package_id / current_version until deployment
+	// succeeds so a failed SSH connect/preflight/compose-up never corrupts the
+	// version ledger.
+	if !isInPlaceInstanceRedeploy(ctx, st, node.ID, instance) {
+		recordInstalledApp(ctx, st, instance, dp, node.ID, rt, sshDir, store.DeploymentNodeStatusDeploying, merged)
+	}
 
 	job.taskID = t.ID
+	job.dp = dp
+	job.runtime = rt
+	job.releaseDir = sshDir
+	job.mergedParams = merged
 	go runSSHDeployTask(st, job)
 
 	res.TaskID = t.ID
@@ -1804,5 +1820,9 @@ func runSSHDeployTask(st *store.Store, job sshDeployJob) {
 	if err := st.UpdateTaskStatus(bgCtx, job.taskID, store.TaskStatusSucceeded, time.Now()); err != nil {
 		slog.Error("api: mark ssh deploy task succeeded", "task_id", job.taskID, "error", err)
 	}
-	_ = st.UpdateDeploymentNodeStatusIfDeploying(bgCtx, job.instance, job.node.ID, store.DeploymentNodeStatusRunning, time.Now())
+	if job.dp != nil {
+		recordInstalledApp(bgCtx, st, job.instance, job.dp, job.node.ID, job.runtime, job.releaseDir, store.DeploymentNodeStatusRunning, job.mergedParams)
+	} else {
+		_ = st.UpdateDeploymentNodeStatusIfDeploying(bgCtx, job.instance, job.node.ID, store.DeploymentNodeStatusRunning, time.Now())
+	}
 }

@@ -107,16 +107,19 @@ func (c *Client) probeDockerReady(ctx context.Context, raw json.RawMessage) (boo
 	}
 
 	cmd := `DVER=$(docker info --format '{{.ServerVersion}}' 2>/dev/null) || exit 1; CVER=$(docker compose version --short 2>/dev/null || true); printf '%s\n%s\n' "$DVER" "$CVER"`
-	out, err := c.RunPriv(ctx, cmd)
+	stdout, stderr, err := c.runPrivSplit(ctx, cmd)
 	if err != nil {
-		detail := strings.TrimSpace(out)
+		detail := strings.TrimSpace(stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(stdout)
+		}
 		if detail != "" {
 			return false, fmt.Sprintf("Docker 运行环境未就绪（请先安装 Docker 引擎或启动 docker 服务）: %s", detail)
 		}
 		return false, fmt.Sprintf("Docker 运行环境未就绪（请先安装 Docker 引擎或启动 docker 服务）: %v", err)
 	}
 
-	lines := strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n")
+	lines := strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n")
 	dockerVer := ""
 	composeVer := ""
 	if len(lines) > 0 {
@@ -157,14 +160,18 @@ func (c *Client) probeDiskFree(ctx context.Context, raw json.RawMessage) (bool, 
 		`p=%s; while [ ! -e "$p" ] && [ "$p" != "/" ] && [ "$p" != "." ]; do p=$(dirname "$p"); done; df -Pk "$p" | tail -n 1 | awk '{print $4}'`,
 		shellQuote(a.Path),
 	)
-	out, err := c.RunPriv(ctx, cmd)
+	stdout, stderr, err := c.runPrivSplit(ctx, cmd)
 	if err != nil {
-		return false, fmt.Sprintf("disk_free: %v (%s)", err, strings.TrimSpace(out))
+		detail := strings.TrimSpace(stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(stdout)
+		}
+		return false, fmt.Sprintf("disk_free: %v (%s)", err, detail)
 	}
 
-	availKiB, err := parseDFKiB(out)
+	availKiB, err := parseDFKiB(stdout)
 	if err != nil {
-		return false, fmt.Sprintf("disk_free: parse df output %q: %v", strings.TrimSpace(out), err)
+		return false, fmt.Sprintf("disk_free: parse df output %q: %v", strings.TrimSpace(stdout), err)
 	}
 	avail := availKiB * 1024
 	if avail < minBytes {
@@ -205,14 +212,22 @@ func (c *Client) probePortFree(ctx context.Context, raw json.RawMessage) (bool, 
 	}
 
 	cmd := fmt.Sprintf(
-		`if command -v ss >/dev/null 2>&1; then ss -H -ltn "sport = :%d"; elif command -v netstat >/dev/null 2>&1; then netstat -ltn 2>/dev/null | awk '$4 ~ /:%d$/'; fi`,
+		`if command -v ss >/dev/null 2>&1; then ss -H -ltn "sport = :%d"; elif command -v netstat >/dev/null 2>&1; then netstat -ltn 2>/dev/null | awk '$4 ~ /:%d$/'; else echo OPSX_NO_PORT_TOOL; fi`,
 		port, port,
 	)
-	out, err := c.RunPriv(ctx, cmd)
+	stdout, stderr, err := c.runPrivSplit(ctx, cmd)
 	if err != nil {
-		return false, fmt.Sprintf("port_free: check port %d: %v (%s)", port, err, strings.TrimSpace(out))
+		detail := strings.TrimSpace(stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(stdout)
+		}
+		return false, fmt.Sprintf("port_free: check port %d: %v (%s)", port, err, detail)
 	}
-	if strings.TrimSpace(out) != "" {
+	trimmed := strings.TrimSpace(stdout)
+	if trimmed == "OPSX_NO_PORT_TOOL" {
+		return false, fmt.Sprintf("port_free: target host lacks both ss and netstat to check port %d", port)
+	}
+	if trimmed != "" {
 		return false, fmt.Sprintf("port %d is in use", port)
 	}
 	return true, fmt.Sprintf("port %d is free", port)
@@ -245,7 +260,7 @@ func (c *Client) probeKernel(ctx context.Context, raw json.RawMessage) (bool, st
 	if err != nil {
 		return false, fmt.Sprintf("kernel: %v", err)
 	}
-	out, err := c.Exec(ctx, "uname -r", nil)
+	out, _, err := c.execSplit(ctx, "uname -r", nil)
 	if err != nil {
 		return false, fmt.Sprintf("kernel: uname -r: %v", err)
 	}
@@ -289,7 +304,7 @@ func (c *Client) probeCgroup(ctx context.Context, raw json.RawMessage) (bool, st
 	if a.Mode != "v2_or_v1" && a.Mode != "v2" && a.Mode != "v1" {
 		return false, fmt.Sprintf("cgroup: unknown mode %q (want v2_or_v1, v2 or v1)", a.Mode)
 	}
-	out, err := c.Exec(ctx, `if [ -e /sys/fs/cgroup/cgroup.controllers ]; then echo v2; elif [ -e /sys/fs/cgroup/cpu ]; then echo v1; else echo none; fi`, nil)
+	out, _, err := c.execSplit(ctx, `if [ -e /sys/fs/cgroup/cgroup.controllers ]; then echo v2; elif [ -e /sys/fs/cgroup/cpu ]; then echo v1; else echo none; fi`, nil)
 	if err != nil {
 		return false, fmt.Sprintf("cgroup: %v", err)
 	}
@@ -326,12 +341,16 @@ func (c *Client) probeConflicts(ctx context.Context, raw json.RawMessage) (bool,
 		`for pkg in %s; do if command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q "install ok installed" && echo "$pkg" || true; elif command -v rpm >/dev/null 2>&1; then rpm -q "$pkg" >/dev/null 2>&1 && echo "$pkg" || true; fi; done; true`,
 		strings.Join(quoted, " "),
 	)
-	out, err := c.Exec(ctx, cmd, nil)
+	stdout, stderr, err := c.execSplit(ctx, cmd, nil)
 	if err != nil {
-		return false, fmt.Sprintf("conflicts: %v (%s)", err, strings.TrimSpace(out))
+		detail := strings.TrimSpace(stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(stdout)
+		}
+		return false, fmt.Sprintf("conflicts: %v (%s)", err, detail)
 	}
 	var installed []string
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
 		if s := strings.TrimSpace(line); s != "" {
 			installed = append(installed, s)
 		}
@@ -344,7 +363,7 @@ func (c *Client) probeConflicts(ctx context.Context, raw json.RawMessage) (bool,
 
 func (c *Client) probeClock(ctx context.Context) (bool, string) {
 	const threshold = 2 * time.Second
-	out, err := c.Exec(ctx, `date +%s%3N 2>/dev/null || date +%s`, nil)
+	out, _, err := c.execSplit(ctx, `date +%s%3N 2>/dev/null || date +%s`, nil)
 	if err != nil {
 		return false, fmt.Sprintf("clock: %v", err)
 	}
@@ -378,7 +397,7 @@ func (c *Client) probeHTTP(ctx context.Context, raw json.RawMessage) (bool, stri
 	if u == "" || strings.ContainsAny(u, "\r\n\x00") {
 		return false, "http: invalid url"
 	}
-	out, err := c.Exec(ctx, fmt.Sprintf("curl -fsS -o /dev/null -w '%%{http_code}' --max-time 5 %s", shellQuote(u)), nil)
+	out, _, err := c.execSplit(ctx, fmt.Sprintf("curl -fsS -o /dev/null -w '%%{http_code}' --max-time 5 %s", shellQuote(u)), nil)
 	code, parseErr := strconv.Atoi(strings.TrimSpace(out))
 	if err != nil || parseErr != nil || code < 200 || code > 299 {
 		return false, fmt.Sprintf("http: GET %s failed (status %q): %v", u, strings.TrimSpace(out), err)

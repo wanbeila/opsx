@@ -116,10 +116,11 @@ type sshProbeTarget struct {
 }
 
 type sshProbeResult struct {
-	OS                 string `json:"os"`
-	Arch               string `json:"arch"`
-	DockerVersion      string `json:"docker_version,omitempty"`
-	HostKeyFingerprint string `json:"host_key_fingerprint,omitempty"`
+	OS                     string `json:"os"`
+	Arch                   string `json:"arch"`
+	DockerVersion          string `json:"docker_version,omitempty"`
+	HostKeyFingerprint     string `json:"host_key_fingerprint,omitempty"`
+	JumpHostKeyFingerprint string `json:"jump_host_key_fingerprint,omitempty"`
 }
 
 type sshProbeFunc func(ctx context.Context, target sshProbeTarget) (sshProbeResult, error)
@@ -163,6 +164,7 @@ func probeSSHHost(ctx context.Context, target sshProbeTarget) (sshProbeResult, e
 		res.DockerVersion = parseDockerVersion(strings.TrimSpace(lines[2]))
 	}
 	res.HostKeyFingerprint = observedFP
+	res.JumpHostKeyFingerprint = client.JumpHostKeyFP()
 	return res, nil
 }
 
@@ -965,7 +967,10 @@ func testSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 		})
 		if probeErr != nil {
 			_, _ = st.SetNodeStatusIf(r.Context(), n.ID, n.Status, store.StatusOffline)
-			safeMsg := scrubSecretsFromMessage(probeErr.Error(), creds.Password, creds.PrivateKeyPEM, creds.Passphrase)
+			safeMsg := scrubSecretsFromMessage(probeErr.Error(),
+				creds.Password, creds.PrivateKeyPEM, creds.Passphrase,
+				creds.JumpPassword, creds.JumpPrivateKeyPEM, creds.JumpPassphrase,
+			)
 			writeNodeSSHAudit(r, st, "node.ssh_test", n.ID, "failure", map[string]any{
 				"host": n.SSH.Host,
 				"port": n.SSH.Port,
@@ -988,9 +993,17 @@ func testSSHNodeHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 		}); err != nil {
 			slog.Error("api: update node status after ssh probe", "id", n.ID, "error", err)
 		}
-		if n.SSH.HostKeyFP == "" && res.HostKeyFingerprint != "" {
-			cfg := n.SSH
+		needSSHUpdate := false
+		cfg := n.SSH
+		if cfg.HostKeyFP == "" && res.HostKeyFingerprint != "" {
 			cfg.HostKeyFP = res.HostKeyFingerprint
+			needSSHUpdate = true
+		}
+		if cfg.JumpHost != "" && cfg.JumpHostKeyFP == "" && res.JumpHostKeyFingerprint != "" {
+			cfg.JumpHostKeyFP = res.JumpHostKeyFingerprint
+			needSSHUpdate = true
+		}
+		if needSSHUpdate {
 			if err := st.UpdateNodeSSH(r.Context(), n.ID, cfg); err != nil {
 				slog.Error("api: pin host key fp after ssh probe", "id", n.ID, "error", err)
 			}

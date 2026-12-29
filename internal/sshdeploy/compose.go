@@ -156,7 +156,7 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 		return wrapErr(fmt.Errorf("sshdeploy: prepare %s: %w (%s)", instanceDir, err, strings.TrimSpace(out)))
 	}
 	snapshotCmd := fmt.Sprintf(
-		`DIR=%s; if [ -f "$DIR/docker-compose.yml" ] || [ -f "$DIR/docker-compose.yaml" ] || [ -f "$DIR/compose.yml" ] || [ -f "$DIR/compose.yaml" ]; then rm -rf "$DIR/.opsx-prev" && mkdir -p "$DIR/.opsx-prev" && for f in "$DIR"/*; do b=$(basename "$f"); case "$b" in images|shared|.opsx-prev) continue;; esac; [ -f "$f" ] && cp -p "$f" "$DIR/.opsx-prev/$b"; done; fi`,
+		`DIR=%s; if [ -f "$DIR/docker-compose.yml" ] || [ -f "$DIR/docker-compose.yaml" ] || [ -f "$DIR/compose.yml" ] || [ -f "$DIR/compose.yaml" ]; then rm -rf "$DIR/.opsx-prev" && mkdir -p "$DIR/.opsx-prev" && for f in "$DIR"/*; do b=$(basename "$f"); case "$b" in images|shared|.opsx-prev) continue;; esac; [ -f "$f" ] && cp -p "$f" "$DIR/.opsx-prev/$b"; done; [ -f "$DIR/.env" ] && cp -p "$DIR/.env" "$DIR/.opsx-prev/.env"; [ -d "$DIR/shared" ] && cp -a "$DIR/shared" "$DIR/.opsx-prev/shared"; fi`,
 		shellQuote(instanceDir),
 	)
 	if _, err := c.RunPriv(ctx, snapshotCmd); err != nil {
@@ -358,8 +358,8 @@ func buildHealthProbeCmd(hc *HealthCheck) (string, error) {
 			return "", fmt.Errorf("sshdeploy: health check tcp addr %q: %w", addr, err)
 		}
 		return fmt.Sprintf(
-			`if command -v nc >/dev/null 2>&1; then nc -z -w 3 %s %s; else bash -c 'exec 3<>/dev/tcp/$1/$2' _ %s %s; fi`,
-			shellQuote(host), shellQuote(port), shellQuote(host), shellQuote(port),
+			`if command -v nc >/dev/null 2>&1; then nc -z -w 3 %s %s; elif command -v timeout >/dev/null 2>&1; then timeout 3 bash -c 'exec 3<>/dev/tcp/$1/$2' _ %s %s; else bash -c 'exec 3<>/dev/tcp/$1/$2' _ %s %s; fi`,
+			shellQuote(host), shellQuote(port), shellQuote(host), shellQuote(port), shellQuote(host), shellQuote(port),
 		), nil
 	case "exec":
 		if len(hc.Command) == 0 {
@@ -582,7 +582,7 @@ func (c *Client) RollbackCompose(ctx context.Context, instanceDir string) (strin
 	qDir := shellQuote(instanceDir)
 	upCmd := composeMetaCommand(instanceDir, "up -d")
 	cmd := fmt.Sprintf(
-		`set -e; DIR=%s; if [ ! -d "$DIR/.opsx-prev" ]; then echo "no previous snapshot found at $DIR/.opsx-prev" >&2; exit 1; fi; for f in "$DIR/.opsx-prev"/*; do [ -f "$f" ] && cp -p "$f" "$DIR/$(basename "$f")"; done; %s`,
+		`set -e; DIR=%s; if [ ! -d "$DIR/.opsx-prev" ]; then echo "no previous snapshot found at $DIR/.opsx-prev" >&2; exit 1; fi; for f in "$DIR/.opsx-prev"/*; do [ -f "$f" ] && cp -p "$f" "$DIR/$(basename "$f")"; done; [ -f "$DIR/.opsx-prev/.env" ] && cp -p "$DIR/.opsx-prev/.env" "$DIR/.env"; if [ -d "$DIR/.opsx-prev/shared" ]; then mkdir -p "$DIR/shared" && cp -a "$DIR/.opsx-prev/shared/." "$DIR/shared/"; fi; %s`,
 		qDir, upCmd,
 	)
 	out, err := c.RunPriv(ctx, cmd)
