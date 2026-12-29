@@ -37,3 +37,7 @@ health:
 
 upgrade:
   rollback: switch
+
+hooks:
+  backup: { builtin: postgres.dump }
+  restore: { builtin: postgres.restore }

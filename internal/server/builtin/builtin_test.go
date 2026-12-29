@@ -441,3 +441,33 @@ func TestBuiltinTemplatesEscapeSpecialCharsAndIPv6(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, json.Valid([]byte(daemonOut)), "daemon.json must be valid JSON: %s", daemonOut)
 }
+
+func TestPostgresBackupRegistration(t *testing.T) {
+	ctx := t.Context()
+	for _, trust := range []string{"fresh", TrustBuiltin, "signed"} {
+		t.Run(trust, func(t *testing.T) {
+			st := openTestStore(t)
+			old := store.PackageRecord{ID: PostgresPackageID, Name: "postgres", Version: "16.6.0", Revision: 1, Trust: trust, SignerKeyID: trust, Manifest: []byte("old manifest"), Lock: []byte("artifacts:\n  extra: {size: 10, arch: amd64}\n")}
+			if trust != "fresh" {
+				require.NoError(t, st.PutPackage(ctx, old))
+			}
+			require.NoError(t, Register(ctx, st))
+			rec, err := st.GetPackage(ctx, PostgresPackageID)
+			require.NoError(t, err)
+			if trust != "fresh" {
+				require.Equal(t, old.Lock, rec.Lock)
+			}
+			if trust == "signed" {
+				require.Equal(t, old.Manifest, rec.Manifest)
+				return
+			}
+			p, err := pkgformat.ParsePackage(rec.Manifest)
+			require.NoError(t, err)
+			for hook, want := range map[string]string{"backup": "postgres.dump", "restore": "postgres.restore"} {
+				got, err := pkgformat.HookBuiltin(p.Hooks, hook)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			}
+		})
+	}
+}

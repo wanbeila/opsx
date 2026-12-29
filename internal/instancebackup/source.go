@@ -1,0 +1,103 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package instancebackup
+
+import (
+	"context"
+	"errors"
+
+	"github.com/suaniao-tech/opsx/internal/store"
+)
+
+// Source carries the pinned identity and the current Compose directory.
+// SSH credentials never leave the server's connection setup.
+type Source struct {
+	DeploymentID, NodeID, PackageID, Database, ReleaseDir string
+}
+
+var ErrForbidden = errors.New("无权访问该备份来源")
+
+type scopeKey struct{}
+
+// WithScope binds the API caller's access check to all reads and writes in
+// this request. The internal scheduler runs without a user scope.
+func WithScope(ctx context.Context, allowed func(deploymentID, nodeID string) bool) context.Context {
+	return context.WithValue(ctx, scopeKey{}, allowed)
+}
+
+func inScope(ctx context.Context, deploymentID, nodeID string) bool {
+	allowed, ok := ctx.Value(scopeKey{}).(func(string, string) bool)
+	return !ok || allowed(deploymentID, nodeID)
+}
+
+// Check the live deployment before opening managed credentials or
+// disclosing configuration errors. The persisted identity is checked
+// separately so moving an instance cannot transfer access to its archives.
+func (s *Service) resolveSource(ctx context.Context, id string) (Source, error) {
+	if ctx.Value(scopeKey{}) != nil {
+		nodes, err := s.st.ListDeploymentNodes(ctx, id)
+		if err != nil {
+			return Source{}, err
+		}
+		if len(nodes) == 0 && !inScope(ctx, id, "") {
+			return Source{}, ErrForbidden
+		}
+		for _, n := range nodes {
+			if !inScope(ctx, id, n.NodeID) {
+				return Source{}, ErrForbidden
+			}
+		}
+	}
+	return s.resolve(ctx, id)
+}
+
+// Names are accepted only while explicitly saving a schedule. An execution
+// always resolves the original ID and compares all persisted identities.
+func (s *Service) pinSource(ctx context.Context, sch *Schedule) error {
+	id := sch.Deployment
+	if _, err := s.st.GetDeployment(ctx, id); errors.Is(err, store.ErrNotFound) {
+		if dep, err := s.st.GetDeploymentByName(ctx, id); err == nil {
+			id = dep.ID
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	src, err := s.resolveSource(ctx, id)
+	if err != nil {
+		return err
+	}
+	if src.DeploymentID != id || src.NodeID == "" || src.PackageID == "" || src.Database == "" {
+		return errors.New("备份来源无效")
+	}
+	sch.Deployment, sch.DeploymentID = id, id
+	sch.NodeID, sch.PackageID, sch.Database = src.NodeID, src.PackageID, src.Database
+	return nil
+}
+
+func (s *Service) resolveSchedule(ctx context.Context, sch Schedule) (Source, error) {
+	if sch.DeploymentID == "" || sch.NodeID == "" || sch.PackageID == "" || sch.Database == "" {
+		return Source{}, errors.New("旧计划未固定备份来源，请重新确认并保存计划")
+	}
+	src, err := s.resolveSource(ctx, sch.DeploymentID)
+	if err != nil {
+		return Source{}, err
+	}
+	if src.DeploymentID != sch.DeploymentID || src.NodeID != sch.NodeID || src.PackageID != sch.PackageID || src.Database != sch.Database {
+		return Source{}, errors.New("备份来源已变更，请重新确认并保存计划")
+	}
+	return src, nil
+}

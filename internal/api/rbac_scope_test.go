@@ -17,8 +17,11 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -27,6 +30,7 @@ import (
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/authz"
+	"github.com/suaniao-tech/opsx/internal/instancebackup"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 )
@@ -98,4 +102,76 @@ func TestTasksBaselineAlertsAndStoreRBACScopeEnforcement(t *testing.T) {
 	wRec := httptest.NewRecorder()
 	h.ServeHTTP(wRec, req)
 	require.Equal(t, http.StatusForbidden, wRec.Code)
+}
+
+func TestBackupScope(t *testing.T) {
+	st := openTestStore(t)
+	ctx := t.Context()
+	for _, id := range []string{"prod", "stage", "other"} {
+		group := "stage"
+		if id == "prod" {
+			group = "prod"
+		}
+		createTestNode(t, st, testAPINode(id, store.StatusOnline, group))
+		require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: id, Name: "pg-" + id}))
+		require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: id, NodeID: id}))
+		_, err := st.DB().Exec(`INSERT INTO backup_schedules(id,deployment,every_ms,keep,dest_kind,dest_path,deployment_id,node_id,package_id,database_name) VALUES(?,?,60000,1,'local','unused',?,?,'pkg','app')`, id, id, id, id)
+		require.NoError(t, err)
+	}
+	// Archived source differs from the current schedule. Legacy rows have no source.
+	_, err := st.DB().Exec(`INSERT INTO instance_backups(id,schedule_id,path,sha256,created_at,kind,deployment_id,node_id,package_id,database_name)
+        VALUES ('private','stage','unused','abc',1,'postgres_custom','prod','prod','pkg','app'),
+               ('legacy','stage','unused','abc',1,'metadata','','','','')`)
+	require.NoError(t, err)
+	require.NoError(t, st.CreateUser(ctx, store.User{Username: "release-stage", Role: "release", PasswordHash: []byte("test"), CreatedAt: time.Now(),
+		Scope: authz.Scope{Groups: []string{"stage"}, Deployments: []string{"stage", "prod"}, Envs: []string{"default"}}}))
+	sess, err := auth.CreateSession(ctx, st, "release-stage")
+	require.NoError(t, err)
+	svc := instancebackup.New(st, instancebackup.Options{Resolve: func(ctx context.Context, id string) (instancebackup.Source, error) {
+		if id == "prod" {
+			return instancebackup.Source{}, errors.New("sensitive configuration error")
+		}
+		return instancebackup.Source{DeploymentID: id, NodeID: id, PackageID: "pkg", Database: "app", ReleaseDir: "/srv/apps/" + id}, nil
+	}})
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, InstanceBackups: svc})
+	const base = "/api/v1/instance-backups"
+	w := doAuthedJSON(t, h, sess, http.MethodGet, base+"/schedules", nil)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var list struct{ Schedules []instanceBackupScheduleView }
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &list))
+	require.Len(t, list.Schedules, 1)
+	require.Equal(t, "stage", list.Schedules[0].ID)
+	w = doAuthedJSON(t, h, sess, http.MethodGet, base+"?schedule_id=stage", nil)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.JSONEq(t, `{"backups":[]}`, w.Body.String())
+	// An earlier archive stays accessible after its schedule is repointed.
+	file := filepath.Join(t.TempDir(), "archive")
+	require.NoError(t, os.WriteFile(file, []byte("abc"), 0600))
+	_, err = st.DB().Exec(`INSERT INTO instance_backups(id,schedule_id,path,sha256,created_at,kind,deployment_id,node_id,package_id,database_name,dest_kind)
+        VALUES ('accessible','prod',?,'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',2,'postgres_custom','stage','stage','pkg','app','local')`, file)
+	require.NoError(t, err)
+	w = doAuthedJSON(t, h, sess, http.MethodPost, base+"/accessible/verify", nil)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	for _, suffix := range []string{"/schedules/prod/run", "/private/verify", "/private/restore", "/legacy/restore"} {
+		w = doAuthedJSON(t, h, sess, http.MethodPost, base+suffix, nil)
+		require.Equal(t, http.StatusForbidden, w.Code, suffix)
+	}
+	for _, pair := range [][2]string{{"prod", "stage"}, {"stage", "prod"}, {"stage", "other"}, {"stage", "stage"}} {
+		w = doAuthedJSON(t, h, sess, http.MethodPost, base+"/schedules", map[string]any{"id": pair[0], "deployment": pair[1], "keep": 1, "every_seconds": 60, "dest_path": t.TempDir()})
+		if pair[0] == "stage" && pair[1] == "stage" {
+			require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+			continue
+		}
+		require.Equal(t, http.StatusForbidden, w.Code, pair)
+	}
+	w = doAuthedJSON(t, h, sess, http.MethodPost, base+"/schedules", map[string]any{"id": "unsafe", "deployment": "stage", "keep": 1, "every_seconds": 60, "dest_path": t.TempDir(), "command": "arbitrary"})
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	w = doAuthedJSON(t, h, sess, http.MethodDelete, base+"/schedules/prod", nil)
+	require.Equal(t, http.StatusForbidden, w.Code)
+	sch, err := svc.GetSchedule(ctx, "prod")
+	require.NoError(t, err)
+	require.Equal(t, "prod", sch.Deployment)
+	approvals, err := st.ListApprovals(ctx)
+	require.NoError(t, err)
+	require.Empty(t, approvals)
 }

@@ -15,6 +15,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -24,13 +25,65 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/instancebackup"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
+// Backup routes are scoped to a particular deployment, environment and node,
+// even when only a schedule ID or archive ID appears in the URL.
+func requireBackupAction(st *store.Store, action string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, ok := loadActionUser(w, r, st)
+		if !ok {
+			return
+		}
+		if !authz.Allows(user.Role, action) {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		ctx := instancebackup.WithScope(r.Context(), func(deploymentID, nodeID string) bool {
+			return backupSourceAllowed(r.Context(), st, user, deploymentID, nodeID)
+		})
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func backupSourceAllowed(ctx context.Context, st *store.Store, user store.User, deploymentID, nodeID string) bool {
+	if user.Role == "admin" {
+		return true
+	}
+	// Legacy snapshots have no trustworthy source. A schedule name cannot
+	// prove where an archive originated, even if it still exists.
+	if deploymentID == "" || nodeID == "" {
+		return false
+	}
+	dep, err := st.GetDeployment(ctx, deploymentID)
+	if err != nil {
+		return false
+	}
+	node, err := st.GetNode(ctx, nodeID)
+	if err != nil || len(user.Scope.Groups) > 0 && node.Group == "" {
+		return false
+	}
+	return authz.ScopeAllows(user.Role, user.Scope, authz.Resource{DeploymentID: dep.ID, Env: dep.Environment, Group: node.Group})
+}
+
+func backupForbidden(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, instancebackup.ErrForbidden) {
+		return false
+	}
+	writeError(w, http.StatusForbidden, "forbidden")
+	return true
+}
+
 type instanceBackupScheduleView struct {
 	ID           string `json:"id"`
 	Deployment   string `json:"deployment"`
+	DeploymentID string `json:"deployment_id"`
+	NodeID       string `json:"node_id"`
+	PackageID    string `json:"package_id"`
+	Database     string `json:"database"`
 	EverySeconds int64  `json:"every_seconds"`
 	Keep         int    `json:"keep"`
 	DestKind     string `json:"dest_kind"`
@@ -59,6 +112,10 @@ func toScheduleView(s instancebackup.Schedule) instanceBackupScheduleView {
 	return instanceBackupScheduleView{
 		ID:           s.ID,
 		Deployment:   s.Deployment,
+		DeploymentID: s.DeploymentID,
+		NodeID:       s.NodeID,
+		PackageID:    s.PackageID,
+		Database:     s.Database,
 		EverySeconds: int64(s.Every / time.Second),
 		Keep:         s.Keep,
 		DestKind:     s.Dest.Kind,
@@ -127,7 +184,9 @@ func saveInstanceBackupScheduleHandler(svc *instancebackup.Service) http.Handler
 			Verify       bool   `json:"verify"`
 			SameDiskAck  bool   `json:"same_disk_ack"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&req); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
@@ -144,6 +203,10 @@ func saveInstanceBackupScheduleHandler(svc *instancebackup.Service) http.Handler
 			sch.Dest.Kind = "local"
 		}
 		if err := svc.SaveSchedule(r.Context(), sch, req.SameDiskAck); err != nil {
+			if backupForbidden(w, err) {
+				return
+			}
+
 			if errors.Is(err, instancebackup.ErrSameDiskAckRequired) {
 				writeJSON(w, http.StatusConflict, map[string]any{
 					"error": err.Error(),
@@ -156,6 +219,10 @@ func saveInstanceBackupScheduleHandler(svc *instancebackup.Service) http.Handler
 		}
 		saved, err := svc.GetSchedule(r.Context(), sch.ID)
 		if err != nil {
+			if backupForbidden(w, err) {
+				return
+			}
+
 			slog.Error("api: get saved instance backup schedule", "id", sch.ID, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
@@ -172,6 +239,10 @@ func deleteInstanceBackupScheduleHandler(svc *instancebackup.Service) http.Handl
 		}
 		id := chi.URLParam(r, "id")
 		if err := svc.DeleteSchedule(r.Context(), id); err != nil {
+			if backupForbidden(w, err) {
+				return
+			}
+
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "schedule not found")
 				return
@@ -193,6 +264,10 @@ func runInstanceBackupScheduleHandler(svc *instancebackup.Service) http.HandlerF
 		id := chi.URLParam(r, "id")
 		b, err := svc.Run(r.Context(), id, time.Now())
 		if err != nil {
+			if backupForbidden(w, err) {
+				return
+			}
+
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "schedule not found")
 				return
@@ -233,6 +308,10 @@ func verifyInstanceBackupHandler(svc *instancebackup.Service) http.HandlerFunc {
 		}
 		id := chi.URLParam(r, "id")
 		if err := svc.Verify(r.Context(), id); err != nil {
+			if backupForbidden(w, err) {
+				return
+			}
+
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "backup not found")
 				return
@@ -262,6 +341,10 @@ func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) 
 		id := chi.URLParam(r, "id")
 		b, err := svc.GetBackup(r.Context(), id)
 		if err != nil {
+			if backupForbidden(w, err) {
+				return
+			}
+
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "backup not found")
 				return
@@ -283,6 +366,10 @@ func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) 
 			return
 		}
 		if err := svc.Restore(r.Context(), id, approvalID, sess.Username); err != nil {
+			if backupForbidden(w, err) {
+				return
+			}
+
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "backup not found")
 				return

@@ -84,9 +84,14 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 	if err != nil {
 		return err
 	}
-	sch, err := s.load(ctx, b.ScheduleID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return err
+	// A local archive is self-contained. Its schedule may now be assigned
+	// to a different deployment outside the archive owner's scope.
+	var sch Schedule
+	if b.DestKind != "local" {
+		sch, err = s.load(ctx, b.ScheduleID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
 	}
 	data, err := s.readArchive(ctx, sch, b)
 	if err != nil {

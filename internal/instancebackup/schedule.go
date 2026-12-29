@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,13 +39,17 @@ var ErrSameDiskAckRequired = errors.New("备份位置与业务数据同盘，需
 
 // Schedule is one deployment's backup plan.
 type Schedule struct {
-	ID          string
-	Deployment  string
-	Every       time.Duration
-	Keep        int
-	Dest        Dest
-	Verify      bool
-	SameDiskAck bool
+	ID           string
+	Deployment   string
+	DeploymentID string
+	NodeID       string
+	PackageID    string
+	Database     string
+	Every        time.Duration
+	Keep         int
+	Dest         Dest
+	Verify       bool
+	SameDiskAck  bool
 }
 
 // Dest is where a successful archive is stored.
@@ -80,6 +85,7 @@ type Backup struct {
 // written. The service hashes the file again and rejects a mismatch.
 // SameDisk reports whether the destination sits on the data disk.
 type Options struct {
+	Resolve         func(context.Context, string) (Source, error)
 	Package         func(deployment string) (*pkgformat.Package, error)
 	Write           func(dest string) (declaredSHA string, err error)
 	WriteDeployment func(ctx context.Context, deployment, dest string) (declaredSHA string, err error)
@@ -92,6 +98,7 @@ type Options struct {
 
 // Service stores schedules and runs them.
 type Service struct {
+	resolve     func(context.Context, string) (Source, error)
 	st          *store.Store
 	db          *sql.DB
 	pkg         func(string) (*pkgformat.Package, error)
@@ -107,6 +114,7 @@ type Service struct {
 // New binds the service to the control-plane store.
 func New(st *store.Store, opts Options) *Service {
 	return &Service{
+		resolve:     opts.Resolve,
 		st:          st,
 		db:          st.DB(),
 		pkg:         opts.Package,
@@ -133,6 +141,18 @@ func (s *Service) SaveSchedule(ctx context.Context, sch Schedule, sameDiskAck bo
 	}
 	if sch.Deployment == "" {
 		return fmt.Errorf("关联部署不能为空")
+	}
+	old, err := s.load(ctx, sch.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if s.resolve != nil {
+		if err := s.pinSource(ctx, &sch); err != nil {
+			return err
+		}
+	}
+	if !inScope(ctx, sch.DeploymentID, sch.NodeID) {
+		return ErrForbidden
 	}
 	if sch.Dest.Kind == "" {
 		sch.Dest.Kind = "local"
@@ -163,16 +183,27 @@ func (s *Service) SaveSchedule(ctx context.Context, sch Schedule, sameDiskAck bo
 	if sch.Verify {
 		verify = 1
 	}
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO backup_schedules (id, deployment, every_ms, keep, dest_kind, dest_path, dest_endpoint, verify, same_disk_ack)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	// Do not overwrite a different target if another request replaced the row
+	// between scope validation and this upsert.
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO backup_schedules (`+scheduleColumns+`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			deployment=excluded.deployment, every_ms=excluded.every_ms, keep=excluded.keep,
 			dest_kind=excluded.dest_kind, dest_path=excluded.dest_path, dest_endpoint=excluded.dest_endpoint,
-			verify=excluded.verify, same_disk_ack=excluded.same_disk_ack`,
-		sch.ID, sch.Deployment, sch.Every.Milliseconds(), sch.Keep, sch.Dest.Kind, sch.Dest.Path, sch.Dest.Endpoint, verify, ack)
+			verify=excluded.verify, same_disk_ack=excluded.same_disk_ack,
+			deployment_id=excluded.deployment_id, node_id=excluded.node_id,
+			package_id=excluded.package_id, database_name=excluded.database_name
+		WHERE backup_schedules.id=? AND backup_schedules.deployment_id=? AND backup_schedules.node_id=?`,
+		sch.ID, sch.Deployment, sch.Every.Milliseconds(), sch.Keep, sch.Dest.Kind, sch.Dest.Path, sch.Dest.Endpoint, verify, ack,
+		sch.DeploymentID, sch.NodeID, sch.PackageID, sch.Database, old.ID, old.DeploymentID, old.NodeID)
 	if err != nil {
 		return fmt.Errorf("保存备份调度: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return errors.New("计划来源已变更，请刷新后重试")
 	}
 	return nil
 }
@@ -183,6 +214,15 @@ func (s *Service) Run(ctx context.Context, scheduleID string, now time.Time) (Ba
 	sch, err := s.load(ctx, scheduleID)
 	if err != nil {
 		return Backup{}, err
+	}
+	if s.resolve != nil {
+		if _, err := s.resolveSchedule(ctx, sch); err != nil {
+			return Backup{}, err
+		}
+		return Backup{}, errors.New("未配置 PostgreSQL 备份写入器")
+	}
+	if s.pkg == nil {
+		return Backup{}, errors.New("未配置实例备份来源")
 	}
 	pkg, err := s.pkg(sch.Deployment)
 	if err != nil {
@@ -258,24 +298,21 @@ func (s *Service) writeArchive(ctx context.Context, deployment, dest string) (st
 
 // ListSchedules returns all saved backup schedules ordered by id.
 func (s *Service) ListSchedules(ctx context.Context) ([]Schedule, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, deployment, every_ms, keep, dest_kind, dest_path, dest_endpoint, verify, same_disk_ack FROM backup_schedules ORDER BY id ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+scheduleColumns+` FROM backup_schedules ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := make([]Schedule, 0)
 	for rows.Next() {
-		var sch Schedule
-		var every int64
-		var verify, ack int
-		if err := rows.Scan(&sch.ID, &sch.Deployment, &every, &sch.Keep, &sch.Dest.Kind, &sch.Dest.Path, &sch.Dest.Endpoint, &verify, &ack); err != nil {
+		sch, err := scanSchedule(rows)
+		if err != nil {
 			return nil, err
 		}
-		sch.Every = time.Duration(every) * time.Millisecond
-		sch.Verify = verify == 1
-		sch.SameDiskAck = ack == 1
 		out = append(out, sch)
 	}
+	// Release the cursor before scope checks query the same SQLite store.
+	out = slices.DeleteFunc(out, func(sch Schedule) bool { return !inScope(ctx, sch.DeploymentID, sch.NodeID) })
 	return out, rows.Err()
 }
 
@@ -287,7 +324,11 @@ func (s *Service) GetSchedule(ctx context.Context, id string) (Schedule, error) 
 // DeleteSchedule removes a backup schedule by id. Existing backup records
 // are preserved so previously taken snapshots remain restorable.
 func (s *Service) DeleteSchedule(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM backup_schedules WHERE id=?`, id)
+	sch, err := s.load(ctx, id)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM backup_schedules WHERE id=? AND deployment_id=? AND node_id=?`, id, sch.DeploymentID, sch.NodeID)
 	if err != nil {
 		return err
 	}
@@ -351,6 +392,7 @@ func (s *Service) listBackups(ctx context.Context, clause string, args ...any) (
 		}
 		out = append(out, b)
 	}
+	out = slices.DeleteFunc(out, func(b Backup) bool { return !inScope(ctx, b.DeploymentID, b.NodeID) })
 	return out, rows.Err()
 }
 
@@ -359,6 +401,9 @@ func (s *Service) GetBackup(ctx context.Context, backupID string) (Backup, error
 	b, err := scanBackup(s.db.QueryRowContext(ctx, `SELECT `+backupColumns+` FROM instance_backups WHERE id=?`, backupID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Backup{}, store.ErrNotFound
+	}
+	if err == nil && !inScope(ctx, b.DeploymentID, b.NodeID) {
+		return Backup{}, ErrForbidden
 	}
 	return b, err
 }
@@ -392,14 +437,25 @@ func (s *Service) RunDue(ctx context.Context, now time.Time) error {
 }
 
 func (s *Service) load(ctx context.Context, id string) (Schedule, error) {
-	var sch Schedule
-	var every int64
-	var verify, ack int
-	err := s.db.QueryRowContext(ctx, `SELECT id, deployment, every_ms, keep, dest_kind, dest_path, dest_endpoint, verify, same_disk_ack FROM backup_schedules WHERE id=?`, id).
-		Scan(&sch.ID, &sch.Deployment, &every, &sch.Keep, &sch.Dest.Kind, &sch.Dest.Path, &sch.Dest.Endpoint, &verify, &ack)
+	sch, err := scanSchedule(s.db.QueryRowContext(ctx, `SELECT `+scheduleColumns+` FROM backup_schedules WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Schedule{}, store.ErrNotFound
 	}
+	if err == nil && !inScope(ctx, sch.DeploymentID, sch.NodeID) {
+		return Schedule{}, ErrForbidden
+	}
+	return sch, err
+}
+
+const scheduleColumns = `id, deployment, every_ms, keep, dest_kind, dest_path, dest_endpoint, verify, same_disk_ack,
+	deployment_id, node_id, package_id, database_name`
+
+func scanSchedule(row interface{ Scan(...any) error }) (Schedule, error) {
+	var sch Schedule
+	var every int64
+	var verify, ack int
+	err := row.Scan(&sch.ID, &sch.Deployment, &every, &sch.Keep, &sch.Dest.Kind, &sch.Dest.Path, &sch.Dest.Endpoint, &verify, &ack,
+		&sch.DeploymentID, &sch.NodeID, &sch.PackageID, &sch.Database)
 	if err != nil {
 		return Schedule{}, err
 	}

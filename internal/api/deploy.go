@@ -1109,6 +1109,38 @@ func sshNodeDeployRoot(n store.Node) string {
 	return "/opt/apps"
 }
 
+// StoredSSHConnParams resolves only managed credentials and requires
+// previously pinned fingerprints for both hops. It never starts a connection.
+func StoredSSHConnParams(n store.Node, master seal.Key) (sshdeploy.ConnParams, error) {
+	if n.AccessMode != store.AccessModeSSH {
+		return sshdeploy.ConnParams{}, errors.New("仅支持 SSH 节点")
+	}
+	if n.SSH.CredentialMode != store.SSHCredentialStored || len(n.SSH.SecretSealed) == 0 {
+		return sshdeploy.ConnParams{}, errors.New("需要已托管的 SSH 凭据")
+	}
+	conn, _, _, err := resolveSSHConnParams(n, master, sshOneShotCred{})
+	if err != nil {
+		return sshdeploy.ConnParams{}, err
+	}
+	if conn.HostKeyFP == "" {
+		return sshdeploy.ConnParams{}, errors.New("请先确认 SSH 主机指纹")
+	}
+	if conn.Jump != nil && conn.Jump.HostKeyFP == "" {
+		return sshdeploy.ConnParams{}, errors.New("请先确认 SSH 跳板机指纹")
+	}
+	if _, err := buildProbeSSHAuth(conn.AuthType, conn.Password, conn.PrivateKeyPEM, conn.Passphrase); err != nil {
+		return sshdeploy.ConnParams{}, errors.New("托管的 SSH 凭据无效")
+	}
+	// sshdeploy.Dial reuses the target credentials for a jump host with
+	// the same auth type when no separate credentials are stored.
+	if j := conn.Jump; j != nil && (j.AuthType != conn.AuthType || j.Password != "" || strings.TrimSpace(j.PrivateKeyPEM) != "") {
+		if _, err := buildProbeSSHAuth(j.AuthType, j.Password, j.PrivateKeyPEM, j.Passphrase); err != nil {
+			return sshdeploy.ConnParams{}, errors.New("托管的 SSH 跳板机凭据无效")
+		}
+	}
+	return conn, nil
+}
+
 func resolveSSHConnParams(n store.Node, master seal.Key, oneShot sshOneShotCred) (sshdeploy.ConnParams, []string, int, error) {
 	host := strings.TrimSpace(n.SSH.Host)
 	user := strings.TrimSpace(n.SSH.User)
