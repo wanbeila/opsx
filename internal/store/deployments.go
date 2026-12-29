@@ -167,10 +167,10 @@ func (s *Store) UpdateDeploymentTargets(ctx context.Context, id, targets string)
 }
 
 // ListDeployments returns all deployments ordered newest first (ties
-// broken by id).
+// broken by id descending so time-ordered UUIDv7s stay newest first).
 func (s *Store) ListDeployments(ctx context.Context) ([]DeploymentRecord, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+deploymentColumns+` FROM deployments ORDER BY created_at DESC, id`)
+		`SELECT `+deploymentColumns+` FROM deployments ORDER BY created_at DESC, id DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list deployments: %w", err)
 	}

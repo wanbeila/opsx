@@ -203,7 +203,7 @@ func TestLocalLoginUnaffected(t *testing.T) {
 	require.NoError(t, err)
 	require.Regexp(t, regexp.MustCompile(`providers\.oidc \?`), string(src))
 	require.Regexp(t, regexp.MustCompile(`providers\.ldap \?`), string(src))
-	require.Contains(t, string(src), "登 录")
+	require.Contains(t, string(src), "'登录'")
 }
 
 func TestExternalLoginStillNeedsTOTP(t *testing.T) {

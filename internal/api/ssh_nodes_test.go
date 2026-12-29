@@ -314,7 +314,7 @@ func TestSSHNodeProbeAndInstallAgentPreservesSSH(t *testing.T) {
 	require.Equal(t, http.StatusOK, factsW.Code, factsW.Body.String())
 	var fv factsView
 	require.NoError(t, json.Unmarshal(factsW.Body.Bytes(), &fv))
-	require.Equal(t, "Linux", fv.OS)
+	require.Equal(t, "linux", fv.OS)
 	require.Equal(t, "amd64", fv.Arch)
 	require.Equal(t, "24.0.7", fv.DockerVersion)
 
