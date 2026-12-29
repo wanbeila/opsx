@@ -16,6 +16,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -252,22 +253,21 @@ func listTasksHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		role, scope, hasScope := userScopeFromRequest(r, st)
-		nodeGroups := map[string]string{}
-		if hasScope && st != nil {
-			if nodes, lerr := st.ListNodes(r.Context()); lerr == nil {
-				for _, n := range nodes {
-					nodeGroups[n.ID] = n.Group
-				}
-			}
+		user, ok := loadActionUser(w, r, st)
+		if !ok {
+			return
 		}
+		// Many historical tasks can share the same deployment and node.
+		type target struct{ deployment, node string }
+		visible := make(map[target]bool)
 		views := make([]taskView, 0, len(tasks))
 		for _, t := range tasks {
-			if hasScope {
-				grp, ok := nodeGroups[t.NodeID]
-				if !ok || !authz.ScopeAllows(role, scope, authz.Resource{Group: grp}) {
-					continue
-				}
+			key := target{t.DeploymentID, t.NodeID}
+			if _, checked := visible[key]; !checked {
+				visible[key] = taskAllowed(r.Context(), st, user, t)
+			}
+			if !visible[key] {
+				continue
 			}
 			view, err := newTaskView(t)
 			if err != nil {
@@ -281,38 +281,29 @@ func listTasksHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 	}
 }
 
-// userScopeFromRequest returns the caller's role and group scope when it
-// restricts node visibility. Unscoped users and admins return ("", zero, false).
-func userScopeFromRequest(r *http.Request, st *store.Store) (string, authz.Scope, bool) {
-	if st == nil {
-		return "", authz.Scope{}, false
+// Backup and restore tasks are bound to a deployment as well as a node.
+// Other tasks retain their original node-group visibility.
+func taskAllowed(ctx context.Context, st *store.Store, user store.User, t store.Task) bool {
+	if t.DeploymentID != "" {
+		return backupSourceAllowed(ctx, st, user, t.DeploymentID, t.NodeID)
 	}
-	sess := SessionFromContext(r.Context())
-	if sess == nil {
-		return "", authz.Scope{}, false
+	if user.Role == "admin" || len(user.Scope.Groups) == 0 {
+		return true
 	}
-	u, err := st.GetUser(r.Context(), sess.Username)
-	if err != nil || u.Role == "admin" || len(u.Scope.Groups) == 0 {
-		return "", authz.Scope{}, false
-	}
-	return u.Role, u.Scope, true
+	node, err := st.GetNode(ctx, t.NodeID)
+	return err == nil && authz.ScopeAllows(user.Role, user.Scope, authz.Resource{Group: node.Group})
 }
 
-// taskNodeInScope checks whether the task's node is visible to the caller's
-// group scope. Out-of-scope nodes are hidden as 404 via hideOutOfScope.
-func taskNodeInScope(w http.ResponseWriter, r *http.Request, st *store.Store, nodeID string) bool {
-	if st == nil {
-		return true
+func requireTaskScope(w http.ResponseWriter, r *http.Request, st *store.Store, t store.Task) bool {
+	user, ok := loadActionUser(w, r, st)
+	if !ok {
+		return false
 	}
-	if _, _, restricted := userScopeFromRequest(r, st); !restricted {
-		return true
-	}
-	n, err := st.GetNode(r.Context(), nodeID)
-	if err != nil {
+	if !taskAllowed(r.Context(), st, user, t) {
 		writeError(w, http.StatusNotFound, "task not found")
 		return false
 	}
-	return hideOutOfScope(w, r, st, n.Group)
+	return true
 }
 
 // getTaskHandler serves GET /api/v1/tasks/{id}: the task together with
@@ -335,7 +326,7 @@ func getTaskHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		if !taskNodeInScope(w, r, st, t.NodeID) {
+		if !requireTaskScope(w, r, st, t) {
 			return
 		}
 		view, err := newTaskView(t)
@@ -413,15 +404,23 @@ func cancelTaskHandler(svc *task.Service, st *store.Store) http.HandlerFunc {
 			return
 		}
 		id := chi.URLParam(r, "id")
-		if st != nil {
-			if t, _, gerr := svc.Get(r.Context(), id); gerr == nil {
-				if !taskNodeInScope(w, r, st, t.NodeID) {
-					return
-				}
-			}
+		// Local workers register cancellation before publishing the task.
+		// Never signal one until the stored target has been authorized.
+		t, err := st.GetTask(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "task not found")
+			return
+		}
+		if err != nil {
+			slog.Error("api: get task before cancel", "id", id, "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if !requireTaskScope(w, r, st, t) {
+			return
 		}
 		cancelSSHTask(id)
-		err := svc.Cancel(r.Context(), id)
+		err = svc.Cancel(r.Context(), id)
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "task not found")
 			return

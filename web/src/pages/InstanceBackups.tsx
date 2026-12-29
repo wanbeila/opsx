@@ -24,20 +24,18 @@ import {
   approvalHold,
   currentUser,
   deleteInstanceBackupSchedule,
-  listDeployments,
+  listInstanceBackupSources,
   listInstanceBackups,
   listInstanceBackupSchedules,
-  listNodes,
   notifyError,
   restoreInstanceBackup,
   retryWhenApproved,
   runInstanceBackupSchedule,
   saveInstanceBackupSchedule,
   verifyInstanceBackup,
-  type DeploymentView,
+  type InstanceBackupCandidate,
   type InstanceBackupScheduleView,
   type InstanceBackupView,
-  type NodeView,
 } from '../api/client'
 import { TABLE_SCROLL_Y } from '../layout'
 
@@ -61,19 +59,6 @@ function formatTime(iso: string): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
   return d.toLocaleString('zh-CN', { hour12: false })
-}
-
-function eligibleDeployments(deployments: DeploymentView[], nodes: NodeView[]) {
-  const managed = new Set(nodes.filter(({ access_mode, ssh }) =>
-    access_mode === 'ssh' && ssh?.credential_mode === 'stored' && ssh.has_credential &&
-    ssh.host_key_fp && (!ssh.jump_host || ssh.jump_host_key_fp),
-  ).map((node) => node.id))
-  return deployments.filter((d) =>
-    d.package_id === 'postgres-16.6.0-1' && d.runtime === 'compose' && d.replicas <= 1 &&
-    d.nodes.length === 1 && d.nodes[0].status === 'running' && managed.has(d.nodes[0].node_id) &&
-    !d.targets.group && d.targets.nodes?.length === 1 && d.targets.nodes[0] === d.nodes[0].node_id &&
-    typeof d.values.database === 'string' && d.values.database !== '',
-  )
 }
 
 function backupError(err: unknown, fallback: string) {
@@ -192,7 +177,7 @@ export default function InstanceBackups() {
   const [form] = Form.useForm<ScheduleFormValues>()
   const [schedules, setSchedules] = useState<InstanceBackupScheduleView[]>([])
   const [backups, setBackups] = useState<InstanceBackupView[]>([])
-  const [deployments, setDeployments] = useState<DeploymentView[]>([])
+  const [sources, setSources] = useState<InstanceBackupCandidate[]>([])
   const [scheduleFilter, setScheduleFilter] = useState<string | undefined>()
   const [loadingSchedules, setLoadingSchedules] = useState(false)
   const [loadingBackups, setLoadingBackups] = useState(false)
@@ -208,12 +193,12 @@ export default function InstanceBackups() {
   const [pendingRestores, setPendingRestores] = useState<Record<string, PendingRestore | undefined>>({})
   const [checks, setChecks] = useState<Record<string, boolean>>({})
 
-  const loadDeployments = useCallback(async () => {
+  const loadSources = useCallback(async () => {
     try {
-      const [deps, nodes] = await Promise.all([listDeployments(), listNodes()])
-      setDeployments(eligibleDeployments(deps.data.deployments ?? [], nodes.data.nodes ?? []))
+      const res = await listInstanceBackupSources()
+      setSources(res.data.sources ?? [])
     } catch (err) {
-      setDeployments([])
+      setSources([])
       notifyError(messageApi, err, '加载可备份实例失败')
     }
   }, [messageApi])
@@ -247,10 +232,10 @@ export default function InstanceBackups() {
 
   useEffect(() => {
     void loadSchedules()
-    void loadDeployments()
+    void loadSources()
     currentUser().then((res) => setRole(res.data.role))
       .catch((err) => notifyError(messageApi, err, '无法加载角色权限'))
-  }, [loadSchedules, loadDeployments, messageApi])
+  }, [loadSchedules, loadSources, messageApi])
 
   useEffect(() => {
     void loadBackups(scheduleFilter)
@@ -559,7 +544,7 @@ export default function InstanceBackups() {
         <Space>
           <Button
             onClick={() => {
-              void loadDeployments()
+              void loadSources()
               void loadSchedules()
               void loadBackups(scheduleFilter)
             }}
@@ -658,7 +643,7 @@ export default function InstanceBackups() {
             extra="仅支持运行中的内置 PostgreSQL 16 单节点 Compose 实例。需托管 SSH 凭据并确认主机指纹。"
             rules={[
               { required: true, message: '请选择部署' },
-              { validator: (_, id) => !id || deployments.some((d) => d.id === id)
+              { validator: (_, id) => !id || sources.some((d) => d.deployment_id === id)
                 ? Promise.resolve() : Promise.reject(new Error('原部署不可用，请检查实例状态和权限')) },
             ]}
           >
@@ -667,9 +652,9 @@ export default function InstanceBackups() {
               optionFilterProp="label"
               placeholder="选择要备份的 PostgreSQL 实例"
               notFoundContent="没有符合条件的实例"
-              options={deployments.map((d) => ({
-                value: d.id,
-                label: `${d.name} · ${d.values.database} · ${d.nodes[0].node_id} (${d.id})`,
+              options={sources.map((d) => ({
+                value: d.deployment_id,
+                label: `${d.name} · ${d.database} · ${d.node_id} (${d.deployment_id})`,
               }))}
             />
           </Form.Item>

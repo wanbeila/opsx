@@ -109,6 +109,7 @@ type Options struct {
 // Service stores schedules and runs them.
 type Service struct {
 	leaderContext  func() context.Context
+	dueTimeout     time.Duration
 	registerCancel func(string, context.CancelFunc) func()
 	checkDump      func(context.Context, Source, io.Reader) error
 	dump           func(context.Context, Source, io.Writer) error
@@ -129,6 +130,7 @@ type Service struct {
 func New(st *store.Store, opts Options) *Service {
 	return &Service{
 		leaderContext:  opts.LeaderContext,
+		dueTimeout:     time.Hour,
 		registerCancel: opts.RegisterCancel,
 		resolve:        opts.Resolve,
 		checkDump:      opts.CheckDump,

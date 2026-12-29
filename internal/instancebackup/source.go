@@ -63,6 +63,41 @@ func (s *Service) resolveSource(ctx context.Context, id string) (Source, error) 
 	return s.resolve(ctx, id)
 }
 
+// Candidate contains only the fields the operator needs to identify a source.
+type Candidate struct {
+	DeploymentID, Name, NodeID, PackageID, Database string
+}
+
+// ListSources uses the same scoped ledger checks as schedule creation. A
+// missing capability or an inaccessible deployment is omitted, including
+// any diagnostic that could disclose its configuration.
+func (s *Service) ListSources(ctx context.Context) ([]Candidate, error) {
+	out := make([]Candidate, 0)
+	if s.resolve == nil {
+		return out, nil
+	}
+	deps, err := s.st.ListDeployments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, dep := range deps {
+		src, err := s.resolveSource(ctx, dep.ID)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil || !src.validFor(dep.ID) || !inScope(ctx, src.DeploymentID, src.NodeID) {
+			continue
+		}
+		out = append(out, Candidate{DeploymentID: dep.ID, Name: dep.Name, NodeID: src.NodeID,
+			PackageID: src.PackageID, Database: src.Database})
+	}
+	return out, nil
+}
+
+func (src Source) validFor(id string) bool {
+	return id != "" && src.DeploymentID == id && src.NodeID != "" && src.PackageID != "" && src.Database != "" && src.Identity != ""
+}
+
 // Names are accepted only while explicitly saving a schedule. An execution
 // always resolves the original ID and compares all persisted identities.
 func (s *Service) pinSource(ctx context.Context, sch *Schedule, old Schedule) error {
@@ -84,7 +119,7 @@ func (s *Service) pinSource(ctx context.Context, sch *Schedule, old Schedule) er
 	if err != nil {
 		return err
 	}
-	if src.DeploymentID != id || src.NodeID == "" || src.PackageID == "" || src.Database == "" || src.Identity == "" {
+	if !src.validFor(id) {
 		return errors.New("备份来源无效")
 	}
 	if old.DeploymentID == id && old.SourceIdentity != "" && !old.matches(src) {

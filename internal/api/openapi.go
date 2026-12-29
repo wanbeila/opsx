@@ -4181,6 +4181,32 @@ const openAPISpec = `{
         }
       }
     },
+    "/api/v1/instance-backups/sources": {
+      "get": {
+        "tags": ["instance-backups"],
+        "summary": "列出权限范围内可备份的 PostgreSQL 实例",
+        "operationId": "listInstanceBackupSources",
+        "responses": {
+          "200": {
+            "description": "按部署、环境和节点组过滤，仅检查台账，执行时再核验实际来源",
+            "content": { "application/json": { "schema": {
+              "type": "object", "required": ["sources"],
+              "properties": { "sources": { "type": "array", "items": {
+                "type": "object", "required": ["deployment_id", "name", "node_id", "package_id", "database"],
+                "properties": {
+                  "deployment_id": { "type": "string" }, "name": { "type": "string" },
+                  "node_id": { "type": "string" }, "package_id": { "type": "string" },
+                  "database": { "type": "string" }
+                }
+              } } }
+            } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "description": "缺少 deployment.read 权限" },
+          "501": { "description": "未配置实例备份服务" }
+        }
+      }
+    },
     "/api/v1/instance-backups/schedules": {
       "get": {
         "tags": ["instance-backups"],

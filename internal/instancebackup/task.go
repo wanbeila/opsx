@@ -59,7 +59,7 @@ func (s *Service) withInstanceTask(ctx context.Context, src Source, fn func(cont
 		instance = path.Base(src.ReleaseDir)
 	}
 	now := time.Now()
-	t := store.Task{ID: id.String(), NodeID: src.NodeID, Instance: instance, Status: store.TaskStatusRunning,
+	t := store.Task{ID: id.String(), NodeID: src.NodeID, DeploymentID: src.DeploymentID, Instance: instance, Status: store.TaskStatusRunning,
 		Spec: []byte("[]"), CreatedAt: now, UpdatedAt: now}
 	if err := s.st.CreateTask(ctx, t); err != nil {
 		return err
@@ -128,7 +128,10 @@ func (s *Service) RunDue(ctx context.Context, now time.Time) error {
 			if !due {
 				continue
 			}
-			b, err = s.runSchedule(ctx, sch, now, true)
+			// A blocked dump must not consume the rest of this scheduling pass.
+			work, cancel := context.WithTimeout(ctx, s.dueTimeout)
+			b, err = s.runSchedule(work, sch, now, true)
+			cancel()
 			if err == nil && b.ID == "" {
 				continue
 			}

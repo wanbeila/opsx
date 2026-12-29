@@ -40,13 +40,14 @@ const (
 // pending/running task may exist per (NodeID, Instance); an empty
 // Instance locks the whole node.
 type Task struct {
-	ID        string
-	NodeID    string
-	Instance  string
-	Status    string
-	Spec      []byte // JSON-serialized step list
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID           string
+	NodeID       string
+	DeploymentID string // Fixed source for backup and restore tasks. Empty for legacy and generic tasks.
+	Instance     string
+	Status       string
+	Spec         []byte // JSON-serialized step list
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 // TaskEventRecord is one event reported by an agent for a task. Seq is
@@ -64,7 +65,7 @@ type TaskEventRecord struct {
 
 // taskColumns is the canonical column list used by task queries; it must
 // stay in sync with scanTask.
-const taskColumns = `id, node_id, instance, status, spec, created_at, updated_at`
+const taskColumns = `id, node_id, deployment_id, instance, status, spec, created_at, updated_at`
 
 // taskEventColumns is the canonical column list used by task event
 // queries; it must stay in sync with scanTaskEvent.
@@ -108,8 +109,8 @@ func (s *Store) CreateTask(ctx context.Context, t Task) error {
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO tasks (`+taskColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.NodeID, t.Instance, t.Status, t.Spec, t.CreatedAt.UnixMilli(), t.UpdatedAt.UnixMilli()); err != nil {
+		`INSERT INTO tasks (`+taskColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.NodeID, t.DeploymentID, t.Instance, t.Status, t.Spec, t.CreatedAt.UnixMilli(), t.UpdatedAt.UnixMilli()); err != nil {
 		return fmt.Errorf("store: create task %q: %w", t.ID, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -356,7 +357,7 @@ func (s *Store) RecoverOrphanSSHTasksExcept(ctx context.Context, now time.Time, 
 func scanTask(row interface{ Scan(dest ...any) error }) (Task, error) {
 	var t Task
 	var createdAt, updatedAt int64
-	err := row.Scan(&t.ID, &t.NodeID, &t.Instance, &t.Status, &t.Spec, &createdAt, &updatedAt)
+	err := row.Scan(&t.ID, &t.NodeID, &t.DeploymentID, &t.Instance, &t.Status, &t.Spec, &createdAt, &updatedAt)
 	if err != nil {
 		return Task{}, err
 	}

@@ -510,3 +510,58 @@ func TestPruneMissingOnNewLeaderKeepsRecord(t *testing.T) {
 	_, err = svc.GetBackup(ctx, old.ID)
 	require.NoError(t, err)
 }
+
+func TestScheduledBackupDeadline(t *testing.T) {
+	svc, _ := postgresService(t)
+	dump := svc.dump
+	svc.dump = func(ctx context.Context, src Source, out io.Writer) error {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok, "a blocked dump needs a deadline")
+		require.WithinDuration(t, time.Now().Add(time.Hour), deadline, 5*time.Second)
+		return dump(ctx, src, out)
+	}
+	require.NoError(t, svc.RunDue(t.Context(), time.Now()))
+}
+
+func TestScheduledTimeoutCleansUpAndContinues(t *testing.T) {
+	svc, sch := postgresService(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	now := time.Now()
+	previous, err := svc.Run(ctx, sch.ID, now.Add(-time.Hour))
+	require.NoError(t, err)
+	sch.ID = "s2"
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	svc.dueTimeout = 200 * time.Millisecond
+	dump := svc.dump
+	svc.dump = func(work context.Context, src Source, out io.Writer) error {
+		svc.dump = dump
+		_, err := io.WriteString(out, "partial")
+		require.NoError(t, err)
+		<-work.Done()
+		return work.Err()
+	}
+	err = svc.RunDue(ctx, now)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoError(t, ctx.Err())
+	require.NoError(t, svc.Verify(ctx, previous.ID))
+	rows, err := svc.List(ctx, "s2")
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	files, err := os.ReadDir(svc.archiveRoot)
+	require.NoError(t, err)
+	require.Len(t, files, 2)
+	require.NoError(t, svc.Verify(ctx, rows[0].ID))
+	tasks, err := svc.st.ActiveTasksByNode(ctx, "n")
+	require.NoError(t, err)
+	require.Empty(t, tasks)
+	logs, err := audit.ListAction(ctx, svc.st, "instancebackup.scheduled", time.Time{})
+	require.NoError(t, err)
+	require.Len(t, logs, 2)
+	require.Equal(t, "s1", logs[0].TargetID)
+	require.Equal(t, "failed", logs[0].Result)
+	require.Contains(t, logs[0].Params, context.DeadlineExceeded.Error())
+	require.Equal(t, "s2", logs[1].TargetID)
+	require.Equal(t, "success", logs[1].Result)
+	require.NoError(t, audit.VerifyChain(ctx, svc.st))
+}

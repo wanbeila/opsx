@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -107,13 +108,18 @@ func TestTasksBaselineAlertsAndStoreRBACScopeEnforcement(t *testing.T) {
 func TestBackupScope(t *testing.T) {
 	st := openTestStore(t)
 	ctx := t.Context()
-	for _, id := range []string{"prod", "stage", "other"} {
+	require.NoError(t, st.CreateEnvironment(ctx, store.Environment{Name: "restricted"}))
+	for _, id := range []string{"prod", "stage", "other", "unsupported", "outside-env"} {
+		env := "default"
+		if id == "outside-env" {
+			env = "restricted"
+		}
 		group := "stage"
 		if id == "prod" {
 			group = "prod"
 		}
 		createTestNode(t, st, testAPINode(id, store.StatusOnline, group))
-		require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: id, Name: "pg-" + id}))
+		require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: id, Name: "pg-" + id, Environment: env}))
 		require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: id, NodeID: id}))
 		_, err := st.DB().Exec(`INSERT INTO backup_schedules(id,deployment,every_ms,keep,dest_kind,dest_path,deployment_id,node_id,package_id,database_name) VALUES(?,?,60000,1,'local','unused',?,?,'pkg','app')`, id, id, id, id)
 		require.NoError(t, err)
@@ -124,23 +130,32 @@ func TestBackupScope(t *testing.T) {
                ('legacy','stage','unused','abc',1,'metadata','','','','')`)
 	require.NoError(t, err)
 	require.NoError(t, st.CreateUser(ctx, store.User{Username: "release-stage", Role: "release", PasswordHash: []byte("test"), CreatedAt: time.Now(),
-		Scope: authz.Scope{Groups: []string{"stage"}, Deployments: []string{"stage", "prod"}, Envs: []string{"default"}}}))
+		Scope: authz.Scope{Groups: []string{"stage"}, Deployments: []string{"stage", "prod", "unsupported", "outside-env"}, Envs: []string{"default"}}}))
 	sess, err := auth.CreateSession(ctx, st, "release-stage")
 	require.NoError(t, err)
 	svc := instancebackup.New(st, instancebackup.Options{Resolve: func(ctx context.Context, id string) (instancebackup.Source, error) {
-		if id == "prod" {
+		if id != "stage" && id != "unsupported" {
+			t.Fatalf("resolved out-of-scope source %q", id)
+		}
+		if id == "unsupported" {
 			return instancebackup.Source{}, errors.New("sensitive configuration error")
 		}
 		return instancebackup.Source{DeploymentID: id, NodeID: id, PackageID: "pkg", Database: "app", Identity: "identity-" + id, ReleaseDir: "/srv/apps/" + id}, nil
 	}})
 	h := NewRouter(st, RouterOptions{CSRFEnabled: true, InstanceBackups: svc})
 	const base = "/api/v1/instance-backups"
-	w := doAuthedJSON(t, h, sess, http.MethodGet, base+"/schedules", nil)
+	w := doAuthedJSON(t, h, sess, http.MethodGet, "/api/v1/nodes", nil)
+	require.Equal(t, http.StatusForbidden, w.Code)
+	w = doAuthedJSON(t, h, sess, http.MethodGet, base+"/sources", nil)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.JSONEq(t, `{"sources":[{"deployment_id":"stage","name":"pg-stage","node_id":"stage","database":"app","package_id":"pkg"}]}`, w.Body.String())
+	w = doAuthedJSON(t, h, sess, http.MethodGet, base+"/schedules", nil)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	var list struct{ Schedules []instanceBackupScheduleView }
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &list))
-	require.Len(t, list.Schedules, 1)
+	require.Len(t, list.Schedules, 2)
 	require.Equal(t, "stage", list.Schedules[0].ID)
+	require.Equal(t, "unsupported", list.Schedules[1].ID)
 	w = doAuthedJSON(t, h, sess, http.MethodGet, base+"?schedule_id=stage", nil)
 	require.Equal(t, http.StatusOK, w.Code)
 	require.JSONEq(t, `{"backups":[]}`, w.Body.String())
@@ -174,4 +189,75 @@ func TestBackupScope(t *testing.T) {
 	approvals, err := st.ListApprovals(ctx)
 	require.NoError(t, err)
 	require.Empty(t, approvals)
+}
+
+func TestBackupTaskDeploymentScope(t *testing.T) {
+	st := openTestStore(t)
+	ctx := t.Context()
+	createTestNode(t, st, testAPINode("n", store.StatusOnline, "shared"))
+	for _, id := range []string{"allowed", "other"} {
+		require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: id, Name: "pg-" + id}))
+	}
+	tasks := task.NewService(st, offlineSessions{}, nil)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Tasks: tasks})
+	session := func(name string, scope authz.Scope) *auth.Session {
+		require.NoError(t, st.CreateUser(ctx, store.User{Username: name, Role: "ops", PasswordHash: []byte("test"), CreatedAt: time.Now(), Scope: scope}))
+		sess, err := auth.CreateSession(ctx, st, name)
+		require.NoError(t, err)
+		return sess
+	}
+	shared := []string{"shared"}
+	allowed := session("owner", authz.Scope{Groups: shared, Deployments: []string{"allowed"}})
+	denied := []*auth.Session{
+		session("same-group", authz.Scope{Groups: shared, Deployments: []string{"other"}}),
+		session("deployment-only", authz.Scope{Deployments: []string{"other"}}),
+		session("wrong-group", authz.Scope{Groups: []string{"outside"}, Deployments: []string{"allowed"}}),
+	}
+	const base = "/api/v1/tasks"
+	svc := instancebackup.New(st, instancebackup.Options{
+		RegisterCancel: tasks.RegisterLocalCancel,
+		ArchiveRoot:    filepath.Join(t.TempDir(), instancebackup.PostgresDestination),
+		Resolve: func(context.Context, string) (instancebackup.Source, error) {
+			return instancebackup.Source{DeploymentID: "allowed", NodeID: "n", PackageID: "pkg", Database: "app", Identity: "identity", ReleaseDir: "/apps/pg-allowed"}, nil
+		},
+		CheckDump: func(context.Context, instancebackup.Source, io.Reader) error { return nil },
+		Dump: func(work context.Context, _ instancebackup.Source, _ io.Writer) error {
+			rows, err := st.ActiveTasksByNode(ctx, "n")
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			path := base + "/" + rows[0].ID
+			for _, sess := range denied {
+				w := doAuthedJSON(t, h, sess, http.MethodGet, base, nil)
+				require.Equal(t, http.StatusOK, w.Code)
+				require.JSONEq(t, `{"tasks":[]}`, w.Body.String())
+				require.Equal(t, http.StatusNotFound, doAuthedJSON(t, h, sess, http.MethodGet, path, nil).Code)
+				require.Equal(t, http.StatusNotFound, doAuthedJSON(t, h, sess, http.MethodPost, path+"/cancel", nil).Code)
+				require.NoError(t, work.Err())
+			}
+			require.Contains(t, doAuthedJSON(t, h, allowed, http.MethodGet, base+"?node_id=n", nil).Body.String(), rows[0].ID)
+			require.Equal(t, http.StatusOK, doAuthedJSON(t, h, allowed, http.MethodGet, path, nil).Code)
+			require.Equal(t, http.StatusNoContent, doAuthedJSON(t, h, allowed, http.MethodPost, path+"/cancel", nil).Code)
+			return work.Err()
+		},
+	})
+	sch := instancebackup.Schedule{ID: "daily", Deployment: "allowed", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Kind: "local", Path: instancebackup.PostgresDestination}}
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	_, err := svc.Run(ctx, sch.ID, time.Now())
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestTaskCancelBeforePublication(t *testing.T) {
+	st := openTestStore(t)
+	ctx := t.Context()
+	tasks := task.NewService(st, offlineSessions{}, nil)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Tasks: tasks})
+	require.NoError(t, st.CreateUser(ctx, store.User{Username: "tester", Role: "ops", PasswordHash: []byte("test"), CreatedAt: time.Now()}))
+	sess, err := auth.CreateSession(ctx, st, "tester")
+	require.NoError(t, err)
+	work, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer tasks.RegisterLocalCancel("unpublished", cancel)()
+	w := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/tasks/unpublished/cancel", nil)
+	require.Equal(t, http.StatusNotFound, w.Code)
+	require.NoError(t, work.Err())
 }

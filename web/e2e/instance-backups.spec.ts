@@ -3,11 +3,7 @@ import { useOpsxServer } from './server'
 
 const server = useOpsxServer()
 const source = { deployment_id: 'dep-1', node_id: 'node-1', package_id: 'postgres-16.6.0-1', database: 'orders' }
-const deployment = {
-  id: source.deployment_id, name: 'pg-demo', package_id: source.package_id, runtime: 'compose',
-  targets: { nodes: [source.node_id] }, nodes: [{ node_id: source.node_id, status: 'running' }],
-  values: { database: source.database }, replicas: 1,
-}
+const candidate = { ...source, name: 'pg-demo' }
 const backup = {
   ...source, id: 'archive-1', schedule_id: 'daily', kind: 'postgres_custom', size_bytes: 4096,
   dest_kind: 'local', path: 'archive-1.dump', sha256: 'f'.repeat(64), created_at: '2026-12-01T12:00:00Z',
@@ -20,17 +16,13 @@ const legacy = {
 test.beforeEach(async ({ page }) => {
   await page.route('**/api/v1/**', async route => {
     const path = new URL(route.request().url()).pathname.replace('/api/v1/', '')
+    if (path === 'nodes' || path === 'deployments') {
+      return route.fulfill({ status: 403, json: { error: 'forbidden' } })
+    }
     const responses: Record<string, unknown> = {
-      'auth/me': { username: 'tester', role: 'admin' },
+      'auth/me': { username: 'tester', role: 'ops', scope: { groups: ['stage'], envs: ['stage'] } },
       settings: { settings: { ui_mode: 'full' } },
-      nodes: { nodes: [{ id: source.node_id, access_mode: 'ssh',
-        ssh: { credential_mode: 'stored', has_credential: true, host_key_fp: 'confirmed' } }] },
-      deployments: { deployments: [
-        { ...deployment, id: 'dep-2', name: 'stopped', nodes: [{ node_id: source.node_id, status: 'failed' }] },
-        { ...deployment, id: 'dep-3', name: 'hidden', targets: { nodes: ['other'] }, nodes: [{ node_id: 'other', status: 'running' }] },
-        { ...deployment, id: 'dep-4', name: 'mysql', package_id: 'mysql-8' },
-        deployment,
-      ] },
+      'instance-backups/sources': { sources: [candidate] },
       'instance-backups/schedules': { schedules: [] },
       'instance-backups': { backups: [legacy, backup] },
       'instance-backups/archive-1/verify': { id: backup.id, verified: true },
@@ -41,9 +33,11 @@ test.beforeEach(async ({ page }) => {
 })
 
 test('计划只列出授权的单节点运行实例，按部署 ID 保存到固定目录', async ({ page }) => {
-  let saved: unknown
+  let saved: Record<string, unknown> | undefined
   await page.route('**/instance-backups/schedules', async route => {
-    if (route.request().method() !== 'POST') return route.fallback()
+    if (route.request().method() !== 'POST') {
+      return route.fulfill({ json: { schedules: saved ? [{ ...saved, ...source }] : [] } })
+    }
     saved = route.request().postDataJSON()
     await route.fulfill({ status: 201, json: { schedule: saved } })
   })
@@ -64,6 +58,12 @@ test('计划只列出授权的单节点运行实例，按部署 ID 保存到固�
     id: 'hourly', deployment: 'dep-1', every_seconds: 3600, keep: 7, verify: true,
     dest_kind: 'local', dest_path: 'instance-backups', dest_endpoint: '', same_disk_ack: true,
   })
+  await page.getByRole('row').filter({ hasText: 'hourly' }).getByRole('button', { name: /编\s*辑/ }).click()
+  await expect(dialog).toContainText(candidate.name)
+  await dialog.getByLabel('保留份数').fill('3')
+  await dialog.getByRole('button', { name: /保\s*存/ }).click()
+  await expect(dialog).toBeHidden()
+  expect(saved).toMatchObject({ id: 'hourly', deployment: 'dep-1', keep: 3 })
 })
 
 async function openRestore(page: Page) {
@@ -150,7 +150,7 @@ test('只读用户可以查看归档，无法备份或恢复', async ({ page }) 
 
 test('旧计划须重新指定部署，不能自动选择同名实例', async ({ page }) => {
   const schedule = {
-    id: 'old-plan', deployment: deployment.name, deployment_id: '', every_seconds: 60, keep: 1,
+    id: 'old-plan', deployment: candidate.name, deployment_id: '', every_seconds: 60, keep: 1,
     dest_kind: 'local', dest_path: 'old-path', same_disk_ack: true,
   }
   await page.route('**/instance-backups/schedules', route => route.fulfill({ json: { schedules: [schedule] } }))

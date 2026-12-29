@@ -2045,6 +2045,14 @@ interface InstanceBackupSource {
   database: string
 }
 
+export interface InstanceBackupCandidate extends InstanceBackupSource {
+  name: string
+}
+
+export function listInstanceBackupSources() {
+  return client.get<{ sources: InstanceBackupCandidate[] }>('/instance-backups/sources')
+}
+
 export interface InstanceBackupScheduleView extends InstanceBackupSource {
   id: string
   deployment: string

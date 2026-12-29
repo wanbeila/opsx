@@ -194,6 +194,8 @@ func TestLegacyMetadataMigration(t *testing.T) {
 		require.NoError(t, s.applyMigration(version, string(body)))
 	}
 	_, err = db.Exec(`
+		INSERT INTO tasks(id,node_id,instance,status,created_at,updated_at)
+			VALUES ('old-task','n','pg','succeeded',123,123);
 		INSERT INTO backup_schedules(id, deployment, every_ms, keep, dest_kind, dest_path)
 			VALUES ('s1', 'new-deployment', 60000, 1, 'local', '/new');
 		INSERT INTO instance_backups(id, schedule_id, path, sha256, created_at)
@@ -202,6 +204,8 @@ func TestLegacyMetadataMigration(t *testing.T) {
 	require.NoError(t, s.migrate())
 	var kind, path, deployment, node, pkg, database, dest, identity string
 	var size int64
+	require.NoError(t, db.QueryRow(`SELECT deployment_id FROM tasks WHERE id='old-task'`).Scan(&deployment))
+	require.Empty(t, deployment)
 	require.NoError(t, db.QueryRow(`SELECT kind, path, deployment_id, node_id, package_id, database_name, dest_kind, size_bytes, source_identity
 		FROM instance_backups WHERE id='b1'`).Scan(&kind, &path, &deployment, &node, &pkg, &database, &dest, &size, &identity))
 	require.Equal(t, "metadata", kind)

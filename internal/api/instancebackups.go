@@ -148,6 +148,29 @@ func toBackupView(b instancebackup.Backup) instanceBackupView {
 	}
 }
 
+func listInstanceBackupSourcesHandler(svc *instancebackup.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if svc == nil {
+			writeError(w, http.StatusNotImplemented, "instance backup service not configured")
+			return
+		}
+		rows, err := svc.ListSources(r.Context())
+		if err != nil {
+			slog.Error("api: list instance backup sources", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		out := make([]map[string]string, 0, len(rows))
+		for _, src := range rows {
+			out = append(out, map[string]string{
+				"deployment_id": src.DeploymentID, "name": src.Name, "node_id": src.NodeID,
+				"package_id": src.PackageID, "database": src.Database,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sources": out})
+	}
+}
+
 func listInstanceBackupSchedulesHandler(svc *instancebackup.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {

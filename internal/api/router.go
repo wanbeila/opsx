@@ -470,6 +470,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		r.Get("/backups/{name}/download", requireAction(st, "user.manage", downloadBackupHandler(opts.DataDir)).ServeHTTP)
 		r.Get("/key-escrow/status", requireAction(st, "user.manage", keyEscrowStatusHandler(opts.MasterKeyFile)).ServeHTTP)
 
+		r.Get("/instance-backups/sources", requireBackupAction(st, "deployment.read", listInstanceBackupSourcesHandler(opts.InstanceBackups)).ServeHTTP)
 		r.Get("/instance-backups/schedules", requireBackupAction(st, "deployment.read", listInstanceBackupSchedulesHandler(opts.InstanceBackups)).ServeHTTP)
 		r.Post("/instance-backups/schedules", requireBackupAction(st, "deployment.apply", saveInstanceBackupScheduleHandler(opts.InstanceBackups)).ServeHTTP)
 		r.Delete("/instance-backups/schedules/{id}", requireBackupAction(st, "deployment.delete", deleteInstanceBackupScheduleHandler(opts.InstanceBackups)).ServeHTTP)
