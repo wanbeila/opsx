@@ -765,7 +765,9 @@ func (s *Server) refreshLeadership(now time.Time) error {
 	leader, err := ha.Acquire(ctx, s.leaseDB, s.instanceID, now)
 	if !s.leader.Load() && leader && err == nil {
 		var nTasks, nDeps int
-		nTasks, nDeps, err = s.store.RecoverOrphanSSHTasks(ctx, now)
+		nTasks, nDeps, err = s.store.RecoverOrphanSSHTasksExcept(ctx, now, func(id string) bool {
+			return s.tasks.RunningLocally(id) || api.SSHDeployRunning(id)
+		})
 		if nTasks > 0 || nDeps > 0 {
 			s.logger.Warn("server: recovered orphan ssh tasks on leadership acquire", "tasks", nTasks, "deployments", nDeps)
 		}

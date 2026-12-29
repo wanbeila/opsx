@@ -523,14 +523,25 @@ func (s *Service) pruneMetadata(ctx context.Context, current Backup, keep int) e
 	}
 	drop := list[:len(list)-keep]
 	for _, b := range drop {
-		if err := os.Remove(b.Path); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM instance_backups WHERE id=?`, b.ID); err != nil {
+		if err := os.Remove(b.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := s.finishPrune(ctx, b.ID); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// Once the file has gone, finish the matching row even on cancellation.
+func (s *Service) finishPrune(ctx context.Context, id string) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, err := s.db.ExecContext(cleanup, "DELETE FROM instance_backups WHERE id=?", id)
+	return err
 }
 
 func backupable(pkg *pkgformat.Package) (bool, error) {

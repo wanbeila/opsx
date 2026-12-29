@@ -269,6 +269,13 @@ func (s *Store) ActiveTasksByNode(ctx context.Context, nodeID string) ([]Task, e
 // Unlike resident Agent nodes (which reconcile via reconnect), SSH tasks run
 // solely inside the control-plane process and can never finish after a restart.
 func (s *Store) RecoverOrphanSSHTasks(ctx context.Context, now time.Time) (int, int, error) {
+	return s.RecoverOrphanSSHTasksExcept(ctx, now, nil)
+}
+
+// RecoverOrphanSSHTasksExcept leaves workers still owned by this process
+// alone, even if the same process regains the lease during cancellation.
+// live runs inside a transaction and must not query the store.
+func (s *Store) RecoverOrphanSSHTasksExcept(ctx context.Context, now time.Time, live func(string) bool) (int, int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: recover orphan ssh tasks: %w", err)
@@ -290,7 +297,9 @@ func (s *Store) RecoverOrphanSSHTasks(ctx context.Context, now time.Time) (int, 
 			rows.Close()
 			return 0, 0, fmt.Errorf("store: scan orphan ssh task: %w", err)
 		}
-		taskIDs = append(taskIDs, id)
+		if live == nil || !live(id) {
+			taskIDs = append(taskIDs, id)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -299,7 +308,21 @@ func (s *Store) RecoverOrphanSSHTasks(ctx context.Context, now time.Time) (int, 
 	rows.Close()
 
 	nowMs := now.UnixMilli()
+	recovered := 0
 	for _, id := range taskIDs {
+		// A local worker can finish between the query and the liveness check.
+		res, err := tx.ExecContext(ctx,
+			`UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status IN (?, ?)`,
+			TaskStatusFailed, nowMs, id, TaskStatusPending, TaskStatusRunning)
+		if err != nil {
+			return 0, 0, fmt.Errorf("store: mark orphan task %q failed: %w", id, err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return 0, 0, err
+		} else if n == 0 {
+			continue
+		}
+		recovered++
 		var maxSeq int64
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM task_events WHERE task_id = ?`, id).Scan(&maxSeq); err != nil {
 			return 0, 0, fmt.Errorf("store: max seq for orphan task %q: %w", id, err)
@@ -309,17 +332,15 @@ func (s *Store) RecoverOrphanSSHTasks(ctx context.Context, now time.Time) (int, 
 			id, maxSeq+1, "", "task_failed", nowMs, "控制面重启，SSH 任务已中断", 1, nil); err != nil {
 			return 0, 0, fmt.Errorf("store: append orphan task event %q: %w", id, err)
 		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?`,
-			TaskStatusFailed, nowMs, id); err != nil {
-			return 0, 0, fmt.Errorf("store: mark orphan task %q failed: %w", id, err)
-		}
 	}
 
 	res, err := tx.ExecContext(ctx,
 		`UPDATE deployment_nodes SET status = ?, updated_at = ?
-		 WHERE status = ? AND node_id IN (SELECT id FROM nodes WHERE access_mode = ?)`,
-		DeploymentNodeStatusFailed, nowMs, DeploymentNodeStatusDeploying, AccessModeSSH)
+		 WHERE status = ? AND node_id IN (SELECT id FROM nodes WHERE access_mode = ?)
+		   AND NOT EXISTS (SELECT 1 FROM tasks t JOIN deployments d ON d.name = t.instance
+		         WHERE d.id = deployment_nodes.deployment_id AND t.node_id = deployment_nodes.node_id
+		           AND t.status IN (?, ?))`,
+		DeploymentNodeStatusFailed, nowMs, DeploymentNodeStatusDeploying, AccessModeSSH, TaskStatusPending, TaskStatusRunning)
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: recover orphan ssh deployments: %w", err)
 	}
@@ -328,7 +349,7 @@ func (s *Store) RecoverOrphanSSHTasks(ctx context.Context, now time.Time) (int, 
 	if err := tx.Commit(); err != nil {
 		return 0, 0, fmt.Errorf("store: commit orphan ssh recovery: %w", err)
 	}
-	return len(taskIDs), int(depCount), nil
+	return recovered, int(depCount), nil
 }
 
 // scanTask decodes one tasks row. It accepts both *sql.Row and *sql.Rows.

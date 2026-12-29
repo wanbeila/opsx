@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"io"
+	"log/slog"
 	"net"
 	"path/filepath"
 	"sync/atomic"
@@ -273,7 +274,14 @@ func TestStandbySkipsDueBackup(t *testing.T) {
 }
 
 func TestBackupTaskCancelHoldsLockUntilExit(t *testing.T) {
+	t.Run("cancel", func(t *testing.T) { testBackupCancellation(t, false) })
+	t.Run("reelect", func(t *testing.T) { testBackupCancellation(t, true) })
+}
+
+func testBackupCancellation(t *testing.T, reelect bool) {
 	s := backupTestServer(t)
+	s.logger = slog.Default()
+	s.leaseDB, s.instanceID = s.store.DB(), "backup-test"
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	entered, stopping, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -304,11 +312,23 @@ func TestBackupTaskCancelHoldsLockUntilExit(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, active, 1)
 	require.Equal(t, "pg-main", active[0].Instance)
-	require.NoError(t, s.tasks.Cancel(ctx, active[0].ID))
+	if reelect {
+		require.ErrorIs(t, s.refreshLeadership(time.Now().Add(-time.Minute)), context.DeadlineExceeded)
+	} else {
+		require.NoError(t, s.tasks.Cancel(ctx, active[0].ID))
+	}
 	select {
 	case <-stopping:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+	if reelect {
+		require.NoError(t, s.store.CreateTask(ctx, store.Task{ID: "orphan", NodeID: "n1", Instance: "unrelated"}))
+		require.NoError(t, s.refreshLeadership(time.Now()))
+		require.True(t, s.leader.Load())
+		orphan, err := s.store.GetTask(ctx, "orphan")
+		require.NoError(t, err)
+		require.Equal(t, store.TaskStatusFailed, orphan.Status)
 	}
 	deploy := store.Task{ID: "deploy", NodeID: "n1", Instance: "pg-main"}
 	require.ErrorIs(t, s.store.CreateTask(ctx, deploy), store.ErrTaskLocked)

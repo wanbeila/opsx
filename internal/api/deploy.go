@@ -1741,7 +1741,13 @@ func deployToSSHNode(
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
+	// Register before publication so lease reacquisition cannot mistake
+	// this process's worker for a task left behind by a previous leader.
+	bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	sshTaskCancels.Store(t.ID, cancel)
 	if err := st.CreateTask(ctx, t); err != nil {
+		sshTaskCancels.Delete(t.ID)
+		cancel()
 		res.Error = err.Error()
 		return res
 	}
@@ -1763,7 +1769,11 @@ func deployToSSHNode(
 	job.runtime = rt
 	job.releaseDir = sshDir
 	job.mergedParams = merged
-	go runSSHDeployTask(st, job)
+	go func() {
+		defer cancel()
+		defer sshTaskCancels.Delete(t.ID)
+		runSSHDeployTask(bgCtx, st, job)
+	}()
 
 	res.TaskID = t.ID
 	res.Status = t.Status
@@ -1800,6 +1810,12 @@ func (e *sshTaskEventEmitter) emit(ctx context.Context, evType, stepID, msg stri
 
 var sshTaskCancels sync.Map // map[string]context.CancelFunc
 
+// SSHDeployRunning reports whether this process still owns an SSH deployment.
+func SSHDeployRunning(taskID string) bool {
+	_, ok := sshTaskCancels.Load(taskID)
+	return ok
+}
+
 // cancelSSHTask cancels an in-flight SSH deploy task if one is running.
 func cancelSSHTask(taskID string) bool {
 	if v, ok := sshTaskCancels.Load(taskID); ok {
@@ -1811,14 +1827,7 @@ func cancelSSHTask(taskID string) bool {
 	return false
 }
 
-func runSSHDeployTask(st *store.Store, job sshDeployJob) {
-	bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-	sshTaskCancels.Store(job.taskID, cancel)
-	defer func() {
-		sshTaskCancels.Delete(job.taskID)
-		cancel()
-	}()
-
+func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) {
 	emitter := &sshTaskEventEmitter{st: st, taskID: job.taskID, secrets: job.secrets}
 	failTask := func(stepID, stepErr, summary string) {
 		if errors.Is(bgCtx.Err(), context.Canceled) {

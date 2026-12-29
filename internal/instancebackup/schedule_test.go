@@ -421,8 +421,10 @@ func TestPruneFailureKeepsRecord(t *testing.T) {
 	old, err := svc.Run(ctx, sch.ID, now)
 	require.NoError(t, err)
 	require.NoError(t, os.Remove(old.Path))
+	require.NoError(t, os.Mkdir(old.Path, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(old.Path, "obstruction"), []byte("not empty"), 0600))
 	_, err = svc.Run(ctx, sch.ID, now.Add(time.Minute))
-	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Error(t, err)
 	_, err = svc.GetBackup(ctx, old.ID)
 	require.NoError(t, err)
 }
@@ -449,4 +451,40 @@ func TestScheduledAndPruneMatchOriginalSourceAndFormat(t *testing.T) {
 	require.Equal(t, backups, unchanged)
 	require.FileExists(t, first.Path)
 	require.FileExists(t, metadata.Path)
+}
+
+func TestPruneRetriesRecordAfterDeleteFailure(t *testing.T) {
+	svc, sch := postgresService(t)
+	ctx := t.Context()
+	now := time.Now()
+	old, err := svc.Run(ctx, sch.ID, now)
+	require.NoError(t, err)
+	_, err = svc.db.Exec("CREATE TRIGGER fail_cleanup BEFORE DELETE ON instance_backups BEGIN SELECT RAISE(FAIL,'cannot delete record'); END")
+	require.NoError(t, err)
+	_, err = svc.Run(ctx, sch.ID, now.Add(time.Minute))
+	require.ErrorContains(t, err, "cannot delete record")
+	require.NoFileExists(t, old.Path)
+	_, err = svc.GetBackup(ctx, old.ID)
+	require.NoError(t, err)
+	_, err = svc.db.Exec("DROP TRIGGER fail_cleanup")
+	require.NoError(t, err)
+	next, err := svc.Run(ctx, sch.ID, now.Add(2*time.Minute))
+	require.NoError(t, err)
+	backups, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Len(t, backups, 1)
+	require.Equal(t, next.ID, backups[0].ID)
+	require.FileExists(t, next.Path)
+}
+
+func TestPruneCompletesRecordAfterCancellation(t *testing.T) {
+	svc, sch := postgresService(t)
+	old, err := svc.Run(t.Context(), sch.ID, time.Now())
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	require.NoError(t, os.Remove(old.Path))
+	cancel()
+	require.NoError(t, svc.finishPrune(ctx, old.ID))
+	_, err = svc.GetBackup(t.Context(), old.ID)
+	require.ErrorIs(t, err, store.ErrNotFound)
 }

@@ -271,6 +271,12 @@ func (s *Service) RegisterLocalCancel(id string, cancel context.CancelFunc) func
 	return func() { s.localCancels.Delete(id) }
 }
 
+// RunningLocally remains true while a cancelled worker is shutting down.
+func (s *Service) RunningLocally(id string) bool {
+	_, ok := s.localCancels.Load(id)
+	return ok
+}
+
 // Cancel cancels a task. When the node is online the agent is asked to
 // cancel via CancelTask and the task's task_cancelled event sets the final
 // status; when offline the status is set to cancelled directly (the agent

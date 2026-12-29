@@ -206,10 +206,12 @@ func (s *Service) prunePostgres(ctx context.Context, root *os.Root, sch Schedule
 		if err != nil {
 			return err
 		}
-		if err := root.Remove(name); err != nil {
+		// The previous attempt may have unlinked the file but failed to
+		// delete its row. Any other filesystem failure retains the record.
+		if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, "DELETE FROM instance_backups WHERE id=?", b.ID); err != nil {
+		if err := s.finishPrune(ctx, b.ID); err != nil {
 			return err
 		}
 	}
