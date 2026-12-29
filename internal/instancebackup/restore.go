@@ -100,8 +100,14 @@ func mayRestore(ctx context.Context, st *store.Store, b Backup, users ...store.U
 	}
 	resource := authz.Resource{DeploymentID: dep.ID, Env: dep.Environment, Group: node.Group}
 	for _, user := range users {
-		if !authz.Allows(user.Role, action) || (user.ExpiresAt != nil && !user.ExpiresAt.After(time.Now())) ||
+		if !authz.Allows(user.Role, action) ||
 			(user.Role != "admin" && len(user.Scope.Groups) > 0 && node.Group == "") || !authz.ScopeAllows(user.Role, user.Scope, resource) {
+			return false
+		}
+		// GetUser omits expires_at. Recheck both accounts before consuming
+		// an approval, even when they were valid before the protective dump.
+		expires, err := st.UserExpiresAt(ctx, user.Username)
+		if err != nil || (expires != nil && !expires.After(time.Now())) {
 			return false
 		}
 	}

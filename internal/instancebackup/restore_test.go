@@ -123,6 +123,34 @@ func TestRestoreRechecksAfterBackup(t *testing.T) {
 	}
 }
 
+func TestRestoreAccountExpiresDuringProtection(t *testing.T) {
+	for _, username := range []string{"actor", "reviewer"} {
+		t.Run(username, func(t *testing.T) {
+			ctx := t.Context()
+			svc, b := restoreFixture(t)
+			setExpiry := func(at time.Time) {
+				_, err := svc.db.ExecContext(ctx, "UPDATE users SET expires_at=? WHERE username=?", at.UnixMilli(), username)
+				require.NoError(t, err)
+			}
+			setExpiry(time.Now().Add(time.Hour))
+			payload := RestorePayload(b, "copy1")
+			approveRestore(t, svc, "ok", payload, time.Now())
+			dump := svc.dump
+			svc.dump = func(ctx context.Context, src Source, w io.Writer) error {
+				setExpiry(time.Now().Add(-time.Minute))
+				return dump(ctx, src, w)
+			}
+			require.ErrorIs(t, svc.RestoreTo(ctx, b.ID, "copy1", "ok", "actor"), ErrForbidden)
+			rec, err := svc.st.GetApproval(ctx, "ok")
+			require.NoError(t, err)
+			require.Equal(t, "approved", rec.Status)
+			user, err := svc.st.GetUser(ctx, username)
+			require.NoError(t, err)
+			require.False(t, RestoreAllowed(ctx, svc.st, payload, user))
+		})
+	}
+}
+
 func TestRestoreAfterPlanDeletionAndPartialFailure(t *testing.T) {
 	for _, partial := range []bool{false, true} {
 		ctx := t.Context()
