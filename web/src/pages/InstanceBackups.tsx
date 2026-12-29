@@ -10,7 +10,6 @@ import {
   Popconfirm,
   Select,
   Space,
-  Switch,
   Table,
   Tabs,
   Tag,
@@ -21,12 +20,14 @@ import {
 import type { TableProps } from 'antd'
 import axios from 'axios'
 import {
+  apiErrorMessage,
   approvalHold,
-  approvalPending,
+  currentUser,
   deleteInstanceBackupSchedule,
   listDeployments,
   listInstanceBackups,
   listInstanceBackupSchedules,
+  listNodes,
   notifyError,
   restoreInstanceBackup,
   retryWhenApproved,
@@ -36,6 +37,7 @@ import {
   type DeploymentView,
   type InstanceBackupScheduleView,
   type InstanceBackupView,
+  type NodeView,
 } from '../api/client'
 import { TABLE_SCROLL_Y } from '../layout'
 
@@ -44,10 +46,6 @@ interface ScheduleFormValues {
   deployment: string
   every_minutes: number
   keep: number
-  dest_kind: 'local' | 's3'
-  dest_path: string
-  dest_endpoint?: string
-  verify: boolean
   same_disk_ack: boolean
 }
 
@@ -65,6 +63,130 @@ function formatTime(iso: string): string {
   return d.toLocaleString('zh-CN', { hour12: false })
 }
 
+function eligibleDeployments(deployments: DeploymentView[], nodes: NodeView[]) {
+  const managed = new Set(nodes.filter(({ access_mode, ssh }) =>
+    access_mode === 'ssh' && ssh?.credential_mode === 'stored' && ssh.has_credential &&
+    ssh.host_key_fp && (!ssh.jump_host || ssh.jump_host_key_fp),
+  ).map((node) => node.id))
+  return deployments.filter((d) =>
+    d.package_id === 'postgres-16.6.0-1' && d.runtime === 'compose' && d.replicas <= 1 &&
+    d.nodes.length === 1 && d.nodes[0].status === 'running' && managed.has(d.nodes[0].node_id) &&
+    !d.targets.group && d.targets.nodes?.length === 1 && d.targets.nodes[0] === d.nodes[0].node_id &&
+    typeof d.values.database === 'string' && d.values.database !== '',
+  )
+}
+
+function backupError(err: unknown, fallback: string) {
+  if (axios.isAxiosError(err)) {
+    if (err.response?.status === 403) return '无权执行此操作，请核对角色、部署、环境和节点组权限。'
+    if (err.response?.status === 404) return '未找到对应记录，请刷新列表并检查保留策略。'
+  }
+  return apiErrorMessage(err, fallback)
+}
+
+interface PendingRestore {
+  target: string
+  approvalId: string
+}
+
+interface RestoreProps {
+  initial?: PendingRestore
+  backup: InstanceBackupView
+  onClose: (request?: PendingRestore) => void
+  onSuccess: (database: string) => void
+}
+
+function RestoreModal({ backup, initial, onClose, onSuccess }: RestoreProps) {
+  const [target, setTarget] = useState(initial?.target ?? '')
+  const [pending, setPending] = useState(initial?.approvalId ?? '')
+  const [failure, setFailure] = useState('')
+  const [busy, setBusy] = useState(false)
+  const valid = /^[a-z][a-z0-9_]{0,62}$/.test(target) &&
+    ![backup.database, 'postgres', 'template0', 'template1'].includes(target)
+
+  const submit = async () => {
+    if (!valid || busy) return
+    setBusy(true)
+    setFailure('')
+    try {
+      const res = await retryWhenApproved((id) => restoreInstanceBackup(backup.id, target, id))
+      const hold = approvalHold(res.data)
+      if (res.status === 202 && hold) {
+        setPending(hold.id)
+      } else if (res.status === 200 && res.data?.restored === true &&
+        res.data.id === backup.id && res.data.target_database === target) {
+        onSuccess(res.data.target_database)
+      } else {
+        setPending('')
+        setFailure('未确认恢复结果，请先核对审计记录和目标库状态。')
+      }
+    } catch (err) {
+      setPending('')
+      setFailure(backupError(err, '恢复失败，请检查归档和目标库状态。'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal
+      title="恢复到新库"
+      open
+      okText={pending ? '确认执行恢复' : '申请恢复'}
+      cancelText="关闭"
+      confirmLoading={busy}
+      okButtonProps={{ disabled: !valid }}
+      cancelButtonProps={{ disabled: busy }}
+      onCancel={() => {
+        if (!busy) onClose(pending ? { target, approvalId: pending } : undefined)
+      }}
+      onOk={() => void submit()}
+    >
+      <Typography.Paragraph>
+        备份 <Typography.Text code>{backup.id}</Typography.Text><br />
+        部署 {backup.deployment_id} · 节点 {backup.node_id} · 源库 <strong>{backup.database}</strong>
+      </Typography.Paragraph>
+      <Form layout="vertical">
+        <Form.Item
+          label="新库名"
+          htmlFor="target_database"
+          validateStatus={target && !valid ? 'error' : undefined}
+          extra="使用小写字母开头，限小写字母、数字和下划线，最多 63 个字符。不能使用源库名或系统库名。"
+        >
+          <Input
+            id="target_database"
+            placeholder="例如 orders_copy"
+            value={target}
+            disabled={busy}
+            onChange={(event) => {
+              setTarget(event.target.value)
+              setPending('')
+              setFailure('')
+            }}
+          />
+        </Form.Item>
+      </Form>
+      <Space direction="vertical" style={{ width: '100%' }}>
+        <Alert
+          type="warning"
+          showIcon
+          message="仅在原实例创建新库，已有库不会被覆盖"
+          description="执行前自动为源库创建保护性备份，失败即停止。请确认归档包含用户表等对象。"
+        />
+        {pending && (
+          <Alert
+            type="info"
+            showIcon
+            message="等待审批"
+            description={`申请 ID 为 ${pending}。请另一人在「审批与审计 → 操作审批」核对目标并批准，再点击「确认执行恢复」。修改新库名需重新申请。`}
+          />
+        )}
+        {failure && <Alert type="error" showIcon message={failure} description="重试前请核查审计记录和是否残留新库，避免重复建库。" />}
+      </Space>
+    </Modal>
+  )
+}
+
 export default function InstanceBackups() {
   const [messageApi, contextHolder] = message.useMessage()
   const [form] = Form.useForm<ScheduleFormValues>()
@@ -77,12 +199,24 @@ export default function InstanceBackups() {
   const [modalOpen, setModalOpen] = useState(false)
   const [editing, setEditing] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [needsSameDiskAck, setNeedsSameDiskAck] = useState(false)
+  const [role, setRole] = useState('')
+  const canApply = ['admin', 'ops', 'release', 'sysadmin'].includes(role)
+  const canDelete = role === 'admin' || role === 'release'
   const [runningID, setRunningID] = useState<string | null>(null)
   const [verifyingID, setVerifyingID] = useState<string | null>(null)
-  const [restoringID, setRestoringID] = useState<string | null>(null)
+  const [restore, setRestore] = useState<InstanceBackupView>()
+  const [pendingRestores, setPendingRestores] = useState<Record<string, PendingRestore | undefined>>({})
+  const [checks, setChecks] = useState<Record<string, boolean>>({})
 
-  const destKind = Form.useWatch('dest_kind', form) ?? 'local'
+  const loadDeployments = useCallback(async () => {
+    try {
+      const [deps, nodes] = await Promise.all([listDeployments(), listNodes()])
+      setDeployments(eligibleDeployments(deps.data.deployments ?? [], nodes.data.nodes ?? []))
+    } catch (err) {
+      setDeployments([])
+      notifyError(messageApi, err, '加载可备份实例失败')
+    }
+  }, [messageApi])
 
   const loadSchedules = useCallback(async () => {
     setLoadingSchedules(true)
@@ -113,45 +247,23 @@ export default function InstanceBackups() {
 
   useEffect(() => {
     void loadSchedules()
-    listDeployments()
-      .then((res) => setDeployments(res.data.deployments ?? []))
-      .catch(() => undefined)
-  }, [loadSchedules])
+    void loadDeployments()
+    currentUser().then((res) => setRole(res.data.role))
+      .catch((err) => notifyError(messageApi, err, '无法加载角色权限'))
+  }, [loadSchedules, loadDeployments, messageApi])
 
   useEffect(() => {
     void loadBackups(scheduleFilter)
   }, [loadBackups, scheduleFilter])
 
-  const openCreate = () => {
-    setEditing(false)
-    setNeedsSameDiskAck(false)
+  const openSchedule = (sch?: InstanceBackupScheduleView) => {
+    setEditing(Boolean(sch))
     form.setFieldsValue({
-      id: '',
-      deployment: deployments[0]?.name ?? '',
-      every_minutes: 60,
-      keep: 7,
-      dest_kind: 'local',
-      dest_path: '/var/backups/opsx/instances',
-      dest_endpoint: '',
-      verify: true,
-      same_disk_ack: false,
-    })
-    setModalOpen(true)
-  }
-
-  const openEdit = (sch: InstanceBackupScheduleView) => {
-    setEditing(true)
-    setNeedsSameDiskAck(false)
-    form.setFieldsValue({
-      id: sch.id,
-      deployment: sch.deployment,
-      every_minutes: Math.max(1, Math.round(sch.every_seconds / 60)),
-      keep: sch.keep,
-      dest_kind: sch.dest_kind,
-      dest_path: sch.dest_path,
-      dest_endpoint: sch.dest_endpoint,
-      verify: sch.verify,
-      same_disk_ack: sch.same_disk_ack,
+      id: sch?.id ?? '',
+      deployment: sch?.deployment_id || undefined,
+      every_minutes: sch ? Math.max(1, Math.round(sch.every_seconds / 60)) : 60,
+      keep: sch?.keep ?? 7,
+      same_disk_ack: Boolean(sch?.deployment_id && sch.same_disk_ack),
     })
     setModalOpen(true)
   }
@@ -170,27 +282,17 @@ export default function InstanceBackups() {
         deployment: values.deployment.trim(),
         every_seconds: Math.max(60, Math.round(values.every_minutes * 60)),
         keep: values.keep,
-        dest_kind: values.dest_kind,
-        dest_path: values.dest_path.trim(),
-        dest_endpoint: values.dest_kind === 's3' ? (values.dest_endpoint ?? '').trim() : '',
-        verify: Boolean(values.verify),
+        dest_kind: 'local',
+        dest_path: 'instance-backups',
+        dest_endpoint: '',
+        verify: true,
         same_disk_ack: Boolean(values.same_disk_ack),
       })
       messageApi.success(editing ? '备份计划已更新' : '备份计划已创建')
       setModalOpen(false)
-      setNeedsSameDiskAck(false)
       void loadSchedules()
     } catch (err) {
-      if (
-        axios.isAxiosError(err) &&
-        err.response?.status === 409 &&
-        (err.response.data as { code?: string } | undefined)?.code === 'same_disk_ack_required'
-      ) {
-        setNeedsSameDiskAck(true)
-        messageApi.warning('备份位置与业务数据同盘，请勾选确认后再保存')
-      } else {
-        notifyError(messageApi, err, '保存备份计划失败')
-      }
+      messageApi.error(backupError(err, '保存备份计划失败'))
     } finally {
       setSaving(false)
     }
@@ -218,41 +320,29 @@ export default function InstanceBackups() {
       }
       void loadBackups(scheduleFilter)
     } catch (err) {
-      notifyError(messageApi, err, '立即备份失败')
+      messageApi.error(backupError(err, '立即备份失败'))
     } finally {
       setRunningID(null)
     }
   }
 
+  const closeRestore = (pending?: PendingRestore) => {
+    if (restore) setPendingRestores((prev) => ({ ...prev, [restore.id]: pending }))
+    setRestore(undefined)
+  }
+
   const handleVerify = async (id: string) => {
     setVerifyingID(id)
     try {
-      await verifyInstanceBackup(id)
-      messageApi.success('归档文件完整性通过')
+      const { data } = await verifyInstanceBackup(id)
+      const valid = data?.verified === true && data.id === id
+      setChecks((prev) => ({ ...prev, [id]: valid }))
+      if (!valid) messageApi.error('未确认归档完整性，请重试校验')
     } catch (err) {
-      notifyError(messageApi, err, '备份校验失败')
+      setChecks((prev) => ({ ...prev, [id]: false }))
+      messageApi.error(backupError(err, '备份校验失败，请检查归档文件'))
     } finally {
       setVerifyingID(null)
-    }
-  }
-
-  const handleRestore = async (id: string) => {
-    setRestoringID(id)
-    try {
-      const res = await retryWhenApproved((approvalId) => restoreInstanceBackup(id, approvalId))
-      if (approvalPending(res)) {
-        const hold = approvalHold(res.data)
-        messageApi.info(
-          `已提交两人审批（ID: ${hold?.id ?? '-'}），待另一位有权限人员在「审批」页批准后再次点击恢复`,
-        )
-        return
-      }
-      messageApi.success('恢复前自动备份已完成，实例数据已恢复')
-      void loadBackups(scheduleFilter)
-    } catch (err) {
-      notifyError(messageApi, err, '恢复实例备份失败')
-    } finally {
-      setRestoringID(null)
     }
   }
 
@@ -263,7 +353,17 @@ export default function InstanceBackups() {
       width: 160,
       render: (id: string) => <Typography.Text code>{id}</Typography.Text>,
     },
-    { title: '关联部署', dataIndex: 'deployment', width: 160 },
+    {
+      title: '关联部署 / 源库',
+      key: 'source',
+      width: 230,
+      render: (_, sch) => sch.deployment_id ? (
+        <div>
+          <strong>{sch.database}</strong> · {sch.node_id}
+          <div>{sch.deployment_id}</div>
+        </div>
+      ) : <span>{sch.deployment} <Tag color="warning">需编辑确认来源</Tag></span>,
+    },
     {
       title: '周期',
       dataIndex: 'every_seconds',
@@ -282,7 +382,7 @@ export default function InstanceBackups() {
       render: (_, sch) => (
         <Space size={6} wrap>
           <Tag color={sch.dest_kind === 's3' ? 'blue' : 'default'}>
-            {sch.dest_kind === 's3' ? 'S3' : '本地/NFS'}
+            {sch.dest_kind === 's3' ? 'S3' : sch.deployment_id ? '控制面本地' : '本地/NFS'}
           </Tag>
           <Typography.Text code style={{ fontSize: 12 }}>
             {sch.dest_kind === 's3' ? `${sch.dest_endpoint}/${sch.dest_path}` : sch.dest_path}
@@ -295,7 +395,7 @@ export default function InstanceBackups() {
       title: '自动校验',
       dataIndex: 'verify',
       width: 90,
-      render: (v: boolean) => (v ? <Tag color="success">开启</Tag> : <Tag>关闭</Tag>),
+      render: (v: boolean, sch) => (sch.deployment_id || v ? <Tag color="success">开启</Tag> : <Tag>关闭</Tag>),
     },
     {
       title: '操作',
@@ -306,15 +406,17 @@ export default function InstanceBackups() {
           <Button
             type="link"
             size="small"
+            disabled={!canApply || !sch.deployment_id}
             loading={runningID === sch.id}
             onClick={() => void handleRunNow(sch.id)}
           >
             立即备份
           </Button>
-          <Button type="link" size="small" onClick={() => openEdit(sch)}>
+          <Button type="link" size="small" disabled={!canApply} onClick={() => openSchedule(sch)}>
             编辑
           </Button>
           <Popconfirm
+            disabled={!canDelete}
             title="删除备份计划？"
             description="已生成的历史备份记录不会被删除。"
             okText="删除"
@@ -322,7 +424,7 @@ export default function InstanceBackups() {
             cancelText="取消"
             onConfirm={() => void handleDeleteSchedule(sch.id)}
           >
-            <Button type="link" size="small" danger>
+            <Button type="link" size="small" danger disabled={!canDelete}>
               删除
             </Button>
           </Popconfirm>
@@ -351,25 +453,17 @@ export default function InstanceBackups() {
         kind === 'postgres_custom' ? <Tag color="blue">PostgreSQL 数据</Tag> : <Tag>部署元数据</Tag>,
     },
     {
-      title: '来源',
+      title: '源库 / 节点 / 部署',
       key: 'source',
-      width: 175,
-      render: (_, b) => (
-        <Tooltip
-          title={
-            <div>
-              <div>部署 ID　{b.deployment_id || '未知'}</div>
-              <div>节点 ID　{b.node_id || '未知'}</div>
-              <div>包 ID　{b.package_id || '未知'}</div>
-              <div>数据库　{b.database || '未知'}</div>
-            </div>
-          }
-        >
-          <Typography.Text ellipsis style={{ maxWidth: 155 }}>
-            {b.database || b.deployment_id || '未知'}
-          </Typography.Text>
+      width: 210,
+      render: (_, b) => b.deployment_id ? (
+        <Tooltip title={`包 ID　${b.package_id}`}>
+          <div>
+            <strong>{b.database}</strong> · {b.node_id}
+            <div>{b.deployment_id}</div>
+          </div>
         </Tooltip>
-      ),
+      ) : '未知',
     },
     {
       title: '大小',
@@ -384,7 +478,7 @@ export default function InstanceBackups() {
       render: (p: string, b) => (
         <Tooltip title={p}>
           <span>
-            <Tag>{b.dest_kind === 's3' ? 'S3' : b.dest_kind === 'local' ? '本地/NFS' : '未知'}</Tag>
+            <Tag>{b.dest_kind === 's3' ? 'S3' : b.kind === 'postgres_custom' ? '控制面本地' : b.dest_kind === 'local' ? '本地/NFS' : '未知'}</Tag>
             <Typography.Text code style={{ fontSize: 12 }}>
               {p}
             </Typography.Text>
@@ -409,32 +503,37 @@ export default function InstanceBackups() {
       render: formatTime,
     },
     {
+      title: '本次手动校验',
+      key: 'check',
+      width: 118,
+      fixed: 'right',
+      render: (_, b) => checks[b.id] === undefined ? '未校验' : checks[b.id]
+        ? <Tag color="success">校验通过</Tag> : <Tag color="error">校验失败</Tag>,
+    },
+    {
       title: '操作',
       key: 'actions',
-      width: 180,
+      width: 206,
       fixed: 'right',
       render: (_, b) => (
         <Space size={4}>
           <Button
             type="link"
             size="small"
+            disabled={!canApply}
             loading={verifyingID === b.id}
             onClick={() => void handleVerify(b.id)}
           >
             校验完整性
           </Button>
-          {b.kind === 'postgres_custom' && (
-            <Popconfirm
-              title="确认恢复此备份？"
-              description="恢复前将自动再备一份当前数据，且需要 instance.restore 两人批准。"
-              okText="发起恢复"
-              cancelText="取消"
-              onConfirm={() => void handleRestore(b.id)}
+          {canApply && b.kind === 'postgres_custom' && (
+            <Button
+              type="link"
+              size="small"
+              onClick={() => setRestore(b)}
             >
-              <Button type="link" size="small" danger loading={restoringID === b.id}>
-                恢复
-              </Button>
-            </Popconfirm>
+              恢复到新库
+            </Button>
           )}
         </Space>
       ),
@@ -460,13 +559,14 @@ export default function InstanceBackups() {
         <Space>
           <Button
             onClick={() => {
+              void loadDeployments()
               void loadSchedules()
               void loadBackups(scheduleFilter)
             }}
           >
             刷新
           </Button>
-          <Button type="primary" onClick={openCreate}>
+          <Button type="primary" disabled={!canApply} onClick={() => openSchedule()}>
             新建备份计划
           </Button>
         </Space>
@@ -475,7 +575,7 @@ export default function InstanceBackups() {
       <Alert
         type="warning"
         showIcon
-        message="建议不要和业务数据放在同一块磁盘"
+        message="PostgreSQL 归档保存在控制面本地，未加密，仅用于合成数据演练"
         description="部署元数据仅记录部署配置，不含业务数据，可校验文件完整性，无法用于业务恢复。"
         style={{ marginBottom: 16 }}
       />
@@ -492,7 +592,7 @@ export default function InstanceBackups() {
                 loading={loadingSchedules}
                 columns={scheduleColumns}
                 dataSource={schedules}
-                scroll={{ y: TABLE_SCROLL_Y }}
+                scroll={{ x: 1140, y: TABLE_SCROLL_Y }}
                 pagination={false}
               />
             ),
@@ -521,7 +621,7 @@ export default function InstanceBackups() {
                   loading={loadingBackups}
                   columns={backupColumns}
                   dataSource={backups}
-                  scroll={{ x: 1510, y: TABLE_SCROLL_Y }}
+                  scroll={{ x: 1750, y: TABLE_SCROLL_Y }}
                   pagination={{ pageSize: 20, showSizeChanger: false }}
                 />
               </div>
@@ -544,21 +644,32 @@ export default function InstanceBackups() {
           <Form.Item
             name="id"
             label="计划 ID"
-            rules={[{ required: true, whitespace: true, message: '请输入计划 ID' }]}
+            rules={[
+              { required: true, whitespace: true, message: '请输入计划 ID' },
+              { validator: (_, id) => !editing && schedules.some((sch) => sch.id === id?.trim())
+                ? Promise.reject(new Error('计划 ID 已存在，请从列表编辑')) : Promise.resolve() },
+            ]}
           >
             <Input placeholder="例如 pg-daily" disabled={editing} />
           </Form.Item>
           <Form.Item
             name="deployment"
             label="关联部署"
-            rules={[{ required: true, whitespace: true, message: '请选择或输入部署名称/ID' }]}
+            extra="仅支持运行中的内置 PostgreSQL 16 单节点 Compose 实例。需托管 SSH 凭据并确认主机指纹。"
+            rules={[
+              { required: true, message: '请选择部署' },
+              { validator: (_, id) => !id || deployments.some((d) => d.id === id)
+                ? Promise.resolve() : Promise.reject(new Error('原部署不可用，请检查实例状态和权限')) },
+            ]}
           >
             <Select
               showSearch
-              placeholder="选择已创建的部署"
+              optionFilterProp="label"
+              placeholder="选择要备份的 PostgreSQL 实例"
+              notFoundContent="没有符合条件的实例"
               options={deployments.map((d) => ({
-                value: d.name,
-                label: `${d.name} (${d.package_id})`,
+                value: d.id,
+                label: `${d.name} · ${d.values.database} · ${d.nodes[0].node_id} (${d.id})`,
               }))}
             />
           </Form.Item>
@@ -568,63 +679,45 @@ export default function InstanceBackups() {
               label="备份间隔（分钟）"
               rules={[{ required: true, message: '至少 1 分钟' }]}
             >
-              <InputNumber min={1} style={{ width: 180 }} />
+              <InputNumber min={1} precision={0} style={{ width: 180 }} />
             </Form.Item>
             <Form.Item
               name="keep"
               label="保留份数"
               rules={[{ required: true, message: '至少保留 1 份' }]}
             >
-              <InputNumber min={1} max={365} style={{ width: 160 }} />
+              <InputNumber min={1} precision={0} max={365} style={{ width: 160 }} />
             </Form.Item>
           </Space>
-          <Form.Item name="dest_kind" label="存放类型" rules={[{ required: true }]}>
-            <Select
-              options={[
-                { value: 'local', label: '本地目录 / NFS 挂载路径' },
-                { value: 's3', label: '对象存储（MinIO / S3 兼容）' },
-              ]}
-            />
-          </Form.Item>
-          {destKind === 's3' && (
-            <Form.Item
-              name="dest_endpoint"
-              label="S3 Endpoint"
-              rules={[{ required: true, whitespace: true, message: '请输入 S3 Endpoint URL' }]}
-              extra="凭据通过控制面环境变量 OPSX_BACKUP_S3_KEY / OPSX_BACKUP_S3_SECRET 读取，不落审计日志。"
-            >
-              <Input placeholder="http://10.0.0.10:9000" />
-            </Form.Item>
-          )}
+          <Alert
+            type="warning"
+            showIcon
+            message="固定保存到控制面数据目录下的 instance-backups，自动校验"
+            description="归档未加密。与控制面数据同盘时，磁盘故障可能导致两者同时丢失。"
+            style={{ marginBottom: 12 }}
+          />
           <Form.Item
-            name="dest_path"
-            label={destKind === 's3' ? 'Bucket / 前缀' : '备份目录路径'}
-            rules={[{ required: true, whitespace: true, message: '请输入备份路径' }]}
+            name="same_disk_ack"
+            valuePropName="checked"
+            rules={[{ validator: (_, checked) => checked
+              ? Promise.resolve() : Promise.reject(new Error('请确认同盘风险')) }]}
           >
-            <Input
-              placeholder={
-                destKind === 's3' ? 'opsx-backups/postgres' : '/var/backups/opsx/instances'
-              }
-            />
+            <Checkbox>已知晓风险，确认允许在同盘目录保存备份</Checkbox>
           </Form.Item>
-          <Form.Item name="verify" label="每次备份后自动校验文件完整性" valuePropName="checked">
-            <Switch />
-          </Form.Item>
-          {needsSameDiskAck && (
-            <Alert
-              type="warning"
-              showIcon
-              message="检测到该目录与控制面/业务数据在同一磁盘目录内"
-              style={{ marginBottom: 12 }}
-            />
-          )}
-          {destKind === 'local' && (
-            <Form.Item name="same_disk_ack" valuePropName="checked">
-              <Checkbox>已知晓风险，确认允许在同盘目录保存备份</Checkbox>
-            </Form.Item>
-          )}
         </Form>
       </Modal>
+      {restore && (
+        <RestoreModal
+          backup={restore}
+          initial={pendingRestores[restore.id]}
+          onClose={closeRestore}
+          onSuccess={(database) => {
+            closeRestore()
+            messageApi.success(`恢复成功，已创建新库 ${database}`)
+            void loadBackups(scheduleFilter)
+          }}
+        />
+      )}
     </div>
   )
 }

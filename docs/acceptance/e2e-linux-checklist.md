@@ -100,3 +100,47 @@ sudo systemctl start opsx
 - [ ] 已在「系统设置 → 控制面备份」执行一次手动备份并在测试机演练恢复，确认 SQLite 数据库、`artifacts/` 与审计哈希链校验通过（`POST /api/v1/audit/verify` 返回 `ok: true`）。
 - [ ] 管理员账号已开启 TOTP 二次验证，普通运维账号按节点分组配置最小权限范围（`scope`）。
 - [ ] 审计日志检索确认所有 SSH 节点创建/修改/部署/推包/回滚/启停/卸载均有记录，且**不包含任何密码、私钥或密文片段**。
+
+---
+
+## 6. 场景六 · PostgreSQL 16 实例备份与新库恢复（M1）
+
+本场景单独运行。使用 Mac 上的隔离控制面、独立数据目录、两名测试人员和 Ubuntu 上的专用 SSH 账号。只使用合成数据，数据库端口仅绑定回环地址。同一时间只运行一个测试数据库容器，不改动现有 Agent、服务、凭据或业务数据。执行前备份迁移前的控制面，主密钥分开保管。访问条件与审批入口见[运维手册 §5.3](../operations/production-deployment-guide.md#53-postgresql-16-实例备份与新库恢复仅限合成数据演练)。
+
+| 顺序 | 操作 | 通过标准 |
+|---|---|---|
+| 1 | 在 Mac 启动独立测试控制面，登记 Ubuntu SSH 节点并核对主机指纹，部署专用内置 PostgreSQL Compose 实例，完成默认的 `package.script` 审批 | 台账显示运行中，数据库端口只监听回环地址，既有 Agent 未受影响 |
+| 2 | 按下方 SQL 建表，插入 100 行，记录按主键排序的摘要 A | 可复查 PostgreSQL 版本、主键、唯一索引、中文、NULL、行数和摘要 |
+| 3 | 在「应用实例 → 实例备份」新建计划，间隔 1 分钟，保留至少 3 份。立即备份并校验，等待定时执行后刷新「备份记录」 | 两份归档的部署、节点和库名正确，手动校验均通过。用 PostgreSQL 16 的 `pg_restore --list` 读取两份归档，核对表和索引 |
+| 4 | 先把间隔调长，避免等待审批时轮转。源库追加第 101 行并记摘要 B，选择第一份「恢复到新库」。另一账号批准后，由申请人确认执行 | 等待审批时无新库。恢复后新库 100 行、摘要 A，索引有效。源库 101 行、摘要 B。两库连接独立，业务连接未切换 |
+| 5 | 用独立计划设置保留 1 份，间隔长于本轮操作，重复恢复。分别测试坏副本、断连、保护性备份失败、目标已存在、越权和审批复用 | 恢复期间选中归档与保护副本均在。每项异常均被拒绝或明确报错，核对审计与任务记录。源库、已有目标和上一份可用备份保持完整 |
+| 6 | 检查任务日志、审计、Web 响应和服务器资源。删除测试计划，停止本轮测试服务 | 未泄露凭据和业务行，无残留测试监听端口。记录保留的测试数据及其路径 |
+
+### 合成数据和核对方法
+
+先在全新的测试源库中用 `psql` 执行以下脚本。若表已存在，停止并检查是否连接到了正确的隔离库。
+
+```sql
+\set ON_ERROR_STOP on
+SHOW server_version;
+CREATE TABLE opsx_probe (id integer PRIMARY KEY, label text UNIQUE NOT NULL, note text);
+INSERT INTO opsx_probe
+SELECT i, '样本-' || i, CASE WHEN i % 4 <> 0 THEN '中文' END
+FROM generate_series(1, 100) AS i;
+```
+
+在步骤 2、4 分别连接对应的库，复用下列查询。步骤 4 只在源库执行一次 `INSERT INTO opsx_probe VALUES (101, '样本-101', NULL);`。100 行应有 25 个 NULL，101 行应有 26 个 NULL。
+
+```sql
+SELECT current_database(), count(*), count(*) FILTER (WHERE note IS NULL) AS nulls,
+       encode(sha256(convert_to(string_agg(row_to_json(t)::text, E'\n' ORDER BY id), 'UTF8')), 'hex') AS digest
+FROM opsx_probe AS t;
+SELECT indexrelid::regclass, indisprimary, indisunique, indisvalid, pg_get_indexdef(indexrelid)
+FROM pg_index WHERE indrelid = 'opsx_probe'::regclass;
+```
+
+故障演练每次只改变一个条件，先留好可用副本。只损坏独立测试计划的牺牲归档，只中断测试连接。保护失败可使用独立测试卷限额，避免填满宿主机磁盘。恢复前后分别核对源库、已有目标和上一份可用归档的摘要。复用已消费的审批应失败，改名须重新申请。
+
+**记录与放行**　每一步记录执行时间和时区、OPSX 构建版本、数据库版本、部署与节点 ID、备份与保护副本 ID、归档 SHA-256、审批结果、摘要 A/B、实际结果和失败原因。未执行项写明原因，记录中不保留地址、凭据或业务行。六步均有实测证据且通过后才放行。原生工具演练与模拟接口测试只作对照。
+
+**中止与回退**　若出现结果不一致、错误成功提示或越权写入，停止扩大范围，保留归档和审计，修复后重测。回退时停用新调度，保留实例归档，使用旧二进制和迁移前的控制面副本，禁止旧版本直接处理新格式。未通过验收不切换连接。

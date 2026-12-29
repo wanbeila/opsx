@@ -2038,7 +2038,14 @@ export function licenseActivationRequestURL() {
 
 // ---- Instance backups (internal/api/instancebackups.go, M4-P7) ----
 
-export interface InstanceBackupScheduleView {
+interface InstanceBackupSource {
+  deployment_id: string
+  node_id: string
+  package_id: string
+  database: string
+}
+
+export interface InstanceBackupScheduleView extends InstanceBackupSource {
   id: string
   deployment: string
   every_seconds: number
@@ -2062,14 +2069,10 @@ export interface SaveInstanceBackupScheduleRequest {
   same_disk_ack: boolean
 }
 
-export interface InstanceBackupView {
+export interface InstanceBackupView extends InstanceBackupSource {
   id: string
   schedule_id: string
   kind: 'metadata' | 'postgres_custom'
-  deployment_id: string
-  node_id: string
-  package_id: string
-  database: string
   dest_kind: string
   size_bytes: number
   path: string
@@ -2107,10 +2110,16 @@ export function verifyInstanceBackup(id: string) {
   )
 }
 
-export function restoreInstanceBackup(id: string, approvalId?: string) {
-  return client.post<{ id?: string; restored?: boolean; approval_required?: boolean; operation?: string; status?: string }>(
+export function restoreInstanceBackup(id: string, targetDatabase: string, approvalId?: string) {
+  return client.post<{
+    id: string
+    restored?: boolean
+    target_database?: string
+    approval_required?: boolean
+    status?: string
+  }>(
     `/instance-backups/${encodeURIComponent(id)}/restore`,
-    null,
+    { target_database: targetDatabase },
     approvalConfig(approvalId),
   )
 }

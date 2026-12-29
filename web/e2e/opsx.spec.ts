@@ -1,49 +1,11 @@
 import { expect, test, type Page } from '@playwright/test'
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import fs from 'node:fs'
-import net from 'node:net'
-import os from 'node:os'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { useOpsxServer } from './server'
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const repoRoot = path.resolve(__dirname, '..', '..')
-
-function pickFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer()
-    srv.unref()
-    srv.on('error', reject)
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address()
-      const port = typeof addr === 'object' && addr ? addr.port : 0
-      srv.close(() => resolve(port))
-    })
-  })
-}
-
-function resolveOpsxBinary(): string {
-  if (process.env.OPSX_BIN) return process.env.OPSX_BIN
-  const candidates =
-    process.platform === 'win32'
-      ? [path.join(repoRoot, 'bin', 'opsx.exe')]
-      : process.platform === 'darwin'
-        ? [path.join(repoRoot, 'bin', 'opsx'), path.join(repoRoot, 'bin', 'opsx-darwin-arm64')]
-        : [path.join(repoRoot, 'bin', 'opsx-linux-amd64'), path.join(repoRoot, 'bin', 'opsx')]
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return p
-  }
-  throw new Error(`opsx binary not found; checked: ${candidates.join(', ')}`)
-}
-
-let serverProc: ChildProcessWithoutNullStreams | null = null
-let tmpDir = ''
-let baseURL = ''
-let initToken = ''
+const server = useOpsxServer()
 const adminPassword = 'OpsxPlaywright!2026'
 
 async function loginAsAdmin(page: Page) {
-  await page.goto(`${baseURL}/login`)
+  await page.goto(`${server.baseURL}/login`)
   await page.getByPlaceholder('请输入用户名').fill('admin')
   await page.getByPlaceholder('请输入密码').fill(adminPassword)
   await page.getByRole('button', { name: /登\s*录/ }).click()
@@ -51,66 +13,6 @@ async function loginAsAdmin(page: Page) {
 }
 
 test.describe.serial('OPSX Web Console Browser E2E', () => {
-  test.beforeAll(async () => {
-    const binPath = resolveOpsxBinary()
-    const port = await pickFreePort()
-    const listenAddr = `127.0.0.1:${port}`
-    baseURL = `https://${listenAddr}`
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opsx-pw-e2e-'))
-
-    serverProc = spawn(
-      binPath,
-      [
-        'server',
-        '--listen',
-        listenAddr,
-        '--advertise',
-        listenAddr,
-        '--data-dir',
-        path.join(tmpDir, 'data'),
-        '--master-key-file',
-        path.join(tmpDir, 'master.key'),
-      ],
-      { stdio: ['pipe', 'pipe', 'pipe'] },
-    )
-
-    initToken = await new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('timed out waiting for opsx Initialization token')), 20_000)
-      let stderrBuf = ''
-      serverProc!.stderr.on('data', (chunk) => {
-        stderrBuf += String(chunk)
-      })
-      serverProc!.on('exit', (code) => {
-        clearTimeout(timer)
-        reject(new Error(`opsx server exited early (code=${code}): ${stderrBuf}`))
-      })
-      let outBuf = ''
-      serverProc!.stdout.on('data', (chunk) => {
-        outBuf += String(chunk)
-        for (const line of outBuf.split(/\r?\n/)) {
-          if (line.startsWith('Initialization token: ')) {
-            clearTimeout(timer)
-            resolve(line.slice('Initialization token: '.length).trim())
-            return
-          }
-        }
-      })
-    })
-  })
-
-  test.afterAll(async () => {
-    if (serverProc && !serverProc.killed) {
-      serverProc.kill()
-      await new Promise<void>((resolve) => {
-        serverProc!.once('exit', () => resolve())
-        setTimeout(resolve, 3000)
-      })
-    }
-    if (tmpDir) {
-      fs.rmSync(tmpDir, { recursive: true, force: true })
-    }
-  })
-
   test('1. Init wizard -> Login -> Overview renders cleanly with zero console errors', async ({ page }) => {
     const consoleErrors: string[] = []
     page.on('console', (msg) => {
@@ -118,9 +20,9 @@ test.describe.serial('OPSX Web Console Browser E2E', () => {
     })
     page.on('pageerror', (err) => consoleErrors.push(err.message))
 
-    await page.goto(`${baseURL}/init`)
+    await page.goto(`${server.baseURL}/init`)
     await expect(page.getByText('opsx 初始化向导')).toBeVisible()
-    await page.getByPlaceholder('请输入初始化令牌').fill(initToken)
+    await page.getByPlaceholder('请输入初始化令牌').fill(server.initToken)
     await page.getByPlaceholder('请输入密码', { exact: true }).fill(adminPassword)
     await page.getByPlaceholder('请再次输入密码', { exact: true }).fill(adminPassword)
     await page.getByRole('button', { name: '完成初始化' }).click()
@@ -193,7 +95,7 @@ test.describe.serial('OPSX Web Console Browser E2E', () => {
 
   test('4. App Store "..." menu opens with zero page jitter + multi-version submit & approve', async ({ page }) => {
     await loginAsAdmin(page)
-    await page.goto(`${baseURL}/catalog`)
+    await page.goto(`${server.baseURL}/catalog`)
     const firstCard = page.locator('.opsx-app-card').first()
     await expect(firstCard).toBeVisible()
 
@@ -265,7 +167,7 @@ test.describe.serial('OPSX Web Console Browser E2E', () => {
 
   test('5. SSH Host management (?add_ssh=1 auto-modal, add, search, table column alignment)', async ({ page }) => {
     await loginAsAdmin(page)
-    await page.goto(`${baseURL}/nodes?add_ssh=1`)
+    await page.goto(`${server.baseURL}/nodes?add_ssh=1`)
 
     const modal = page.locator('.ant-modal-content').filter({ hasText: '添加 SSH 无 Agent 主机' })
     await expect(modal).toBeVisible()
