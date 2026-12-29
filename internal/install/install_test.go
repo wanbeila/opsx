@@ -53,10 +53,24 @@ func requireBinaryCopy(t *testing.T, dst string) {
 		"installed binary differs from the running executable")
 }
 
+func TestInstallServerRequiresAdvertise(t *testing.T) {
+	binDir, unitDir, dataDir, configDir := installDirs(t)
+	err := InstallServer(ServerInstallOptions{
+		BinDir:        binDir,
+		UnitDir:       unitDir,
+		DataDir:       dataDir,
+		ConfigDir:     configDir,
+		SkipSystemctl: true,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "--advertise")
+}
+
 func TestInstallServerCreatesFiles(t *testing.T) {
 	binDir, unitDir, dataDir, configDir := installDirs(t)
 
 	err := InstallServer(ServerInstallOptions{
+		Advertise:     []string{"10.0.0.10:443"},
 		BinDir:        binDir,
 		UnitDir:       unitDir,
 		DataDir:       dataDir,
@@ -69,10 +83,16 @@ func TestInstallServerCreatesFiles(t *testing.T) {
 
 	unit, err := os.ReadFile(filepath.Join(unitDir, "opsx.service"))
 	require.NoError(t, err)
-	require.Contains(t, string(unit), serverExecStart)
+	require.Contains(t, string(unit), "--advertise 10.0.0.10:443")
+	require.Contains(t, string(unit), "--data-dir "+dataDir)
+	require.Contains(t, string(unit), "--master-key-file "+filepath.Join(configDir, "master.key"))
+	require.Contains(t, string(unit), "EnvironmentFile=-"+filepath.Join(configDir, "server.env"))
 	// Standalone installs carry no co-located resource limits.
 	require.NotContains(t, string(unit), "CPUQuota")
 	require.NotContains(t, string(unit), "MemoryMax")
+
+	_, err = os.Stat(filepath.Join(configDir, "server.env"))
+	require.NoError(t, err)
 
 	for _, dir := range []string{dataDir, configDir} {
 		info, err := os.Stat(dir)
@@ -86,6 +106,7 @@ func TestCoLocatedInstallRejectsInsufficientResources(t *testing.T) {
 	binDir, unitDir, dataDir, configDir := installDirs(t)
 	opts := ServerInstallOptions{
 		CoLocated:     true,
+		Advertise:     []string{"10.0.0.10:443"},
 		BinDir:        binDir,
 		UnitDir:       unitDir,
 		DataDir:       dataDir,
@@ -130,6 +151,7 @@ func TestInstallServerCoLocatedUnitHasLimits(t *testing.T) {
 
 	err := InstallServer(ServerInstallOptions{
 		CoLocated:     true,
+		Advertise:     []string{"10.0.0.10:443"},
 		BinDir:        binDir,
 		UnitDir:       unitDir,
 		DataDir:       dataDir,

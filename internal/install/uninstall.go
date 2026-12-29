@@ -23,8 +23,10 @@ import (
 	"strings"
 )
 
-// DefaultAgentDataDir is the default agent state directory.
-const DefaultAgentDataDir = "/var/lib/opsx"
+// DefaultAgentDataDir is the default agent state directory. Kept separate from
+// DefaultServerDataDir (/var/lib/opsx/server) so co-located hosts never nest
+// server state inside the agent's data directory.
+const DefaultAgentDataDir = "/var/lib/opsx/agent"
 
 // UninstallOptions configures UninstallServer and UninstallAgent. Empty
 // directory fields fall back to the default installation paths.
@@ -37,7 +39,7 @@ type UninstallOptions struct {
 	BinDir    string // defaults to DefaultBinDir
 	UnitDir   string // defaults to DefaultUnitDir
 	DataDir   string // server: DefaultServerDataDir; agent: DefaultAgentDataDir
-	ConfigDir string // defaults to DefaultConfigDir
+	ConfigDir string // server: DefaultServerConfigDir; agent: DefaultConfigDir
 	// SkipSystemctl skips the systemctl calls (tests).
 	SkipSystemctl bool
 }
@@ -47,7 +49,7 @@ type UninstallOptions struct {
 // when PurgeData is set, the data and config directories. Missing files
 // are tolerated so uninstalling an already-removed install succeeds.
 func UninstallServer(opts UninstallOptions) error {
-	return uninstall("opsx", orDefault(opts.DataDir, DefaultServerDataDir), opts)
+	return uninstall("opsx", orDefault(opts.DataDir, DefaultServerDataDir), orDefault(opts.ConfigDir, DefaultServerConfigDir), opts)
 }
 
 // UninstallAgent removes the opsx agent: it stops and disables the
@@ -56,16 +58,15 @@ func UninstallServer(opts UninstallOptions) error {
 // files are tolerated so uninstalling an already-removed install
 // succeeds.
 func UninstallAgent(opts UninstallOptions) error {
-	return uninstall("opsx-agent", orDefault(opts.DataDir, DefaultAgentDataDir), opts)
+	return uninstall("opsx-agent", orDefault(opts.DataDir, DefaultAgentDataDir), orDefault(opts.ConfigDir, DefaultConfigDir), opts)
 }
 
 // uninstall removes the named service's platform files in order: stop
 // and disable the service, delete its unit, reload systemd, delete the
 // binary and finally purge the data and config directories when asked.
-func uninstall(name, dataDir string, opts UninstallOptions) error {
+func uninstall(name, dataDir, configDir string, opts UninstallOptions) error {
 	binDir := orDefault(opts.BinDir, DefaultBinDir)
 	unitDir := orDefault(opts.UnitDir, DefaultUnitDir)
-	configDir := orDefault(opts.ConfigDir, DefaultConfigDir)
 
 	if err := stopAndDisableUnit(name, opts.SkipSystemctl); err != nil {
 		return err
@@ -80,10 +81,86 @@ func uninstall(name, dataDir string, opts UninstallOptions) error {
 		return err
 	}
 	if opts.PurgeData {
-		for _, dir := range []string{dataDir, configDir} {
-			if err := os.RemoveAll(dir); err != nil {
-				return fmt.Errorf("uninstall: remove %s: %w", dir, err)
+		if err := purgeComponentDir(name, dataDir, true); err != nil {
+			return err
+		}
+		if err := purgeComponentDir(name, configDir, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// purgeComponentDir removes dir when it belongs exclusively to component name.
+// On co-located hosts where a legacy/shared directory (such as /var/lib/opsx
+// or /etc/opsx) also contains the sibling component's files, only entries
+// belonging to name are removed so uninstalling the agent can never destroy
+// the control plane's DB, TSDB, or master key (and vice versa).
+func purgeComponentDir(name, dir string, isData bool) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("uninstall: read %s: %w", dir, err)
+	}
+
+	var siblingMarkers []string
+	var ownedNames map[string]bool
+	if name == "opsx-agent" {
+		if isData {
+			siblingMarkers = []string{"server", "opsx.db", "tsdb", "artifacts"}
+		} else {
+			siblingMarkers = []string{"server", "master.key", "server.env"}
+			ownedNames = map[string]bool{"agent": true, "agent.yaml": true, "policy.yaml": true, "pki": true}
+		}
+	} else {
+		if isData {
+			siblingMarkers = []string{"agent"}
+		} else {
+			siblingMarkers = []string{"agent", "agent.yaml", "policy.yaml", "pki"}
+			ownedNames = map[string]bool{"server": true, "master.key": true, "server.env": true}
+		}
+	}
+
+	hasSibling := false
+	for _, e := range entries {
+		for _, m := range siblingMarkers {
+			if e.Name() == m {
+				hasSibling = true
+				break
 			}
+		}
+		if hasSibling {
+			break
+		}
+	}
+
+	if !hasSibling {
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("uninstall: remove %s: %w", dir, err)
+		}
+		return nil
+	}
+
+	// Shared directory detected: selectively delete only this component's files.
+	for _, e := range entries {
+		isSibling := false
+		for _, m := range siblingMarkers {
+			if e.Name() == m {
+				isSibling = true
+				break
+			}
+		}
+		if isSibling {
+			continue
+		}
+		if len(ownedNames) > 0 && !ownedNames[e.Name()] {
+			continue
+		}
+		target := filepath.Join(dir, e.Name())
+		if err := os.RemoveAll(target); err != nil {
+			return fmt.Errorf("uninstall: remove %s: %w", target, err)
 		}
 	}
 	return nil

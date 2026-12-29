@@ -21,25 +21,115 @@ import (
 	"bytes"
 	"embed"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"text/template"
 )
 
 //go:embed templates/*.tmpl
 var unitTemplates embed.FS
 
-// serverUnitData carries the template variables for the control-plane unit.
-type serverUnitData struct {
+// ServerUnitOptions configures the rendered opsx control-plane systemd unit.
+type ServerUnitOptions struct {
 	// CoLocated marks a host that runs both the control plane and an agent;
 	// the unit then caps CPU and memory so the two services stay within the
 	// shared resource budget.
-	CoLocated bool
+	CoLocated      bool
+	BinDir         string
+	DataDir        string
+	Listen         string
+	AgentListen    string
+	Advertise      []string
+	MasterKeyFile  string
+	TLSCert        string
+	TLSKey         string
+	TrustedProxies []string
+	EnvFile        string
 }
 
-// RenderServerUnit renders the opsx control-plane systemd unit. When
-// coLocated is true the unit additionally sets CPUQuota=100% and
-// MemoryMax=1536M to bound resource usage on hosts that also run an agent.
+// serverUnitData carries the template variables for the control-plane unit.
+type serverUnitData struct {
+	CoLocated bool
+	EnvFile   string
+	ExecStart string
+}
+
+// RenderServerUnit renders the opsx control-plane systemd unit with default
+// paths. Prefer RenderServerUnitWithOptions for real installs so --advertise
+// and other runtime flags are included.
 func RenderServerUnit(coLocated bool) ([]byte, error) {
-	return renderUnit("templates/opsx.service.tmpl", serverUnitData{CoLocated: coLocated})
+	return RenderServerUnitWithOptions(ServerUnitOptions{
+		CoLocated: coLocated,
+	})
+}
+
+// RenderServerUnitWithOptions renders the opsx control-plane systemd unit
+// using the supplied flags and paths.
+func RenderServerUnitWithOptions(opts ServerUnitOptions) ([]byte, error) {
+	binDir := orDefault(opts.BinDir, DefaultBinDir)
+	dataDir := orDefault(opts.DataDir, DefaultServerDataDir)
+	listen := orDefault(opts.Listen, ":443")
+
+	args := []string{
+		filepath.Join(binDir, "opsx"),
+		"server",
+		"--data-dir", dataDir,
+		"--listen", listen,
+	}
+	if strings.TrimSpace(opts.AgentListen) != "" {
+		args = append(args, "--agent-listen", strings.TrimSpace(opts.AgentListen))
+	}
+	if adv := cleanNonEmpty(opts.Advertise); len(adv) > 0 {
+		args = append(args, "--advertise", strings.Join(adv, ","))
+	}
+	if strings.TrimSpace(opts.MasterKeyFile) != "" {
+		args = append(args, "--master-key-file", strings.TrimSpace(opts.MasterKeyFile))
+	}
+	if strings.TrimSpace(opts.TLSCert) != "" {
+		args = append(args, "--tls-cert", strings.TrimSpace(opts.TLSCert))
+	}
+	if strings.TrimSpace(opts.TLSKey) != "" {
+		args = append(args, "--tls-key", strings.TrimSpace(opts.TLSKey))
+	}
+	if proxies := cleanNonEmpty(opts.TrustedProxies); len(proxies) > 0 {
+		args = append(args, "--trusted-proxies", strings.Join(proxies, ","))
+	}
+	for _, a := range args {
+		if strings.ContainsAny(a, "\r\n\x00") {
+			return nil, fmt.Errorf("install: invalid control character in systemd argument %q", a)
+		}
+	}
+	if strings.ContainsAny(opts.EnvFile, "\r\n\x00") {
+		return nil, fmt.Errorf("install: invalid control character in env file %q", opts.EnvFile)
+	}
+
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		quoted[i] = systemdQuote(a)
+	}
+	return renderUnit("templates/opsx.service.tmpl", serverUnitData{
+		CoLocated: opts.CoLocated,
+		EnvFile:   strings.TrimSpace(opts.EnvFile),
+		ExecStart: strings.Join(quoted, " "),
+	})
+}
+
+func cleanNonEmpty(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func systemdQuote(s string) string {
+	if !strings.ContainsAny(s, " \t\"'\\") {
+		return s
+	}
+	repl := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	return `"` + repl.Replace(s) + `"`
 }
 
 // RenderAgentUnit renders the opsx-agent systemd unit.

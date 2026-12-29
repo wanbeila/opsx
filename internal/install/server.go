@@ -26,10 +26,13 @@ import (
 
 // Default installation paths shared by the control plane and the agent.
 const (
-	DefaultBinDir        = "/opt/opsx/bin"
-	DefaultUnitDir       = "/etc/systemd/system"
-	DefaultServerDataDir = "/var/lib/opsx/server"
-	DefaultConfigDir     = "/etc/opsx"
+	DefaultBinDir              = "/opt/opsx/bin"
+	DefaultUnitDir             = "/etc/systemd/system"
+	DefaultServerDataDir       = "/var/lib/opsx/server"
+	DefaultConfigDir           = "/etc/opsx"
+	DefaultServerConfigDir     = "/etc/opsx/server"
+	DefaultServerMasterKeyFile = "/etc/opsx/server/master.key"
+	DefaultServerEnvFile       = "/etc/opsx/server/server.env"
 )
 
 // ServerInstallOptions configures InstallServer. Empty directory fields
@@ -41,10 +44,20 @@ type ServerInstallOptions struct {
 	// ForceUnsafe skips the co-located resource check. It is only set by
 	// --i-know-what-i-am-doing; no ordinary flag may bypass the check.
 	ForceUnsafe bool
-	BinDir      string // defaults to DefaultBinDir
-	UnitDir     string // defaults to DefaultUnitDir
-	DataDir     string // defaults to DefaultServerDataDir
-	ConfigDir   string // defaults to DefaultConfigDir (/etc/opsx)
+	// Advertise is the control-plane address(es) passed to --advertise.
+	// Required so the rendered systemd unit starts cleanly.
+	Advertise      []string
+	Listen         string // defaults to ":443"
+	AgentListen    string
+	MasterKeyFile  string // defaults to filepath.Join(ConfigDir, "master.key")
+	TLSCert        string
+	TLSKey         string
+	TrustedProxies []string
+	EnvFile        string // defaults to filepath.Join(ConfigDir, "server.env")
+	BinDir         string // defaults to DefaultBinDir
+	UnitDir        string // defaults to DefaultUnitDir
+	DataDir        string // defaults to DefaultServerDataDir
+	ConfigDir      string // defaults to DefaultServerConfigDir (/etc/opsx/server)
 	// SkipSystemctl skips the systemctl calls (tests).
 	SkipSystemctl bool
 }
@@ -56,10 +69,17 @@ type ServerInstallOptions struct {
 // Installation targets systemd, so callers on non-Linux platforms must
 // reject it before calling (the CLI does).
 func InstallServer(opts ServerInstallOptions) error {
+	adv := cleanNonEmpty(opts.Advertise)
+	if len(adv) == 0 {
+		return fmt.Errorf("install: --advertise is required so opsx.service can start")
+	}
+
 	binDir := orDefault(opts.BinDir, DefaultBinDir)
 	unitDir := orDefault(opts.UnitDir, DefaultUnitDir)
 	dataDir := orDefault(opts.DataDir, DefaultServerDataDir)
-	configDir := orDefault(opts.ConfigDir, DefaultConfigDir)
+	configDir := orDefault(opts.ConfigDir, DefaultServerConfigDir)
+	masterKeyFile := orDefault(strings.TrimSpace(opts.MasterKeyFile), filepath.Join(configDir, "master.key"))
+	envFile := orDefault(strings.TrimSpace(opts.EnvFile), filepath.Join(configDir, "server.env"))
 
 	// Check before touching the filesystem so a rejected install leaves
 	// no partial state behind.
@@ -69,9 +89,16 @@ func InstallServer(opts ServerInstallOptions) error {
 		}
 	}
 
-	for _, dir := range []string{binDir, unitDir, dataDir, configDir} {
+	for _, dir := range []string{binDir, unitDir, dataDir, configDir, filepath.Dir(masterKeyFile), filepath.Dir(envFile)} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("install: create directory %s: %w", dir, err)
+		}
+	}
+
+	if _, err := os.Stat(envFile); os.IsNotExist(err) {
+		starter := "# Optional environment variables for opsx control plane (e.g. OPSX_META_DSN, OPSX_BIN_DIR)\n"
+		if err := os.WriteFile(envFile, []byte(starter), 0o600); err != nil {
+			return fmt.Errorf("install: write %s: %w", envFile, err)
 		}
 	}
 
@@ -79,7 +106,19 @@ func InstallServer(opts ServerInstallOptions) error {
 		return err
 	}
 
-	unit, err := RenderServerUnit(opts.CoLocated)
+	unit, err := RenderServerUnitWithOptions(ServerUnitOptions{
+		CoLocated:      opts.CoLocated,
+		BinDir:         binDir,
+		DataDir:        dataDir,
+		Listen:         opts.Listen,
+		AgentListen:    opts.AgentListen,
+		Advertise:      adv,
+		MasterKeyFile:  masterKeyFile,
+		TLSCert:        opts.TLSCert,
+		TLSKey:         opts.TLSKey,
+		TrustedProxies: opts.TrustedProxies,
+		EnvFile:        envFile,
+	})
 	if err != nil {
 		return err
 	}

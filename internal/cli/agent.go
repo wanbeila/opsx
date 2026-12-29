@@ -213,14 +213,18 @@ func newAgentJoinCommand() *cobra.Command {
 	return cmd
 }
 
-// newAgentExecCommand builds the hidden "opsx-agent exec" process. The
-// run command starts it. It listens on the local execution socket and
-// is the only process that runs task modules.
+// newAgentExecCommand builds the "opsx-agent exec" process. The run
+// command starts it (or operators can invoke it directly). It listens
+// on the local execution socket and is the only process that runs task
+// modules.
 func newAgentExecCommand() *cobra.Command {
-	var configPath string
+	var (
+		configPath string
+		socketPath string
+	)
 	cmd := &cobra.Command{
 		Use:    "exec",
-		Short:  "运行本机执行进程",
+		Short:  "执行任务（root，监听本机套接字并再查本地策略）",
 		Hidden: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := agent.LoadConfig(configPath)
@@ -237,10 +241,11 @@ func newAgentExecCommand() *cobra.Command {
 				Config: cfg,
 				Policy: policy,
 				Logger: slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil)),
-			}, "", cfg.PolicyFile)
+			}, socketPath, execd.LoadedPolicyPath(cfg.PolicyFile))
 		},
 	}
 	cmd.Flags().StringVar(&configPath, "config", defaultAgentConfig, "配置文件路径")
+	cmd.Flags().StringVar(&socketPath, "socket", execd.DefaultSocket, "执行套接字路径")
 	return cmd
 }
 

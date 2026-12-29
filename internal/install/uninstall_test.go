@@ -162,3 +162,68 @@ func TestUninstallMissingFilesTolerated(t *testing.T) {
 	})
 	require.NoError(t, err)
 }
+
+func TestCoLocatedUninstallPreservesSiblingComponent(t *testing.T) {
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	unitDir := filepath.Join(root, "units")
+	sharedData := filepath.Join(root, "var-lib-opsx")
+	serverData := filepath.Join(sharedData, "server")
+	sharedConfig := filepath.Join(root, "etc-opsx")
+	serverConfig := filepath.Join(sharedConfig, "server")
+	agentPKI := filepath.Join(sharedConfig, "pki")
+
+	for _, d := range []string{binDir, unitDir, serverData, serverConfig, agentPKI} {
+		require.NoError(t, os.MkdirAll(d, 0o755))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "opsx"), []byte("srv"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "opsx-agent"), []byte("agt"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(unitDir, "opsx.service"), []byte("[Unit]\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(unitDir, "opsx-agent.service"), []byte("[Unit]\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(serverData, "opsx.db"), []byte("db"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(sharedData, "agent.state"), []byte("st"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(sharedConfig, "master.key"), []byte("mk"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(serverConfig, "master.key"), []byte("mk2"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(sharedConfig, "agent.yaml"), []byte("ay"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(sharedConfig, "policy.yaml"), []byte("py"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(agentPKI, "node.crt"), []byte("crt"), 0o600))
+
+	// Uninstalling agent with legacy shared /var/lib/opsx and /etc/opsx must
+	// preserve control plane DB and master keys.
+	require.NoError(t, UninstallAgent(UninstallOptions{
+		PurgeData:     true,
+		BinDir:        binDir,
+		UnitDir:       unitDir,
+		DataDir:       sharedData,
+		ConfigDir:     sharedConfig,
+		SkipSystemctl: true,
+	}))
+	requireGone(t, filepath.Join(binDir, "opsx-agent"))
+	requireGone(t, filepath.Join(sharedData, "agent.state"))
+	requireGone(t, filepath.Join(sharedConfig, "agent.yaml"))
+	requireGone(t, filepath.Join(sharedConfig, "policy.yaml"))
+	requireGone(t, agentPKI)
+	// Control plane files remain intact.
+	_, err := os.Stat(filepath.Join(serverData, "opsx.db"))
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(sharedConfig, "master.key"))
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(serverConfig, "master.key"))
+	require.NoError(t, err)
+
+	// Re-create agent config in sharedConfig and uninstall server; agent config must stay.
+	require.NoError(t, os.WriteFile(filepath.Join(sharedConfig, "agent.yaml"), []byte("ay"), 0o600))
+	require.NoError(t, UninstallServer(UninstallOptions{
+		PurgeData:     true,
+		BinDir:        binDir,
+		UnitDir:       unitDir,
+		DataDir:       serverData,
+		ConfigDir:     sharedConfig,
+		SkipSystemctl: true,
+	}))
+	requireGone(t, serverData)
+	requireGone(t, filepath.Join(sharedConfig, "master.key"))
+	requireGone(t, serverConfig)
+	_, err = os.Stat(filepath.Join(sharedConfig, "agent.yaml"))
+	require.NoError(t, err)
+}

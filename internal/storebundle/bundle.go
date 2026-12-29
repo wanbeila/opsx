@@ -1209,33 +1209,44 @@ func renderInstallOfflineScript(arch, bundleName string) string {
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DATA_DIR="${OPSX_DATA_DIR:-/var/lib/opsx}"
-BIN_DST="${OPSX_BIN_DIR:-/usr/local/bin}"
+DATA_DIR="${OPSX_DATA_DIR:-/var/lib/opsx/server}"
+BIN_DST="${OPSX_BIN_DIR:-/opt/opsx/bin}"
+MASTER_KEY_FILE="${OPSX_MASTER_KEY_FILE:-/etc/opsx/server/master.key}"
 LISTEN_ADDR="${OPSX_LISTEN:-0.0.0.0:8443}"
 ADVERTISE_ADDR="${OPSX_ADVERTISE:-$(hostname -I | awk '{print $1}'):8443}"
 
 echo "==> 安装 opsx 离线控制面 (%s)"
 install -d -m 0755 "${BIN_DST}"
 install -m 0755 "${SCRIPT_DIR}/opsx" "${BIN_DST}/opsx"
+install -d -m 0700 "${DATA_DIR}"
+install -d -m 0755 "${DATA_DIR}/agent-binaries"
 if [ -f "${SCRIPT_DIR}/opsx-agent" ]; then
   install -m 0755 "${SCRIPT_DIR}/opsx-agent" "${BIN_DST}/opsx-agent"
+  install -m 0755 "${SCRIPT_DIR}/opsx-agent" "${DATA_DIR}/agent-binaries/opsx-agent-linux-%s"
 fi
 
 echo "==> 复制离线应用商店预载包到 ${DATA_DIR}/preload/"
-install -d -m 0700 "${DATA_DIR}"
 install -d -m 0755 "${DATA_DIR}/preload"
 install -m 0644 "${SCRIPT_DIR}/preload/%s" "${DATA_DIR}/preload/%s"
 
 echo ""
-echo "安装完成！启动命令示例："
+echo "安装完成！推荐注册 systemd 服务："
+echo "  ${BIN_DST}/opsx install \\"
+echo "    --listen ${LISTEN_ADDR} \\"
+echo "    --advertise ${ADVERTISE_ADDR} \\"
+echo "    --data-dir ${DATA_DIR} \\"
+echo "    --master-key-file ${MASTER_KEY_FILE}"
+echo "  systemctl start opsx"
+echo ""
+echo "或直接前台启动："
 echo "  ${BIN_DST}/opsx server \\"
 echo "    --listen ${LISTEN_ADDR} \\"
 echo "    --advertise ${ADVERTISE_ADDR} \\"
 echo "    --data-dir ${DATA_DIR} \\"
-echo "    --master-key-file ${DATA_DIR}/master.key"
+echo "    --master-key-file ${MASTER_KEY_FILE}"
 echo ""
 echo "首次启动时 opsx 会自动导入 ${DATA_DIR}/preload/ 下的所有离线应用与容器镜像。"
-`, arch, bundleName, bundleName)
+`, arch, arch, bundleName, bundleName)
 }
 
 func renderOfflineReadme(meta *BundleMeta, bundleName string) string {

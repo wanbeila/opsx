@@ -5,7 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/opt/opsx/bin/opsx server --data-dir /var/lib/opsx/server --listen :443
+{{- if .EnvFile}}
+EnvironmentFile=-{{.EnvFile}}
+{{- end}}
+ExecStart={{.ExecStart}}
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65536

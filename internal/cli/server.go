@@ -111,8 +111,16 @@ func NewServerCommand() *cobra.Command {
 // Installation only supports Linux (systemd).
 func newServerInstallCommand() *cobra.Command {
 	var (
-		coLocated   bool
-		forceUnsafe bool
+		coLocated      bool
+		forceUnsafe    bool
+		advertise      []string
+		listen         string
+		agentListen    string
+		dataDir        string
+		masterKeyFile  string
+		tlsCert        string
+		tlsKey         string
+		trustedProxies []string
 	)
 	cmd := &cobra.Command{
 		Use:   "install",
@@ -125,8 +133,16 @@ func newServerInstallCommand() *cobra.Command {
 				fmt.Fprintln(cmd.ErrOrStderr(), "警告: 已跳过同机模式资源检查（--i-know-what-i-am-doing）")
 			}
 			err := install.InstallServer(install.ServerInstallOptions{
-				CoLocated:   coLocated,
-				ForceUnsafe: forceUnsafe,
+				CoLocated:      coLocated,
+				ForceUnsafe:    forceUnsafe,
+				Advertise:      advertise,
+				Listen:         listen,
+				AgentListen:    agentListen,
+				DataDir:        dataDir,
+				MasterKeyFile:  masterKeyFile,
+				TLSCert:        tlsCert,
+				TLSKey:         tlsKey,
+				TrustedProxies: trustedProxies,
 			})
 			if errors.Is(err, install.ErrInsufficientResources) {
 				return fmt.Errorf("%w；如确认风险，可使用 --i-know-what-i-am-doing 跳过资源检查", err)
@@ -138,8 +154,17 @@ func newServerInstallCommand() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringSliceVar(&advertise, "advertise", nil, "对外广播的控制面地址（host:port 或域名，可逗号分隔多个，必填）")
+	cmd.Flags().StringVar(&listen, "listen", ":443", "Web 与 API 监听地址")
+	cmd.Flags().StringVar(&agentListen, "agent-listen", "", "Agent mTLS 监听地址（留空使用 server 默认值）")
+	cmd.Flags().StringVar(&dataDir, "data-dir", install.DefaultServerDataDir, "控制面数据目录")
+	cmd.Flags().StringVar(&masterKeyFile, "master-key-file", install.DefaultServerMasterKeyFile, "主密钥文件路径")
+	cmd.Flags().StringVar(&tlsCert, "tls-cert", "", "Web HTTPS 证书文件路径（可选）")
+	cmd.Flags().StringVar(&tlsKey, "tls-key", "", "Web HTTPS 私钥文件路径（可选）")
+	cmd.Flags().StringSliceVar(&trustedProxies, "trusted-proxies", nil, "受信任反向代理 CIDR 列表（可选）")
 	cmd.Flags().BoolVar(&coLocated, "co-located", false, "同机模式：本机同时运行 agent，服务单元将限制 CPU 与内存")
 	cmd.Flags().BoolVar(&forceUnsafe, "i-know-what-i-am-doing", false, "跳过同机模式资源检查（仅限明确知晓风险时使用）")
+	_ = cmd.MarkFlagRequired("advertise")
 	return cmd
 }
 
@@ -166,10 +191,10 @@ func newServerUninstallCommand() *cobra.Command {
 			fmt.Fprintf(out, "  - 删除 %s\n", filepath.Join(install.DefaultBinDir, "opsx"))
 			if purgeData {
 				fmt.Fprintf(out, "  - 删除数据目录 %s\n", install.DefaultServerDataDir)
-				fmt.Fprintf(out, "  - 删除配置目录 %s\n", install.DefaultConfigDir)
+				fmt.Fprintf(out, "  - 删除配置目录 %s\n", install.DefaultServerConfigDir)
 			} else {
 				fmt.Fprintf(out, "保留数据目录 %s 与配置目录 %s（--purge-data 可一并删除）\n",
-					install.DefaultServerDataDir, install.DefaultConfigDir)
+					install.DefaultServerDataDir, install.DefaultServerConfigDir)
 			}
 			if purgeData && !yes {
 				ok, err := confirmPrompt(cmd, "确认删除数据与配置目录？此操作不可恢复 [y/N]: ")
