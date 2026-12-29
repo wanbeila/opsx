@@ -155,5 +155,63 @@ func restoredService(t *testing.T, inst string, write func(int, string) error) (
 	}, true))
 	b, err := svc.Run(context.Background(), "s1", time.Unix(1_700_000_000, 0))
 	require.NoError(t, err)
+	// Only these marker fixtures exercise the approval and pre-backup path.
+	_, err = svc.db.Exec("UPDATE instance_backups SET kind='postgres_custom' WHERE id=?", b.ID)
+	require.NoError(t, err)
 	return svc, b.ID
+}
+
+func TestLegacyMetadataNotRestorable(t *testing.T) {
+	ctx := context.Background()
+	svc, dir := testService(t, pkgWithHook(), func(_ int, dest string) error {
+		return os.WriteFile(dest, []byte("{}"), 0o600)
+	})
+	require.NoError(t, svc.SaveSchedule(ctx, Schedule{
+		ID: "s1", Deployment: "dep", Every: time.Hour, Keep: 3,
+		Dest: Dest{Kind: "local", Path: dir},
+	}, true))
+	b, err := svc.Run(ctx, "s1", time.Now())
+	require.NoError(t, err)
+	old, err := svc.GetBackup(ctx, b.ID)
+	require.NoError(t, err)
+	require.Equal(t, "metadata", old.Kind)
+	require.Equal(t, "local", old.DestKind)
+	require.Equal(t, int64(2), old.SizeBytes)
+	require.NoError(t, svc.Verify(ctx, old.ID))
+	now := time.Now()
+	require.NoError(t, svc.st.CreateApproval(ctx, "a", "instance.restore", old.ID, "admin", now))
+	require.NoError(t, svc.st.ApproveApproval(ctx, "a", "reviewer", now))
+	require.ErrorIs(t, svc.Restore(ctx, old.ID, "a", "admin"), ErrMetadataOnly)
+	list, err := svc.List(ctx, "s1")
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+}
+
+func TestBackupSourceSurvivesScheduleEditAndDelete(t *testing.T) {
+	ctx := context.Background()
+	svc, dir := testService(t, pkgWithHook(), nil)
+	sch := Schedule{ID: "s1", Deployment: "dep", Every: time.Hour, Keep: 1, Dest: Dest{Kind: "local", Path: dir}}
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	original := Backup{
+		ID: "b1", ScheduleID: "s1", Path: "/original/pg", SHA256: "abc", CreatedAt: time.UnixMilli(123).UTC(),
+		Kind: "postgres_custom", DeploymentID: "dep", NodeID: "n1", PackageID: "pg16",
+		Database: "app", DestKind: "local", SizeBytes: 321,
+	}
+	require.NoError(t, svc.insertBackup(ctx, original))
+	sch.Deployment = "new"
+	sch.Dest = Dest{Kind: "s3", Path: "new", Endpoint: "https://example.invalid"}
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	list, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.NoError(t, svc.DeleteSchedule(ctx, sch.ID))
+	saved, err := svc.GetBackup(ctx, "b1")
+	require.NoError(t, err)
+	require.Equal(t, original, saved)
+	require.Equal(t, saved, list[0])
+	for _, filter := range []string{"", sch.ID} {
+		all, err := svc.ListAll(ctx, filter)
+		require.NoError(t, err)
+		require.Equal(t, list, all)
+	}
 }

@@ -54,13 +54,25 @@ type Dest struct {
 	Endpoint string
 }
 
-// Backup is one verified archive.
+const (
+	KindMetadata       = "metadata"
+	KindPostgresCustom = "postgres_custom"
+)
+
+// Backup records the archive and its source at the time of capture.
 type Backup struct {
-	ID         string
-	ScheduleID string
-	Path       string
-	SHA256     string
-	CreatedAt  time.Time
+	ID           string
+	ScheduleID   string
+	Kind         string
+	DeploymentID string
+	NodeID       string
+	PackageID    string
+	Database     string
+	DestKind     string
+	SizeBytes    int64
+	Path         string
+	SHA256       string
+	CreatedAt    time.Time
 }
 
 // Options supplies the package lookup and the writer that produces an
@@ -216,15 +228,16 @@ func (s *Service) Run(ctx context.Context, scheduleID string, now time.Time) (Ba
 		os.Remove(path)
 		path = object
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO instance_backups (id, schedule_id, path, sha256, created_at) VALUES (?, ?, ?, ?, ?)`,
-		id, sch.ID, path, got, now.UnixMilli())
-	if err != nil {
+	b := Backup{
+		ID: id, ScheduleID: sch.ID, Path: path, SHA256: got, CreatedAt: now.UTC(),
+		Kind: KindMetadata, DestKind: sch.Dest.Kind, SizeBytes: int64(len(data)),
+	}
+	if err := s.insertBackup(ctx, b); err != nil {
 		return Backup{}, err
 	}
 	if err := s.prune(ctx, sch.ID, sch.Keep); err != nil {
 		return Backup{}, err
 	}
-	b := Backup{ID: id, ScheduleID: sch.ID, Path: path, SHA256: got, CreatedAt: now.UTC()}
 	if sch.Verify {
 		if err := s.Verify(ctx, id); err != nil {
 			return b, err
@@ -288,49 +301,54 @@ func (s *Service) DeleteSchedule(ctx context.Context, id string) error {
 	return nil
 }
 
+const backupColumns = `id, schedule_id, path, sha256, created_at, kind,
+	deployment_id, node_id, package_id, database_name, dest_kind, size_bytes`
+
+func (s *Service) insertBackup(ctx context.Context, b Backup) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO instance_backups (`+backupColumns+`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		b.ID, b.ScheduleID, b.Path, b.SHA256, b.CreatedAt.UnixMilli(), b.Kind,
+		b.DeploymentID, b.NodeID, b.PackageID, b.Database, b.DestKind, b.SizeBytes)
+	return err
+}
+
+func scanBackup(row interface{ Scan(...any) error }) (Backup, error) {
+	var b Backup
+	var createdMs int64
+	err := row.Scan(&b.ID, &b.ScheduleID, &b.Path, &b.SHA256, &createdMs, &b.Kind,
+		&b.DeploymentID, &b.NodeID, &b.PackageID, &b.Database, &b.DestKind, &b.SizeBytes)
+	if err != nil {
+		return Backup{}, err
+	}
+	b.CreatedAt = time.UnixMilli(createdMs).UTC()
+	return b, nil
+}
+
 // List returns the kept copies of a schedule, oldest first.
 func (s *Service) List(ctx context.Context, scheduleID string) ([]Backup, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, schedule_id, path, sha256, created_at FROM instance_backups WHERE schedule_id=? ORDER BY created_at ASC, id ASC`, scheduleID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Backup
-	for rows.Next() {
-		var b Backup
-		var createdMs int64
-		if err := rows.Scan(&b.ID, &b.ScheduleID, &b.Path, &b.SHA256, &createdMs); err != nil {
-			return nil, err
-		}
-		b.CreatedAt = time.UnixMilli(createdMs).UTC()
-		out = append(out, b)
-	}
-	return out, rows.Err()
+	return s.listBackups(ctx, "WHERE schedule_id=? ORDER BY created_at ASC, id ASC", scheduleID)
 }
 
 // ListAll returns backups newest first, optionally filtered by scheduleID.
 func (s *Service) ListAll(ctx context.Context, scheduleID string) ([]Backup, error) {
-	var (
-		rows *sql.Rows
-		err  error
-	)
 	if strings.TrimSpace(scheduleID) != "" {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, schedule_id, path, sha256, created_at FROM instance_backups WHERE schedule_id=? ORDER BY created_at DESC, id DESC`, scheduleID)
-	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT id, schedule_id, path, sha256, created_at FROM instance_backups ORDER BY created_at DESC, id DESC`)
+		return s.listBackups(ctx, "WHERE schedule_id=? ORDER BY created_at DESC, id DESC", scheduleID)
 	}
+	return s.listBackups(ctx, "ORDER BY created_at DESC, id DESC")
+}
+
+func (s *Service) listBackups(ctx context.Context, clause string, args ...any) ([]Backup, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+backupColumns+` FROM instance_backups `+clause, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := make([]Backup, 0)
 	for rows.Next() {
-		var b Backup
-		var createdMs int64
-		if err := rows.Scan(&b.ID, &b.ScheduleID, &b.Path, &b.SHA256, &createdMs); err != nil {
+		b, err := scanBackup(rows)
+		if err != nil {
 			return nil, err
 		}
-		b.CreatedAt = time.UnixMilli(createdMs).UTC()
 		out = append(out, b)
 	}
 	return out, rows.Err()
@@ -338,18 +356,11 @@ func (s *Service) ListAll(ctx context.Context, scheduleID string) ([]Backup, err
 
 // GetBackup loads one backup record by id.
 func (s *Service) GetBackup(ctx context.Context, backupID string) (Backup, error) {
-	var b Backup
-	var createdMs int64
-	err := s.db.QueryRowContext(ctx, `SELECT id, schedule_id, path, sha256, created_at FROM instance_backups WHERE id=?`, backupID).
-		Scan(&b.ID, &b.ScheduleID, &b.Path, &b.SHA256, &createdMs)
+	b, err := scanBackup(s.db.QueryRowContext(ctx, `SELECT `+backupColumns+` FROM instance_backups WHERE id=?`, backupID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Backup{}, store.ErrNotFound
 	}
-	if err != nil {
-		return Backup{}, err
-	}
-	b.CreatedAt = time.UnixMilli(createdMs).UTC()
-	return b, nil
+	return b, err
 }
 
 // RunDue executes any schedule whose interval has elapsed since its last

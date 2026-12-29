@@ -2065,6 +2065,13 @@ export interface SaveInstanceBackupScheduleRequest {
 export interface InstanceBackupView {
   id: string
   schedule_id: string
+  kind: 'metadata' | 'postgres_custom'
+  deployment_id: string
+  node_id: string
+  package_id: string
+  database: string
+  dest_kind: string
+  size_bytes: number
   path: string
   sha256: string
   created_at: string

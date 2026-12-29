@@ -138,6 +138,14 @@ func TestInstanceBackupAPILifecycleAndRestoreApproval(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &runResp))
 	backupID := runResp.Backup.ID
 	require.NotEmpty(t, backupID)
+	require.Equal(t, "metadata", runResp.Backup.Kind)
+	require.Equal(t, "local", runResp.Backup.DestKind)
+	require.Equal(t, int64(len("snapshot-payload")), runResp.Backup.SizeBytes)
+
+	// Explicit archive fixture for the approval and marker workflow.
+	_, err = st.DB().Exec(`UPDATE instance_backups SET kind='postgres_custom', deployment_id='dep1',
+		node_id='node1', package_id='pg16', database_name='app' WHERE id=?`, backupID)
+	require.NoError(t, err)
 
 	// List backups.
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/instance-backups?schedule_id=sch-1", nil)
@@ -150,6 +158,12 @@ func TestInstanceBackupAPILifecycleAndRestoreApproval(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &backupsResp))
 	require.Len(t, backupsResp.Backups, 1)
+	b := backupsResp.Backups[0]
+	require.Equal(t, "postgres_custom", b.Kind)
+	require.Equal(t, "dep1", b.DeploymentID)
+	require.Equal(t, "node1", b.NodeID)
+	require.Equal(t, "pg16", b.PackageID)
+	require.Equal(t, "app", b.Database)
 
 	// Verify backup.
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/instance-backups/"+backupID+"/verify", nil)
@@ -249,4 +263,25 @@ func TestSeparationStatusEndpoint(t *testing.T) {
 	h.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Contains(t, w.Body.String(), `"on"`)
+}
+
+func TestLegacyRestoreAPI(t *testing.T) {
+	st := openTestStore(t)
+	_, err := st.DB().Exec(`INSERT INTO instance_backups(id, schedule_id, path, sha256, created_at)
+		VALUES ('old', 'deleted', 'pg.dump', 'abc', 123)`)
+	require.NoError(t, err)
+	h := NewRouter(st, RouterOptions{InstanceBackups: instancebackup.New(st, instancebackup.Options{})})
+	cookie := loginAdminCookie(t, st, h)
+	for _, approval := range []string{"", "previous-approval"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/instance-backups/old/restore", nil)
+		req.AddCookie(cookie)
+		req.Header.Set("X-Approval-Id", approval)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		require.Contains(t, rec.Body.String(), "metadata_only")
+	}
+	approvals, err := st.ListApprovals(context.Background())
+	require.NoError(t, err)
+	require.Empty(t, approvals)
 }

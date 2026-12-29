@@ -41,11 +41,18 @@ type instanceBackupScheduleView struct {
 }
 
 type instanceBackupView struct {
-	ID         string `json:"id"`
-	ScheduleID string `json:"schedule_id"`
-	Path       string `json:"path"`
-	SHA256     string `json:"sha256"`
-	CreatedAt  string `json:"created_at"`
+	ID           string `json:"id"`
+	ScheduleID   string `json:"schedule_id"`
+	Kind         string `json:"kind"`
+	DeploymentID string `json:"deployment_id"`
+	NodeID       string `json:"node_id"`
+	PackageID    string `json:"package_id"`
+	Database     string `json:"database"`
+	DestKind     string `json:"dest_kind"`
+	SizeBytes    int64  `json:"size_bytes"`
+	Path         string `json:"path"`
+	SHA256       string `json:"sha256"`
+	CreatedAt    string `json:"created_at"`
 }
 
 func toScheduleView(s instancebackup.Schedule) instanceBackupScheduleView {
@@ -68,11 +75,18 @@ func toBackupView(b instancebackup.Backup) instanceBackupView {
 		created = b.CreatedAt.UTC().Format(time.RFC3339)
 	}
 	return instanceBackupView{
-		ID:         b.ID,
-		ScheduleID: b.ScheduleID,
-		Path:       b.Path,
-		SHA256:     b.SHA256,
-		CreatedAt:  created,
+		ID:           b.ID,
+		ScheduleID:   b.ScheduleID,
+		Kind:         b.Kind,
+		DeploymentID: b.DeploymentID,
+		NodeID:       b.NodeID,
+		PackageID:    b.PackageID,
+		Database:     b.Database,
+		DestKind:     b.DestKind,
+		SizeBytes:    b.SizeBytes,
+		Path:         b.Path,
+		SHA256:       b.SHA256,
+		CreatedAt:    created,
 	}
 }
 
@@ -246,13 +260,21 @@ func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) 
 			return
 		}
 		id := chi.URLParam(r, "id")
-		if _, err := svc.GetBackup(r.Context(), id); err != nil {
+		b, err := svc.GetBackup(r.Context(), id)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "backup not found")
 				return
 			}
 			slog.Error("api: get instance backup before restore", "id", id, "error", err)
 			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if b.Kind != instancebackup.KindPostgresCustom {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error": instancebackup.ErrMetadataOnly.Error(),
+				"code":  "metadata_only",
+			})
 			return
 		}
 		approvalID := strings.TrimSpace(r.Header.Get("X-Approval-Id"))

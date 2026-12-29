@@ -14,6 +14,7 @@ import {
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd'
@@ -209,7 +210,12 @@ export default function InstanceBackups() {
     setRunningID(id)
     try {
       const res = await runInstanceBackupSchedule(id)
-      messageApi.success(`备份完成：${res.data.backup.id}`)
+      const { backup } = res.data
+      if (backup.kind === 'postgres_custom') {
+        messageApi.success(`PostgreSQL 备份完成（${backup.id}）`)
+      } else {
+        messageApi.info('已保存部署元数据，未备份业务数据')
+      }
       void loadBackups(scheduleFilter)
     } catch (err) {
       notifyError(messageApi, err, '立即备份失败')
@@ -222,7 +228,7 @@ export default function InstanceBackups() {
     setVerifyingID(id)
     try {
       await verifyInstanceBackup(id)
-      messageApi.success('临时目录恢复校验通过（未影响运行中的实例）')
+      messageApi.success('归档文件完整性校验通过')
     } catch (err) {
       notifyError(messageApi, err, '备份校验失败')
     } finally {
@@ -338,13 +344,52 @@ export default function InstanceBackups() {
     },
     { title: '所属计划', dataIndex: 'schedule_id', width: 140 },
     {
+      title: '归档类型',
+      dataIndex: 'kind',
+      width: 140,
+      render: (kind: InstanceBackupView['kind']) =>
+        kind === 'postgres_custom' ? <Tag color="blue">PostgreSQL 数据</Tag> : <Tag>部署元数据</Tag>,
+    },
+    {
+      title: '来源',
+      key: 'source',
+      width: 175,
+      render: (_, b) => (
+        <Tooltip
+          title={
+            <div>
+              <div>部署 ID　{b.deployment_id || '未知'}</div>
+              <div>节点 ID　{b.node_id || '未知'}</div>
+              <div>包 ID　{b.package_id || '未知'}</div>
+              <div>数据库　{b.database || '未知'}</div>
+            </div>
+          }
+        >
+          <Typography.Text ellipsis style={{ maxWidth: 155 }}>
+            {b.database || b.deployment_id || '未知'}
+          </Typography.Text>
+        </Tooltip>
+      ),
+    },
+    {
+      title: '大小',
+      dataIndex: 'size_bytes',
+      width: 120,
+      render: (size: number) => (size > 0 ? `${size.toLocaleString('zh-CN')} B` : '未知'),
+    },
+    {
       title: '归档路径',
       dataIndex: 'path',
       ellipsis: true,
-      render: (p: string) => (
-        <Typography.Text code style={{ fontSize: 12 }}>
-          {p}
-        </Typography.Text>
+      render: (p: string, b) => (
+        <Tooltip title={p}>
+          <span>
+            <Tag>{b.dest_kind === 's3' ? 'S3' : b.dest_kind === 'local' ? '本地/NFS' : '未知'}</Tag>
+            <Typography.Text code style={{ fontSize: 12 }}>
+              {p}
+            </Typography.Text>
+          </span>
+        </Tooltip>
       ),
     },
     {
@@ -367,6 +412,7 @@ export default function InstanceBackups() {
       title: '操作',
       key: 'actions',
       width: 180,
+      fixed: 'right',
       render: (_, b) => (
         <Space size={4}>
           <Button
@@ -377,17 +423,19 @@ export default function InstanceBackups() {
           >
             临时校验
           </Button>
-          <Popconfirm
-            title="确认恢复此备份？"
-            description="恢复前将自动再备一份当前数据，且需要 instance.restore 两人批准。"
-            okText="发起恢复"
-            cancelText="取消"
-            onConfirm={() => void handleRestore(b.id)}
-          >
-            <Button type="link" size="small" danger loading={restoringID === b.id}>
-              恢复
-            </Button>
-          </Popconfirm>
+          {b.kind === 'postgres_custom' && (
+            <Popconfirm
+              title="确认恢复此备份？"
+              description="恢复前将自动再备一份当前数据，且需要 instance.restore 两人批准。"
+              okText="发起恢复"
+              cancelText="取消"
+              onConfirm={() => void handleRestore(b.id)}
+            >
+              <Button type="link" size="small" danger loading={restoringID === b.id}>
+                恢复
+              </Button>
+            </Popconfirm>
+          )}
         </Space>
       ),
     },
@@ -428,7 +476,7 @@ export default function InstanceBackups() {
         type="warning"
         showIcon
         message="建议不要和业务数据放在同一块磁盘"
-        description="保留份数仅在新备份 SHA-256 校验通过后才裁剪旧副本；恢复前会先自动再备一份，并需要 instance.restore 两人批准。"
+        description="部署元数据仅记录部署配置，不含业务数据，可校验文件完整性，无法用于业务恢复。"
         style={{ marginBottom: 16 }}
       />
 
@@ -473,7 +521,7 @@ export default function InstanceBackups() {
                   loading={loadingBackups}
                   columns={backupColumns}
                   dataSource={backups}
-                  scroll={{ y: TABLE_SCROLL_Y }}
+                  scroll={{ x: 1510, y: TABLE_SCROLL_Y }}
                   pagination={{ pageSize: 20, showSizeChanger: false }}
                 />
               </div>

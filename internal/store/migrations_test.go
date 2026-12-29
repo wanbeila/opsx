@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -171,4 +172,43 @@ func TestMigrationsIdempotent(t *testing.T) {
 		require.NoError(t, s2.db.QueryRow(`SELECT COUNT(*) FROM `+table).Scan(&n))
 		require.Equal(t, 0, n)
 	}
+}
+
+func TestLegacyMetadataMigration(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "legacy.db"))
+	require.NoError(t, err)
+	defer db.Close()
+	_, err = db.Exec("CREATE TABLE schema_version (version INTEGER PRIMARY KEY)")
+	require.NoError(t, err)
+	s := &Store{db: db}
+	entries, err := migrationFS.ReadDir("migrations")
+	require.NoError(t, err)
+	for _, entry := range entries {
+		if entry.Name() >= "0039" {
+			break
+		}
+		version, err := strconv.Atoi(entry.Name()[:4])
+		require.NoError(t, err)
+		body, err := migrationFS.ReadFile("migrations/" + entry.Name())
+		require.NoError(t, err)
+		require.NoError(t, s.applyMigration(version, string(body)))
+	}
+	_, err = db.Exec(`
+		INSERT INTO backup_schedules(id, deployment, every_ms, keep, dest_kind, dest_path)
+			VALUES ('s1', 'new-deployment', 60000, 1, 'local', '/new');
+		INSERT INTO instance_backups(id, schedule_id, path, sha256, created_at)
+			VALUES ('b1', 's1', '/old/pg.dump', 'abc', 123)`)
+	require.NoError(t, err)
+	require.NoError(t, s.migrate())
+	var kind, path, deployment, node, pkg, database, dest string
+	var size int64
+	require.NoError(t, db.QueryRow(`SELECT kind, path, deployment_id, node_id, package_id, database_name, dest_kind, size_bytes
+		FROM instance_backups WHERE id='b1'`).Scan(&kind, &path, &deployment, &node, &pkg, &database, &dest, &size))
+	require.Equal(t, "metadata", kind)
+	require.Equal(t, "/old/pg.dump", path)
+	require.Empty(t, deployment+node+pkg+database+dest)
+	require.Zero(t, size)
+	require.NoError(t, db.QueryRow(`SELECT deployment_id, node_id, package_id, database_name FROM backup_schedules WHERE id='s1'`).
+		Scan(&deployment, &node, &pkg, &database))
+	require.Empty(t, deployment+node+pkg+database)
 }

@@ -4224,7 +4224,13 @@ const openAPISpec = `{
         "operationId": "runInstanceBackupSchedule",
         "security": [{ "sessionCookie": [], "csrfToken": [] }],
         "responses": {
-          "201": { "description": "备份完成" },
+          "201": {
+            "description": "已生成归档。metadata 仅含部署元数据，不能恢复业务数据。",
+            "content": { "application/json": { "schema": {
+              "type": "object", "required": ["backup"],
+              "properties": { "backup": { "$ref": "#/components/schemas/InstanceBackupView" } }
+            } } }
+          },
           "400": { "description": "备份失败" },
           "404": { "$ref": "#/components/responses/NotFound" }
         }
@@ -4236,7 +4242,13 @@ const openAPISpec = `{
         "summary": "列出实例备份记录",
         "operationId": "listInstanceBackups",
         "responses": {
-          "200": { "description": "备份记录列表" },
+          "200": {
+            "description": "备份记录列表",
+            "content": { "application/json": { "schema": {
+              "type": "object", "required": ["backups"],
+              "properties": { "backups": { "type": "array", "items": { "$ref": "#/components/schemas/InstanceBackupView" } } }
+            } } }
+          },
           "401": { "$ref": "#/components/responses/Unauthorized" }
         }
       }
@@ -4263,7 +4275,13 @@ const openAPISpec = `{
         "responses": {
           "200": { "description": "恢复完成" },
           "202": { "description": "等待两人批准" },
-          "409": { "description": "批准不可用" }
+          "409": {
+            "description": "批准不可用，或归档仅含部署元数据（metadata_only，不创建审批）。",
+            "content": { "application/json": { "schema": {
+              "type": "object", "required": ["error"],
+              "properties": { "error": { "type": "string" }, "code": { "type": "string", "example": "metadata_only" } }
+            } } }
+          }
         }
       }
     },
@@ -4779,6 +4797,25 @@ const openAPISpec = `{
       }
     },
     "schemas": {
+      "InstanceBackupView": {
+        "type": "object",
+        "description": "来源与存储类型按生成时记录。旧记录缺失的字段为空字符串，大小未知时为 0。",
+        "required": ["id", "schedule_id", "kind", "deployment_id", "node_id", "package_id", "database", "dest_kind", "size_bytes", "path", "sha256", "created_at"],
+        "properties": {
+          "id": { "type": "string" },
+          "schedule_id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["metadata", "postgres_custom"] },
+          "deployment_id": { "type": "string" },
+          "node_id": { "type": "string" },
+          "package_id": { "type": "string" },
+          "database": { "type": "string" },
+          "dest_kind": { "type": "string" },
+          "size_bytes": { "type": "integer", "format": "int64" },
+          "path": { "type": "string" },
+          "sha256": { "type": "string" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
       "Error": {
         "type": "object",
         "required": ["error"],

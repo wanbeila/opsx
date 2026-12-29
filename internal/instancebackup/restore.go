@@ -17,7 +17,6 @@ package instancebackup
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -28,10 +27,20 @@ import (
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
+// ErrMetadataOnly means the snapshot contains no restorable application data.
+var ErrMetadataOnly = errors.New("部署元数据不包含可恢复的业务数据")
+
 // Restore takes a fresh backup of the same schedule, then replaces the
 // instance marker with the chosen archive. An empty approval id does not
 // touch the instance. A failed fresh backup leaves the instance as it was.
 func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor string) error {
+	b, err := s.GetBackup(ctx, backupID)
+	if err != nil {
+		return err
+	}
+	if b.Kind != KindPostgresCustom {
+		return ErrMetadataOnly
+	}
 	if approvalID == "" {
 		return fmt.Errorf("恢复需要批准")
 	}
@@ -39,27 +48,19 @@ func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor strin
 	if err != nil || rec.Status != "approved" || rec.Operation != "instance.restore" || rec.Payload != backupID || rec.Requester != actor || !rec.ExpiresAt.After(time.Now()) {
 		return fmt.Errorf("批准不可用")
 	}
-	var scheduleID, path, sum string
-	err = s.db.QueryRowContext(ctx, `SELECT schedule_id, path, sha256 FROM instance_backups WHERE id=?`, backupID).Scan(&scheduleID, &path, &sum)
-	if errors.Is(err, sql.ErrNoRows) {
-		return store.ErrNotFound
-	}
+	sch, err := s.load(ctx, b.ScheduleID)
 	if err != nil {
 		return err
 	}
-	sch, err := s.load(ctx, scheduleID)
-	if err != nil {
-		return err
-	}
-	data, err := s.readArchive(ctx, sch, path)
+	data, err := s.readArchive(ctx, sch, b)
 	if err != nil {
 		return err
 	}
 	got := sha256.Sum256(data)
-	if hex.EncodeToString(got[:]) != sum {
+	if hex.EncodeToString(got[:]) != b.SHA256 {
 		return fmt.Errorf("备份校验失败")
 	}
-	if _, err := s.Run(ctx, scheduleID, time.Now()); err != nil {
+	if _, err := s.Run(ctx, b.ScheduleID, time.Now()); err != nil {
 		return fmt.Errorf("恢复前备份失败")
 	}
 	if err := s.st.ConsumeApproval(ctx, approvalID, actor, "instance.restore", backupID, time.Now()); err != nil {
@@ -79,24 +80,20 @@ func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor strin
 // Verify extracts the archive into a fresh directory and checks its
 // sha256. It does not replace the instance and does not listen.
 func (s *Service) Verify(ctx context.Context, backupID string) error {
-	var scheduleID, path, sum string
-	err := s.db.QueryRowContext(ctx, `SELECT schedule_id, path, sha256 FROM instance_backups WHERE id=?`, backupID).Scan(&scheduleID, &path, &sum)
-	if errors.Is(err, sql.ErrNoRows) {
-		return store.ErrNotFound
-	}
+	b, err := s.GetBackup(ctx, backupID)
 	if err != nil {
 		return err
 	}
-	sch, err := s.load(ctx, scheduleID)
+	sch, err := s.load(ctx, b.ScheduleID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	data, err := s.readArchive(ctx, sch, path)
+	data, err := s.readArchive(ctx, sch, b)
 	if err != nil {
 		return err
 	}
 	got := sha256.Sum256(data)
-	if hex.EncodeToString(got[:]) != sum {
+	if hex.EncodeToString(got[:]) != b.SHA256 {
 		return fmt.Errorf("备份校验失败")
 	}
 	if s.verifyRoot != "" {
@@ -122,9 +119,9 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 	return nil
 }
 
-func (s *Service) readArchive(ctx context.Context, sch Schedule, path string) ([]byte, error) {
-	if sch.Dest.Kind == "s3" {
-		return NewS3(sch.Dest.Endpoint, s.s3Key, s.s3Secret).Get(ctx, path)
+func (s *Service) readArchive(ctx context.Context, sch Schedule, b Backup) ([]byte, error) {
+	if b.DestKind == "s3" || (b.DestKind == "" && sch.Dest.Kind == "s3") {
+		return NewS3(sch.Dest.Endpoint, s.s3Key, s.s3Secret).Get(ctx, b.Path)
 	}
-	return os.ReadFile(path)
+	return os.ReadFile(b.Path)
 }
