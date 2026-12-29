@@ -88,6 +88,8 @@ type Backup struct {
 // written. The service hashes the file again and rejects a mismatch.
 // SameDisk reports whether the destination sits on the data disk.
 type Options struct {
+	// CheckDump must parse the entire saved archive without executing its SQL.
+	CheckDump       func(context.Context, Source, io.Reader) error
 	Dump            func(context.Context, Source, io.Writer) error
 	ArchiveRoot     string
 	Resolve         func(context.Context, string) (Source, error)
@@ -103,6 +105,7 @@ type Options struct {
 
 // Service stores schedules and runs them.
 type Service struct {
+	checkDump   func(context.Context, Source, io.Reader) error
 	dump        func(context.Context, Source, io.Writer) error
 	archiveRoot string
 	resolve     func(context.Context, string) (Source, error)
@@ -122,6 +125,7 @@ type Service struct {
 func New(st *store.Store, opts Options) *Service {
 	return &Service{
 		resolve:     opts.Resolve,
+		checkDump:   opts.CheckDump,
 		dump:        opts.Dump,
 		archiveRoot: opts.ArchiveRoot,
 		st:          st,

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ssh"
 )
 
 type interruptedWriter struct{}
@@ -110,12 +111,12 @@ func TestPostgresStreamChecksLiveSource(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, ".opsx-compose.env"), []byte("OPSX_COMPOSE_PROJECT=pg-main\nOPSX_COMPOSE_FILE=docker-compose.yml\n"), 0600))
 	for name, script := range map[string]string{
 		"docker": `case "$1" in
-inspect) echo "true|$PROJECT|$SERVICE|bind|$MOUNT" ;;
+inspect) cat >/dev/null; echo "true|$PROJECT|$SERVICE|bind|$MOUNT" ;;
 compose)
   [ "$2 $3 $4 $5" = "-p pg-main -f docker-compose.yml" ] || exit 2
   shift 5
   case "$1" in
-  ps) echo 0123456789abcdef ;;
+  ps) cat >/dev/null; echo 0123456789abcdef ;;
   exec) [ "$2 $3" = "-T postgres" ] || exit 3
         shift 3
         exec "$@" ;;
@@ -124,11 +125,11 @@ compose)
 *) exit 5 ;;
 esac`,
 		"hostname": `echo "$HOSTID"`,
-		"psql":     `echo "$LIVE|$MAJOR|/var/lib/postgresql/data"`,
+		"psql":     `cat >/dev/null; echo "$LIVE|$MAJOR|/var/lib/postgresql/data"`,
 	} {
 		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+script+"\n"), 0700))
 	}
-	cmd, err := (&Client{}).ForPostgres("app", "/data/pg").postgresCommand(dir, "echo dump")
+	cmd, err := (&Client{}).ForPostgres("app", "/data/pg").postgresCommand(dir, "exec cat")
 	require.NoError(t, err)
 	for _, key := range []string{"", "PROJECT", "SERVICE", "MOUNT", "POSTGRES_DB", "MAJOR", "HOSTID", "LIVE"} {
 		t.Run("change_"+key, func(t *testing.T) {
@@ -137,6 +138,7 @@ esac`,
 				env[key] = "other"
 			}
 			c := exec.CommandContext(t.Context(), "/bin/sh", "-c", cmd)
+			c.Stdin = strings.NewReader("dump\x00binary")
 			c.Env = []string{"PATH=" + bin + ":/usr/bin:/bin"}
 			for k, v := range env {
 				c.Env = append(c.Env, k+"="+v)
@@ -144,11 +146,76 @@ esac`,
 			out, err := c.Output()
 			if key == "" {
 				require.NoError(t, err)
-				require.Equal(t, "dump\n", string(out))
+				require.Equal(t, "dump\x00binary", string(out))
 			} else {
 				require.Error(t, err)
 				require.Empty(t, out)
 			}
 		})
+	}
+}
+
+// The remote side sends data but never responds to session close. Only
+// closing the underlying transport releases Wait.
+type stuckTransport struct {
+	ssh.Conn
+	requests chan *ssh.Request
+}
+
+func (c *stuckTransport) Close() error { close(c.requests); return nil }
+func (c *stuckTransport) OpenChannel(string, []byte) (ssh.Channel, <-chan *ssh.Request, error) {
+	return &stuckChannel{r: strings.NewReader("bytes")}, c.requests, nil
+}
+
+type stuckChannel struct {
+	ssh.Channel
+	r *strings.Reader
+}
+
+func (c *stuckChannel) Read(b []byte) (int, error)                   { return c.r.Read(b) }
+func (*stuckChannel) Write(b []byte) (int, error)                    { return len(b), nil }
+func (*stuckChannel) Close() error                                   { return nil }
+func (*stuckChannel) CloseWrite() error                              { return nil }
+func (*stuckChannel) Stderr() io.ReadWriter                          { return &bytes.Buffer{} }
+func (*stuckChannel) SendRequest(string, bool, []byte) (bool, error) { return true, nil }
+
+func TestPostgresStreamWriterFailureStopsStuckPeer(t *testing.T) {
+	transport := &stuckTransport{requests: make(chan *ssh.Request)}
+	c := &Client{ssh: &ssh.Client{Conn: transport}, user: "root"}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err := c.runPrivStream(ctx, "dump", nil, interruptedWriter{})
+	require.ErrorIs(t, err, io.ErrShortWrite)
+	require.NoError(t, ctx.Err())
+}
+
+func TestPostgresStreamCheckDump(t *testing.T) {
+	const dump = "PGDMP\x01\x0f\x00\x04\x08\x01\x00payload"
+	for _, body := range []string{dump, dump[:12], dump[:13] + "warning" + dump[13:]} {
+		srv := startMockSSHServerSplit(t, "ops", "synthetic", func(cmd string, in []byte) (string, string, uint32) {
+			if cmd == "sudo -n true" {
+				return "", "", 1
+			}
+			if string(in) != "synthetic\n"+dump {
+				return "", "database-secret", 1
+			}
+			return "", "", 0
+		})
+		c, _, err := Dial(t.Context(), ConnParams{Host: srv.host, Port: srv.port, User: "ops", Password: "synthetic", HostKeyFP: srv.hostFP})
+		require.NoError(t, err)
+		err = c.ForPostgres("app", "/data/pg").CheckPostgresDump(t.Context(), "/srv/apps/pg-main", strings.NewReader(body))
+		_ = c.Close()
+		if body == dump {
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "database-secret")
+		}
+		calls := srv.recordedCalls()
+		require.Len(t, calls, 2)
+		require.Contains(t, calls[1].Cmd, "exec pg_restore --exit-on-error --file=/dev/null")
+		require.NotContains(t, calls[1].Cmd, "synthetic")
+		require.NotContains(t, calls[1].Cmd, "payload")
+		require.Equal(t, "synthetic\n"+body, string(calls[1].Stdin))
 	}
 }

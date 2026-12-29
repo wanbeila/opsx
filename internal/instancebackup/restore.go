@@ -97,7 +97,7 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 		if err != nil {
 			return err
 		}
-		return verifyPostgres(root, name, b.SHA256, b.SizeBytes)
+		return verifyPostgres(root, name, b.SHA256, b.SizeBytes, nil)
 	}
 	// A local archive is self-contained. Its schedule may now be assigned
 	// to a different deployment outside the archive owner's scope.

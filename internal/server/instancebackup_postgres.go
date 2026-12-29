@@ -158,3 +158,12 @@ func (s *Server) dumpPostgres(ctx context.Context, src instancebackup.Source, ou
 	defer client.Close()
 	return client.DumpPostgres(ctx, src.ReleaseDir, src.Database, out)
 }
+
+func (s *Server) checkPostgresDump(ctx context.Context, src instancebackup.Source, in io.Reader) error {
+	client, err := s.dialPostgres(ctx, src)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return client.CheckPostgresDump(ctx, src.ReleaseDir, in)
+}

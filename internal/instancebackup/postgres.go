@@ -79,6 +79,9 @@ func (s *Service) runPostgres(ctx context.Context, sch Schedule, src Source, now
 	if s.dump == nil {
 		return Backup{}, errors.New("未配置 PostgreSQL 备份写入器")
 	}
+	if s.checkDump == nil {
+		return Backup{}, errors.New("未配置 PostgreSQL 归档校验器")
+	}
 	if err := validatePostgresDestination(sch); err != nil {
 		return Backup{}, err
 	}
@@ -122,7 +125,8 @@ func (s *Service) runPostgres(ctx context.Context, sch Schedule, src Source, now
 		return Backup{}, err
 	}
 	b.SizeBytes = fi.Size()
-	if err := verifyPostgres(root, tmp, b.SHA256, b.SizeBytes); err != nil {
+	check := func(in io.Reader) error { return s.checkDump(ctx, src, in) }
+	if err := verifyPostgres(root, tmp, b.SHA256, b.SizeBytes, check); err != nil {
 		return Backup{}, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -140,7 +144,7 @@ func (s *Service) runPostgres(ctx context.Context, sch Schedule, src Source, now
 
 // Reopen the closed file and validate the PG16 custom-format header, size,
 // and independent digest. This is an integrity check, not a restore drill.
-func verifyPostgres(root *os.Root, name, wantSHA string, size int64) error {
+func verifyPostgres(root *os.Root, name, wantSHA string, size int64, check func(io.Reader) error) error {
 	fi, err := root.Lstat(name)
 	if err != nil {
 		return err
@@ -156,10 +160,19 @@ func verifyPostgres(root *os.Root, name, wantSHA string, size int64) error {
 	defer f.Close()
 	h := sha256.New()
 	var prefix [len(header)]byte
-	if _, err := io.ReadFull(io.TeeReader(f, h), prefix[:]); err != nil || string(prefix[:]) != header {
+	if _, err := io.ReadFull(f, prefix[:]); err != nil || string(prefix[:]) != header {
 		return errors.New("PostgreSQL 归档格式错误")
 	}
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	// Hash the same bytes supplied to pg_restore. A checker that stops
+	// reading early cannot produce the digest of the whole archive.
+	if check != nil {
+		if err := check(io.TeeReader(f, h)); err != nil {
+			return err
+		}
+	} else if _, err := io.Copy(h, f); err != nil {
 		return err
 	}
 	if hex.EncodeToString(h.Sum(nil)) != wantSHA {

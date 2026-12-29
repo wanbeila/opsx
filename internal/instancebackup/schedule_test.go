@@ -181,6 +181,17 @@ func postgresService(t *testing.T) (*Service, Schedule) {
 		Resolve: func(context.Context, string) (Source, error) {
 			return Source{DeploymentID: "d", NodeID: "n", PackageID: "pg", Database: "app", Identity: "identity"}, nil
 		},
+		CheckDump: func(_ context.Context, src Source, in io.Reader) error {
+			require.Equal(t, "identity", src.Identity)
+			body, err := io.ReadAll(in)
+			if err != nil {
+				return err
+			}
+			if string(body) != testDump {
+				return io.ErrUnexpectedEOF
+			}
+			return nil
+		},
 		Dump: func(_ context.Context, _ Source, w io.Writer) error {
 			_, err := io.WriteString(w, testDump)
 			return err
@@ -212,7 +223,16 @@ func TestInterruptedDumpKeepsLastGood(t *testing.T) {
 	}
 	require.NoError(t, svc.Verify(ctx, b.ID))
 	require.ErrorContains(t, svc.Restore(ctx, b.ID, "approval", "admin"), "未配置")
-	for name, body := range map[string]string{"empty": "", "invalid": "warning" + testDump, "partial": "PGDMP", "interrupted": testDump, "corrupt": testDump, "insert": testDump} {
+	for name, body := range map[string]string{
+		"empty":                  "",
+		"invalid":                "warning" + testDump,
+		"partial":                "PGDMP",
+		"truncated-after-header": testDump[:12],
+		"warning-in-payload":     testDump[:13] + "warning" + testDump[13:],
+		"interrupted":            testDump,
+		"corrupt":                testDump,
+		"insert":                 testDump,
+	} {
 		t.Run(name, func(t *testing.T) {
 			svc.dump = func(_ context.Context, _ Source, w io.Writer) error {
 				_, err := io.WriteString(w, body)
@@ -292,4 +312,18 @@ func TestPostgresRejectsForgedArchivePath(t *testing.T) {
 	require.Error(t, err)
 	require.FileExists(t, other)
 	require.FileExists(t, b.Path)
+}
+
+func TestInterruptedDumpRequiresFullCheck(t *testing.T) {
+	svc, sch := postgresService(t)
+	ctx := t.Context()
+	svc.checkDump = nil
+	_, err := svc.Run(ctx, sch.ID, time.Now())
+	require.Error(t, err)
+	svc.checkDump = func(context.Context, Source, io.Reader) error { return nil }
+	_, err = svc.Run(ctx, sch.ID, time.Now())
+	require.Error(t, err)
+	list, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Empty(t, list)
 }

@@ -30,6 +30,7 @@ func (s *Server) newInstanceBackupService() *instancebackup.Service {
 	return instancebackup.New(s.store, instancebackup.Options{
 		Resolve:     s.resolvePostgresBackupSource,
 		Dump:        s.dumpPostgres,
+		CheckDump:   s.checkPostgresDump,
 		ArchiveRoot: filepath.Join(dataDir, instancebackup.PostgresDestination),
 		SameDisk: func(dest string) bool {
 			return isInsideDir(dataDir, dest)

@@ -459,7 +459,11 @@ func (c *Client) runPrivStream(ctx context.Context, cmd string, in io.Reader, ou
 		return errors.New("sshdeploy: cannot open stream")
 	}
 	defer sess.Close()
-	sess.Stdin, sess.Stderr = in, io.Discard
+	sess.Stderr = io.Discard
+	stdin, err := sess.StdinPipe()
+	if err != nil {
+		return err
+	}
 	// Copy synchronously so a failed destination closes the channel immediately
 	// instead of waiting for a pg_dump blocked on the SSH window.
 	stdout, err := sess.StdoutPipe()
@@ -467,15 +471,34 @@ func (c *Client) runPrivStream(ctx context.Context, cmd string, in io.Reader, ou
 		return err
 	}
 	if err = sess.Start(cmd); err == nil {
-		if _, err = io.Copy(out, stdout); err != nil {
-			_ = sess.Close()
-			_ = sess.Wait()
-			if ctx.Err() != nil {
-				return ctx.Err()
+		// Join the input copier explicitly: Session.Stdin can still be
+		// reading (and hashing) the archive when Session.Wait returns.
+		sent := make(chan error, 1)
+		go func() {
+			var copyErr error
+			if in != nil {
+				_, copyErr = io.Copy(stdin, in)
 			}
-			return redactError(err, c.password)
+			if closeErr := stdin.Close(); copyErr == nil && closeErr != io.EOF {
+				copyErr = closeErr
+			}
+			sent <- copyErr
+		}()
+		_, writeErr := io.Copy(out, stdout)
+		if writeErr != nil {
+			_ = c.Close()
 		}
 		err = sess.Wait()
+		sendErr := <-sent
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if writeErr != nil {
+			return redactError(writeErr, c.password)
+		}
+		if err == nil {
+			err = sendErr
+		}
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()

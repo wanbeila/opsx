@@ -59,10 +59,10 @@ live=$(psql -XAtw -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT current_datab
 	return `set -eu
 cd ` + shellQuote(dir) + `
 [ "$(cat .opsx-compose.env)" = ` + shellQuote("OPSX_COMPOSE_PROJECT="+path.Base(dir)+"\nOPSX_COMPOSE_FILE=docker-compose.yml") + ` ]
-cid=$(` + composeMetaCommand(dir, "ps -q postgres") + `)
+cid=$(` + composeMetaCommand(dir, "ps -q postgres </dev/null") + `)
 case "$cid" in ''|*[!0-9a-f]*) exit 1 ;; esac
 [ "${#cid}" -ge 12 ]
-actual=$(docker inspect --type container --format ` + shellQuote(inspect) + ` "$cid")
+actual=$(docker inspect --type container --format ` + shellQuote(inspect) + ` "$cid" </dev/null)
 [ "$actual" = ` + shellQuote(expected) + ` ]
 short=$(printf '%.12s' "$cid")
 ` + composeMetaCommand(dir, "exec -T postgres sh -ec "+shellQuote(check+operation)+` sh "$short"`), nil
@@ -79,4 +79,17 @@ func (c *Client) DumpPostgres(ctx context.Context, dir, database string, out io.
 		return err
 	}
 	return c.runPrivStream(ctx, cmd, nil, out)
+}
+
+// CheckPostgresDump expands the custom archive into a discarded SQL script.
+// No target database is passed to pg_restore, so the script is never run.
+func (c *Client) CheckPostgresDump(ctx context.Context, dir string, in io.Reader) error {
+	if c == nil || in == nil {
+		return errors.New("sshdeploy: missing PostgreSQL archive")
+	}
+	cmd, err := c.postgresCommand(dir, "exec pg_restore --exit-on-error --file=/dev/null --format=custom")
+	if err != nil {
+		return err
+	}
+	return c.runPrivStream(ctx, cmd, in, io.Discard)
 }
