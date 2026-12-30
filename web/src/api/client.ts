@@ -2038,6 +2038,14 @@ export function licenseActivationRequestURL() {
 
 // ---- Instance backups (internal/api/instancebackups.go, M4-P7) ----
 
+export function instanceBackupError(err: unknown, fallback: string) {
+  if (axios.isAxiosError(err)) {
+    if (err.response?.status === 403) return '无权执行此操作，请核对角色、部署、环境和节点组权限。'
+    if (err.response?.status === 404) return '未找到对应记录，请刷新列表并检查保留策略。'
+  }
+  return apiErrorMessage(err, fallback)
+}
+
 interface InstanceBackupSource {
   deployment_id: string
   node_id: string
@@ -2080,7 +2088,7 @@ export interface SaveInstanceBackupScheduleRequest {
 export interface InstanceBackupView extends InstanceBackupSource {
   id: string
   schedule_id: string
-  kind: 'metadata' | 'postgres_custom' | 'mysql_sql' | 'redis_rdb'
+  kind: 'metadata' | 'postgres_custom' | 'mysql_sql' | 'redis_rdb' | 'app_tar'
   dest_kind: string
   size_bytes: number
   path: string
@@ -2100,11 +2108,11 @@ export function deleteInstanceBackupSchedule(id: string) {
   return client.delete(`/instance-backups/schedules/${encodeURIComponent(id)}`)
 }
 
-export function runInstanceBackupSchedule(id: string, options?: { redis: boolean; signal?: AbortSignal }) {
+export function runInstanceBackupSchedule(id: string, options?: { redis?: boolean; app?: boolean; signal?: AbortSignal }) {
   return client.post<{ backup: InstanceBackupView }>(
     `/instance-backups/schedules/${encodeURIComponent(id)}/run`,
     undefined,
-    options?.redis ? { timeout: 0, signal: options.signal } : undefined,
+    options?.redis || options?.app ? { timeout: 0, signal: options.signal } : undefined,
   )
 }
 
@@ -2145,6 +2153,24 @@ export function restoreRedisInstanceBackup(id: string, targetInstance: string, a
   }>(
     `/instance-backups/${encodeURIComponent(id)}/restore`,
     { target_instance: targetInstance },
+    { ...approvalConfig(approvalId), timeout: 0, signal },
+  )
+}
+
+export function restoreAppBackup(id: string, targetCopy: string, approvalId?: string, signal?: AbortSignal) {
+  return client.post<{
+    id: string
+    restored?: boolean
+    target_copy?: string
+    storage?: 'bind' | 'volume'
+    directory?: string
+    volume?: string
+    approval_required?: boolean
+    operation?: string
+    status?: string
+  }>(
+    `/instance-backups/${encodeURIComponent(id)}/restore`,
+    { target_copy: targetCopy },
     { ...approvalConfig(approvalId), timeout: 0, signal },
   )
 }

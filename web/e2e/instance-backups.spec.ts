@@ -33,6 +33,21 @@ const redisRestoreURL = '**/instance-backups/archive-3/restore'
 const redisRunURL = '**/instance-backups/schedules/hourly-redis/run'
 const redisResult = { id: redisBackup.id, restored: true, target_instance: 'drill-01', container: 'opsx-redis-restore-drill-01' }
 
+const appSources = ['bind', 'volume'].map(storage => ({
+  deployment_id: `dep-${storage}`, node_id: 'node-4', package_id: 'nginx-1.27.3-1',
+  database: `nginx_${storage}`, name: `site-${storage}`,
+}))
+const appSchedules = appSources.map(site => ({ ...schedule, ...site, id: `hourly-${site.name}`, deployment: site.name }))
+const appBackups = appSources.map((site, i) => ({
+  ...backup, ...site, id: `archive-${site.name}`, schedule_id: appSchedules[i].id, kind: 'app_tar', path: `${site.name}.tar`,
+}))
+const [bindBackup, volumeBackup] = appBackups
+const appRunURL = `**/instance-backups/schedules/${bindBackup.schedule_id}/run`
+const appRestoreURL = `**/instance-backups/${volumeBackup.id}/restore`
+const directory = '/var/lib/opsx-app-restores/demo-a'
+const appResult = { id: bindBackup.id, restored: true, target_copy: 'demo-a', storage: 'bind', directory }
+const volumeResult = { ...appResult, id: volumeBackup.id, storage: 'volume', volume: 'opsx-app-restore-demo-a' }
+
 test.beforeEach(async ({ page }) => {
   await page.route('**/api/v1/**', async route => {
     const path = new URL(route.request().url()).pathname.replace('/api/v1/', '')
@@ -42,11 +57,11 @@ test.beforeEach(async ({ page }) => {
     const responses: Record<string, unknown> = {
       'auth/me': { username: 'tester', role: 'ops', scope: { groups: ['stage'], envs: ['stage'] } },
       settings: { settings: { ui_mode: 'full' } },
-      'instance-backups/sources': { sources: [candidate, mysqlCandidate, redisCandidate] },
-      'instance-backups/schedules': { schedules: [schedule, mysqlSchedule, redisSchedule] },
+      'instance-backups/sources': { sources: [candidate, mysqlCandidate, redisCandidate, ...appSources] },
+      'instance-backups/schedules': { schedules: [schedule, mysqlSchedule, redisSchedule, ...appSchedules] },
       'instance-backups/schedules/hourly-mysql/run': { backup: mysqlBackup },
       'instance-backups/schedules/hourly-redis/run': { backup: redisBackup },
-      'instance-backups': { backups: [legacy, backup, mysqlBackup, redisBackup] },
+      'instance-backups': { backups: [legacy, backup, mysqlBackup, redisBackup, ...appBackups] },
       'instance-backups/old-json/verify': { id: legacy.id, verified: true },
       'instance-backups/archive-1/verify': { id: backup.id, verified: true },
     }
@@ -68,7 +83,7 @@ test('计划只列出授权的单节点运行实例，按部署 ID 保存到固�
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('计划 ID').fill('hourly')
   await dialog.getByLabel('关联部署').press('ArrowDown')
-  await expect(page.locator('.ant-select-item-option')).toHaveCount(3)
+  await expect(page.locator('.ant-select-item-option')).toHaveCount(5)
   await page.locator('.ant-select-item-option').filter({ hasText: 'pg-demo' }).click()
   await expect(dialog).toContainText('instance-backups')
   await dialog.getByRole('button', { name: /保\s*存/ }).click()
@@ -92,7 +107,8 @@ test('计划只列出授权的单节点运行实例，按部署 ID 保存到固�
 async function openRestore(page: Page, id = backup.id) {
   await page.getByRole('tab', { name: /备份记录/ }).click()
   const row = page.getByRole('row').filter({ hasText: id })
-  await row.getByRole('button', { name: id === redisBackup.id ? '恢复到隔离实例' : '恢复到新库' }).click()
+  const action = appBackups.some(b => b.id === id) ? '恢复到隔离副本' : id === redisBackup.id ? '恢复到隔离实例' : '恢复到新库'
+  await row.getByRole('button', { name: action }).click()
   return page.getByRole('dialog')
 }
 
@@ -224,8 +240,10 @@ test('只读用户可以查看归档，无法备份或恢复', async ({ page }) 
   await page.route('**/auth/me', route => route.fulfill({ json: { username: 'viewer', role: 'readonly' } }))
   await page.reload()
   await expect(page.getByRole('button', { name: '新建备份计划' })).toBeDisabled()
+  await expect(page.getByRole('row').filter({ hasText: bindBackup.schedule_id }).getByRole('button', { name: '立即备份' })).toBeDisabled()
   await page.getByRole('tab', { name: /备份记录/ }).click()
   await expect(page.getByRole('row').filter({ hasText: backup.id })).toContainText('PostgreSQL 数据')
+  await expect(page.getByRole('row').filter({ hasText: volumeBackup.id })).toContainText('Nginx 站点文件')
   await expect(page.getByRole('button', { name: /恢复到/ })).toHaveCount(0)
 })
 
@@ -261,17 +279,23 @@ test('三种引擎同屏，Redis 计划覆盖全部逻辑库', async ({ page }) 
   for (const hint of ['未加密', '内存', '磁盘']) await expect(dialog).toContainText(hint)
 })
 
-test('Redis 备份完成时刷新当前筛选，忽略迟到的旧记录', async ({ page }) => {
+for (const [engine, archive, runURL] of [['Redis', redisBackup, redisRunURL], ['Nginx', bindBackup, appRunURL]] as const) {
+  test(`${engine} 备份完成时刷新当前筛选，忽略迟到的旧记录`, async ({ page }) => {
+    await checkBackupFilter(page, engine, archive, runURL)
+  })
+}
+
+async function checkBackupFilter(page: Page, engine: string, archive: typeof backup, runURL: string) {
   let finishRun!: () => void
   let finishOld!: () => void
   const running = new Promise<void>(resolve => { finishRun = resolve })
   const slowList = new Promise<void>(resolve => { finishOld = resolve })
   const filters: (string | null)[] = []
-  await page.route(redisRunURL, async route => {
+  await page.route(runURL, async route => {
     await running
-    await route.fulfill({ json: { backup: redisBackup } })
+    await route.fulfill({ status: 201, json: { backup: archive } })
   })
-  await expect(page.getByRole('tab', { name: /备份记录（4）/ })).toBeVisible()
+  await expect(page.getByRole('tab', { name: /备份记录（6）/ })).toBeVisible()
   await page.route(url => url.pathname === '/api/v1/instance-backups', async route => {
     const filter = new URL(route.request().url()).searchParams.get('schedule_id')
     filters.push(filter)
@@ -279,7 +303,7 @@ test('Redis 备份完成时刷新当前筛选，忽略迟到的旧记录', async
     await route.fulfill({ json: { backups: [filter === mysqlSchedule.id ? mysqlBackup : backup] } })
   })
   try {
-    await page.getByRole('row').filter({ hasText: redisSchedule.id }).getByRole('button', { name: '立即备份' }).click()
+    await page.getByRole('row').filter({ hasText: archive.schedule_id }).getByRole('button', { name: '立即备份' }).click()
     await page.getByRole('tab', { name: /备份记录/ }).click()
     for (const option of [schedule, mysqlSchedule]) {
       await page.getByRole('combobox').press('ArrowDown')
@@ -288,6 +312,7 @@ test('Redis 备份完成时刷新当前筛选，忽略迟到的旧记录', async
     }
     await expect(page.getByRole('tab', { name: /备份记录（1）/ })).toBeVisible()
     finishRun()
+    await expect(page.getByText(new RegExp(`${engine}.*备份完成.*${archive.id}`))).toBeVisible()
     await expect.poll(() => filters.length).toBe(3)
     expect(filters).toEqual([schedule.id, mysqlSchedule.id, mysqlSchedule.id])
     const oldResponse = page.waitForResponse('**/instance-backups?schedule_id=daily')
@@ -301,7 +326,7 @@ test('Redis 备份完成时刷新当前筛选，忽略迟到的旧记录', async
     finishRun()
     finishOld()
   }
-})
+}
 
 test('Redis 恢复到隔离实例，改名需重新审批，确认后仅提交对应批准', async ({ page }) => {
   const requests: unknown[] = []
@@ -420,6 +445,166 @@ test('Redis 手动备份和恢复超过 30 秒仍等待且可取消', async ({ p
     await page.getByRole('tab', { name: /备份计划/ }).click()
     await page.getByRole('button', { name: '取消备份' }).click()
     await expect(page.getByText(/已取消.*任务.*审计.*容器/)).toBeVisible()
+    await expect(run).toBeEnabled()
+    expect(requests).toBe(2)
+  } finally {
+    release()
+  }
+})
+
+test('四类来源同屏，Nginx 计划显示两种范围、停写和容量风险', async ({ page }) => {
+  for (const [i, mode] of ['站点目录', '站点命名卷'].entries()) {
+    const row = page.getByRole('row').filter({ hasText: appSchedules[i].id })
+    await expect(row).toContainText(mode)
+    await expect(row).not.toContainText(appSources[i].database)
+  }
+  await page.getByRole('button', { name: '新建备份计划' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('关联部署').press('ArrowDown')
+  const options = page.locator('.ant-select-item-option')
+  for (const label of ['PostgreSQL 16', 'MySQL 8', 'Redis 7.4', '站点目录', '站点命名卷']) {
+    await expect(options.filter({ hasText: label })).toHaveCount(1)
+  }
+  await options.filter({ hasText: '站点命名卷' }).click()
+  for (const hint of ['shared/default.conf', 'HTML', '停写', '256 MiB', '未加密', '同盘']) {
+    await expect(dialog).toContainText(hint)
+  }
+})
+
+for (const result of [appResult, volumeResult]) {
+  test(`Nginx ${result.storage} 预览原模式，改名重新申请，批准后显式恢复`, async ({ page }) => {
+    const requests: unknown[] = []
+    await page.route(`**/instance-backups/${result.id}/restore`, route => {
+      const approval = route.request().headers()['x-approval-id']
+      requests.push([route.request().postDataJSON(), approval])
+      if (approval) return route.fulfill({ json: result })
+      return route.fulfill({ status: 202, json: {
+        approval_required: true, operation: 'instance.restore', id: requests.length === 1 ? 'first' : 'second',
+        status: requests.length === 1 ? 'pending' : 'approved',
+      } })
+    })
+    const dialog = await openRestore(page, result.id)
+    const mode = result.storage === 'bind' ? '站点目录' : '站点命名卷'
+    const row = page.getByRole('row').filter({ hasText: result.id })
+    for (const hint of [mode, 'Nginx 站点文件', '控制面本地']) await expect(row).toContainText(hint)
+    await expect(dialog.getByRole('textbox')).toHaveCount(1)
+    await expect(dialog.getByRole('combobox')).toHaveCount(0)
+    const target = dialog.getByLabel('隔离副本短名')
+    const apply = dialog.getByRole('button', { name: '申请恢复' })
+    for (const value of ['../demo', '0demo', 'DEMO', 'a_b', 'a'.repeat(33)]) {
+      await target.fill(value)
+      await expect(apply).toBeDisabled()
+    }
+    await target.fill('a'.repeat(32))
+    await apply.click()
+    await expect(dialog).toContainText('等待审批')
+    await dialog.getByRole('button', { name: /关\s*闭/ }).click()
+    await openRestore(page, result.id)
+    await expect(dialog).toContainText('first')
+    await target.fill('demo-a')
+    await expect(dialog).not.toContainText('first')
+    for (const hint of [mode, result.id, directory + '/config/default.conf', '保护性备份', '切流', '停写']) {
+      await expect(dialog).toContainText(hint)
+    }
+    if (result.storage === 'bind') {
+      await expect(dialog).toContainText(directory + '/html')
+      await expect(dialog).not.toContainText('opsx-app-restore-')
+    } else {
+      await expect(dialog).toContainText(volumeResult.volume)
+      await expect(dialog).not.toContainText(directory + '/html')
+    }
+    await apply.click()
+    await expect(dialog).toContainText('second')
+    await expect(dialog).toContainText('审批已通过')
+    expect(requests).toHaveLength(2)
+    await dialog.getByRole('button', { name: '确认执行恢复' }).click()
+    await expect(page.getByText(/恢复成功.*demo-a/)).toBeVisible()
+    expect(requests).toEqual([
+      [{ target_copy: 'a'.repeat(32) }, undefined], [{ target_copy: 'demo-a' }, undefined],
+      [{ target_copy: 'demo-a' }, 'second'],
+    ])
+  })
+
+  test(`Nginx ${result.storage} 卷名、目录或恢复信息错误不报成功`, async ({ page }) => {
+    const invalid = [
+      { id: 'other' }, { target_copy: 'other' }, { restored: false }, { directory: '/other' },
+      { storage: result.storage === 'bind' ? 'volume' : 'bind' }, { volume: 'other' },
+      { volume: result.storage === 'volume' ? undefined : '' },
+    ]
+    await page.route(`**/instance-backups/${result.id}/restore`, route => route.fulfill(route.request().headers()['x-approval-id']
+      ? { json: { ...result, ...invalid.shift() } } : appApproved))
+    const dialog = await openRestore(page, result.id)
+    await dialog.getByLabel('隔离副本短名').fill('demo-a')
+    for (let i = invalid.length; i > 0; i--) {
+      await dialog.getByRole('button', { name: '申请恢复' }).click()
+      await dialog.getByRole('button', { name: '确认执行恢复' }).click()
+      await expect(dialog).toContainText('未确认恢复结果')
+      await expect(page.getByText(/恢复成功/)).toHaveCount(0)
+    }
+    expect(invalid).toHaveLength(0)
+  })
+}
+
+const appApproved = { status: 202, json: { ...approved.json, operation: 'instance.restore' } }
+
+async function startAppRestore(page: Page) {
+  const dialog = await openRestore(page, volumeBackup.id)
+  await dialog.getByLabel('隔离副本短名').fill('demo-a')
+  await dialog.getByRole('button', { name: '申请恢复' }).click()
+  await dialog.getByRole('button', { name: '确认执行恢复' }).click()
+  return dialog
+}
+
+test('Nginx 失败核查目录和卷，断连不重放', async ({ page }) => {
+  let attempts = 0
+  await page.route(appRestoreURL, route => {
+    if (!route.request().headers()['x-approval-id']) return route.fulfill(appApproved)
+    if (++attempts === 1) return route.fulfill({ status: 400, json: { error: '卷已存在' } })
+    return route.abort('connectionreset')
+  })
+  const dialog = await startAppRestore(page)
+  for (const hint of ['卷已存在', '任务', '审计', '暂停重试', '残留', '保留现场', directory, volumeResult.volume]) {
+    await expect(dialog).toContainText(hint)
+  }
+  await dialog.getByRole('button', { name: '申请恢复' }).click()
+  await dialog.getByRole('button', { name: '确认执行恢复' }).click()
+  await expect(dialog).toContainText('连接中断')
+  await expect(dialog).toContainText('结果未知')
+  await expect(page.getByText(/恢复成功/)).toHaveCount(0)
+  expect(attempts).toBe(2)
+})
+
+test('Nginx 长任务取消后不重放备份和恢复', async ({ page }) => {
+  test.setTimeout(60_000)
+  let release!: () => void
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  let requests = 0
+  await page.route(appRunURL, async route => {
+    requests++
+    await waiting
+    await route.fulfill({ status: 201, json: { backup: bindBackup } })
+  })
+  await page.route(appRestoreURL, async route => {
+    if (!route.request().headers()['x-approval-id']) return route.fulfill(appApproved)
+    requests++
+    await waiting
+    await route.fulfill({ json: volumeResult })
+  })
+  try {
+    const run = page.getByRole('row').filter({ hasText: bindBackup.schedule_id }).getByRole('button', { name: '立即备份' })
+    await run.click()
+    const dialog = await startAppRestore(page)
+    await expect.poll(() => requests).toBe(2)
+    await page.waitForTimeout(31_000)
+    await expect(dialog).toContainText('正在执行恢复')
+    await expect(dialog.getByLabel('隔离副本短名')).toBeDisabled()
+    await expect(dialog.getByRole('button', { name: '确认执行恢复' })).toBeDisabled()
+    await dialog.getByRole('button', { name: '取消恢复' }).click()
+    await expect(dialog).toContainText('已取消')
+    await dialog.getByRole('button', { name: /关\s*闭/ }).click()
+    await page.getByRole('tab', { name: /备份计划/ }).click()
+    await page.getByRole('button', { name: '取消备份' }).click()
+    await expect(page.getByText(/已取消.*任务.*审计/)).toBeVisible()
     await expect(run).toBeEnabled()
     expect(requests).toBe(2)
   } finally {

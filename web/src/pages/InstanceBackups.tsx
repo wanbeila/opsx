@@ -20,7 +20,7 @@ import {
 import type { TableProps } from 'antd'
 import axios from 'axios'
 import {
-  apiErrorMessage,
+  instanceBackupError,
   approvalHold,
   currentUser,
   deleteInstanceBackupSchedule,
@@ -39,6 +39,7 @@ import {
   type InstanceBackupView,
 } from '../api/client'
 import { TABLE_SCROLL_Y } from '../layout'
+import AppRestoreModal, { appBackupError, appScope, nginxPackage } from './AppRestoreModal'
 
 interface ScheduleFormValues {
   id: string
@@ -50,7 +51,14 @@ interface ScheduleFormValues {
 
 const redisPackage = 'redis-7.4.2-1'
 
+function sourceLabel(source: Pick<InstanceBackupCandidate, 'package_id' | 'database'>) {
+  if (source.package_id === redisPackage) return 'Redis 全部逻辑库'
+  if (source.package_id === nginxPackage) return appScope(source.database)?.label ?? '未知站点范围'
+  return source.database
+}
+
 function packageEngine(id: string) {
+  if (id === nginxPackage) return 'Nginx 1.27'
   if (id === redisPackage) return 'Redis 7.4'
   if (id === 'mysql-8.0.40-1') return 'MySQL 8.0'
   if (id === 'postgres-16.6.0-1') return 'PostgreSQL 16'
@@ -58,6 +66,7 @@ function packageEngine(id: string) {
 }
 
 function archiveEngine(kind: InstanceBackupView['kind']) {
+  if (kind === 'app_tar') return 'Nginx 站点文件'
   if (kind === 'redis_rdb') return 'Redis'
   if (kind === 'mysql_sql') return 'MySQL'
   if (kind === 'postgres_custom') return 'PostgreSQL'
@@ -77,21 +86,13 @@ function formatTime(iso: string): string {
   return d.toLocaleString('zh-CN', { hour12: false })
 }
 
-function backupError(err: unknown, fallback: string) {
-  if (axios.isAxiosError(err)) {
-    if (err.response?.status === 403) return '无权执行此操作，请核对角色、部署、环境和节点组权限。'
-    if (err.response?.status === 404) return '未找到对应记录，请刷新列表并检查保留策略。'
-  }
-  return apiErrorMessage(err, fallback)
-}
-
 interface PendingRestore {
   target: string
   approvalId: string
   approved?: boolean
 }
 
-interface RestoreProps {
+export interface RestoreProps {
   initial?: PendingRestore
   backup: InstanceBackupView
   onClose: (request?: PendingRestore) => void
@@ -103,7 +104,7 @@ function redisError(err: unknown, fallback: string) {
     const reason = axios.isCancel(err) ? '已取消请求' : '连接中断'
     return `${reason}，执行结果未知。请暂停重试，核对任务、审计和容器状态。`
   }
-  return backupError(err, fallback)
+  return instanceBackupError(err, fallback)
 }
 
 function RedisRestoreModal({ backup, initial, onClose, onSuccess }: RestoreProps) {
@@ -237,7 +238,7 @@ function RestoreModal({ backup, initial, onClose, onSuccess }: RestoreProps) {
       }
     } catch (err) {
       setPending('')
-      setFailure(backupError(err, '恢复失败，请检查归档和目标库状态。'))
+      setFailure(instanceBackupError(err, '恢复失败，请检查归档和目标库状态。'))
     } finally {
       setBusy(false)
     }
@@ -316,9 +317,11 @@ function RestoreModal({ backup, initial, onClose, onSuccess }: RestoreProps) {
 export default function InstanceBackups() {
   const [messageApi, contextHolder] = message.useMessage()
   const [form] = Form.useForm<ScheduleFormValues>()
+  const selectedDeployment = Form.useWatch('deployment', form)
   const [schedules, setSchedules] = useState<InstanceBackupScheduleView[]>([])
   const [backups, setBackups] = useState<InstanceBackupView[]>([])
   const [sources, setSources] = useState<InstanceBackupCandidate[]>([])
+  const selectedSource = sources.find(source => source.deployment_id === selectedDeployment)
   const [scheduleFilter, setScheduleFilter] = useState<string | undefined>()
   const [backupRevision, refreshBackups] = useReducer((revision: number) => revision + 1, 0)
   const [loadingSchedules, setLoadingSchedules] = useState(false)
@@ -330,12 +333,13 @@ export default function InstanceBackups() {
   const canApply = ['admin', 'ops', 'release', 'sysadmin'].includes(role)
   const canDelete = role === 'admin' || role === 'release'
   const [runningID, setRunningID] = useState<string | null>(null)
-  const [redisRun, setRedisRun] = useState<AbortController>()
+  const [activeRun, setActiveRun] = useState<{ controller: AbortController; engine: string }>()
   const [runFailure, setRunFailure] = useState('')
-  useEffect(() => () => redisRun?.abort(), [redisRun])
+  useEffect(() => () => activeRun?.controller.abort(), [activeRun])
   const [verifyingID, setVerifyingID] = useState<string | null>(null)
   const [restore, setRestore] = useState<InstanceBackupView>()
-  const RestoreDialog = restore?.kind === 'redis_rdb' ? RedisRestoreModal : RestoreModal
+  const RestoreDialog = restore?.kind === 'app_tar' ? AppRestoreModal
+    : restore?.kind === 'redis_rdb' ? RedisRestoreModal : RestoreModal
   const [pendingRestores, setPendingRestores] = useState<Record<string, PendingRestore | undefined>>({})
   const [checks, setChecks] = useState<Record<string, boolean>>({})
 
@@ -420,7 +424,7 @@ export default function InstanceBackups() {
       setModalOpen(false)
       void loadSchedules()
     } catch (err) {
-      messageApi.error(backupError(err, '保存备份计划失败'))
+      messageApi.error(instanceBackupError(err, '保存备份计划失败'))
     } finally {
       setSaving(false)
     }
@@ -436,16 +440,26 @@ export default function InstanceBackups() {
     }
   }
 
-  const handleRunNow = async ({ id, package_id }: InstanceBackupScheduleView) => {
+  const handleRunNow = async (schedule: InstanceBackupScheduleView) => {
+    const { id, package_id } = schedule
     if (runningID) return
     const redis = package_id === redisPackage
-    const controller = redis ? new AbortController() : undefined
-    setRedisRun(controller)
-    if (redis) setRunFailure('')
+    const app = package_id === nginxPackage
+    const controller = redis || app ? new AbortController() : undefined
+    if (controller) {
+      setActiveRun({ controller, engine: app ? 'Nginx 站点文件' : 'Redis' })
+      setRunFailure('')
+    }
     setRunningID(id)
     try {
-      const res = await runInstanceBackupSchedule(id, { redis, signal: controller?.signal })
-      const { backup } = res.data
+      const res = await runInstanceBackupSchedule(id, { redis, app, signal: controller?.signal })
+      const backup = res.data?.backup
+      if (app && (!backup?.id || backup.kind !== 'app_tar' || backup.schedule_id !== id ||
+        backup.package_id !== package_id || backup.database !== schedule.database || !appScope(backup.database) ||
+        backup.node_id !== schedule.node_id || backup.deployment_id !== schedule.deployment_id)) {
+        setRunFailure('未确认 Nginx 备份结果，请核对任务、审计和归档来源。')
+        return
+      }
       if (redis && (!backup?.id || backup.kind !== 'redis_rdb' || backup.schedule_id !== id)) {
         setRunFailure('未确认 Redis 备份结果，请核对任务、审计和容器状态。')
         return
@@ -460,11 +474,12 @@ export default function InstanceBackups() {
       }
       refreshBackups()
     } catch (err) {
-      if (redis) setRunFailure(redisError(err, 'Redis 备份失败'))
-      else messageApi.error(backupError(err, '立即备份失败'))
+      if (app) setRunFailure(appBackupError(err, 'Nginx 站点文件备份失败'))
+      else if (redis) setRunFailure(redisError(err, 'Redis 备份失败'))
+      else messageApi.error(instanceBackupError(err, '立即备份失败'))
     } finally {
       setRunningID(null)
-      setRedisRun(undefined)
+      setActiveRun(undefined)
     }
   }
 
@@ -482,7 +497,7 @@ export default function InstanceBackups() {
       if (!valid) messageApi.error('未确认归档完整性，请重试校验')
     } catch (err) {
       setChecks((prev) => ({ ...prev, [id]: false }))
-      messageApi.error(backupError(err, '备份校验失败，请检查归档文件'))
+      messageApi.error(instanceBackupError(err, '备份校验失败，请检查归档文件'))
     } finally {
       setVerifyingID(null)
     }
@@ -496,13 +511,13 @@ export default function InstanceBackups() {
       render: (id: string) => <Typography.Text code>{id}</Typography.Text>,
     },
     {
-      title: '关联部署 / 源库',
+      title: '关联部署 / 备份范围',
       key: 'source',
       width: 280,
       render: (_, sch) => sch.deployment_id ? (
         <div>
           <Tag>{packageEngine(sch.package_id)}</Tag>
-          <strong>{sch.package_id === redisPackage ? 'Redis 全部逻辑库' : sch.database}</strong> · {sch.node_id}
+          <strong>{sourceLabel(sch)}</strong> · {sch.node_id}
           <div>{sch.deployment_id}</div>
         </div>
       ) : <span>{sch.deployment} <Tag color="warning">需编辑确认来源</Tag></span>,
@@ -593,6 +608,7 @@ export default function InstanceBackups() {
       dataIndex: 'kind',
       width: 140,
       render: (kind: InstanceBackupView['kind']) => {
+        if (kind === 'app_tar') return <Tag color="green">Nginx 站点文件</Tag>
         if (kind === 'redis_rdb') return <Tag color="volcano">Redis RDB</Tag>
         const engine = archiveEngine(kind)
         return engine
@@ -601,13 +617,13 @@ export default function InstanceBackups() {
       },
     },
     {
-      title: '源库 / 节点 / 部署',
+      title: '备份范围 / 节点 / 部署',
       key: 'source',
       width: 210,
       render: (_, b) => b.deployment_id ? (
         <Tooltip title={`包 ID　${b.package_id}`}>
           <div>
-            <strong>{b.kind === 'redis_rdb' ? 'Redis 全部逻辑库' : b.database}</strong> · {b.node_id}
+            <strong>{b.kind === 'app_tar' || b.kind === 'redis_rdb' ? sourceLabel(b) : b.database}</strong> · {b.node_id}
             <div>{b.deployment_id}</div>
           </div>
         </Tooltip>
@@ -674,13 +690,14 @@ export default function InstanceBackups() {
           >
             校验完整性
           </Button>
-          {canApply && archiveEngine(b.kind) && (
+          {canApply && archiveEngine(b.kind) &&
+            (b.kind !== 'app_tar' || (b.package_id === nginxPackage && appScope(b.database))) && (
             <Button
               type="link"
               size="small"
               onClick={() => setRestore(b)}
             >
-              {b.kind === 'redis_rdb' ? '恢复到隔离实例' : '恢复到新库'}
+              {b.kind === 'app_tar' ? '恢复到隔离副本' : b.kind === 'redis_rdb' ? '恢复到隔离实例' : '恢复到新库'}
             </Button>
           )}
         </Space>
@@ -723,16 +740,16 @@ export default function InstanceBackups() {
       <Alert
         type="warning"
         showIcon
-        message="PostgreSQL、MySQL 和 Redis 归档保存在控制面本地，未加密，仅用于合成数据演练"
-        description="Redis 快照会增加源节点的内存和磁盘开销，请先检查余量。部署元数据仅记录部署配置，不含业务数据，仅可校验。"
+        message="PostgreSQL、MySQL、Redis 和 Nginx 归档保存在控制面本地，未加密，仅用于合成数据演练"
+        description="Nginx 站点须在备份和恢复期间停写，请暂停发布和外部写入。Redis 快照会增加源节点的内存和磁盘开销，请先检查余量。部署元数据仅记录部署配置，不含业务数据，仅可校验。"
         style={{ marginBottom: 16 }}
       />
-      {redisRun && (
+      {activeRun && (
         <Alert
           type="info"
           showIcon
-          message={`正在执行 Redis 备份（${runningID}），最长 1 小时`}
-          action={<Button size="small" onClick={() => redisRun.abort()}>取消备份</Button>}
+          message={`正在执行 ${activeRun.engine} 备份（${runningID}），最长 1 小时`}
+          action={<Button size="small" onClick={() => activeRun.controller.abort()}>取消备份</Button>}
           style={{ marginBottom: 12 }}
         />
       )}
@@ -817,7 +834,7 @@ export default function InstanceBackups() {
           <Form.Item
             name="deployment"
             label="关联部署"
-            extra="支持运行中的内置 PostgreSQL 16、MySQL 8.0 和 Redis 7.4 单节点 Compose 实例。需托管 SSH 凭据并确认主机指纹。MySQL 仅支持 InnoDB 基表及其同库普通视图，禁止并发 DDL。Redis 需托管密码，快照覆盖全部逻辑库，请预留源节点内存和磁盘空间。"
+            extra="支持运行中的内置 PostgreSQL 16、MySQL 8.0、Redis 7.4 和 Nginx 1.27 单节点 Compose 实例。需托管 SSH 凭据并确认主机指纹。MySQL 仅支持 InnoDB 基表及其同库普通视图，禁止并发 DDL。Redis 需托管密码，快照覆盖全部逻辑库，请预留源节点内存和磁盘空间。"
             rules={[
               { required: true, message: '请选择部署' },
               { validator: (_, id) => !id || sources.some((d) => d.deployment_id === id)
@@ -827,14 +844,23 @@ export default function InstanceBackups() {
             <Select
               showSearch
               optionFilterProp="label"
-              placeholder="选择要备份的数据库实例"
+              placeholder="选择要备份的实例"
               notFoundContent="没有符合条件的实例"
               options={sources.map((d) => ({
                 value: d.deployment_id,
-                label: `${packageEngine(d.package_id)} · ${d.name} · ${d.package_id === redisPackage ? 'Redis 全部逻辑库' : d.database} · ${d.node_id} (${d.deployment_id})`,
+                label: `${packageEngine(d.package_id)} · ${d.name} · ${sourceLabel(d)} · ${d.node_id} (${d.deployment_id})`,
               }))}
             />
           </Form.Item>
+          {selectedSource?.package_id === nginxPackage && (
+            <Alert
+              type="warning"
+              showIcon
+              message={`备份 shared/default.conf 和 HTML 树（${sourceLabel(selectedSource)}）`}
+              description="仅限已审核的公开静态合成文件。每次备份和恢复前须停写，暂停发布及外部写入。单份归档上限 256 MiB，请预留新归档、保护副本和恢复空间。"
+              style={{ marginBottom: 12 }}
+            />
+          )}
           <Space style={{ width: '100%' }} size={16}>
             <Form.Item
               name="every_minutes"
@@ -875,7 +901,9 @@ export default function InstanceBackups() {
           onClose={closeRestore}
           onSuccess={(destination) => {
             closeRestore()
-            if (restore.kind === 'redis_rdb') {
+            if (restore.kind === 'app_tar') {
+              messageApi.success(`恢复成功，已创建隔离副本 ${destination}。未切流，请独立验证并确认归属后人工清理。`, 10)
+            } else if (restore.kind === 'redis_rdb') {
               messageApi.success(`恢复成功，已创建隔离实例 ${destination}。请检查数据和 AOF，确认归属后人工清理。`, 10)
             } else {
               messageApi.success(`恢复成功，已创建新库 ${destination}`)
