@@ -351,3 +351,60 @@ func testIsolatedRestoreScope(t *testing.T, pkg, kind, scope, field string) {
 	require.NoError(t, err)
 	require.Empty(t, rows)
 }
+
+func TestLifecycleApprovalScope(t *testing.T) {
+	st := openTestStore(t)
+	ctx := t.Context()
+	h := NewRouter(st, RouterOptions{Tasks: task.NewService(st, offlineSessions{}, nil)})
+	createTestNode(t, st, testAPINode("a", store.StatusOffline, "blue"))
+	require.NoError(t, st.CreateEnvironment(ctx, store.Environment{Name: "prod"}))
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "one", Name: "one", Runtime: "compose", Environment: "prod"}))
+	require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: "one", NodeID: "a", Status: "running", ReleaseDir: "/opt/app"}))
+	scope := authz.Scope{Groups: []string{"blue"}, Envs: []string{"prod"}, Deployments: []string{"one"}}
+	owner := sessionFor(t, st, "owner", "release", scope)
+	reviewer := sessionFor(t, st, "reviewer", "release", scope)
+	ops := sessionFor(t, st, "ops", "ops", scope)
+	const uninstall = `{"action":"uninstall"}`
+	for _, policy := range []string{"", "deployment.delete"} {
+		require.NoError(t, st.PutSetting(ctx, store.ApprovalOperationsSetting, policy))
+		w := postLifecycleApproval(t, h, ops, "one", uninstall, "")
+		require.Equal(t, 403, w.Code, w.Body.String())
+	}
+	require.Empty(t, listApprovals(t, h, ops))
+	w := postLifecycleApproval(t, h, owner, "one", uninstall, "")
+	require.Equal(t, 202, w.Code, w.Body.String())
+	id := decodeApproval(t, w).ID
+	request, err := st.GetApproval(ctx, id)
+	require.NoError(t, err)
+	approve := func(sess *auth.Session) int {
+		return postWithApproval(t, h, sess, "/api/v1/approvals/"+id+"/approve", "").Code
+	}
+	for i, outside := range []authz.Scope{
+		{Groups: []string{"green"}}, {Envs: []string{"test"}}, {Deployments: []string{"two"}},
+	} {
+		other := sessionFor(t, st, fmt.Sprintf("outside%d", i), "release", outside)
+		require.Equal(t, 403, postApproval(t, h, other, "deployment.delete", request.Payload).Code)
+		require.Empty(t, listApprovals(t, h, other))
+		require.Equal(t, 403, approve(other))
+		require.Equal(t, 404, postLifecycleApproval(t, h, other, "one", uninstall, "").Code)
+	}
+	wrong := authz.Scope{Groups: []string{"green"}}
+	require.NoError(t, st.UpdateUserRole(ctx, owner.Username, "release", wrong))
+	require.Equal(t, 403, approve(reviewer))
+	require.NoError(t, st.UpdateUserRole(ctx, owner.Username, "release", scope))
+	require.Len(t, listApprovals(t, h, reviewer), 1)
+	require.Equal(t, 200, approve(reviewer))
+	_, err = st.DB().Exec("UPDATE users SET expires_at=1 WHERE username=?", reviewer.Username)
+	require.NoError(t, err)
+	require.Equal(t, 403, postLifecycleApproval(t, h, owner, "one", uninstall, id).Code)
+	_, err = st.DB().Exec("UPDATE users SET expires_at=NULL WHERE username=?", reviewer.Username)
+	require.NoError(t, err)
+	require.NoError(t, st.UpdateUserRole(ctx, reviewer.Username, "release", wrong))
+	require.Equal(t, 403, postLifecycleApproval(t, h, owner, "one", uninstall, id).Code)
+	rec, err := st.GetApproval(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, "approved", rec.Status)
+	w = postLifecycleApproval(t, h, ops, "one", `{"action":"stop"}`, "")
+	require.Equal(t, 200, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "task_id")
+}

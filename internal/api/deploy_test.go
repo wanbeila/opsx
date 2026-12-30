@@ -37,6 +37,7 @@ import (
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
@@ -1862,6 +1863,17 @@ func TestMixedLifecycleUninstall(t *testing.T) {
 		return body.Results
 	}
 	require.NotEmpty(t, uninstall("ssh")[0].Error)
+	fake.actionErr = fmt.Errorf("down failed private-password private-key")
+	w = postTask(t, h, sess, "/api/v1/deployments/d/actions", map[string]any{
+		"action": "uninstall", "node_ids": []string{"ssh"},
+		"ssh_credentials": map[string]any{"ssh": map[string]string{"password": "private-password", "private_key_pem": "private-key"}},
+	})
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), "down failed")
+	require.NotContains(t, w.Body.String(), "private-")
+	for _, entry := range listRecentAudit(t, st) {
+		require.NotContains(t, entry.Params, "private-")
+	}
 	fake.actionErr = nil
 	t.Run("redeploy while SSH uninstall is in flight", func(t *testing.T) {
 		// Hold the remote success until the same deployment node is replaced.
@@ -1883,13 +1895,16 @@ func TestMixedLifecycleUninstall(t *testing.T) {
 		require.Equal(t, "2", dn.CurrentVersion)
 		require.Equal(t, "running", dn.Status)
 	})
-	results := uninstall()
-	require.Len(t, results, 3)
+	w = postTask(t, h, sess, "/api/v1/deployments/d/actions", map[string]any{"action": "uninstall"})
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	active, err := st.ActiveTasksByNode(ctx, "agent")
+	require.NoError(t, err)
+	require.Empty(t, active)
+	results := uninstall("agent", "ssh")
+	require.Len(t, results, 2)
 	require.Equal(t, "pending", results[0].Status)
-	require.Equal(t, "unknown", results[1].Status)
-	require.NotEmpty(t, results[1].Error)
-	require.Equal(t, "uninstalled", results[2].Status)
-	require.Empty(t, results[2].TaskID)
+	require.Equal(t, "uninstalled", results[1].Status)
+	require.Empty(t, results[1].TaskID)
 	dep, err := st.GetDeployment(ctx, "d")
 	require.NoError(t, err)
 	require.JSONEq(t, `{"group":"prod","nodes":["agent","missing"]}`, dep.Targets)
@@ -1901,4 +1916,87 @@ func TestMixedLifecycleUninstall(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, nodes, 1)
 	require.Equal(t, "missing", nodes[0].NodeID)
+}
+
+func postLifecycleApproval(t *testing.T, h http.Handler, sess *auth.Session, dep, body, approvalID string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/deployments/"+dep+"/actions", strings.NewReader(body)), sess)
+	req.Header.Set("X-Approval-Id", approvalID)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w
+}
+
+func TestLifecycleApproval(t *testing.T) {
+	ctx := t.Context()
+	st := openTestStore(t)
+	svc := task.NewService(st, offlineSessions{}, nil)
+	h := NewRouter(st, RouterOptions{Tasks: svc, Deployments: deployment.NewService(st, svc, offlineSessions{}, nil, nil, nil, nil)})
+	owner := newSession(t, st)
+	reviewer := sessionFor(t, st, "reviewer", "release", authz.Scope{})
+	for _, node := range []string{"a", "b"} {
+		createTestNode(t, st, testAPINode(node, store.StatusOffline, "prod"))
+	}
+	for _, dep := range []string{"one", "two"} {
+		require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: dep, Name: dep, Runtime: "compose", Targets: `{"nodes":["a","b"]}`}))
+		for _, node := range []string{"a", "b"} {
+			require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: dep, NodeID: node, ReleaseDir: "/opt/app", Status: "running"}))
+		}
+	}
+	const all = `{"action":"uninstall"}`
+	const selected = `{"action":"uninstall","node_ids":["b","a","b"],"ssh_credentials":{"b":{"password":"private-password","private_key_pem":"private-key"}}}`
+	const subset = `{"action":"uninstall","node_ids":["a"]}`
+	apply := func(body, id string, code int) *httptest.ResponseRecorder {
+		t.Helper()
+		w := postLifecycleApproval(t, h, owner, "one", body, id)
+		require.Equal(t, code, w.Code, w.Body.String())
+		require.NotContains(t, w.Body.String(), "private-")
+		return w
+	}
+	decide := func(sess *auth.Session, id, decision string, code int) {
+		t.Helper()
+		w := postWithApproval(t, h, sess, "/api/v1/approvals/"+id+"/"+decision, "")
+		require.Equal(t, code, w.Code, w.Body.String())
+	}
+	apply(`{"action":"uninstall","node_ids":[]}`, "", 400)
+	apply(`{"action":"uninstall","node_ids":["a","unknown"]}`, "", 400)
+	apply(`{"action":"uninstall","node_ids":["a"," "]}`, "", 400)
+	require.Empty(t, listApprovals(t, h, owner))
+	pending := decodeApproval(t, apply(selected, "", 202))
+	require.Equal(t, "pending", pending.Status)
+	rec, err := st.GetApproval(ctx, pending.ID)
+	require.NoError(t, err)
+	require.Equal(t, `{"action":"uninstall","deployment_id":"one","node_ids":["a","b"],"remove_volumes":false}`, rec.Payload)
+	decide(owner, pending.ID, "approve", 403)
+	decide(reviewer, pending.ID, "reject", 200)
+	apply(all, pending.ID, 409)
+
+	id := decodeApproval(t, apply(all, "", 202)).ID
+	decide(reviewer, id, "approve", 200)
+	_, err = st.DB().Exec("UPDATE approvals SET expires_at=1 WHERE id=?", id)
+	require.NoError(t, err)
+	apply(all, id, 409)
+	id = decodeApproval(t, apply(all, "", 202)).ID
+	decide(reviewer, id, "approve", 200)
+	require.Equal(t, "approved", decodeApproval(t, apply(selected, "", 202)).Status)
+	require.Equal(t, 409, postLifecycleApproval(t, h, reviewer, "one", all, id).Code)
+	require.Equal(t, 409, postLifecycleApproval(t, h, owner, "two", all, id).Code)
+	apply(subset, id, 409)
+	apply(`{"action":"uninstall","remove_volumes":true}`, id, 409)
+	require.Equal(t, 409, deleteDeploymentReq(t, h, owner, "one", id).Code)
+	clear := decodeApproval(t, deleteDeploymentReq(t, h, owner, "one", ""))
+	decide(reviewer, clear.ID, "approve", 200)
+	apply(all, clear.ID, 409)
+	require.NoError(t, st.CreateApproval(ctx, "legacy", "deployment.delete", "/api/v1/deployments/one/actions", owner.Username, time.Now()))
+	require.NoError(t, st.ApproveApproval(ctx, "legacy", reviewer.Username, time.Now()))
+	apply(all, "legacy", 409)
+	active, err := st.ActiveTasksByNode(ctx, "a")
+	require.NoError(t, err)
+	require.Empty(t, active)
+	require.Contains(t, apply(selected, id, 200).Body.String(), "task_id")
+	apply(all, id, 409)
+	require.Equal(t, 204, deleteDeploymentReq(t, h, owner, "one", clear.ID).Code)
+	for _, entry := range listRecentAudit(t, st) {
+		require.NotContains(t, entry.Params, "private-")
+	}
 }

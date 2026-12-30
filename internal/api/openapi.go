@@ -2042,26 +2042,53 @@ const openAPISpec = `{
       "post": {
         "tags": ["deployments"],
         "summary": "执行部署实例生命周期操作（启动/停止/重启/卸载）",
-        "description": "对指定部署实例的目标节点执行 start、stop、restart 或 uninstall 操作，同时支持常驻 Agent 与 SSH 无 Agent 节点；uninstall 可选清理数据卷并在所有节点卸载后清理实例记录。",
+        "description": "需要 deployment.apply。Compose 卸载还需要 deployment.delete，即使审批关闭也会检查。卸载审批绑定 action、deployment_id、排序去重的实际 node_ids 和 remove_volumes，申请人和审批人均需具备对应部署、环境和节点组权限。旧路径审批须重新申请。仅删除记录使用独立 DELETE 路径。systemd 仅支持启停和重启。",
         "operationId": "deploymentAction",
         "security": [
           { "sessionCookie": [], "csrfToken": [] }
         ],
         "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "description": "部署实例 ID",
-            "schema": { "type": "string" }
-          }
+          { "name": "id", "in": "path", "required": true, "description": "部署实例 ID", "schema": { "type": "string" } },
+          { "name": "X-Approval-Id", "in": "header", "description": "第二人批准后由原申请人再次确认，携带匹配的批准 ID 执行一次", "schema": { "type": "string" } }
         ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+              "action": { "type": "string", "enum": ["start", "stop", "restart", "uninstall"] },
+              "node_ids": { "type": "array", "items": { "type": "string" }, "description": "省略时使用所有已登记的部署节点。卸载目标不能为空或包含无效节点" },
+              "remove_volumes": { "type": "boolean", "default": false, "description": "卸载时同时删除 Compose 数据卷" },
+              "ssh_credentials": { "type": "object", "writeOnly": true, "description": "按节点 ID 提供的临时 SSH 凭据，不写入审批" }
+            }
+          } } }
+        },
         "responses": {
-          "200": { "description": "操作结果" },
+          "200": {
+            "description": "逐节点返回。SSH 同步成功后返回 running、stopped 或 uninstalled。Agent 返回 task_id 只表示已提交，需查询任务结果。失败或结果未知保留节点，最后一个节点成功卸载后移除实例。",
+            "content": { "application/json": { "schema": {
+              "type": "object", "properties": {
+                "action": { "type": "string" },
+                "deployment_deleted": { "type": "boolean" },
+                "results": { "type": "array", "items": { "type": "object", "properties": {
+                  "node_id": { "type": "string" }, "task_id": { "type": "string" },
+                  "status": { "type": "string" }, "error": { "type": "string" }, "output": { "type": "string" }
+                } } }
+              }
+            } } }
+          },
+          "202": {
+            "description": "等待审批或已批准待申请人确认，尚未派发",
+            "content": { "application/json": { "example": {
+              "approval_required": true, "id": "approval-id", "operation": "deployment.delete", "status": "pending"
+            } } }
+          },
           "400": { "$ref": "#/components/responses/BadRequest" },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "403": { "$ref": "#/components/responses/Forbidden" },
-          "404": { "$ref": "#/components/responses/NotFound" }
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "description": "审批不匹配、过期、未批准或已使用" }
         }
       }
     },
@@ -5553,8 +5580,11 @@ const openAPISpec = `{
           "previous_version": { "type": "string", "description": "上一版本（回滚目标）；无则为空" },
           "status": {
             "type": "string",
-            "enum": ["pending", "deploying", "running", "failed", "rolled_back"]
+            "enum": ["pending", "deploying", "running", "stopped", "pushed", "failed", "rolled_back"]
           },
+          "lifecycle_task_id": { "type": "string", "description": "关联的 Agent 生命周期任务 ID" },
+          "lifecycle_action": { "type": "string", "enum": ["start", "stop", "restart", "uninstall"] },
+          "lifecycle_status": { "type": "string", "description": "任务进度，与节点已确认的运行状态分别展示" },
           "release_dir": { "type": "string", "description": "当前 release 目录" },
           "updated_at": { "type": "string", "format": "date-time" }
         }

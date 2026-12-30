@@ -1,3 +1,4 @@
+import { isAxiosError } from 'axios'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
@@ -42,7 +43,7 @@ import {
   listPackages,
   retryWhenApproved,
   rollbackDeployment,
-  runDeploymentAction,
+  submitDeploymentAction,
   setDeploymentMaintenance,
   clearDeploymentMaintenance,
   syncDeploymentStatus,
@@ -70,6 +71,17 @@ const nodeStatusMeta: Record<string, { label: string; color: string }> = {
   pushed: { label: '已推送包', color: 'cyan' },
   failed: { label: '失败', color: 'error' },
   rolled_back: { label: '已回滚', color: 'warning' },
+}
+
+const actionLabel: Record<DeploymentLifecycleAction, string> = {
+  start: '启动', stop: '停止', restart: '重启', uninstall: '卸载',
+}
+const taskStatusLabel: Record<string, string> = {
+  pending: '已提交', running: '执行中', succeeded: '已成功', failed: '失败', cancelled: '已取消', unknown: '结果未知',
+}
+
+function taskLink(id: string, label: string) {
+  return <a href={`/tasks?task_id=${encodeURIComponent(id)}`}>{label}</a>
 }
 
 const statusFilterOptions = [
@@ -615,23 +627,35 @@ export default function Instances() {
     return () => window.clearInterval(t)
   }, [pollUntil, refresh])
 
-  // While the drawer is open, poll node state every 3s (design: readiness
-  // 每 3 秒探测). Polling errors are silent so transient failures do not
-  // spam messages; the last known state stays on screen.
+  // Ignore responses from a previous drawer, including stale 404s.
+  const activeDetail = useRef<string>()
+  const closeDetail = useCallback(() => {
+    activeDetail.current = undefined
+    setDetailOpen(false)
+    setDetail(null)
+  }, [])
+  const refreshDetail = useCallback(async (id: string) => {
+    if (activeDetail.current !== id) return
+    try {
+      const res = await getDeployment(id)
+      if (activeDetail.current !== id) return
+      setDetail(res.data)
+      setDeployments((prev) => prev.map((d) => (d.id === id ? res.data : d)))
+    } catch (err) {
+      // Keep the last known state on transient errors.
+      if (activeDetail.current === id && isAxiosError(err) && err.response?.status === 404) {
+        closeDetail()
+        message.info('实例不存在或不可见')
+        void refresh(true)
+      }
+    }
+  }, [closeDetail, refresh])
   const detailId = detail?.id
   useEffect(() => {
     if (!detailOpen || !detailId) return
-    const t = window.setInterval(async () => {
-      try {
-        const res = await getDeployment(detailId)
-        setDetail(res.data)
-        setDeployments((prev) => prev.map((d) => (d.id === detailId ? res.data : d)))
-      } catch {
-        // keep last known state
-      }
-    }, 3000)
+    const t = window.setInterval(() => void refreshDetail(detailId), 3000)
     return () => window.clearInterval(t)
-  }, [detailOpen, detailId])
+  }, [detailOpen, detailId, refreshDetail])
 
   const trackAsyncAction = () => {
     void refresh()
@@ -790,11 +814,15 @@ export default function Instances() {
   // ---- actions ----
 
   const openDetail = async (id: string) => {
+    activeDetail.current = id
     try {
       const res = await getDeployment(id)
+      if (activeDetail.current !== id) return
       setDetail(res.data)
       setDetailOpen(true)
     } catch (err) {
+      if (activeDetail.current !== id) return
+      activeDetail.current = undefined
       notifyError(message, err, '加载实例详情失败')
     }
   }
@@ -888,38 +916,59 @@ export default function Instances() {
   }
 
   const doLifecycleAction = (dep: DeploymentView, action: DeploymentLifecycleAction, removeVolumes = false) => {
-    const actionLabel: Record<DeploymentLifecycleAction, string> = {
-      start: '启动',
-      stop: '停止',
-      restart: '重启',
-      uninstall: '卸载',
-    }
-    runWithOptionalSSHCreds(dep, `${actionLabel[action]}实例 · ${dep.name}`, async (creds) => {
+    const label = actionLabel[action]
+    runWithOptionalSSHCreds(dep, `${label}实例 · ${dep.name}`, async (creds) => {
       setLifecycleBusy(true)
       try {
-        const res = await runDeploymentAction(dep.id, {
+        const res = await submitDeploymentAction(dep.id, {
           action,
           remove_volumes: removeVolumes,
           ...(creds && Object.keys(creds).length > 0 ? { ssh_credentials: creds } : {}),
         })
-        const errs = (res.data.results ?? []).filter((r) => r.error)
-        if (errs.length > 0) {
-          message.warning(`${actionLabel[action]}部分失败：${errs.map((e) => e.error).join('；')}`)
+        if (res.pending) {
+          message.info('卸载待审批，等待另一位有权限的人批准后，请再次确认卸载')
+          return
+        }
+        const { results } = res
+        if (!results.length) {
+          message.warning(`${label}结果未知，请核查任务和实例状态`)
+          return
+        }
+        const submitted = results.some((r) => r.outcome === 'submitted')
+        const uncertain = results.some((r) => r.outcome === 'unknown' || r.outcome === 'failed')
+        const labels = { submitted: '已提交', succeeded: '成功', failed: '失败', unknown: '结果未知' }
+        if (!submitted && !uncertain) {
+          message.success(`实例 ${dep.name} ${label}成功`)
         } else {
-          message.success(`实例 ${dep.name} ${actionLabel[action]}成功`)
+          message.open({
+            type: uncertain ? 'warning' : 'info',
+            duration: 8,
+            content: (
+              <div style={{ textAlign: 'left' }}>
+                <strong>{dep.name} · {label}</strong>
+                {results.map((r) => (
+                  <div key={r.node_id}>
+                    {nodeLabel(r.node_id)} · {r.task_id ? taskLink(r.task_id, labels[r.outcome]) : labels[r.outcome]}
+                  </div>
+                ))}
+                {uncertain && <div>请核查任务和实例状态</div>}
+              </div>
+            ),
+          })
         }
-        if (res.data.deployment_deleted) {
-          if (detail?.id === dep.id) {
-            setDetailOpen(false)
-            setDetail(null)
-          }
-        } else if (detail?.id === dep.id) {
-          const refreshed = await getDeployment(dep.id)
-          setDetail(refreshed.data)
+        if (res.deleted) {
+          if (activeDetail.current === dep.id) closeDetail()
+        } else {
+          void refreshDetail(dep.id)
         }
-        await refresh()
+        if (submitted) trackAsyncAction()
+        else void refresh()
       } catch (err) {
-        notifyError(message, err, `${actionLabel[action]}实例失败`)
+        if (isAxiosError(err) && err.response && err.response.status < 500) {
+          notifyError(message, err, `${label}请求被拒绝`)
+        } else {
+          message.warning(`${label}结果未知，请核查任务和实例状态`)
+        }
       } finally {
         setLifecycleBusy(false)
       }
@@ -960,10 +1009,7 @@ export default function Instances() {
         return
       }
       message.success('实例已删除')
-      if (detail?.id === dep.id) {
-        setDetailOpen(false)
-        setDetail(null)
-      }
+      if (activeDetail.current === dep.id) closeDetail()
       void refresh()
     } catch (err) {
       notifyError(message, err, '删除实例失败')
@@ -1423,7 +1469,7 @@ export default function Instances() {
                 title={`卸载实例 ${d.name}？`}
                 description={
                   <Space direction="vertical" size={6}>
-                    <span>将在目标主机停止并移除该应用容器，并清理实例台账。</span>
+                    <span>卸载成功后移除对应节点的记录，默认保留数据卷。</span>
                     <Checkbox
                       checked={uninstallPurge}
                       onChange={(e) => setUninstallPurge(e.target.checked)}
@@ -1505,9 +1551,16 @@ export default function Instances() {
       title: '状态',
       dataIndex: 'status',
       width: 100,
-      render: (s: string) => {
+      render: (s: string, row) => {
         const meta = nodeStatusMeta[s] ?? { label: s, color: 'default' }
-        return <Tag color={meta.color}>{meta.label}</Tag>
+        const action = row.lifecycle_action && actionLabel[row.lifecycle_action]
+        const status = taskStatusLabel[row.lifecycle_status ?? ''] ?? '结果未知'
+        return (
+          <Space direction="vertical" size={2}>
+            <Tag color={meta.color}>{meta.label}</Tag>
+            {row.lifecycle_task_id && taskLink(row.lifecycle_task_id, `${action || '任务'} · ${status}`)}
+          </Space>
+        )
       },
     },
     {
@@ -1952,7 +2005,7 @@ export default function Instances() {
         }
         width={760}
         open={detailOpen}
-        onClose={() => setDetailOpen(false)}
+        onClose={closeDetail}
       >
         {detail && (
           <>
@@ -2022,7 +2075,7 @@ export default function Instances() {
                 title={`卸载实例 ${detail.name}？`}
                 description={
                   <Space direction="vertical" size={6}>
-                    <span>将在目标主机停止并移除该应用容器，并同步清理实例台账。</span>
+                    <span>卸载成功后移除对应节点的记录，默认保留数据卷。</span>
                     <Checkbox
                       checked={uninstallPurge}
                       onChange={(e) => setUninstallPurge(e.target.checked)}

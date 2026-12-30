@@ -903,6 +903,9 @@ export function importBundle(file: File, onProgress?: (pct: number) => void) {
 // ---- Deployments (internal/api/deployments.go, M3-P1 Task 10 contract) ----
 
 export interface DeploymentNodeView {
+  lifecycle_task_id?: string
+  lifecycle_action?: DeploymentLifecycleAction
+  lifecycle_status?: string
   node_id: string
   current_version: string
   previous_version: string
@@ -1025,20 +1028,48 @@ export interface DeploymentActionNodeResult {
   error?: string
 }
 
-export function runDeploymentAction(
-  id: string,
-  req: {
-    action: DeploymentLifecycleAction
-    node_ids?: string[]
-    remove_volumes?: boolean
-    ssh_credentials?: Record<string, SSHOneShotCredentials>
-  },
-) {
+interface DeploymentActionRequest {
+  action: DeploymentLifecycleAction
+  node_ids?: string[]
+  remove_volumes?: boolean
+  ssh_credentials?: Record<string, SSHOneShotCredentials>
+}
+
+export function runDeploymentAction(id: string, req: DeploymentActionRequest, approvalId?: string) {
   return client.post<{
     action: string
     results: DeploymentActionNodeResult[]
     deployment_deleted?: boolean
-  }>(`/deployments/${encodeURIComponent(id)}/actions`, req)
+  }>(`/deployments/${encodeURIComponent(id)}/actions`, req, approvalConfig(approvalId))
+}
+
+type DeploymentActionOutcome = 'unknown' | 'failed' | 'submitted' | 'succeeded'
+
+function actionOutcome(action: DeploymentLifecycleAction, result: DeploymentActionNodeResult): DeploymentActionOutcome {
+  if (result.status === 'unknown') return 'unknown'
+  if (result.error || result.status === 'failed' || result.status === 'cancelled') return 'failed'
+  if (result.task_id) return 'submitted'
+  const expected = action === 'uninstall' ? 'uninstalled' : action === 'stop' ? 'stopped' : 'running'
+  return result.status === expected ? 'succeeded' : 'unknown'
+}
+
+// Both entry points call this once per explicit confirmation. Only a matching
+// approval can trigger the second POST. A task ID is never synchronous success.
+export async function submitDeploymentAction(id: string, req: DeploymentActionRequest) {
+  const res = await retryWhenApproved((approvalId) => runDeploymentAction(id, req, approvalId))
+  if (approvalPending(res)) return { pending: true } as const
+  const results = res.data?.results
+  if (
+    res.status !== 200 || res.data?.action !== req.action || !Array.isArray(results) || !results.length ||
+    results.some((r) => !r?.node_id || (req.node_ids && !req.node_ids.includes(r.node_id)))
+  ) {
+    return { pending: false, results: [], deleted: false } as const
+  }
+  return {
+    pending: false,
+    results: results.map((r) => ({ ...r, outcome: actionOutcome(req.action, r) })),
+    deleted: res.data.deployment_deleted === true,
+  } as const
 }
 
 export function syncDeploymentStatus(

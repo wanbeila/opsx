@@ -1399,12 +1399,23 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 		if _, ok := authorizeChange(w, r, st, checkChange, "deployment", id); !ok {
 			return
 		}
+		var requester store.User
 		if action == "uninstall" {
+			var ok bool
+			requester, ok = loadActionUser(w, r, st)
+			if !ok {
+				return
+			}
+			if !authz.Allows(requester.Role, "deployment.delete") {
+				writeError(w, http.StatusForbidden, "forbidden")
+				return
+			}
 			if rec.Runtime == "systemd" {
 				writeError(w, http.StatusBadRequest, "systemd 暂不支持卸载，可单独停止服务")
 				return
 			}
-			if !requireReadyApproval(w, r, st, "deployment.delete", r.URL.Path) {
+			if rec.Runtime != "" && rec.Runtime != "compose" {
+				writeError(w, http.StatusBadRequest, "unsupported runtime")
 				return
 			}
 		}
@@ -1425,6 +1436,52 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 			pkg, _ = pkgformat.ParsePackage(prec.Manifest)
 		}
 
+		// Validate the entire uninstall before requesting or consuming approval.
+		// Use the checked node snapshots when dispatching to avoid switching groups.
+		checked := make(map[string]store.Node)
+		if action == "uninstall" {
+			want := make(map[string]bool)
+			for _, id := range req.NodeIDs {
+				want[strings.TrimSpace(id)] = true
+			}
+			if req.NodeIDs != nil && len(want) != len(targets) {
+				writeError(w, http.StatusBadRequest, "invalid uninstall targets")
+				return
+			}
+			ids := make([]string, 0, len(targets))
+			for _, dn := range targets {
+				node, err := st.GetNode(r.Context(), dn.NodeID)
+				if errors.Is(err, store.ErrNotFound) {
+					writeError(w, http.StatusBadRequest, "missing uninstall target")
+					return
+				}
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "internal error")
+					return
+				}
+				if !mayUninstallNode(requester, rec, node) {
+					writeError(w, http.StatusNotFound, "deployment not found")
+					return
+				}
+				if node.AccessMode == store.AccessModeSSH {
+					if _, _, code, err := resolveSSHConnParams(node, master, req.SSHCredentials[node.ID]); err != nil {
+						writeError(w, code, err.Error())
+						return
+					}
+				} else if _, err := buildAgentLifecycleSteps(rec, dn, pkg, action, req.RemoveVolumes); err != nil {
+					writeError(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				checked[node.ID] = node
+				ids = append(ids, node.ID)
+			}
+			sort.Strings(ids)
+			payload, _ := json.Marshal(uninstallApproval{Action: action, DeploymentID: id, NodeIDs: ids, RemoveVolumes: req.RemoveVolumes})
+			if !requireReadyApproval(w, r, st, "deployment.delete", string(payload)) {
+				return
+			}
+		}
+
 		results := make([]deploymentActionNodeResult, 0, len(targets))
 		failed := 0
 		deploymentDeleted := false
@@ -1432,7 +1489,11 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 
 		for _, dn := range targets {
 			res := deploymentActionNodeResult{NodeID: dn.NodeID}
-			node, nerr := st.GetNode(r.Context(), dn.NodeID)
+			node, ok := checked[dn.NodeID]
+			var nerr error
+			if !ok {
+				node, nerr = st.GetNode(r.Context(), dn.NodeID)
+			}
 			if nerr != nil {
 				res.Status = "unknown"
 				res.Error = "无法获取节点，执行结果未知"

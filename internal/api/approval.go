@@ -79,6 +79,15 @@ func requireReadyApproval(w http.ResponseWriter, r *http.Request, st *store.Stor
 		writeError(w, http.StatusConflict, "approval is not approved")
 		return false
 	}
+	// A signed-off uninstall must still be in both users' current scopes.
+	if isUninstallApproval(operation, payload) {
+		approver, err := st.GetUser(r.Context(), rec.Approver)
+		if err != nil || rec.Requester == rec.Approver || !callerMayApprove(r.Context(), st, approver, rec) {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return false
+		}
+		now = time.Now() // Scope checks may outlast the remaining approval window.
+	}
 	if err := st.ConsumeApproval(r.Context(), id, sess.Username, operation, payload, now); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			fresh, gerr := st.GetApproval(r.Context(), id)
@@ -143,6 +152,10 @@ func createApprovalHandler(st *store.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "unknown operation")
 			return
 		}
+		if isUninstallApproval(body.Operation, body.Payload) && !uninstallAllowed(r.Context(), st, body.Payload, user) {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
 		if !authz.Allows(user.Role, action) || (body.Operation == "instance.restore" && !instancebackup.RestoreAllowed(r.Context(), st, body.Payload, user)) {
 			writeError(w, http.StatusForbidden, "forbidden")
 			return
@@ -192,6 +205,9 @@ func listApprovalsHandler(st *store.Store) http.HandlerFunc {
 		out := make([]approvalView, 0)
 		for _, rec := range rows {
 			if rec.Requester == user.Username {
+				if isUninstallApproval(rec.Operation, rec.Payload) && !uninstallAllowed(r.Context(), st, rec.Payload, user) {
+					continue
+				}
 				if rec.Operation == "instance.restore" && !instancebackup.RestoreAllowed(r.Context(), st, rec.Payload, user) {
 					continue
 				}
@@ -363,7 +379,74 @@ func loadApproval(w http.ResponseWriter, r *http.Request, st *store.Store) (stor
 	return rec, true
 }
 
+// Unlike deleting only the record (a URL path), uninstall binds the exact
+// operation and target set. No SSH credentials are part of this payload.
+type uninstallApproval struct {
+	Action        string   `json:"action"`
+	DeploymentID  string   `json:"deployment_id"`
+	NodeIDs       []string `json:"node_ids"`
+	RemoveVolumes bool     `json:"remove_volumes"`
+}
+
+func isUninstallApproval(operation, payload string) bool {
+	return operation == "deployment.delete" && strings.HasPrefix(strings.TrimSpace(payload), "{")
+}
+
+func mayUninstallNode(user store.User, dep store.DeploymentRecord, node store.Node) bool {
+	return authz.Allows(user.Role, "deployment.apply") && authz.Allows(user.Role, "deployment.delete") &&
+		(user.Role == "admin" || len(user.Scope.Groups) == 0 || node.Group != "") &&
+		authz.ScopeAllows(user.Role, user.Scope, authz.Resource{DeploymentID: dep.ID, Env: dep.Environment, Group: node.Group})
+}
+
+func uninstallAllowed(ctx context.Context, st *store.Store, payload string, users ...store.User) bool {
+	var req uninstallApproval
+	if json.Unmarshal([]byte(payload), &req) != nil || req.Action != "uninstall" || len(req.NodeIDs) == 0 {
+		return false
+	}
+	canonical, _ := json.Marshal(req)
+	if string(canonical) != payload {
+		return false
+	}
+	dep, err := st.GetDeployment(ctx, req.DeploymentID)
+	if err != nil || (dep.Runtime != "" && dep.Runtime != "compose") {
+		return false
+	}
+	// GetUser does not include account expiry.
+	for _, user := range users {
+		expires, err := st.UserExpiresAt(ctx, user.Username)
+		if err != nil || (expires != nil && !expires.After(time.Now())) {
+			return false
+		}
+	}
+	for i, id := range req.NodeIDs {
+		if id == "" || (i > 0 && req.NodeIDs[i-1] >= id) {
+			return false
+		}
+		if _, err := st.GetDeploymentNode(ctx, dep.ID, id); err != nil {
+			return false
+		}
+		node, err := st.GetNode(ctx, id)
+		if err != nil {
+			return false
+		}
+		for _, user := range users {
+			if !mayUninstallNode(user, dep, node) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func callerMayApprove(ctx context.Context, st *store.Store, user store.User, rec store.Approval) bool {
+	if isUninstallApproval(rec.Operation, rec.Payload) {
+		requester, err := st.GetUser(ctx, rec.Requester)
+		return err == nil && uninstallAllowed(ctx, st, rec.Payload, user, requester)
+	}
+	if rec.Operation == "deployment.delete" && strings.HasSuffix(rec.Payload, "/actions") &&
+		strings.Count(strings.TrimPrefix(rec.Payload, "/api/v1/deployments/"), "/") == 1 {
+		return false // Old path-only uninstall requests must be resubmitted.
+	}
 	if rec.Operation == "instance.restore" {
 		requester, err := st.GetUser(ctx, rec.Requester)
 		return err == nil && instancebackup.RestoreAllowed(ctx, st, rec.Payload, user, requester)

@@ -46,7 +46,7 @@ import {
   listNodeInstalledApps,
   notifyError,
   queryMetricsRange,
-  runDeploymentAction,
+  submitDeploymentAction,
   syncDeploymentStatus,
   testSSHNode,
   uninstallNodeAgent,
@@ -1501,21 +1501,32 @@ export default function NodeDetail() {
     runNodeAppOpWithCreds(`${labels[action]}应用 · ${app.instance}`, async (creds) => {
       setAppActionBusy(true)
       try {
-        const res = await runDeploymentAction(app.deployment_id, {
+        const res = await submitDeploymentAction(app.deployment_id, {
           action,
           node_ids: [node.id],
           remove_volumes: removeVolumes,
           ...(creds ? { ssh_credentials: { [node.id]: creds } } : {}),
         })
-        const errItem = (res.data.results ?? []).find((r) => r.error)
-        if (errItem?.error) {
-          messageApi.error(`${labels[action]}失败：${errItem.error}`)
+        if (res.pending) {
+          messageApi.info('卸载待审批，等待另一位有权限的人批准后，请再次确认卸载')
+          return
+        }
+        const result = res.results.length === 1 ? res.results[0] : undefined
+        const title = `${app.instance} ${labels[action]}`
+        if (result?.outcome === 'submitted' && result.task_id) {
+          messageApi.info(<Link to={`/tasks?task_id=${encodeURIComponent(result.task_id)}`}>{title}已提交，查看任务</Link>, 8)
+        } else if (result?.outcome === 'succeeded') {
+          messageApi.success(`${title}成功`)
         } else {
-          messageApi.success(`${app.instance} ${labels[action]}成功`)
+          messageApi.warning(`${title}${result?.outcome === 'failed' ? '失败' : '结果未知'}，请核查任务和实例状态`)
         }
         await loadAll(true)
       } catch (err) {
-        notifyError(messageApi, err, `${labels[action]}应用失败`)
+        if (axios.isAxiosError(err) && err.response && err.response.status < 500) {
+          notifyError(messageApi, err, `${labels[action]}请求被拒绝`)
+        } else {
+          messageApi.warning(`${labels[action]}结果未知，请核查任务和实例状态`)
+        }
       } finally {
         setAppActionBusy(false)
       }
