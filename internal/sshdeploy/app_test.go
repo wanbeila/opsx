@@ -56,6 +56,8 @@ with tempfile.TemporaryDirectory() as temp:
     cid = 'a' * 64
     consumers = [cid]
     others = []
+    peer = dict(Id='d'*64, Pid=345, Status='running', Mounts=others)
+    peer_mounts = [('0:2','/','/')]
     conf = dict(Type='bind', Source=str(config), Destination='/etc/nginx/conf.d/default.conf', RW=False)
     site = dict(Type='bind', Source=str(html), Destination='/usr/share/nginx/html', RW=True)
     container = dict(Id=cid, Image='sha256:'+'b'*64, ImageRef=src['Image'], Project='site',
@@ -68,7 +70,7 @@ with tempfile.TemporaryDirectory() as temp:
         if args[0] == 'inspect':
             if args[-1] == cid:
                 return json.dumps(container)
-            return json.dumps(others)
+            return json.dumps(peer)
         if args[0] == 'ps':
             if any('volume=' in x for x in args):
                 return '\n'.join(consumers)
@@ -131,9 +133,45 @@ with tempfile.TemporaryDirectory() as temp:
             mounts.return_value.append(('0:1',str(base),'/another'))
             rejects()
             mounts.return_value.pop()
-            others.append(dict(Type='bind',Source=str(base.parent)))
+            others.append(dict(Type='bind',Source=str(base.parent),Destination='/srv/site'))
             rejects()
             others.clear()
+            # The other container keeps the original directory mounted even
+            # though Docker's saved source now names a different directory.
+            saved = root / "former"
+            base.rename(saved)
+            others.append(dict(Type='bind',Source=str(saved),Destination='/srv/site'))
+            saved.rename(base)
+            saved.mkdir()
+            host_mounts = mounts.return_value
+            with patch('__main__.mount_table',side_effect=lambda pid='self': peer_mounts if pid==345 else host_mounts):
+                peer_mounts.append(('0:1',str(saved),'/srv/site'))
+                assert probe()==before
+                peer_mounts[-1] = ('0:3',str(base),'/srv/site')
+                assert probe()==before  # Same text on an unrelated filesystem.
+                for actual in (base, base.parent, base/'index.html', config):
+                    peer_mounts[-1] = ('0:1',str(actual),'/srv/site')
+                    rejects()
+                peer_mounts.pop()
+                rejects()  # No matching destination in a running namespace.
+                change(peer, 'Pid', 0)
+                with patch.dict(peer,Pid=0,Status='exited'):
+                    assert probe()==before
+                def inaccessible_peer(pid='self'):
+                    if pid == 345:
+                        raise PermissionError()
+                    return host_mounts
+                with patch('__main__.mount_table',side_effect=inaccessible_peer):
+                    rejects()
+            others.clear()
+            saved.rmdir()
+            # Even a perfectly matching file must not be read if it is a
+            # separate bind mount in the privileged probe's namespace.
+            mounts.return_value.append(('0:1','/external',str(meta)))
+            with patch('__main__.read_fixed',wraps=read_fixed) as reader:
+                rejects()
+                reader.assert_not_called()
+            mounts.return_value.pop()
             old=base.with_name('saved')
             base.rename(old)
             base.mkdir()

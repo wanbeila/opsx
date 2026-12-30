@@ -61,6 +61,7 @@ def overlaps(a, b):
 
 def check_mounts(*paths):
     mounts = mount_table()
+    roots = {}
     for path in paths:
         # No mount on/below a declared root. Walk through independent
         # filesystems (e.g. /data), never a bind alias in the ancestry.
@@ -74,9 +75,11 @@ def check_mounts(*paths):
         # Reject the reverse alias too: a different path bound to this
         # tree or a subtree still exposes the same files to other users.
         physical = os.path.join(root, os.path.relpath(path, point))
+        roots[path] = (device, physical)
         for dev, other, dest in mounts:
             if dev == device and dest != point:
                 check(not overlaps(physical, other))
+    return roots
 
 
 def open_path(path, directory=True, root="/"):
@@ -160,27 +163,53 @@ def site_volume(project, cid, site):
     return name, v["CreatedAt"]
 
 
-def check_exclusive(cid, config, html):
+PEER = ('{"Id":{{json .Id}},"Pid":{{json .State.Pid}},'
+        '"Status":{{json .State.Status}},"Mounts":{{json .Mounts}}}')
+
+
+def check_consumer(peer, roots):
+    targets = set()
+    for mount in peer["Mounts"] or []:
+        if mount["Type"] in ("bind", "volume"):
+            source = os.path.realpath(mount["Source"])
+            check(all(not overlaps(source, path) for path in roots))
+            targets.add(mount["Destination"])
+    if peer["Pid"] == 0:
+        check(peer["Status"] in ("created", "exited", "dead"))
+        return
+
+    # Docker's recorded Source can be stale after a rename. Linux exposes
+    # the current mount root relative to its filesystem in each namespace.
+    check(peer["Pid"] > 0)
+    for dev, root, point in mount_table(peer["Pid"]):
+        targets.discard(point)
+        for device, physical in roots.values():
+            if dev == device:
+                check(not overlaps(root, physical))
+    check(not targets)
+
+
+def check_exclusive(cid, roots):
     ids = docker("ps", "-aq", "--no-trunc").splitlines()
     check(cid in ids and all(re.fullmatch("[a-f0-9]{64}", value) for value in ids))
     ids.remove(cid)
     for i in range(0, len(ids), 64):
         batch = ids[i:i+64]
-        lines = docker("inspect", "--type", "container", "--format",
-                       "{{json .Mounts}}", *batch).splitlines()
+        lines = docker("inspect", "--type", "container", "--format", PEER, *batch).splitlines()
         check(len(lines) == len(batch))
-        for line in lines:
-            for mount in json.loads(line) or []:
-                if mount["Type"] in ("bind", "volume"):
-                    source = os.path.realpath(mount["Source"])
-                    check(not overlaps(source, html) and not overlaps(source, config))
+        for expected, line in zip(batch, lines):
+            peer = json.loads(line)
+            check(peer["Id"] == expected)
+            check_consumer(peer, roots)
 
 
 def inspect_app(src):
     release = src["Dir"]
     project = os.path.basename(release)
     expected = f"OPSX_COMPOSE_PROJECT={project}\nOPSX_COMPOSE_FILE=docker-compose.yml\n"
-    check(read_fixed(release + "/.opsx-compose.env")[0] == expected.encode())
+    metadata = release + "/.opsx-compose.env"
+    check_mounts(metadata)
+    check(read_fixed(metadata)[0] == expected.encode())
     c = project_container(project, src["Image"])
     mounts = {m["Destination"]: m for m in c["Mounts"]}
     config, site = mounts[CONFIG], mounts[SITE]
@@ -196,10 +225,10 @@ def inspect_app(src):
         check(src["Scope"] == "nginx_volume" and site["Type"] == "volume")
         name, created = site_volume(project, c["Id"], site)
     check(not overlaps(html, release) and not overlaps(html, "/var/lib/opsx-app-restores"))
-    check_mounts(conf, html)
+    roots = check_mounts(conf, html)
     for _, _, point in mount_table(c["Pid"]):
         check(not point.startswith(SITE + "/"))
-    check_exclusive(c["Id"], conf, html)
+    check_exclusive(c["Id"], roots)
     try:
         body, conf_id = read_fixed(conf)
         check(hashlib.sha256(body).hexdigest() == src["ConfigSHA256"] and
