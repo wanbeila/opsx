@@ -2080,7 +2080,7 @@ export interface SaveInstanceBackupScheduleRequest {
 export interface InstanceBackupView extends InstanceBackupSource {
   id: string
   schedule_id: string
-  kind: 'metadata' | 'postgres_custom'
+  kind: 'metadata' | 'postgres_custom' | 'mysql_sql'
   dest_kind: string
   size_bytes: number
   path: string

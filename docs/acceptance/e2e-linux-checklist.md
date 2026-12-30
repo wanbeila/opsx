@@ -144,3 +144,63 @@ FROM pg_index WHERE indrelid = 'opsx_probe'::regclass;
 **记录与放行**　每一步记录执行时间和时区、OPSX 构建版本、数据库版本、部署与节点 ID、备份与保护副本 ID、归档 SHA-256、审批结果、摘要 A/B、实际结果和失败原因。未执行项写明原因，记录中不保留地址、凭据或业务行。六步均有实测证据且通过后才放行。原生工具演练与模拟接口测试只作对照。
 
 **中止与回退**　若出现结果不一致、错误成功提示或越权写入，停止扩大范围，保留归档和审计，修复后重测。回退时停用新调度，保留实例归档，使用旧二进制和迁移前的控制面副本，禁止旧版本直接处理新格式。未通过验收不切换连接。
+
+---
+
+## 7. 场景七 · MySQL 8.0 实例备份与新库恢复（M2）
+
+与场景六分开执行。先备份迁移前的控制面，主密钥分开保管。使用独立测试控制面、两个操作账号、专用 SSH 凭据和一个临时 MySQL 容器。仅用合成数据，禁止并发 DDL。对象范围、访问权限及异常处置见[运维手册 §5.4](../operations/production-deployment-guide.md#54-mysql-80-实例备份与新库恢复仅限合成数据演练)。
+
+| 顺序 | 操作 | 通过标准 |
+|---|---|---|
+| 1 | 记录测试机 CPU、内存、磁盘余量、监听和原 Agent 状态。平台登记 SSH 并核对指纹，完成包脚本审批，部署内置 `mysql-8.0.40-1` 单节点 Compose 实例 | 台账、镜像、实际版本、`mysql` 服务和 `/var/lib/mysql` 绑定挂载一致。仅监听回环地址，原服务正常 |
+| 2 | 按下方方法建表，事务提交样本，另插入一行后回滚，记录有序摘要 A | 源表和视图各有 100 行、20 个 NULL，中文、emoji、二进制、主键和唯一索引符合预期，回滚行不存在 |
+| 3 | 页面新建计划，间隔 1 分钟，保留至少 3 份。立即备份，再等待一次真实调度。刷新并逐份校验。调长间隔后在源库提交第 101 行，记录摘要 B | 两份均为 `mysql_sql`，分别记录 ID、时间、来源、大小和 SHA-256，核对文件权限及磁盘摘要。B 与 A 不同 |
+| 4 | 用首份归档申请「恢复到新库」。第二账号核对部署、节点、归档 ID、摘要和目标后批准，申请人确认执行。再单独修改源表第 1 行 | 批准前无新库。恢复后新库 100 行、摘要 A，源库 101 行、摘要 B。逐项核对列、索引和视图。源库修改后，新库视图仍返回原值，仅依赖新库基表 |
+| 5 | 分别执行下列故障与隔离测试，每项只改变一个条件 | 对应拒绝或报错可复核，无误报成功、越权写入或可用副本丢失。逐次核对已有库、临时账号和残留新库 |
+| 6 | 核对任务、审批、审计和响应，验证审计链。清理本次临时计划、容器、账号、文件和监听，再核对测试机状态 | 不含密码、私钥、归档正文或业务行。原 Agent、SSH 配置、服务和数据不变 |
+
+### 合成数据和有序摘要
+
+仅在空的演练业务库内，用容器自带的 `mysql` 客户端执行。凭据通过受限配置提供，避免出现在参数和日志中。以下脚本将 DDL 放在事务外。
+
+```sql
+SET NAMES utf8mb4;
+CREATE TABLE opsx_probe (
+  id INT PRIMARY KEY,
+  label VARCHAR(64) NOT NULL,
+  note VARCHAR(64),
+  payload VARBINARY(8) NOT NULL,
+  UNIQUE KEY uq_label (label)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE VIEW opsx_probe_v AS SELECT id, label, note, payload FROM opsx_probe;
+START TRANSACTION;
+INSERT INTO opsx_probe (id, label, note, payload)
+WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<100)
+SELECT i, CONCAT('样本🌱', i), IF(MOD(i,5)=0, NULL, '中文'), UNHEX(LPAD(HEX(i),8,'0')) FROM seq;
+COMMIT;
+START TRANSACTION;
+INSERT INTO opsx_probe VALUES (102, '回滚', NULL, X'00FF');
+ROLLBACK;
+```
+
+步骤 2、3、4 分别在对应库执行下列查询，再把表名换成 `opsx_probe_v` 复核。摘要按主键排序，统一将二进制字段转为十六进制。确认查询无截断警告。步骤 3 只在源库提交一次 `INSERT INTO opsx_probe VALUES (101, '新增', '中文', X'00FF');`。步骤 4 核对 A/B 后仅在源库提交 `UPDATE opsx_probe SET label='源库已变更' WHERE id=1;`。
+
+```sql
+SET NAMES utf8mb4;
+SET SESSION group_concat_max_len=16384;
+SELECT DATABASE(), COUNT(*), SUM(note IS NULL), SUM(id=102),
+       SHA2(GROUP_CONCAT(SHA2(JSON_ARRAY(id,label,note,HEX(payload)),256) ORDER BY id),256)
+FROM opsx_probe;
+SHOW WARNINGS;
+```
+
+在 `information_schema` 中按库核对 `COLUMNS` 的顺序、类型、可空性、默认值及字符集，`STATISTICS` 的索引名、唯一性与列顺序，`VIEW_TABLE_USAGE` 的依赖库和表。检查 `VIEWS` 中新库视图为 `INVOKER`。随机 `DEFINER` 元数据可能保留，另查临时账号确已删除。
+
+### 故障与隔离
+
+- **保留与来源**　独立计划保留 1 份，恢复期间核对选中归档和保护副本均完整。删除计划后仍可按归档原来源校验和申请恢复。更换同名部署、容器镜像或挂载不能将历史归档导入其他实例。
+- **导出与保护**　分别加入 MyISAM 表、跨库视图，模拟未就绪、凭据失效、断连、受限测试卷写满。失败不能产生成功记录或轮转上个可用副本。截断独立测试归档后校验和恢复均须失败。保护性备份失败或来源复核失败时不得建库。
+- **授权与导入**　分别验证越权、过期、改名、审批重放和已有目标均被拒绝。对含下划线的目标和相似库名，核对导入账号仅有目标库逐对象授权，相似库拒绝写入且内容不变。模拟导入失败，检查审计及错误提示，按完整账号名核查 `opsx_i_`、`opsx_v_` 和可能残留的新库。保留现场，确认归属并获准后才清理。
+
+**记录与放行**　沿用场景六的证据、停调度和回退要求。注明每项为真机、替身测试或未执行，分开记录失败及修复后复测结果。不得记录测试机地址、凭据、归档正文或行内容。六步实测全部通过前不切换业务连接。

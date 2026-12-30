@@ -47,6 +47,17 @@ interface ScheduleFormValues {
   same_disk_ack: boolean
 }
 
+function packageEngine(id: string) {
+  if (id === 'mysql-8.0.40-1') return 'MySQL 8.0'
+  if (id === 'postgres-16.6.0-1') return 'PostgreSQL 16'
+  return id || '未知引擎'
+}
+
+function archiveEngine(kind: InstanceBackupView['kind']) {
+  if (kind === 'mysql_sql') return 'MySQL'
+  if (kind === 'postgres_custom') return 'PostgreSQL'
+}
+
 function formatEvery(seconds: number): string {
   if (seconds >= 86400 && seconds % 86400 === 0) return `每 ${seconds / 86400} 天`
   if (seconds >= 3600 && seconds % 3600 === 0) return `每 ${seconds / 3600} 小时`
@@ -86,8 +97,12 @@ function RestoreModal({ backup, initial, onClose, onSuccess }: RestoreProps) {
   const [pending, setPending] = useState(initial?.approvalId ?? '')
   const [failure, setFailure] = useState('')
   const [busy, setBusy] = useState(false)
-  const valid = /^[a-z][a-z0-9_]{0,62}$/.test(target) &&
-    ![backup.database, 'postgres', 'template0', 'template1'].includes(target)
+  const mysql = backup.kind === 'mysql_sql'
+  const valid = mysql
+    ? /^[a-z][a-z0-9_]{0,63}$/.test(target) &&
+      ![backup.database.toLowerCase(), 'mysql', 'sys', 'performance_schema', 'information_schema'].includes(target)
+    : /^[a-z][a-z0-9_]{0,62}$/.test(target) &&
+      ![backup.database, 'postgres', 'template0', 'template1'].includes(target)
 
   const submit = async () => {
     if (!valid || busy) return
@@ -128,7 +143,7 @@ function RestoreModal({ backup, initial, onClose, onSuccess }: RestoreProps) {
       onOk={() => void submit()}
     >
       <Typography.Paragraph>
-        备份 <Typography.Text code>{backup.id}</Typography.Text><br />
+        {archiveEngine(backup.kind)} 备份 <Typography.Text code>{backup.id}</Typography.Text><br />
         部署 {backup.deployment_id} · 节点 {backup.node_id} · 源库 <strong>{backup.database}</strong>
       </Typography.Paragraph>
       <Form layout="vertical">
@@ -136,7 +151,7 @@ function RestoreModal({ backup, initial, onClose, onSuccess }: RestoreProps) {
           label="新库名"
           htmlFor="target_database"
           validateStatus={target && !valid ? 'error' : undefined}
-          extra="使用小写字母开头，限小写字母、数字和下划线，最多 63 个字符。不能使用源库名或系统库名。"
+          extra={`使用小写字母开头，限小写字母、数字和下划线，最多 ${mysql ? 64 : 63} 个字符。不能使用源库名${mysql ? '（忽略大小写）' : ''}或系统库名。`}
         >
           <Input
             id="target_database"
@@ -156,7 +171,9 @@ function RestoreModal({ backup, initial, onClose, onSuccess }: RestoreProps) {
           type="warning"
           showIcon
           message="仅在原实例创建新库，已有库不会被覆盖"
-          description="执行前自动为源库创建保护性备份，失败即停止。请确认归档包含用户表等对象。"
+          description={mysql
+            ? '执行前自动为源库创建保护性备份，失败即停止。视图按 SQL SECURITY INVOKER 重建，调用者需有新库基表的读取权限。'
+            : '执行前自动为源库创建保护性备份，失败即停止。请确认归档包含用户表等对象。'}
         />
         {pending && (
           <Alert
@@ -166,7 +183,16 @@ function RestoreModal({ backup, initial, onClose, onSuccess }: RestoreProps) {
             description={`申请 ID 为 ${pending}。请另一人在「审批与审计 → 操作审批」核对目标并批准，再点击「确认执行恢复」。修改新库名需重新申请。`}
           />
         )}
-        {failure && <Alert type="error" showIcon message={failure} description="重试前请核查审计记录和是否残留新库，避免重复建库。" />}
+        {failure && (
+          <Alert
+            type="error"
+            showIcon
+            message={failure}
+            description={mysql
+              ? '请先停止重试，核查审计记录。系统不会自动删除残留新库，请 DBA 检查新库和本次临时账号（opsx_i_、opsx_v_）是否残留。'
+              : '重试前请核查审计记录和是否残留新库，避免重复建库。'}
+          />
+        )}
       </Space>
     </Modal>
   )
@@ -298,10 +324,13 @@ export default function InstanceBackups() {
     try {
       const res = await runInstanceBackupSchedule(id)
       const { backup } = res.data
-      if (backup.kind === 'postgres_custom') {
-        messageApi.success(`PostgreSQL 备份完成（${backup.id}）`)
-      } else {
+      const engine = archiveEngine(backup.kind)
+      if (engine) {
+        messageApi.success(`${engine} 备份完成（${backup.id}）`)
+      } else if (backup.kind === 'metadata') {
         messageApi.info('已保存部署元数据，未备份业务数据')
+      } else {
+        messageApi.error('未知归档类型，请核对备份记录')
       }
       void loadBackups(scheduleFilter)
     } catch (err) {
@@ -344,7 +373,7 @@ export default function InstanceBackups() {
       width: 230,
       render: (_, sch) => sch.deployment_id ? (
         <div>
-          <strong>{sch.database}</strong> · {sch.node_id}
+          <Tag>{packageEngine(sch.package_id)}</Tag><strong>{sch.database}</strong> · {sch.node_id}
           <div>{sch.deployment_id}</div>
         </div>
       ) : <span>{sch.deployment} <Tag color="warning">需编辑确认来源</Tag></span>,
@@ -434,8 +463,12 @@ export default function InstanceBackups() {
       title: '归档类型',
       dataIndex: 'kind',
       width: 140,
-      render: (kind: InstanceBackupView['kind']) =>
-        kind === 'postgres_custom' ? <Tag color="blue">PostgreSQL 数据</Tag> : <Tag>部署元数据</Tag>,
+      render: (kind: InstanceBackupView['kind']) => {
+        const engine = archiveEngine(kind)
+        return engine
+          ? <Tag color={kind === 'mysql_sql' ? 'cyan' : 'blue'}>{engine} 数据</Tag>
+          : <Tag>{kind === 'metadata' ? '部署元数据' : '未知类型'}</Tag>
+      },
     },
     {
       title: '源库 / 节点 / 部署',
@@ -463,7 +496,7 @@ export default function InstanceBackups() {
       render: (p: string, b) => (
         <Tooltip title={p}>
           <span>
-            <Tag>{b.dest_kind === 's3' ? 'S3' : b.kind === 'postgres_custom' ? '控制面本地' : b.dest_kind === 'local' ? '本地/NFS' : '未知'}</Tag>
+            <Tag>{b.dest_kind === 's3' ? 'S3' : archiveEngine(b.kind) ? '控制面本地' : b.dest_kind === 'local' ? '本地/NFS' : '未知'}</Tag>
             <Typography.Text code style={{ fontSize: 12 }}>
               {p}
             </Typography.Text>
@@ -511,7 +544,7 @@ export default function InstanceBackups() {
           >
             校验完整性
           </Button>
-          {canApply && b.kind === 'postgres_custom' && (
+          {canApply && archiveEngine(b.kind) && (
             <Button
               type="link"
               size="small"
@@ -560,7 +593,7 @@ export default function InstanceBackups() {
       <Alert
         type="warning"
         showIcon
-        message="PostgreSQL 归档保存在控制面本地，未加密，仅用于合成数据演练"
+        message="PostgreSQL 和 MySQL 归档保存在控制面本地，未加密，仅用于合成数据演练"
         description="部署元数据仅记录部署配置，不含业务数据，可校验文件完整性，无法用于业务恢复。"
         style={{ marginBottom: 16 }}
       />
@@ -640,7 +673,7 @@ export default function InstanceBackups() {
           <Form.Item
             name="deployment"
             label="关联部署"
-            extra="仅支持运行中的内置 PostgreSQL 16 单节点 Compose 实例。需托管 SSH 凭据并确认主机指纹。"
+            extra="仅支持运行中的内置 PostgreSQL 16 和 MySQL 8.0 单节点 Compose 实例。需托管 SSH 凭据并确认主机指纹。MySQL 仅支持 InnoDB 基表和依赖同库基表的普通视图，演练期间禁止并发 DDL。"
             rules={[
               { required: true, message: '请选择部署' },
               { validator: (_, id) => !id || sources.some((d) => d.deployment_id === id)
@@ -650,11 +683,11 @@ export default function InstanceBackups() {
             <Select
               showSearch
               optionFilterProp="label"
-              placeholder="选择要备份的 PostgreSQL 实例"
+              placeholder="选择要备份的数据库实例"
               notFoundContent="没有符合条件的实例"
               options={sources.map((d) => ({
                 value: d.deployment_id,
-                label: `${d.name} · ${d.database} · ${d.node_id} (${d.deployment_id})`,
+                label: `${packageEngine(d.package_id)} · ${d.name} · ${d.database} · ${d.node_id} (${d.deployment_id})`,
               }))}
             />
           </Form.Item>
