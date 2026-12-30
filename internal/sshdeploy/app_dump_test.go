@@ -212,7 +212,7 @@ func (appShortWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
 func TestAppDumpInterrupted(t *testing.T) {
 	sum := strings.Repeat("a", 64)
 	src := AppSource{DeploymentID: "d", Dir: "/srv/apps/site", DataDir: "/data/opsx-sites/site", Image: "nginx:1.27-alpine", Scope: apparchive.ScopeBind, ConfigSHA256: sum, Fingerprint: sum}
-	for _, tc := range []string{"success", "exit", "stderr", "cancel", "disconnect", "short", "disk", "truncated", "missing"} {
+	for _, tc := range []string{"success", "exit", "stderr", "cancel", "disconnect", "short", "disk", "truncated", "missing", "closed", "sudo", "invalid", "canceled-before-setup"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -244,6 +244,15 @@ func TestAppDumpInterrupted(t *testing.T) {
 				out = redisFullDisk{}
 			case "missing":
 				source.Fingerprint = ""
+			case "closed":
+				require.NoError(t, c.Close())
+			case "sudo":
+				c.password = ""
+			case "invalid":
+				c = nil
+			case "canceled-before-setup":
+				cancel()
+				c = nil
 			}
 			err := c.DumpApp(ctx, source, out)
 			if tc == "success" {
@@ -255,8 +264,12 @@ func TestAppDumpInterrupted(t *testing.T) {
 			if tc == "missing" {
 				require.Empty(t, srv.recordedCalls())
 			}
-			if tc == "cancel" {
+			switch tc {
+			case "cancel", "canceled-before-setup":
 				require.ErrorIs(t, err, context.Canceled)
+			case "closed", "sudo", "invalid":
+				require.EqualError(t, err, "Nginx 传输准备失败，请检查 SSH 连接和 sudo 权限")
+				require.Empty(t, buf.Bytes())
 			}
 			require.Error(t, err)
 			require.NotContains(t, err.Error(), "private")

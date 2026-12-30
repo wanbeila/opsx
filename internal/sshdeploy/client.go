@@ -451,8 +451,17 @@ func (d *streamDiagnostic) Write(p []byte) (int, error) {
 }
 
 func (c *Client) runPrivStreamChecked(ctx context.Context, cmd string, in io.Reader, out io.Writer, engine streamEngine) error {
+	setupError := func(err error) error {
+		if engine != streamApp {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("Nginx 传输准备失败，请检查 SSH 连接和 sudo 权限")
+	}
 	if c == nil || c.ssh == nil || out == nil {
-		return errors.New("sshdeploy: invalid stream")
+		return setupError(errors.New("sshdeploy: invalid stream"))
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -467,7 +476,7 @@ func (c *Client) runPrivStreamChecked(ctx context.Context, cmd string, in io.Rea
 		} else if ctx.Err() != nil {
 			return ctx.Err()
 		} else if c.password == "" || strings.ContainsAny(c.password, "\r\n") {
-			return errors.New("sshdeploy: passwordless sudo required")
+			return setupError(errors.New("sshdeploy: passwordless sudo required"))
 		} else {
 			cmd = "sudo -k -S -p '' sh -c " + shellQuote(cmd)
 			if in == nil {
@@ -481,20 +490,20 @@ func (c *Client) runPrivStreamChecked(ctx context.Context, cmd string, in io.Rea
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errors.New("sshdeploy: cannot open stream")
+		return setupError(errors.New("sshdeploy: cannot open stream"))
 	}
 	defer sess.Close()
 	var diagnostic streamDiagnostic
 	sess.Stderr = &diagnostic
 	stdin, err := sess.StdinPipe()
 	if err != nil {
-		return err
+		return setupError(err)
 	}
 	// Copy synchronously so a failed destination closes the channel immediately
 	// instead of waiting for a pg_dump blocked on the SSH window.
 	stdout, err := sess.StdoutPipe()
 	if err != nil {
-		return err
+		return setupError(err)
 	}
 	if err = sess.Start(cmd); err == nil {
 		// Join the input copier explicitly: Session.Stdin can still be
