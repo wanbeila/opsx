@@ -547,6 +547,27 @@ for (const result of [appResult, volumeResult]) {
 
 const appApproved = { status: 202, json: { ...approved.json, operation: 'instance.restore' } }
 
+for (const [reason, response] of [
+  ['缺少审批 ID', { status: 202, json: { ...appApproved.json, id: undefined } }],
+  ['审批操作不符', { status: 202, json: { ...appApproved.json, operation: 'instance.deploy' } }],
+  ['申请阶段提前返回 200', { status: 200, json: volumeResult }],
+] as const) {
+  test(`Nginx ${reason}时不进入执行或成功状态`, async ({ page }) => {
+    const approvals: (string | undefined)[] = []
+    await page.route(appRestoreURL, route => {
+      approvals.push(route.request().headers()['x-approval-id'])
+      return route.fulfill(response)
+    })
+    const dialog = await openRestore(page, volumeBackup.id)
+    await dialog.getByLabel('隔离副本短名').fill('demo-a')
+    await dialog.getByRole('button', { name: '申请恢复' }).click()
+    await expect(dialog).toContainText('未确认恢复结果')
+    await expect(dialog.getByRole('button', { name: '确认执行恢复' })).toHaveCount(0)
+    await expect(page.getByText(/恢复成功/)).toHaveCount(0)
+    expect(approvals).toEqual([undefined])
+  })
+}
+
 async function startAppRestore(page: Page) {
   const dialog = await openRestore(page, volumeBackup.id)
   await dialog.getByLabel('隔离副本短名').fill('demo-a')
