@@ -106,7 +106,7 @@ upload=$("${ssh_cmd[@]}" -T "$host" 'umask 077; mktemp /tmp/opsx.XXXXXXXXXXXX' <
 [[ $upload =~ ^/tmp/opsx\.[a-zA-Z0-9]{12}$ ]] || { upload=; die '远端临时路径异常'; }
 "${ssh_cmd[@]}" -T "$host" "cat > '$upload'" < "$work/opsx"
 echo "主机 $host · $kind · 本地构建 $commit · SHA-256 $sha"
-echo "断线后查询：$0 $host ${port:+-p $port} --status"
+echo "断线后查询：$0 $host ${port:+-p $port }--status"
 remote apply "$task" "$listen" "$advertise" "$plan" "$history" "$commit" "$sha" "$size" "$upload"
 if [[ $kind == install && ($listen == - || $listen == 127.0.0.1:8443) ]]; then
   echo "ssh ${port:+-p $port }-L 127.0.0.1:18443:127.0.0.1:8443 $host"

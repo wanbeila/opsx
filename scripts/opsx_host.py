@@ -154,7 +154,7 @@ def latest():
     if os.path.lexists(LATEST):
         task = read(LATEST)
         return read(job_dir(task) / "task.json")
-    require(not os.path.lexists(SITE), "维护记录不完整")
+    require(not os.path.lexists(SITE) and not any(ROOT.glob("*/task.json")), "维护记录不完整")
     return None
 
 
@@ -316,7 +316,7 @@ def no_other_server(except_pid="0"):
         except (FileNotFoundError, ProcessLookupError):
             continue
         if len(args) > 1 and args[0].split(b"/")[-1] == b"opsx":
-            require(args[1] != b"server", "发现其他控制面进程")
+            require(args[1] == b"version", "发现其他控制面进程或 CLI 操作")
 
 
 def space(path, need):
@@ -334,7 +334,8 @@ def preview(task, listen, advertise):
     previous = latest()
     repair = task != "-"
     if repair:
-        require(previous and previous["id"] == task and previous["phase"] in
+        require(previous and "cfg" in previous and "ca" in previous
+                and previous["id"] == task and previous["phase"] in
                 ("replacing", "starting", "verifying", "repairing", "failed"),
                 "仅能接续原任务的程序切换故障")
     elif previous:
@@ -350,6 +351,10 @@ def preview(task, listen, advertise):
         for path in (BIN, UNIT, ENV.parent, DATA, Path("/etc/opsx/master.key"),
                      ROOT.parent / "opsx.db", DROP.parent):
             require(not os.path.lexists(path), f"存在部分安装痕迹 {path}")
+            parent = path.parent
+            while not os.path.lexists(parent):
+                parent = parent.parent
+            trusted(parent, True)
         no_other_server()
         listen = DEFAULT if listen == "-" else listen
         advertise = DEFAULT if advertise == "-" else advertise
@@ -369,6 +374,8 @@ def preview(task, listen, advertise):
             site = read(SITE)
             require(site["channel"] == "development", "正式站点拒绝本地构建")
             require(site["ca"] == identity["ca"] and site["data"] == str(data), "站点身份或数据目录漂移")
+            require(re.fullmatch("[0-9a-f]{40}", site["commit"]) and site["version"],
+                    "渠道记录缺少有效版本或提交")
             require(repair or site["sha"] == sha, "在用程序摘要与渠道记录不符")
             plan.update(kind="update", current=site["commit"], version=site["version"])
         else:
@@ -639,6 +646,7 @@ def execute(req, stage):
         elif job["phase"] == "stopping" and not repair:
             # Only this live executor can prove it never attempted a rename.
             stopped(job, plan["old"])
+            inspect(candidate, req)
             phase(job, "restarting_old")
             unprotect(task)
             run("systemctl", "start", "opsx")
@@ -660,8 +668,11 @@ def status(task):
         return
     folder = job_dir(job["id"])
     print("任务", job["id"], job["phase"], job["version"], job["commit"])
-    print("目标", job["sha"], "控制面 PID", service()["MainPID"],
-          "启动保护", os.path.lexists(BLOCK))
+    info = service()
+    pid = info["MainPID"]
+    print("目标", job["sha"], "控制面 PID", pid, "启动保护", os.path.lexists(BLOCK))
+    if int(pid):
+        print("进程", digest(Path("/proc") / pid / "exe"))
     state = properties("opsx-deploy-" + job["id"] + ".service", ["ActiveState"])["ActiveState"]
     print("执行单元", state)
     if BIN.exists():
@@ -676,15 +687,18 @@ def status(task):
         print("重建反向隧道并核对回连后执行 --reconcile", job["id"])
     elif job["phase"] == "done":
         cfg = job["cfg"]
-        print("控制面已就绪 https://" + cfg["advertise"].split(",")[0], "CA", job["ca"], "TLS", job["leaf"])
-        if job["kind"] == "install" and not site_data(Path(cfg["data-dir"]))[0]["initialized"]:
+        print("本次验收通过 https://" + cfg["advertise"].split(",")[0], "CA", job["ca"], "TLS", job["leaf"])
+        if (job["kind"] == "install" and info["ActiveState"] == "active"
+                and job["id"] == read(LATEST) and not site_data(Path(cfg["data-dir"]))[0]["initialized"]):
             print("核对 TLS 指纹后在 SSH 终端生成一次性令牌，访问 /init：")
             print(f"sudo env -u OPSX_META_DSN -u OPSX_MASTER_KEY {BIN} init-token --data-dir {cfg['data-dir']}")
             print("初始化后在未占用的路径导出加密托管文件：")
             print(f"sudo env -u OPSX_MASTER_KEY {BIN} key-export --master-key-file {cfg['master-key-file']} "
                   "--output /root/opsx-master-key-custody.enc")
     elif state not in ("active", "activating") and job["phase"] in ("failed", "replacing", "starting", "verifying", "repairing"):
-        print("请核对现场，禁止直接回退或覆盖数据库。向前修复 --repair", job["id"])
+        print("请核对现场，禁止直接回退或覆盖数据库。")
+        if "cfg" in job and "ca" in job:
+            print("已确认的程序切换故障可向前修复 --repair", job["id"])
     return job
 
 
@@ -704,6 +718,7 @@ def reconcile(task, operator):
         job["operator"] = operator
         finish(job)
         status(task)
+        require(job["phase"] == "done", "节点尚未全部回连")
 
 
 def apply(task, listen, advertise, expected, history, commit, sha, size, upload):
@@ -718,6 +733,8 @@ def apply(task, listen, advertise, expected, history, commit, sha, size, upload)
     if history == "unknown":
         confirm("无法确定 Git 先后关系，请核实来源，输入 yes 确认无降级")
     if kind == "update" and sha == plan["old"]:
+        with locked():
+            require(preview(*args) == plan, "主机状态已变更")
         print("已是目标版本，服务健康，不备份、不重启")
         return
     if kind != "install":
@@ -741,7 +758,8 @@ def apply(task, listen, advertise, expected, history, commit, sha, size, upload)
             if req["unknown"]:
                 confirm("上述 Agent 版本未知，已核实兼容风险，输入 yes 继续")
             if kind == "adopt" and sha == plan["old"]:
-                raise Refused("旧站点已是目标制品，无需重启")
+                print("已是目标版本，不重启，未变更渠道记录")
+                return
             save(stage / "request.json", req)
             atomic(stage / "worker.py", SOURCE)
         print("任务", task, "请用 --status", task, "查询", flush=True)

@@ -83,7 +83,7 @@ func NewServerCommand() *cobra.Command {
 			if cmd.Name() == "maintenance" || cmd.Name() == "version" {
 				return nil
 			}
-			if _, err := os.Lstat("/etc/opsx/maintenance.block"); !errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Lstat("/etc/opsx/maintenance.block"); err == nil || (os.Geteuid() == 0 && !errors.Is(err, os.ErrNotExist)) {
 				return errors.New("控制面维护保护中，请先通过 scripts/deploy.sh HOST --status 核对任务")
 			}
 			return nil
@@ -750,6 +750,9 @@ func newInitTokenCommand() *cobra.Command {
 		Use:   "init-token",
 		Short: "生成一次性初始化令牌",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := verifyManagedInit(cmd.Context(), dataDir); err != nil {
+				return err
+			}
 			st, err := openStore(dataDir)
 			if err != nil {
 				return err
