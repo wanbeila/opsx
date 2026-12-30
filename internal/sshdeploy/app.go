@@ -94,6 +94,8 @@ func appExit(code int) error {
 		return errors.New("Nginx 配置已变更，请核对内置模板与配置绑定")
 	case 83:
 		return errors.New("Nginx 站点扫描失败，请检查静态内容、权限、大小限制及并发写入")
+	case 84:
+		return errors.New("Nginx 恢复失败，请检查来源、归档、目标占用、权限、空间及回读结果")
 	default:
 		return errors.New("Nginx 来源探测失败，请核对 Docker 容器、镜像及挂载")
 	}

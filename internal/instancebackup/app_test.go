@@ -193,3 +193,22 @@ func TestAppKeepLastGood(t *testing.T) {
 	require.Len(t, list, 1)
 	require.Equal(t, first.ID, list[0].ID)
 }
+
+func TestAppRestoreTarget(t *testing.T) {
+	for _, tc := range []struct{ scope, target, volume string }{
+		{apparchive.ScopeBind, "a", ""},
+		{apparchive.ScopeVolume, "demo-a", "opsx-app-restore-demo-a"},
+		{apparchive.ScopeBind, "a1234567890123456789012345678901", ""},
+	} {
+		dir, vol, err := AppRestoreTarget(tc.scope, tc.target)
+		require.NoError(t, err)
+		require.Equal(t, "/var/lib/opsx-app-restores/"+tc.target, dir)
+		require.Equal(t, tc.volume, vol)
+	}
+	for _, target := range []string{"", "../demo-a", "a/b", "A", "1a", " a", "a\n", "a_b", "a12345678901234567890123456789012"} {
+		_, _, err := AppRestoreTarget(apparchive.ScopeBind, target)
+		require.Error(t, err)
+	}
+	_, _, err := AppRestoreTarget("unknown", "demo-a")
+	require.Error(t, err)
+}

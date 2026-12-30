@@ -230,8 +230,9 @@ def check_consumer(peer, roots):
 
 def check_exclusive(cid, roots):
     ids = docker("ps", "-aq", "--no-trunc").splitlines()
-    check(cid in ids and all(re.fullmatch("[a-f0-9]{64}", value) for value in ids))
-    ids.remove(cid)
+    check(all(re.fullmatch("[a-f0-9]{64}", value) for value in ids))
+    if cid is not None:  # A restore target must be unused even by the source.
+        ids.remove(cid)
     for i in range(0, len(ids), 64):
         batch = ids[i:i+64]
         lines = docker("inspect", "--type", "container", "--format", PEER, *batch).splitlines()
