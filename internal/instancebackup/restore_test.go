@@ -423,7 +423,7 @@ func TestBackupSourceSurvivesScheduleEditAndDelete(t *testing.T) {
 	original := Backup{
 		ID: "b1", ScheduleID: "s1", Path: "/original/pg", SHA256: "abc", CreatedAt: time.UnixMilli(123).UTC(),
 		Kind: "postgres_custom", DeploymentID: "dep", NodeID: "n1", PackageID: "pg16",
-		Database: "app", DestKind: "local", SizeBytes: 321,
+		Database: "app", DestKind: "local", SizeBytes: 321, StorageFormat: StoragePlainV0,
 	}
 	require.NoError(t, svc.insertBackup(ctx, original))
 	sch.Deployment = "new"
@@ -495,7 +495,7 @@ func TestVerifyFailureUnknownRemoteDestination(t *testing.T) {
 	sch := Schedule{ID: "s1", Deployment: "other", Every: time.Hour, Keep: 1, Dest: Dest{Kind: "s3", Endpoint: srv.URL, Path: "bucket"}}
 	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
 	for _, kind := range []string{"", "s3"} {
-		b := Backup{ID: "old" + kind, ScheduleID: sch.ID, Kind: KindMetadata, DestKind: kind, Path: "bucket/old"}
+		b := Backup{ID: "old" + kind, ScheduleID: sch.ID, Kind: KindMetadata, DestKind: kind, Path: "bucket/old", StorageFormat: StoragePlainV0}
 		require.NoError(t, svc.insertBackup(ctx, b))
 		require.Error(t, svc.Verify(ctx, b.ID))
 	}

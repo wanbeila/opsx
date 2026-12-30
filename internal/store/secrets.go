@@ -23,13 +23,24 @@ import (
 	"time"
 )
 
-// HasSealedData reports whether the secrets table contains any rows.
+// HasSealedData guards master key creation for both secrets and archives.
 func (s *Store) HasSealedData(ctx context.Context) (bool, error) {
-	var n int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM secrets`).Scan(&n); err != nil {
+	var sealed bool
+	var version int
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM secrets),
+		COALESCE(MAX(version), 0) FROM schema_version`).Scan(&sealed, &version); err != nil {
 		return false, fmt.Errorf("store: has sealed data: %w", err)
 	}
-	return n > 0, nil
+	// Read-only tools can open a database before the archive columns exist.
+	if sealed || version < 45 {
+		return sealed, nil
+	}
+	// A partial or unfamiliar record must not authorize a replacement key.
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM instance_backups
+		WHERE storage_format <> 'plain_v0' OR wrapped_keyset <> '' OR stored_bytes <> 0 OR stored_sha256 <> '')`).Scan(&sealed); err != nil {
+		return false, fmt.Errorf("store: check sealed archives: %w", err)
+	}
+	return sealed, nil
 }
 
 // PutSecret inserts or replaces the sealed blob stored under name.

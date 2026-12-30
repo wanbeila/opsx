@@ -67,6 +67,9 @@ const (
 	KindMySQLSQL       = "mysql_sql"
 	KindRedisRDB       = "redis_rdb"
 	KindAppTar         = "app_tar"
+
+	StoragePlainV0  = "plain_v0"
+	StorageSealedV1 = "sealed_v1"
 )
 
 // IsDataKind reports whether the archive format contains instance data.
@@ -89,6 +92,35 @@ type Backup struct {
 	Path           string
 	SHA256         string
 	CreatedAt      time.Time
+	StorageFormat  string
+	StoredSHA256   string
+	StoredBytes    int64
+	wrappedKeyset  string
+}
+
+// storageStats identifies the bytes on disk. Legacy records have only
+// the native size and digest, and must have no encryption fields.
+func (b Backup) storageStats() (int64, string, error) {
+	switch b.StorageFormat {
+	case StoragePlainV0:
+		if b.StoredBytes == 0 && b.StoredSHA256 == "" && b.wrappedKeyset == "" {
+			return b.SizeBytes, b.SHA256, nil
+		}
+	case StorageSealedV1:
+		if IsDataKind(b.Kind) && b.SizeBytes > 0 && validSHA256(b.SHA256) &&
+			b.StoredBytes > 0 && validSHA256(b.StoredSHA256) && strings.TrimSpace(b.wrappedKeyset) != "" {
+			return b.StoredBytes, b.StoredSHA256, nil
+		}
+	}
+	return 0, "", errors.New("备份存储格式未知或记录不完整")
+}
+
+func validSHA256(digest string) bool {
+	if len(digest) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(digest)
+	return err == nil
 }
 
 // Options supplies the package lookup and the writer that produces an
@@ -366,7 +398,7 @@ func (s *Service) runSchedule(ctx context.Context, sch Schedule, now time.Time, 
 	}
 	b := Backup{
 		ID: id, ScheduleID: sch.ID, Path: path, SHA256: got, CreatedAt: now.UTC(),
-		Kind: KindMetadata, DestKind: sch.Dest.Kind, SizeBytes: int64(len(data)),
+		Kind: KindMetadata, DestKind: sch.Dest.Kind, SizeBytes: int64(len(data)), StorageFormat: StoragePlainV0,
 	}
 	// Only the writer still has the original S3 endpoint. Do not resolve a
 	// historic object against a later revision of the schedule.
@@ -442,13 +474,18 @@ func (s *Service) DeleteSchedule(ctx context.Context, id string) error {
 }
 
 const backupColumns = `id, schedule_id, path, sha256, created_at, kind,
-	deployment_id, node_id, package_id, database_name, source_identity, dest_kind, size_bytes`
+	deployment_id, node_id, package_id, database_name, source_identity, dest_kind, size_bytes,
+	storage_format, stored_sha256, stored_bytes, wrapped_keyset`
 
 func (s *Service) insertBackup(ctx context.Context, b Backup) error {
+	if _, _, err := b.storageStats(); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO instance_backups (`+backupColumns+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		b.ID, b.ScheduleID, b.Path, b.SHA256, b.CreatedAt.UnixMilli(), b.Kind,
-		b.DeploymentID, b.NodeID, b.PackageID, b.Database, b.SourceIdentity, b.DestKind, b.SizeBytes)
+		b.DeploymentID, b.NodeID, b.PackageID, b.Database, b.SourceIdentity, b.DestKind, b.SizeBytes,
+		b.StorageFormat, b.StoredSHA256, b.StoredBytes, b.wrappedKeyset)
 	return err
 }
 
@@ -456,7 +493,8 @@ func scanBackup(row interface{ Scan(...any) error }) (Backup, error) {
 	var b Backup
 	var createdMs int64
 	err := row.Scan(&b.ID, &b.ScheduleID, &b.Path, &b.SHA256, &createdMs, &b.Kind,
-		&b.DeploymentID, &b.NodeID, &b.PackageID, &b.Database, &b.SourceIdentity, &b.DestKind, &b.SizeBytes)
+		&b.DeploymentID, &b.NodeID, &b.PackageID, &b.Database, &b.SourceIdentity, &b.DestKind, &b.SizeBytes,
+		&b.StorageFormat, &b.StoredSHA256, &b.StoredBytes, &b.wrappedKeyset)
 	if err != nil {
 		return Backup{}, err
 	}
@@ -505,10 +543,17 @@ func getBackup(ctx context.Context, db *sql.DB, backupID string) (Backup, error)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Backup{}, store.ErrNotFound
 	}
-	if err == nil && !inScope(ctx, b.DeploymentID, b.NodeID) {
+	if err != nil {
+		return Backup{}, err
+	}
+	if !inScope(ctx, b.DeploymentID, b.NodeID) {
 		return Backup{}, ErrForbidden
 	}
-	return b, err
+	// Keep unsupported rows visible in listings, but never use them.
+	if _, _, err := b.storageStats(); err != nil {
+		return Backup{}, err
+	}
+	return b, nil
 }
 
 func (s *Service) load(ctx context.Context, id string) (Schedule, error) {

@@ -85,9 +85,7 @@ func CreateInitToken(ctx context.Context, st *store.Store) (string, error) {
 var ErrMasterKeyMissing = errors.New("master key missing")
 
 // loadMasterKey loads (or, on a fresh database, creates) the master key.
-// Creation is only allowed while no sealed data exists: once the CA key has
-// been sealed, losing the master key must refuse startup instead of silently
-// generating a new one that can never decrypt the stored secrets.
+// A sealed secret or backup keyset requires recovery of the original key.
 func loadMasterKey(ctx context.Context, st *store.Store, path string) (seal.Key, error) {
 	sealed, err := st.HasSealedData(ctx)
 	if err != nil {

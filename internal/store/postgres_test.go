@@ -101,6 +101,26 @@ func TestPostgresRoundTrip(t *testing.T) {
 		require.Equal(t, kind, saved)
 		require.Equal(t, ms, created)
 		require.Equal(t, int64(5000000000), size)
+		var format, digest, wrapped string
+		var stored int64
+		const storage = "SELECT storage_format, stored_sha256, stored_bytes, wrapped_keyset FROM instance_backups WHERE id=?"
+		require.NoError(t, s.db.QueryRowContext(ctx, storage, id).Scan(&format, &digest, &stored, &wrapped))
+		require.Equal(t, "plain_v0", format)
+		require.Empty(t, digest+wrapped)
+		require.Zero(t, stored)
+		if kind != "metadata" {
+			_, err = s.db.ExecContext(ctx, `UPDATE instance_backups SET storage_format='sealed_v1',
+				stored_sha256='def', stored_bytes=5000000080, wrapped_keyset='wrapped' WHERE id=?`, id)
+			require.NoError(t, err)
+			require.NoError(t, s.db.QueryRowContext(ctx, storage, id).Scan(&format, &digest, &stored, &wrapped))
+			require.Equal(t, "sealed_v1", format)
+			require.Equal(t, "def", digest)
+			require.Equal(t, int64(5000000080), stored)
+			require.Equal(t, "wrapped", wrapped)
+			sealed, err := s.HasSealedData(ctx)
+			require.NoError(t, err)
+			require.True(t, sealed)
+		}
 		t.Logf("verified backup kind %s", kind)
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO instance_backups (id,schedule_id,path,sha256,created_at,kind)

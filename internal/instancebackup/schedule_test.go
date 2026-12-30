@@ -18,9 +18,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -164,10 +166,85 @@ func testServiceDeclared(t *testing.T, pkg *pkgformat.Package, write func(n int,
 	return svc, dir
 }
 
+func TestBackupStorageRoundTrip(t *testing.T) {
+	svc, _ := testService(t, pkgWithHook(), nil)
+	ctx := t.Context()
+	native := strings.Repeat("a", 64)
+	for _, kind := range []string{KindPostgresCustom, KindMySQLSQL, KindRedisRDB, KindAppTar} {
+		_, err := svc.db.Exec(`INSERT INTO instance_backups (id,schedule_id,path,sha256,created_at,kind,size_bytes)
+			VALUES (?, 'old', 'sample', ?, 123, ?, 5000000000)`, kind, native, kind)
+		require.NoError(t, err)
+		old, err := svc.GetBackup(ctx, kind)
+		require.NoError(t, err)
+		require.Equal(t, "plain_v0", old.StorageFormat)
+		size, digest, err := old.storageStats()
+		require.NoError(t, err)
+		require.Equal(t, int64(5000000000), size)
+		require.Equal(t, native, digest)
+	}
+
+	b := Backup{
+		ID: "b", ScheduleID: "s", Kind: KindMySQLSQL, Path: "sample.opsxbk", CreatedAt: time.UnixMilli(123).UTC(),
+		SHA256: native, SizeBytes: 8000000000, StorageFormat: "sealed_v1",
+		StoredBytes: 5000000000, StoredSHA256: strings.Repeat("b", 64), wrappedKeyset: "d3JhcHBlZA==",
+	}
+	require.NoError(t, svc.insertBackup(ctx, b))
+	list, err := svc.List(ctx, b.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, []Backup{b}, list)
+	got, err := svc.GetBackup(ctx, b.ID)
+	require.NoError(t, err)
+	require.True(t, got == b)
+	size, digest, err := got.storageStats()
+	require.NoError(t, err)
+	require.Equal(t, b.StoredBytes, size)
+	require.Equal(t, b.StoredSHA256, digest)
+	data, err := json.Marshal(got)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), b.wrappedKeyset)
+	require.NotContains(t, RestorePayload(got, "copy"), b.wrappedKeyset)
+
+	for name, corrupt := range map[string]func(*Backup){
+		"empty":            func(b *Backup) { b.StorageFormat = "" },
+		"unknown":          func(b *Backup) { b.StorageFormat = "future" },
+		"downgrade":        func(b *Backup) { b.StorageFormat = "plain_v0" },
+		"no key":           func(b *Backup) { b.wrappedKeyset = "" },
+		"no size":          func(b *Backup) { b.StoredBytes = 0 },
+		"no digest":        func(b *Backup) { b.StoredSHA256 = "" },
+		"bad digest":       func(b *Backup) { b.StoredSHA256 = strings.Repeat("z", 64) },
+		"no native size":   func(b *Backup) { b.SizeBytes = 0 },
+		"no native digest": func(b *Backup) { b.SHA256 = "" },
+		"metadata":         func(b *Backup) { b.Kind = KindMetadata },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := b
+			bad.ID = name
+			corrupt(&bad)
+			_, _, err := bad.storageStats()
+			require.Error(t, err)
+			require.Error(t, svc.insertBackup(ctx, bad))
+		})
+	}
+	_, err = svc.db.Exec("UPDATE instance_backups SET wrapped_keyset='' WHERE id=?", b.ID)
+	require.NoError(t, err)
+	_, err = svc.GetBackup(ctx, b.ID)
+	require.Error(t, err)
+	_, err = svc.db.Exec("UPDATE instance_backups SET storage_format='future' WHERE id=?", b.ID)
+	require.NoError(t, err)
+	_, err = svc.GetBackup(ctx, b.ID)
+	require.Error(t, err)
+	// Unknown records remain visible without hiding the other recovery points.
+	all, err := svc.ListAll(ctx, "")
+	require.NoError(t, err)
+	require.Len(t, all, 5)
+	b.StorageFormat, b.wrappedKeyset = "future", ""
+	require.Contains(t, all, b)
+}
+
 func TestBackupSourceIdentitySurvivesScheduleDeletion(t *testing.T) {
 	svc, _ := testService(t, pkgWithHook(), nil)
 	ctx := t.Context()
-	require.NoError(t, svc.insertBackup(ctx, Backup{ID: "saved", ScheduleID: "removed", Kind: KindPostgresCustom, SourceIdentity: "pinned"}))
+	require.NoError(t, svc.insertBackup(ctx, Backup{ID: "saved", ScheduleID: "removed", Kind: KindPostgresCustom, SourceIdentity: "pinned", StorageFormat: StoragePlainV0}))
 	b, err := svc.GetBackup(ctx, "saved")
 	require.NoError(t, err)
 	require.Equal(t, "pinned", b.SourceIdentity)
@@ -689,7 +766,7 @@ func TestRedisArchiveIsolation(t *testing.T) {
 	}
 	for i := range other {
 		b := &other[i]
-		b.ScheduleID, b.CreatedAt, b.DestKind = sch.ID, now, "local"
+		b.ScheduleID, b.CreatedAt, b.DestKind, b.StorageFormat = sch.ID, now, "local", StoragePlainV0
 		b.DeploymentID, b.NodeID, b.PackageID, b.Database = src.DeploymentID, src.NodeID, src.PackageID, src.Database
 		b.Path = filepath.Join(t.TempDir(), b.ID)
 		require.NoError(t, os.WriteFile(b.Path, []byte("old"), 0600))

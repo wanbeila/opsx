@@ -236,6 +236,10 @@ func TestAppBackupMigration(t *testing.T) {
 	testBackupMigration(t, "0044")
 }
 
+func TestBackupStorageMigration(t *testing.T) {
+	testBackupMigration(t, "0045")
+}
+
 func testBackupMigration(t *testing.T, before string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "opsx.db")
@@ -255,6 +259,8 @@ func testBackupMigration(t *testing.T, before string) {
 		records = records[:3]
 	case "0043":
 		records = records[:4]
+	case "0045":
+		records = append(records, []any{"new", "s", "/new/metadata", "pqr", int64(1700000002222), "metadata", "", "", "", "", "", int64(0), ""})
 	}
 	previous := records[:len(records)-1]
 	for _, row := range previous {
@@ -262,6 +268,13 @@ func testBackupMigration(t *testing.T, before string) {
 		require.NoError(t, err)
 	}
 	require.NoError(t, old.Close())
+	ro, err := OpenReadOnly(path)
+	require.NoError(t, err)
+	sealed, err := ro.HasSealedData(t.Context())
+	require.NoError(t, err)
+	require.False(t, sealed)
+	require.NoError(t, ro.Close())
+
 	s, err := Open(t.Context(), path, "")
 	require.NoError(t, err)
 	defer s.Close()
@@ -287,4 +300,10 @@ func testBackupMigration(t *testing.T, before string) {
 	require.Equal(t, 1, versions)
 	require.NoError(t, again.db.QueryRow("SELECT COUNT(*) FROM instance_backups").Scan(&count))
 	require.Equal(t, len(records), count)
+	require.NoError(t, again.db.QueryRow(`SELECT COUNT(*) FROM instance_backups
+		WHERE storage_format='plain_v0' AND stored_sha256='' AND stored_bytes=0 AND wrapped_keyset=''`).Scan(&count))
+	require.Equal(t, len(records), count)
+	sealed, err = again.HasSealedData(t.Context())
+	require.NoError(t, err)
+	require.False(t, sealed)
 }

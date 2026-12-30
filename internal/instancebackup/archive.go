@@ -189,7 +189,7 @@ func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now t
 		return Backup{}, closeErr
 	}
 	b := Backup{
-		ID: id.String(), ScheduleID: sch.ID, Kind: kind, DestKind: "local",
+		ID: id.String(), ScheduleID: sch.ID, Kind: kind, DestKind: "local", StorageFormat: StoragePlainV0,
 		DeploymentID: src.DeploymentID, NodeID: src.NodeID, PackageID: src.PackageID, Database: src.Database, SourceIdentity: src.Identity,
 		Path: filepath.Join(s.archiveRoot, name), SHA256: hex.EncodeToString(h.Sum(nil)), CreatedAt: now.UTC(),
 	}
