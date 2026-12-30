@@ -296,8 +296,7 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 	if err != nil {
 		return err
 	}
-	return s.withInstanceTask(ctx, src, func(ctx context.Context) error {
-		taskID, _ = ctx.Value(instanceTaskIDKey{}).(string)
+	return s.withTrackedInstanceTask(ctx, src, &taskID, func(ctx context.Context) error {
 		if err := s.checkRestoreApproval(ctx, b, payload, approvalID, actor); err != nil {
 			return err
 		}

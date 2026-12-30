@@ -320,6 +320,10 @@ func TestAppRestoreGates(t *testing.T) {
 			logs, e := audit.ListAction(ctx, svc.st, "instance.restore", time.Time{})
 			require.NoError(t, e)
 			require.NotEmpty(t, logs)
+			if phase == "freeze" || phase == "window" {
+				require.Len(t, logs, 1)
+				requireRestoreTaskAudit(t, svc, b, logs[0].Params, store.TaskStatusFailed)
+			}
 			for _, log := range logs {
 				require.Equal(t, "failed", log.Result)
 				require.NotContains(t, log.Params, "private-file")

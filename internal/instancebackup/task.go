@@ -36,11 +36,15 @@ func (s *Service) taskContext(ctx context.Context) (context.Context, context.Can
 	return context.WithTimeout(ctx, s.dueTimeout)
 }
 
-type instanceTaskIDKey struct{}
-
 // withInstanceTask owns the deployment lock until all remote work has
 // stopped. Restore calls runLocked inside fn for its protective backup.
-func (s *Service) withInstanceTask(ctx context.Context, src Source, fn func(context.Context) error) (err error) {
+func (s *Service) withInstanceTask(ctx context.Context, src Source, fn func(context.Context) error) error {
+	return s.withTrackedInstanceTask(ctx, src, nil, fn)
+}
+
+// Publish the ID to restore auditing only after the task exists, even when
+// the locked source or change checks fail before fn can run.
+func (s *Service) withTrackedInstanceTask(ctx context.Context, src Source, taskID *string, fn func(context.Context) error) (err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if s.leaderContext != nil {
@@ -72,6 +76,9 @@ func (s *Service) withInstanceTask(ctx context.Context, src Source, fn func(cont
 	if err := s.st.CreateTask(ctx, t); err != nil {
 		return err
 	}
+	if taskID != nil {
+		*taskID = t.ID
+	}
 	status := store.TaskStatusFailed
 	defer func() {
 		if ctx.Err() != nil {
@@ -101,7 +108,7 @@ func (s *Service) withInstanceTask(ctx context.Context, src Source, fn func(cont
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := fn(context.WithValue(ctx, instanceTaskIDKey{}, t.ID)); err != nil {
+	if err := fn(ctx); err != nil {
 		return err
 	}
 	status = store.TaskStatusSucceeded

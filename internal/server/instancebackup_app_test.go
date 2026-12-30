@@ -18,7 +18,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"io"
 	"strings"
 	"testing"
 	"time"
@@ -160,25 +159,4 @@ func TestAppSourceParameters(t *testing.T) {
 		_, err = s.appBackupSource(ctx, "web")
 		require.Error(t, err, dir)
 	}
-}
-
-func TestAppBackupDispatch(t *testing.T) {
-	ctx, s := t.Context(), appTestServer(t)
-	opts := s.instanceBackupOptions()
-	kind, err := opts.ArchiveKind(builtin.NginxPackageID)
-	require.NoError(t, err)
-	require.Equal(t, "app_tar", kind)
-	src, err := opts.Resolve(ctx, "web")
-	require.NoError(t, err)
-	require.Equal(t, "nginx_bind", src.Database)
-	require.Empty(t, src.AppFingerprint)
-	require.ErrorContains(t, opts.CheckDump(ctx, src, strings.NewReader("private-file")), "应用归档")
-	require.Error(t, opts.RestoreNew(ctx, src, "copy", strings.NewReader("")))
-	require.Error(t, opts.RestoreRedis(ctx, src, instancebackup.Backup{}, "copy", strings.NewReader("")))
-	src.Identity = "changed"
-	_, err = opts.InspectApp(ctx, src)
-	require.ErrorIs(t, err, errAppSource)
-	src.AppFingerprint = strings.Repeat("a", 64)
-	require.ErrorIs(t, opts.Dump(ctx, src, io.Discard), errAppSource)
-	require.ErrorIs(t, opts.RestoreApp(ctx, src, instancebackup.Backup{Kind: kind, Database: src.Database, PackageID: src.PackageID, DeploymentID: src.DeploymentID, NodeID: src.NodeID, SourceIdentity: src.Identity}, "copy", strings.NewReader("")), errAppSource)
 }

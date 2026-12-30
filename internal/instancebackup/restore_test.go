@@ -16,6 +16,7 @@ package instancebackup
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -730,4 +731,53 @@ func TestAppRestoreRechecksAfterBackup(t *testing.T) {
 	testRestoreStopsWhenPreBackupFails(t, KindAppTar)
 	testRestoreRechecksAfterBackup(t, KindAppTar)
 	testRestoreAccountExpiresDuringProtection(t, KindAppTar)
+}
+
+func requireRestoreTaskAudit(t *testing.T, svc *Service, b Backup, raw, status string) {
+	t.Helper()
+	tasks, err := svc.st.ListTasks(t.Context(), b.NodeID, status)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	var params map[string]string
+	require.NoError(t, json.Unmarshal([]byte(raw), &params))
+	require.Equal(t, b.ID, params["backup_id"])
+	require.Equal(t, tasks[0].ID, params["task_id"])
+}
+
+func TestAppRestoreTaskAuditBeforeProtection(t *testing.T) {
+	for _, phase := range []string{"source", "cancel"} {
+		t.Run(phase, func(t *testing.T) {
+			svc, b := restoreFixtureFor(t, KindAppTar)
+			approveRestore(t, svc, "ok", RestorePayload(b, "demo"), time.Now())
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			inspect := svc.inspectApp
+			svc.inspectApp = func(probe context.Context, src Source) (Source, error) {
+				live, err := inspect(probe, src)
+				active, e := svc.st.ActiveTasksByNode(probe, b.NodeID)
+				require.NoError(t, e)
+				if len(active) > 0 {
+					if phase == "cancel" {
+						cancel()
+					} else {
+						live.AppFingerprint = "replaced"
+					}
+				}
+				return live, err
+			}
+			err := svc.RestoreTo(ctx, b.ID, "demo", "ok", "actor")
+			status := store.TaskStatusFailed
+			if phase == "cancel" {
+				require.ErrorIs(t, err, context.Canceled)
+				status = store.TaskStatusCancelled
+			} else {
+				require.ErrorContains(t, err, "来源已变更")
+			}
+			logs, err := audit.ListAction(t.Context(), svc.st, "instance.restore", time.Time{})
+			require.NoError(t, err)
+			require.Len(t, logs, 1)
+			require.Equal(t, "failed", logs[0].Result)
+			requireRestoreTaskAudit(t, svc, b, logs[0].Params, status)
+		})
+	}
 }
