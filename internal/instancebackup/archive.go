@@ -175,7 +175,11 @@ func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now t
 		_ = f.Close()
 		return Backup{}, err
 	}
-	defer removeOwned(root, tmp, owner)
+	defer func() {
+		if tmp != "" {
+			_ = removeOwned(root, tmp, owner)
+		}
+	}()
 	b, err := s.writeSealed(ctx, Backup{
 		ID: id.String(), ScheduleID: sch.ID, Kind: kind, DestKind: "local",
 		DeploymentID: src.DeploymentID, NodeID: src.NodeID, PackageID: src.PackageID, Database: src.Database, SourceIdentity: src.Identity,
@@ -216,12 +220,16 @@ func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now t
 		return Backup{}, err
 	}
 	if err := checkArchivePath(root, name, verified); err != nil {
-		removeOwned(root, name, owner)
-		return Backup{}, err
+		return Backup{}, errors.Join(err, removeOwned(root, name, owner))
 	}
+	// Retention only knows the final name. Drop the extra link before
+	// recording a copy that a later pruning pass must be able to reclaim.
+	if err := removeOwned(root, tmp, owner); err != nil {
+		return Backup{}, errors.Join(err, removeOwned(root, name, owner))
+	}
+	tmp = ""
 	if err := s.insertBackup(ctx, b); err != nil {
-		removeOwned(root, name, owner)
-		return Backup{}, err
+		return Backup{}, errors.Join(err, removeOwned(root, name, owner))
 	}
 	// Protection and maintenance are additive for every engine.
 	if protectedID != "" || s.pauseInstanceBackups {
@@ -231,10 +239,15 @@ func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now t
 	return b, s.pruneArchive(ctx, root, sch, b)
 }
 
-func removeOwned(root *os.Root, name string, owner os.FileInfo) {
-	if info, err := root.Lstat(name); err == nil && os.SameFile(owner, info) {
-		_ = root.Remove(name)
+func removeOwned(root *os.Root, name string, owner os.FileInfo) error {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return err
 	}
+	if !os.SameFile(owner, info) {
+		return errArchiveIntegrity
+	}
+	return root.Remove(name)
 }
 
 // Both the file descriptor and os.Root survive renames. Check the directory

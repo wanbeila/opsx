@@ -909,6 +909,36 @@ func TestSealedPublish(t *testing.T) {
 	}
 }
 
+func TestSealedPublishRemovesStageBeforeInsert(t *testing.T) {
+	ctx := t.Context()
+	svc, plan := postgresService(t)
+	sch, err := svc.GetSchedule(ctx, plan.ID)
+	require.NoError(t, err)
+	src, err := svc.resolveSchedule(ctx, sch)
+	require.NoError(t, err)
+	svc.db.SetMaxOpenConns(1)
+	require.NoError(t, svc.withInstanceTask(ctx, src, func(work context.Context) error {
+		// Hold the only connection so the INSERT must wait after publication.
+		conn, err := svc.db.Conn(work)
+		require.NoError(t, err)
+		defer conn.Close()
+		waits := svc.db.Stats().WaitCount
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.runLocked(work, sch, src, time.Now(), "")
+			done <- err
+		}()
+		require.Eventually(t, func() bool { return svc.db.Stats().WaitCount > waits }, 3*time.Second, time.Millisecond)
+		files, err := os.ReadDir(svc.archiveRoot)
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+		require.NoError(t, <-done)
+		require.Len(t, files, 1)
+		require.Equal(t, ".opsxbk", filepath.Ext(files[0].Name()))
+		return nil
+	}))
+}
+
 func TestSealedRetention(t *testing.T) {
 	for _, kind := range []string{KindPostgresCustom, KindMySQLSQL, KindRedisRDB} {
 		t.Run(kind, func(t *testing.T) { testProtectionSkipsPruning(t, kind) })
