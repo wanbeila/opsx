@@ -116,6 +116,7 @@ type Options struct {
 	SameDisk        func(dest string) bool
 	RestoreNew      func(context.Context, Source, string, io.Reader) error
 	RestoreRedis    func(context.Context, Source, Backup, string, io.Reader) error
+	RestoreApp      func(context.Context, Source, Backup, string, io.Reader) error
 	S3Key           string
 	S3Secret        string
 }
@@ -139,6 +140,7 @@ type Service struct {
 	sameDisk       func(dest string) bool
 	restoreNew     func(context.Context, Source, string, io.Reader) error
 	restoreRedis   func(context.Context, Source, Backup, string, io.Reader) error
+	restoreApp     func(context.Context, Source, Backup, string, io.Reader) error
 	s3Key          string
 	s3Secret       string
 }
@@ -163,6 +165,7 @@ func New(st *store.Store, opts Options) *Service {
 		sameDisk:       opts.SameDisk,
 		restoreNew:     opts.RestoreNew,
 		restoreRedis:   opts.RestoreRedis,
+		restoreApp:     opts.RestoreApp,
 		s3Key:          opts.S3Key,
 		s3Secret:       opts.S3Secret,
 	}

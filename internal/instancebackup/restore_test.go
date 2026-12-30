@@ -43,6 +43,27 @@ func restoreFixtureFor(t *testing.T, kind string) (*Service, Backup) {
 	ctx := t.Context()
 	svc, sch := postgresService(t)
 	pkg := "pg"
+	if kind == KindAppTar {
+		pkg = "nginx-1.27.3-1"
+		svc.resolve = func(context.Context, string) (Source, error) {
+			return Source{DeploymentID: "d", NodeID: "n", PackageID: pkg, Database: "nginx_volume", Identity: "ledger", ReleaseDir: "/opt/apps/site"}, nil
+		}
+		svc.inspectApp = func(_ context.Context, src Source) (Source, error) {
+			src.AppFingerprint = "mount"
+			src.Identity += "-pinned"
+			return src, nil
+		}
+		svc.archiveKind = func(id string) (string, error) { require.Equal(t, pkg, id); return kind, nil }
+		svc.dump = func(_ context.Context, src Source, w io.Writer) error {
+			require.Equal(t, "mount", src.AppFingerprint)
+			_, err := w.Write(appTar(t, src.Database))
+			return err
+		}
+		svc.restoreApp = func(context.Context, Source, Backup, string, io.Reader) error {
+			t.Fatal("unexpected app restore")
+			return nil
+		}
+	}
 	if kind == KindRedisRDB {
 		pkg = "redis-7.4.2-1"
 		svc.resolve = func(context.Context, string) (Source, error) {
@@ -552,10 +573,14 @@ func TestRedisRestoreStreamChanged(t *testing.T) {
 	}
 }
 
-func TestRedisTaskDeadline(t *testing.T) {
-	for _, mode := range []string{"manual", "protection", "leader"} {
+func TestRedisTaskDeadline(t *testing.T)  { testTaskDeadline(t, KindRedisRDB) }
+func TestAppRestoreDeadline(t *testing.T) { testTaskDeadline(t, KindAppTar) }
+
+func testTaskDeadline(t *testing.T, kind string) {
+	t.Helper()
+	for _, mode := range []string{"manual", "scheduled", "protection", "leader"} {
 		t.Run(mode, func(t *testing.T) {
-			svc, b := restoreFixtureFor(t, KindRedisRDB)
+			svc, b := restoreFixtureFor(t, kind)
 			ctx := t.Context()
 			approveRestore(t, svc, "ok", RestorePayload(b, "copy1"), time.Now())
 			term, demote := context.WithCancel(ctx)
@@ -566,6 +591,7 @@ func TestRedisTaskDeadline(t *testing.T) {
 				want = context.Canceled
 			}
 			entered := false
+			dump := svc.dump
 			svc.dump = func(work context.Context, src Source, w io.Writer) error {
 				entered = true
 				deadline, ok := work.Deadline()
@@ -574,7 +600,7 @@ func TestRedisTaskDeadline(t *testing.T) {
 					require.WithinDuration(t, time.Now().Add(time.Hour), deadline, 5*time.Second)
 					demote()
 				}
-				_, err := io.WriteString(w, testRDB)
+				err := dump(work, src, w)
 				require.NoError(t, err)
 				select {
 				case <-work.Done():
@@ -585,7 +611,10 @@ func TestRedisTaskDeadline(t *testing.T) {
 				}
 			}
 			var err error
-			if mode == "manual" {
+			if mode == "scheduled" {
+				svc.dueTimeout = 200 * time.Millisecond
+				err = svc.RunDue(ctx, time.Now().Add(time.Hour))
+			} else if mode == "manual" {
 				svc.dueTimeout = 200 * time.Millisecond
 				_, err = svc.Run(ctx, b.ScheduleID, time.Now())
 			} else {
@@ -641,14 +670,23 @@ func TestRedisLocalScanCancellationReleasesLock(t *testing.T) {
 }
 
 func TestRedisRestoreFinalizationFailure(t *testing.T) {
+	testRestoreFinalizationFailure(t, KindRedisRDB, "Redis 隔离恢复已完成", "opsx-redis-restore-drill-01", "/var/lib/opsx-redis-restores/drill-01")
+}
+
+func TestAppRestoreFinalizationFailure(t *testing.T) {
+	testRestoreFinalizationFailure(t, KindAppTar, "Nginx 隔离恢复已完成", "opsx-app-restore-drill-01", "/var/lib/opsx-app-restores/drill-01")
+}
+
+func testRestoreFinalizationFailure(t *testing.T, kind, status, resource, dir string) {
+	t.Helper()
 	for _, phase := range []string{"task", "audit", "cancel"} {
 		t.Run(phase, func(t *testing.T) {
-			svc, b := restoreFixtureFor(t, KindRedisRDB)
+			svc, b := restoreFixtureFor(t, kind)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			approveRestore(t, svc, "ok", RestorePayload(b, "drill-01"), time.Now())
-			svc.restoreRedis = func(_ context.Context, _ Source, _ Backup, _ string, r io.Reader) error {
-				require.NoError(t, CheckRedisRDB(r))
+			restore := func(work context.Context, _ Source, _ Backup, _ string, r io.Reader) error {
+				require.NoError(t, svc.localChecker(work, b)(r))
 				var err error
 				switch phase {
 				case "task":
@@ -663,10 +701,15 @@ func TestRedisRestoreFinalizationFailure(t *testing.T) {
 				require.NoError(t, err)
 				return nil
 			}
+			if kind == KindAppTar {
+				svc.restoreApp = restore
+			} else {
+				svc.restoreRedis = restore
+			}
 			err := svc.RestoreTo(ctx, b.ID, "drill-01", "ok", "actor")
-			require.ErrorContains(t, err, "Redis 隔离恢复已完成")
-			require.ErrorContains(t, err, "opsx-redis-restore-drill-01")
-			require.ErrorContains(t, err, "/var/lib/opsx-redis-restores/drill-01")
+			require.ErrorContains(t, err, status)
+			require.ErrorContains(t, err, resource)
+			require.ErrorContains(t, err, dir)
 			if phase == "cancel" {
 				require.ErrorIs(t, err, context.Canceled)
 			} else {
@@ -677,8 +720,14 @@ func TestRedisRestoreFinalizationFailure(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, logs, 1)
 				require.Equal(t, "failed", logs[0].Result)
-				require.Contains(t, logs[0].Params, "/var/lib/opsx-redis-restores/drill-01")
+				require.Contains(t, logs[0].Params, dir)
 			}
 		})
 	}
+}
+
+func TestAppRestoreRechecksAfterBackup(t *testing.T) {
+	testRestoreStopsWhenPreBackupFails(t, KindAppTar)
+	testRestoreRechecksAfterBackup(t, KindAppTar)
+	testRestoreAccountExpiresDuringProtection(t, KindAppTar)
 }

@@ -19,17 +19,21 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/suaniao-tech/opsx/internal/apparchive"
+	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
+	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 func appTar(t *testing.T, scope string) []byte {
@@ -211,4 +215,226 @@ func TestAppRestoreTarget(t *testing.T) {
 	}
 	_, _, err := AppRestoreTarget("unknown", "demo-a")
 	require.Error(t, err)
+}
+
+func TestAppProtectionAndRetention(t *testing.T) {
+	ctx := t.Context()
+	svc, b := restoreFixtureFor(t, KindAppTar)
+	for _, target := range []string{"copy-a", "copy-b"} {
+		if target == "copy-b" {
+			require.NoError(t, svc.DeleteSchedule(ctx, b.ScheduleID))
+		}
+		approveRestore(t, svc, target, RestorePayload(b, target), time.Now())
+		var taskID string
+		svc.restoreApp = func(work context.Context, src Source, selected Backup, name string, r io.Reader) error {
+			require.Equal(t, b.ID, selected.ID)
+			require.Equal(t, target, name)
+			require.Equal(t, "mount", src.AppFingerprint)
+			tasks, err := svc.st.ActiveTasksByNode(work, "n")
+			require.NoError(t, err)
+			require.Len(t, tasks, 1)
+			taskID = tasks[0].ID
+			require.ErrorIs(t, svc.RestoreTo(work, b.ID, name, target, "actor"), store.ErrTaskLocked)
+			return apparchive.Check(work, "nginx_volume", r)
+		}
+		require.NoError(t, svc.RestoreTo(ctx, b.ID, target, target, "actor"))
+		require.NotEmpty(t, taskID)
+		logs, err := audit.ListAction(ctx, svc.st, "instance.restore", time.Time{})
+		require.NoError(t, err)
+		var protection string
+		for _, log := range logs {
+			if log.Result != "success" {
+				continue
+			}
+			var params map[string]string
+			require.NoError(t, json.Unmarshal([]byte(log.Params), &params))
+			if params["task_id"] == taskID {
+				require.Equal(t, target, params["target_copy"])
+				require.Equal(t, "opsx-app-restore-"+target, params["volume"])
+				require.Equal(t, b.ID, params["backup_id"])
+				protection = params["protection_backup_id"]
+			}
+		}
+		require.NotEmpty(t, protection)
+		require.NotEqual(t, b.ID, protection)
+	}
+	rows, err := svc.List(ctx, b.ScheduleID)
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	for _, row := range rows {
+		require.NoError(t, svc.Verify(ctx, row.ID))
+	}
+}
+
+func TestAppRestoreGates(t *testing.T) {
+	for _, phase := range []string{"freeze", "window", "audit", "short", "changed", "interrupted"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := t.Context()
+			svc, b := restoreFixtureFor(t, KindAppTar)
+			approveRestore(t, svc, "ok", RestorePayload(b, "demo"), time.Now())
+			switch phase {
+			case "freeze":
+				require.NoError(t, svc.st.PutSetting(ctx, "change_freeze", `{"frozen":true,"reason":"维护冻结"}`))
+			case "window":
+				dump := svc.dump
+				svc.dump = func(work context.Context, src Source, out io.Writer) error {
+					require.NoError(t, svc.st.PutSetting(work, "change_window", `{"enabled":true,"start":"00:00","end":"00:00"}`))
+					return dump(work, src, out)
+				}
+			case "audit":
+				_, err := svc.db.Exec(`CREATE TRIGGER stop BEFORE INSERT ON audit_logs WHEN NEW.action='instance.restore.create'
+					BEGIN SELECT RAISE(FAIL, 'audit write'); END`)
+				require.NoError(t, err)
+			default:
+				svc.restoreApp = func(_ context.Context, _ Source, _ Backup, _ string, r io.Reader) error {
+					if phase == "interrupted" {
+						return fmt.Errorf("private-file: raw stderr")
+					}
+					if phase == "short" {
+						r = io.LimitReader(r, b.SizeBytes-1)
+					} else {
+						body := appTar(t, b.Database)
+						body[1536] ^= 1
+						require.NoError(t, os.WriteFile(b.Path, body, 0600))
+					}
+					_, err := io.Copy(io.Discard, r)
+					return err
+				}
+			}
+			err := svc.RestoreTo(ctx, b.ID, "demo", "ok", "actor")
+			require.Error(t, err)
+			switch phase {
+			case "freeze", "window":
+				rec, e := svc.st.GetApproval(ctx, "ok")
+				require.NoError(t, e)
+				require.Equal(t, "approved", rec.Status)
+				require.ErrorContains(t, err, map[string]string{"freeze": "维护冻结", "window": "变更窗口"}[phase])
+			case "audit":
+				require.ErrorContains(t, err, "audit write")
+			default:
+				require.ErrorContains(t, err, "opsx-app-restore-demo")
+				require.NotContains(t, err.Error(), "已完成")
+				require.NotContains(t, err.Error(), "private-file")
+				require.ErrorIs(t, svc.RestoreTo(ctx, b.ID, "demo", "ok", "actor"), ErrRestoreApproval)
+			}
+			logs, e := audit.ListAction(ctx, svc.st, "instance.restore", time.Time{})
+			require.NoError(t, e)
+			require.NotEmpty(t, logs)
+			for _, log := range logs {
+				require.Equal(t, "failed", log.Result)
+				require.NotContains(t, log.Params, "private-file")
+				require.NotContains(t, log.Params, "raw stderr")
+			}
+		})
+	}
+}
+
+func TestAppArchiveDiagnostics(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct{ phase, want string }{{"corrupt", "应用归档"}, {"missing", "应用归档"}, {"permission", "权限"}, {"full", "空间"}, {"remote", "SSH"}} {
+		t.Run(tc.phase, func(t *testing.T) {
+			svc, b := restoreFixtureFor(t, KindAppTar)
+			approveRestore(t, svc, "ok", RestorePayload(b, "demo"), time.Now())
+			check := func(err error) {
+				require.ErrorContains(t, err, tc.want)
+				for _, part := range []string{"数据库", "openat", "private-file", ".tar", "raw stderr", "permission denied"} {
+					require.NotContains(t, err.Error(), part)
+				}
+			}
+			switch tc.phase {
+			case "corrupt", "missing":
+				if tc.phase == "corrupt" {
+					require.NoError(t, os.Truncate(b.Path, 128))
+				} else {
+					require.NoError(t, os.Remove(b.Path))
+				}
+				check(svc.Verify(ctx, b.ID))
+			default:
+				svc.dump = func(context.Context, Source, io.Writer) error {
+					if tc.phase == "remote" {
+						return fmt.Errorf("private-file: raw stderr")
+					}
+					code := syscall.EACCES
+					if tc.phase == "full" {
+						code = syscall.ENOSPC
+					}
+					return &os.PathError{Op: "openat", Path: "private-file.tar.part", Err: code}
+				}
+				_, err := svc.Run(ctx, b.ScheduleID, time.Now())
+				check(err)
+				check(svc.RunDue(ctx, time.Now().Add(time.Hour)))
+			}
+			err := svc.RestoreTo(ctx, b.ID, "demo", "ok", "actor")
+			check(err)
+			rec, err := svc.st.GetApproval(ctx, "ok")
+			require.NoError(t, err)
+			require.Equal(t, "approved", rec.Status)
+			for _, action := range []string{"instance.restore", "instancebackup.scheduled"} {
+				logs, err := audit.ListAction(ctx, svc.st, action, time.Time{})
+				require.NoError(t, err)
+				for _, log := range logs {
+					require.NotContains(t, log.Params, "private-file")
+					require.NotContains(t, log.Params, ".tar")
+					require.NotContains(t, log.Params, "raw stderr")
+				}
+			}
+		})
+	}
+}
+
+func TestAppProbeLeadership(t *testing.T) {
+	for _, mode := range []string{"standby", "reelected"} {
+		t.Run(mode, func(t *testing.T) {
+			svc, b := restoreFixtureFor(t, KindAppTar)
+			ctx := t.Context()
+			term, demote := context.WithCancel(ctx)
+			defer demote()
+			svc.leaderContext = func() context.Context { return term }
+			if mode == "standby" {
+				term = nil
+			}
+			inspect := svc.inspectApp
+			svc.inspectApp = func(probe context.Context, src Source) (Source, error) {
+				if mode == "standby" {
+					t.Fatal("standby attempted SSH probe")
+				}
+				demote()
+				term = ctx
+				return inspect(probe, src)
+			}
+			_, err := svc.Run(ctx, b.ScheduleID, time.Now())
+			require.ErrorIs(t, err, context.Canceled)
+			require.NoError(t, svc.Verify(ctx, b.ID))
+		})
+	}
+}
+
+func TestAppProtectionSkipsPruning(t *testing.T) {
+	svc, selected := restoreFixtureFor(t, KindAppTar)
+	ctx := t.Context()
+	sch, err := svc.GetSchedule(ctx, selected.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, 1, sch.Keep)
+	src, err := svc.resolveSchedule(ctx, sch)
+	require.NoError(t, err)
+	ids := []string{selected.ID}
+	require.NoError(t, svc.withInstanceTask(ctx, src, func(work context.Context) error {
+		for range 2 {
+			b, err := svc.runLocked(work, sch, src, time.Now(), selected.ID)
+			if err != nil {
+				return err
+			}
+			ids = append(ids, b.ID)
+		}
+		return nil
+	}))
+	for _, id := range ids {
+		require.NoError(t, svc.Verify(ctx, id))
+	}
+	next, err := svc.Run(ctx, sch.ID, time.Now())
+	require.NoError(t, err)
+	list, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.Equal(t, next.ID, list[0].ID)
 }

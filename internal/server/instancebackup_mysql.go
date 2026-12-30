@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/suaniao-tech/opsx/internal/apparchive"
 	"github.com/suaniao-tech/opsx/internal/instancebackup"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
 	"github.com/suaniao-tech/opsx/internal/sshdeploy"
@@ -74,6 +75,8 @@ func (s *Server) dumpBackup(ctx context.Context, src instancebackup.Source, out 
 		return err
 	}
 	switch kind {
+	case instancebackup.KindAppTar:
+		return s.dumpApp(ctx, src, out)
 	case instancebackup.KindRedisRDB:
 		return s.dumpRedis(ctx, src, out)
 	case instancebackup.KindPostgresCustom:
@@ -96,6 +99,8 @@ func (s *Server) checkBackupDump(ctx context.Context, src instancebackup.Source,
 		return err
 	}
 	switch kind {
+	case instancebackup.KindAppTar:
+		return apparchive.Check(ctx, src.Database, in)
 	case instancebackup.KindRedisRDB:
 		return s.checkRedisDump(ctx, src, in)
 	case instancebackup.KindPostgresCustom:

@@ -33,6 +33,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/change"
 	"github.com/suaniao-tech/opsx/internal/mysqlarchive"
+	"github.com/suaniao-tech/opsx/internal/server/builtin"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -47,8 +48,12 @@ var redisTargetName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 // RedisRestoreContainer names the isolated container for a validated short name.
 func RedisRestoreContainer(target string) string { return "opsx-redis-restore-" + target }
 
-// ValidateRestoreTarget accepts a short Redis instance name or a new SQL database.
+// ValidateRestoreTarget accepts an isolated copy name or a new SQL database.
 func ValidateRestoreTarget(b Backup, target string) error {
+	if b.Kind == KindAppTar {
+		_, _, err := AppRestoreTarget(b.Database, target)
+		return err
+	}
 	if b.Kind == KindRedisRDB {
 		if !redisTargetName.MatchString(target) {
 			return errors.New("请指定 Redis 隔离实例名，以小写字母开头，仅含小写字母、数字和连字符，最长 32 个字符")
@@ -71,19 +76,24 @@ func ValidateRestoreTarget(b Backup, target string) error {
 }
 
 type restoreRequest struct {
-	Kind         string `json:"kind,omitempty"`
-	BackupID     string `json:"backup_id"`
-	SHA256       string `json:"sha256"`
-	DeploymentID string `json:"deployment_id"`
-	NodeID       string `json:"node_id"`
-	Database     string `json:"target_database,omitempty"`
-	Instance     string `json:"target_instance,omitempty"`
+	Kind           string `json:"kind,omitempty"`
+	BackupID       string `json:"backup_id"`
+	SHA256         string `json:"sha256"`
+	DeploymentID   string `json:"deployment_id"`
+	NodeID         string `json:"node_id"`
+	SourceIdentity string `json:"source_identity,omitempty"`
+	Scope          string `json:"scope,omitempty"`
+	Copy           string `json:"target_copy,omitempty"`
+	Database       string `json:"target_database,omitempty"`
+	Instance       string `json:"target_instance,omitempty"`
 }
 
 // RestorePayload is the exact string shown to the reviewer and consumed once.
 func RestorePayload(b Backup, target string) string {
 	req := restoreRequest{BackupID: b.ID, SHA256: b.SHA256, DeploymentID: b.DeploymentID, NodeID: b.NodeID}
-	if b.Kind == KindRedisRDB {
+	if b.Kind == KindAppTar {
+		req.Kind, req.SourceIdentity, req.Scope, req.Copy = b.Kind, b.SourceIdentity, b.Database, target
+	} else if b.Kind == KindRedisRDB {
 		req.Kind, req.Instance = b.Kind, target
 	} else {
 		// Preserve the exact SQL payload, including field order.
@@ -104,6 +114,8 @@ func RestoreAllowed(ctx context.Context, st *store.Store, payload string, users 
 	target := req.Database
 	if b.Kind == KindRedisRDB {
 		target = req.Instance
+	} else if b.Kind == KindAppTar {
+		target = req.Copy
 	}
 	return err == nil && payload == RestorePayload(b, target) && ValidateRestoreTarget(b, target) == nil && mayRestore(ctx, st, b, users...)
 }
@@ -111,6 +123,9 @@ func RestoreAllowed(ctx context.Context, st *store.Store, payload string, users 
 func mayRestore(ctx context.Context, st *store.Store, b Backup, users ...store.User) bool {
 	action, ok := approval.ActionFor("instance.restore")
 	if !ok || len(users) == 0 {
+		return false
+	}
+	if (b.Kind == KindAppTar) != (b.PackageID == builtin.NginxPackageID) {
 		return false
 	}
 	if b.Kind == KindRedisRDB && b.Database != RedisDatabase {
@@ -192,9 +207,11 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 		return err
 	}
 	if b.Kind == KindAppTar {
-		return errors.New("未配置应用隔离恢复")
-	}
-	if b.Kind == KindRedisRDB {
+		ctx = work
+		if s.resolve == nil || s.restoreApp == nil {
+			return errors.New("未配置应用隔离恢复")
+		}
+	} else if b.Kind == KindRedisRDB {
 		ctx = work
 		if s.resolve == nil || s.restoreRedis == nil {
 			return errors.New("未配置 Redis 隔离恢复")
@@ -207,13 +224,28 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 	}
 	payload := RestorePayload(b, target)
 	var protection Backup
-	var redisStarted, redisVerified bool
-	withRedisHint := func(failure error) error {
-		if !redisStarted {
+	var taskID, dir, volume string
+	if b.Kind == KindAppTar {
+		dir, volume, _ = AppRestoreTarget(b.Database, target)
+	}
+	var importStarted, importVerified bool
+	withImportHint := func(failure error) error {
+		if !importStarted {
 			return failure
 		}
+		if b.Kind == KindAppTar {
+			status := "Nginx 恢复失败"
+			if importVerified {
+				status = "Nginx 隔离恢复已完成，但任务收尾失败"
+			}
+			location := "目录 " + dir
+			if volume != "" {
+				location += " 和卷 " + volume
+			}
+			return fmt.Errorf("%s，请人工核查%s的归属和残留，%w", status, location, failure)
+		}
 		status := "Redis 恢复失败"
-		if redisVerified {
+		if importVerified {
 			status = "Redis 隔离恢复已完成，但任务收尾失败"
 		}
 		return fmt.Errorf("%s，请人工核查容器 %s 和目录 /var/lib/opsx-redis-restores/%s，%w", status, RedisRestoreContainer(target), target, failure)
@@ -223,14 +255,19 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 			"backup_id": b.ID, "deployment_id": b.DeploymentID, "node_id": b.NodeID,
 			"approval_id": approvalID, "protection_backup_id": protection.ID,
 		}
-		if b.Kind == KindRedisRDB {
+		if b.Kind == KindAppTar {
+			params["task_id"], params["target_copy"], params["scope"], params["directory"] = taskID, target, b.Database, dir
+			if volume != "" {
+				params["volume"] = volume
+			}
+		} else if b.Kind == KindRedisRDB {
 			params["target_instance"] = target
 			params["container"] = RedisRestoreContainer(target)
 		} else {
 			params["target_database"] = target
 		}
 		if failure != nil {
-			params["reason"] = withRedisHint(failure).Error()
+			params["reason"] = withImportHint(failure).Error()
 		}
 		data, _ := json.Marshal(params)
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -246,7 +283,7 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 			err = errors.Join(err, auditErr)
 		}
 		if err != nil {
-			err = withRedisHint(err)
+			err = withImportHint(err)
 		}
 	}()
 
@@ -260,25 +297,26 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 		return err
 	}
 	return s.withInstanceTask(ctx, src, func(ctx context.Context) error {
+		taskID, _ = ctx.Value(instanceTaskIDKey{}).(string)
 		if err := s.checkRestoreApproval(ctx, b, payload, approvalID, actor); err != nil {
 			return err
 		}
 		root, err := s.openArchiveRoot()
 		if err != nil {
-			return err
+			return archiveReadError(b.Kind, err)
 		}
 		defer root.Close()
 		name, err := s.archiveName(b)
 		if err != nil {
-			return err
+			return archiveReadError(b.Kind, err)
 		}
 		file, err := openArchiveFile(root, name, b.SizeBytes)
 		if err != nil {
-			return err
+			return archiveReadError(b.Kind, err)
 		}
 		defer file.Close()
 		if err := verifyArchiveFile(file, b, s.localChecker(ctx, b)); err != nil {
-			return err
+			return archiveReadError(b.Kind, err)
 		}
 		protection, err = s.runLocked(ctx, sch, src, time.Now(), b.ID)
 		if err != nil {
@@ -288,10 +326,10 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 		// Recheck the bytes after the potentially long dump, then stream from
 		// that same open file, even if its pathname is subsequently replaced.
 		if err := verifyArchiveFile(file, b, s.localChecker(ctx, b)); err != nil {
-			return err
+			return archiveReadError(b.Kind, err)
 		}
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
-			return err
+			return archiveReadError(b.Kind, err)
 		}
 		current, err := s.resolveSource(ctx, b.DeploymentID)
 		if err != nil {
@@ -315,20 +353,30 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 		if err := logRestore("instance.restore.create", "started", nil); err != nil {
 			return err
 		}
-		if b.Kind == KindRedisRDB {
+		if b.Kind == KindRedisRDB || b.Kind == KindAppTar {
 			err = verifyArchiveFile(file, b, func(in io.Reader) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				redisStarted = true
-				return s.restoreRedis(ctx, src, b, target, in)
+				importStarted = true
+				if b.Kind == KindRedisRDB {
+					return s.restoreRedis(ctx, src, b, target, in)
+				}
+				if err := s.restoreApp(ctx, src, b, target, in); err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					// The transport error can contain private remote diagnostics.
+					return errors.New("请检查 SSH 连接、来源、目标占用、权限、空间及回读结果")
+				}
+				return nil
 			})
 			if err != nil {
 				return err
 			}
 			// Both the remote checks and the actual stream matched. A later
 			// cancellation or bookkeeping error does not undo that import.
-			redisVerified = true
+			importVerified = true
 			return ctx.Err()
 		}
 		if b.Kind == KindMySQLSQL {
@@ -356,14 +404,14 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 	if IsDataKind(b.Kind) && (b.Kind != KindPostgresCustom || s.archiveRoot != "") {
 		root, err := s.openArchiveRoot()
 		if err != nil {
-			return err
+			return archiveReadError(b.Kind, err)
 		}
 		defer root.Close()
 		name, err := s.archiveName(b)
 		if err != nil {
-			return err
+			return archiveReadError(b.Kind, err)
 		}
-		return verifyArchive(root, name, b, s.localChecker(ctx, b))
+		return archiveReadError(b.Kind, verifyArchive(root, name, b, s.localChecker(ctx, b)))
 	}
 	data, err := readLocalArchive(b)
 	if err != nil {

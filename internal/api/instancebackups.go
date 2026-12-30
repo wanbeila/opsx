@@ -408,6 +408,8 @@ func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) 
 		field := "target_database"
 		if b.Kind == instancebackup.KindRedisRDB {
 			field = "target_instance"
+		} else if b.Kind == instancebackup.KindAppTar {
+			field = "target_copy"
 		}
 		target, ok := decodeRestoreTarget(r.Body, field)
 		if !ok {
@@ -451,6 +453,12 @@ func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) 
 		result := map[string]any{"id": id, field: target, "restored": true}
 		if b.Kind == instancebackup.KindRedisRDB {
 			result["container"] = instancebackup.RedisRestoreContainer(target)
+		} else if b.Kind == instancebackup.KindAppTar {
+			dir, volume, _ := instancebackup.AppRestoreTarget(b.Database, target)
+			result["directory"], result["storage"] = dir, "bind"
+			if volume != "" {
+				result["storage"], result["volume"] = "volume", volume
+			}
 		}
 		writeJSON(w, http.StatusOK, result)
 	}

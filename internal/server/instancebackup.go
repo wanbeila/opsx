@@ -42,11 +42,13 @@ func (s *Server) instanceBackupOptions() instancebackup.Options {
 		LeaderContext:  s.backupLeaderContext,
 		RegisterCancel: s.tasks.RegisterLocalCancel,
 		Resolve:        s.resolveBackupSource,
+		InspectApp:     s.inspectAppSource,
 		ArchiveKind:    backupArchiveKind,
 		Dump:           s.dumpBackup,
 		CheckDump:      s.checkBackupDump,
 		RestoreNew:     s.restoreBackup,
 		RestoreRedis:   s.restoreRedis,
+		RestoreApp:     s.restoreApp,
 		ArchiveRoot:    filepath.Join(dataDir, instancebackup.PostgresDestination),
 		SameDisk: func(dest string) bool {
 			return isInsideDir(dataDir, dest)
@@ -122,6 +124,8 @@ type backupEngine struct {
 // Package IDs, never a user-supplied engine or hook name, select the format.
 func backupEngineFor(packageID string) (backupEngine, error) {
 	switch packageID {
+	case builtin.NginxPackageID:
+		return backupEngine{hookPrefix: "nginx.files", kind: instancebackup.KindAppTar}, nil
 	case builtin.PostgresPackageID:
 		return backupEngine{"postgres", instancebackup.KindPostgresCustom, validatePostgresBackup}, nil
 	case builtin.MySQLPackageID:
@@ -129,7 +133,7 @@ func backupEngineFor(packageID string) (backupEngine, error) {
 	case builtin.RedisPackageID:
 		return backupEngine{"redis", instancebackup.KindRedisRDB, validateRedisBackup}, nil
 	default:
-		return backupEngine{}, errors.New("该软件包不支持数据库备份")
+		return backupEngine{}, errors.New("该软件包不支持实例备份")
 	}
 }
 
@@ -144,7 +148,7 @@ func (s *Server) resolveBackupSource(ctx context.Context, id string) (instanceba
 	var zero instancebackup.Source
 	dep, err := s.store.GetDeployment(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
-		return zero, errors.New("未找到原部署，仅支持平台托管的数据库实例")
+		return zero, errors.New("未找到原部署，仅支持平台托管的实例")
 	}
 	if err != nil {
 		return zero, err
@@ -157,6 +161,9 @@ func (s *Server) managedBackupSource(ctx context.Context, dep store.DeploymentRe
 	engine, err := backupEngineFor(dep.PackageID)
 	if err != nil {
 		return zero, err
+	}
+	if engine.kind == instancebackup.KindAppTar {
+		return s.appBackupSource(ctx, dep.ID)
 	}
 	dn, err := s.singleBackupNode(ctx, dep)
 	if err != nil {

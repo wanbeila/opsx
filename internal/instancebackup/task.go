@@ -36,6 +36,8 @@ func (s *Service) taskContext(ctx context.Context) (context.Context, context.Can
 	return context.WithTimeout(ctx, s.dueTimeout)
 }
 
+type instanceTaskIDKey struct{}
+
 // withInstanceTask owns the deployment lock until all remote work has
 // stopped. Restore calls runLocked inside fn for its protective backup.
 func (s *Service) withInstanceTask(ctx context.Context, src Source, fn func(context.Context) error) (err error) {
@@ -99,7 +101,7 @@ func (s *Service) withInstanceTask(ctx context.Context, src Source, fn func(cont
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := fn(ctx); err != nil {
+	if err := fn(context.WithValue(ctx, instanceTaskIDKey{}, t.ID)); err != nil {
 		return err
 	}
 	status = store.TaskStatusSucceeded

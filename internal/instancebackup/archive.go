@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -92,15 +93,49 @@ func (s *Service) archiveName(b Backup) (string, error) {
 	return name, nil
 }
 
+// Never expose local filenames or transport diagnostics in responses or
+// audit records. Keep cancellation and the consent error recognizable.
+func appArchiveError(err error, fallback string) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	case errors.Is(err, ErrSameDiskAckRequired):
+		return ErrSameDiskAckRequired
+	case errors.Is(err, os.ErrPermission):
+		return errors.New("控制面应用归档读写权限不足，请检查本地备份目录和文件权限")
+	case errors.Is(err, syscall.ENOSPC):
+		return errors.New("控制面应用归档存储空间不足")
+	case errors.Is(err, os.ErrNotExist):
+		return errors.New("控制面应用归档目录或文件不存在")
+	default:
+		return errors.New(fallback)
+	}
+}
+
+func archiveReadError(kind string, err error) error {
+	if kind != KindAppTar {
+		return err
+	}
+	return appArchiveError(err, "应用归档校验失败，请检查文件完整性、权限和原始范围")
+}
+
 // runLocked requires the caller to hold the instance task through pruning.
 // During restore, protectedID is the archive about to be imported.
-func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now time.Time, protectedID string) (Backup, error) {
+func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now time.Time, protectedID string) (result Backup, failure error) {
 	if !sch.matches(src) {
 		return Backup{}, errors.New("备份来源已变更")
 	}
 	kind, err := s.dataKind(sch.PackageID)
 	if err != nil {
 		return Backup{}, err
+	}
+	message := "应用归档写入或校验失败，请检查控制面目录权限、存储空间及归档完整性"
+	if kind == KindAppTar {
+		defer func() { failure = appArchiveError(failure, message) }()
 	}
 	if s.dump == nil {
 		return Backup{}, errors.New("未配置数据库备份写入器")
@@ -134,8 +169,11 @@ func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now t
 	out := io.MultiWriter(f, h)
 	if kind == KindAppTar {
 		bounded := &apparchive.BoundedWriter{Out: out, Remaining: apparchive.MaxArchiveBytes}
-		if err = s.dump(ctx, src, bounded); err == nil {
+		err = s.dump(ctx, src, bounded)
+		if bounded.Err != nil {
 			err = bounded.Err
+		} else if err != nil {
+			message = "Nginx 站点导出失败，请检查 SSH 连接、来源挂载、静态文件权限及并发写入"
 		}
 	} else {
 		err = s.dump(ctx, src, out)
@@ -177,6 +215,11 @@ func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now t
 		_ = root.Remove(name)
 		return Backup{}, err
 	}
+	// Protection is additive, regardless of the plan's current retention.
+	if kind == KindAppTar && protectedID != "" {
+		return b, nil
+	}
+	message = "应用归档已保存，旧归档裁剪失败，请检查控制面备份目录权限"
 	return b, s.pruneArchive(ctx, root, sch, b, protectedID)
 }
 

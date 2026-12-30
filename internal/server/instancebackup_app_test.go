@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -44,11 +45,8 @@ func appTestServer(t *testing.T) *Server {
 func TestAppSourceScope(t *testing.T) {
 	ctx, s := t.Context(), appTestServer(t)
 	opts := s.instanceBackupOptions()
-	_, err := opts.ArchiveKind(builtin.NginxPackageID)
-	require.Error(t, err) // Production dispatch stays disabled until the stream handlers land.
-	require.Nil(t, opts.InspectApp)
-	opts.Resolve = s.appBackupSource
-	opts.ArchiveKind = func(string) (string, error) { return instancebackup.KindAppTar, nil }
+	require.NotNil(t, opts.InspectApp)
+	ctx = instancebackup.WithScope(ctx, func(id, _ string) bool { return id == "web" })
 	calls := 0
 	fingerprint := strings.Repeat("a", 64)
 	opts.InspectApp = func(ctx context.Context, src instancebackup.Source) (instancebackup.Source, error) {
@@ -67,7 +65,9 @@ func TestAppSourceScope(t *testing.T) {
 		scoped := instancebackup.WithScope(ctx, deny)
 		got, err = svc.ListSources(scoped)
 		require.NoError(t, err)
-		require.Empty(t, got)
+		for _, candidate := range got {
+			require.NotEqual(t, "web", candidate.DeploymentID)
+		}
 		require.ErrorIs(t, svc.SaveSchedule(scoped, sch, true), instancebackup.ErrForbidden)
 	}
 	require.Zero(t, calls)
@@ -160,4 +160,25 @@ func TestAppSourceParameters(t *testing.T) {
 		_, err = s.appBackupSource(ctx, "web")
 		require.Error(t, err, dir)
 	}
+}
+
+func TestAppBackupDispatch(t *testing.T) {
+	ctx, s := t.Context(), appTestServer(t)
+	opts := s.instanceBackupOptions()
+	kind, err := opts.ArchiveKind(builtin.NginxPackageID)
+	require.NoError(t, err)
+	require.Equal(t, "app_tar", kind)
+	src, err := opts.Resolve(ctx, "web")
+	require.NoError(t, err)
+	require.Equal(t, "nginx_bind", src.Database)
+	require.Empty(t, src.AppFingerprint)
+	require.ErrorContains(t, opts.CheckDump(ctx, src, strings.NewReader("private-file")), "应用归档")
+	require.Error(t, opts.RestoreNew(ctx, src, "copy", strings.NewReader("")))
+	require.Error(t, opts.RestoreRedis(ctx, src, instancebackup.Backup{}, "copy", strings.NewReader("")))
+	src.Identity = "changed"
+	_, err = opts.InspectApp(ctx, src)
+	require.ErrorIs(t, err, errAppSource)
+	src.AppFingerprint = strings.Repeat("a", 64)
+	require.ErrorIs(t, opts.Dump(ctx, src, io.Discard), errAppSource)
+	require.ErrorIs(t, opts.RestoreApp(ctx, src, instancebackup.Backup{Kind: kind, Database: src.Database, PackageID: src.PackageID, DeploymentID: src.DeploymentID, NodeID: src.NodeID, SourceIdentity: src.Identity}, "copy", strings.NewReader("")), errAppSource)
 }

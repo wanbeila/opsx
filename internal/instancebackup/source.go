@@ -91,7 +91,21 @@ func (s *Service) resolveSource(ctx context.Context, id string) (Source, error) 
 	}
 	probe, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	// The initial SSH probe runs before withInstanceTask has taken the
+	// instance lock. A new term must not revive a demoted probe.
+	var term context.Context
+	if s.leaderContext != nil {
+		term = s.leaderContext()
+		if term == nil || term.Err() != nil {
+			return Source{}, context.Canceled
+		}
+		stop := context.AfterFunc(term, cancel)
+		defer stop()
+	}
 	live, err := s.inspectApp(probe, src)
+	if term != nil && term.Err() != nil {
+		return Source{}, context.Canceled
+	}
 	if err != nil {
 		return Source{}, err
 	}
@@ -114,7 +128,7 @@ func (s *Service) dataKind(packageID string) (string, error) {
 		return "", err
 	}
 	if !IsDataKind(kind) {
-		return "", errors.New("该软件包不支持数据库备份")
+		return "", errors.New("该软件包不支持实例备份")
 	}
 	return kind, nil
 }

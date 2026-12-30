@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"regexp"
 	"strings"
@@ -67,10 +68,14 @@ func (s *Server) appLedger(ctx context.Context, id string) (instancebackup.Sourc
 	if err != nil {
 		return zero, app, errAppSource
 	}
+	engine, err := backupEngineFor(dep.PackageID)
+	if err != nil {
+		return zero, app, errAppSource
+	}
 	dump, e1 := pkgformat.HookBuiltin(pkg.Hooks, "backup")
 	restore, e2 := pkgformat.HookBuiltin(pkg.Hooks, "restore")
 	roots, e3 := pkgformat.AppFileRoots(pkg.Hooks)
-	if e1 != nil || e2 != nil || e3 != nil || dump != "nginx.files.dump" || restore != "nginx.files.restore" || len(roots) != 2 {
+	if e1 != nil || e2 != nil || e3 != nil || dump != engine.hookPrefix+".dump" || restore != engine.hookPrefix+".restore" || len(roots) != 2 {
 		return zero, app, errAppSource
 	}
 	node, err := s.store.GetNode(ctx, dn.NodeID)
@@ -232,4 +237,29 @@ func (s *Server) inspectAppSource(ctx context.Context, src instancebackup.Source
 		return src, nil
 	}
 	return pinAppSource(src, fp), nil
+}
+
+func (s *Server) dumpApp(ctx context.Context, src instancebackup.Source, out io.Writer) error {
+	if src.AppFingerprint == "" {
+		return errAppSource
+	}
+	client, app, err := s.dialApp(ctx, src)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return client.DumpApp(ctx, app, out)
+}
+
+func (s *Server) restoreApp(ctx context.Context, src instancebackup.Source, b instancebackup.Backup, target string, in io.Reader) error {
+	if src.AppFingerprint == "" || b.Kind != instancebackup.KindAppTar || b.PackageID != builtin.NginxPackageID ||
+		b.Database != src.Database || b.DeploymentID != src.DeploymentID || b.NodeID != src.NodeID || b.SourceIdentity != src.Identity {
+		return errAppSource
+	}
+	client, app, err := s.dialApp(ctx, src)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return client.RestoreApp(ctx, app, sshdeploy.AppRestore{BackupID: b.ID, Target: target, SHA256: b.SHA256, SizeBytes: b.SizeBytes}, in)
 }

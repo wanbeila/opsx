@@ -4184,7 +4184,7 @@ const openAPISpec = `{
     "/api/v1/instance-backups/sources": {
       "get": {
         "tags": ["instance-backups"],
-        "summary": "列出权限范围内可备份的 PostgreSQL、MySQL 和 Redis 实例",
+        "summary": "列出权限范围内可备份的 PostgreSQL、MySQL、Redis 和 Nginx 实例",
         "operationId": "listInstanceBackupSources",
         "responses": {
           "200": {
@@ -4196,7 +4196,7 @@ const openAPISpec = `{
                 "properties": {
                   "deployment_id": { "type": "string" }, "name": { "type": "string" },
                   "node_id": { "type": "string" }, "package_id": { "type": "string" },
-                  "database": { "type": "string", "description": "Redis 固定为 all，包含全部逻辑库。" }
+                  "database": { "type": "string", "description": "Redis 固定为 all，包含全部逻辑库。Nginx 的 nginx_bind 和 nginx_volume 分别表示站点目录和命名卷，两者均含配置文件。" }
                 }
               } } }
             } } }
@@ -4295,7 +4295,7 @@ const openAPISpec = `{
     "/api/v1/instance-backups/{id}/restore": {
       "post": {
         "tags": ["instance-backups"],
-        "summary": "双人审批并完成保护备份后，恢复到同实例新库或同节点隔离 Redis 容器",
+        "summary": "双人审批并完成保护备份后，恢复到同实例新库、同节点隔离 Redis 容器或同节点 Nginx 新目录和可选的新卷",
         "operationId": "restoreInstanceBackup",
         "security": [{ "sessionCookie": [], "csrfToken": [] }],
         "parameters": [
@@ -4311,11 +4311,15 @@ const openAPISpec = `{
             {
               "type": "object", "required": ["target_instance"], "additionalProperties": false,
               "properties": { "target_instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$", "description": "仅用于 Redis 整实例恢复，指定隔离实例短名。", "example": "drill-01" } }
+            },
+            {
+              "type": "object", "required": ["target_copy"], "additionalProperties": false,
+              "properties": { "target_copy": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$", "description": "仅用于 Nginx 隔离副本，沿用归档的站点存储类型。", "example": "demo-a" } }
             }
           ]
         } } } },
         "responses": {
-          "200": { "description": "新库导入校验通过，或隔离 Redis 容器完成 RDB 加载和 AOF 重启校验", "content": { "application/json": { "schema": {
+          "200": { "description": "已验证新库导入、隔离 Redis 容器加载及重启，或逐项回读 Nginx 隔离副本。Nginx 不自动加载配置或切换流量。", "content": { "application/json": { "schema": {
             "oneOf": [
               {
                 "type": "object", "required": ["id", "restored", "target_database"], "additionalProperties": false,
@@ -4331,13 +4335,32 @@ const openAPISpec = `{
                   "target_instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
                   "container": { "type": "string", "pattern": "^opsx-redis-restore-[a-z][a-z0-9-]{0,31}$", "example": "opsx-redis-restore-drill-01" }
                 }
+              },
+              {
+                "type": "object", "required": ["id", "restored", "target_copy", "storage", "directory"], "additionalProperties": false,
+                "properties": {
+                  "id": { "type": "string" }, "restored": { "type": "boolean", "enum": [true] },
+                  "target_copy": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+                  "storage": { "type": "string", "enum": ["bind"] },
+                  "directory": { "type": "string", "pattern": "^/var/lib/opsx-app-restores/[a-z][a-z0-9-]{0,31}$" }
+                }
+              },
+              {
+                "type": "object", "required": ["id", "restored", "target_copy", "storage", "directory", "volume"], "additionalProperties": false,
+                "properties": {
+                  "id": { "type": "string" }, "restored": { "type": "boolean", "enum": [true] },
+                  "target_copy": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+                  "storage": { "type": "string", "enum": ["volume"] },
+                  "directory": { "type": "string", "pattern": "^/var/lib/opsx-app-restores/[a-z][a-z0-9-]{0,31}$" },
+                  "volume": { "type": "string", "pattern": "^opsx-app-restore-[a-z][a-z0-9-]{0,31}$" }
+                }
               }
             ]
           } } } },
           "202": { "description": "等待另一人批准或携带已批准的 ID 重试", "content": { "application/json": { "example": {
             "id": "approval-id", "approval_required": true, "operation": "instance.restore", "status": "pending"
           } } } },
-          "400": { "description": "目标无效、已存在或恢复失败。请核查是否残留目标库、容器或目录。批准已消费时须重新申请。" },
+          "400": { "description": "目标无效、已存在或恢复失败。请核查是否残留目标库、容器、目录或命名卷。批准已消费时须重新申请。" },
           "403": { "description": "申请人或审批人无相应权限" },
           "404": { "$ref": "#/components/responses/NotFound" },
           "409": {
@@ -4869,11 +4892,11 @@ const openAPISpec = `{
         "properties": {
           "id": { "type": "string" },
           "schedule_id": { "type": "string" },
-          "kind": { "type": "string", "enum": ["metadata", "postgres_custom", "mysql_sql", "redis_rdb"] },
+          "kind": { "type": "string", "enum": ["metadata", "postgres_custom", "mysql_sql", "redis_rdb", "app_tar"] },
           "deployment_id": { "type": "string" },
           "node_id": { "type": "string" },
           "package_id": { "type": "string" },
-          "database": { "type": "string", "description": "Redis 固定为 all，包含全部逻辑库。" },
+          "database": { "type": "string", "description": "Redis 固定为 all，包含全部逻辑库。Nginx 的 nginx_bind 和 nginx_volume 分别表示站点目录和命名卷，两者均含配置文件。" },
           "dest_kind": { "type": "string" },
           "size_bytes": { "type": "integer", "format": "int64" },
           "path": { "type": "string" },

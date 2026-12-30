@@ -15,6 +15,7 @@
 package api
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -34,6 +35,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/suaniao-tech/opsx/internal/apparchive"
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
@@ -248,18 +250,26 @@ func TestLegacyRestoreAPI(t *testing.T) {
 }
 
 func TestRestoreApprovalBoundToTarget(t *testing.T) {
-	testRestoreApproval(t, "pg16", instancebackup.KindPostgresCustom, "postgres")
+	testRestoreApproval(t, "pg16", instancebackup.KindPostgresCustom, "postgres", "app")
 }
 
 func TestMySQLRestoreApproval(t *testing.T) {
-	testRestoreApproval(t, "mysql-8.0.40-1", instancebackup.KindMySQLSQL, "mysql")
+	testRestoreApproval(t, "mysql-8.0.40-1", instancebackup.KindMySQLSQL, "mysql", "app")
 }
 
 func TestRedisRestoreApproval(t *testing.T) {
-	testRestoreApproval(t, "redis-7.4.2-1", instancebackup.KindRedisRDB, "invalid_target")
+	testRestoreApproval(t, "redis-7.4.2-1", instancebackup.KindRedisRDB, "invalid_target", "all")
 }
 
-func testRestoreApproval(t *testing.T, pkg, kind, system string) {
+func TestAppRestoreApproval(t *testing.T) {
+	for _, scope := range []string{"nginx_bind", "nginx_volume"} {
+		t.Run(scope, func(t *testing.T) {
+			testRestoreApproval(t, "nginx-1.27.3-1", instancebackup.KindAppTar, "invalid_target", scope)
+		})
+	}
+}
+
+func testRestoreApproval(t *testing.T, pkg, kind, system, database string) {
 	t.Helper()
 	ctx := t.Context()
 	st := openTestStore(t)
@@ -267,10 +277,13 @@ func testRestoreApproval(t *testing.T, pkg, kind, system string) {
 	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "d", Name: "pg", PackageID: pkg}))
 	require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: "d", NodeID: "n"}))
 	calls := 0
-	database, field, otherField := "app", "target_database", "target_instance"
+	field, otherField := "target_database", "target_instance"
 	invalid := []string{"", system, "a b", strings.Repeat("a", 65)}
-	if kind == instancebackup.KindRedisRDB {
-		database, field, otherField = instancebackup.RedisDatabase, otherField, field
+	if kind == instancebackup.KindRedisRDB || kind == instancebackup.KindAppTar {
+		field, otherField = otherField, field
+		if kind == instancebackup.KindAppTar {
+			field = "target_copy"
+		}
 		invalid = append(invalid, strings.Repeat("a", 33), "A", "-test", "0", "x/y")
 	} else {
 		invalid = append(invalid, database)
@@ -281,7 +294,26 @@ func testRestoreApproval(t *testing.T, pkg, kind, system string) {
 		Resolve: func(context.Context, string) (instancebackup.Source, error) {
 			return instancebackup.Source{DeploymentID: "d", NodeID: "n", PackageID: pkg, Database: database, Identity: "stable"}, nil
 		},
+		InspectApp: func(_ context.Context, src instancebackup.Source) (instancebackup.Source, error) {
+			src.AppFingerprint, src.Identity = "mount", "pinned"
+			return src, nil
+		},
 		Dump: func(_ context.Context, _ instancebackup.Source, w io.Writer) error {
+			if kind == instancebackup.KindAppTar {
+				var buf bytes.Buffer
+				tw := tar.NewWriter(&buf)
+				for _, e := range []struct {
+					name, body string
+					kind       byte
+				}{{"opsx.scope", database, tar.TypeReg}, {"config/default.conf", "fixture", tar.TypeReg}, {"html/", "", tar.TypeDir}} {
+					require.NoError(t, tw.WriteHeader(&tar.Header{Name: e.name, Size: int64(len(e.body)), Mode: 0755, Typeflag: e.kind, Format: tar.FormatUSTAR}))
+					_, err := io.WriteString(tw, e.body)
+					require.NoError(t, err)
+				}
+				require.NoError(t, tw.Close())
+				_, err := w.Write(append(buf.Bytes(), make([]byte, 10240-buf.Len())...))
+				return err
+			}
 			if kind == instancebackup.KindRedisRDB {
 				_, err := io.WriteString(w, "REDIS0012\xff12345678")
 				return err
@@ -297,6 +329,13 @@ func testRestoreApproval(t *testing.T, pkg, kind, system string) {
 			_, err := io.Copy(io.Discard, r)
 			return err
 		},
+		RestoreApp: func(ctx context.Context, src instancebackup.Source, b instancebackup.Backup, target string, r io.Reader) error {
+			calls++
+			require.Equal(t, "mount", src.AppFingerprint)
+			require.Equal(t, instancebackup.KindAppTar, b.Kind)
+			require.Equal(t, "copy1", target)
+			return apparchive.Check(ctx, database, r)
+		},
 		RestoreRedis: func(_ context.Context, _ instancebackup.Source, b instancebackup.Backup, target string, r io.Reader) error {
 			calls++
 			require.Equal(t, instancebackup.KindRedisRDB, b.Kind)
@@ -305,6 +344,7 @@ func testRestoreApproval(t *testing.T, pkg, kind, system string) {
 		},
 		RestoreNew: func(_ context.Context, _ instancebackup.Source, target string, r io.Reader) error {
 			require.NotEqual(t, instancebackup.KindRedisRDB, kind)
+			require.NotEqual(t, instancebackup.KindAppTar, kind)
 			calls++
 			require.Equal(t, "copy1", target)
 			_, err := io.Copy(io.Discard, r)
@@ -338,6 +378,8 @@ func testRestoreApproval(t *testing.T, pkg, kind, system string) {
 		`{}`, `{"` + otherField + `":"copy1"}`, `{"` + field + `":"copy1","` + otherField + `":null}`,
 		`{"` + field + `":null}`, `{"` + field + `":"copy1","image":"override"}`,
 		`{"` + field + `":"copy2","` + field + `":"copy1"}`, `{"` + field + `":"copy1"}{}`,
+		`{"target_copy":"copy1","target_instance":"copy1"}`, `{"target_copy":"copy1","directory":"/tmp"}`,
+		`{"target_copy":"copy1","volume":"existing"}`, `{"target_copy":"copy1","storage":"bind"}`,
 		`{"` + strings.ToUpper(field) + `":"copy1"}`,
 	} {
 		require.Equal(t, http.StatusBadRequest, post([]byte(body), "").Code, body)
@@ -354,8 +396,19 @@ func testRestoreApproval(t *testing.T, pkg, kind, system string) {
 	require.Equal(t, instancebackup.RestorePayload(b, "copy1"), rec.Payload)
 	require.Contains(t, rec.Payload, "copy1")
 	const path = "/api/v1/approvals"
-	if kind == instancebackup.KindRedisRDB {
-		require.JSONEq(t, `{"kind":"redis_rdb","backup_id":"`+b.ID+`","sha256":"`+b.SHA256+`","deployment_id":"d","node_id":"n","target_instance":"copy1"}`, rec.Payload)
+	if kind == instancebackup.KindAppTar {
+		require.Equal(t, `{"kind":"app_tar","backup_id":"`+b.ID+`","sha256":"`+b.SHA256+`","deployment_id":"d","node_id":"n","source_identity":"pinned","scope":"`+database+`","target_copy":"copy1"}`, rec.Payload)
+		for _, forged := range []string{
+			strings.Replace(rec.Payload, "pinned", "changed", 1),
+			strings.Replace(rec.Payload, database, map[string]string{"nginx_bind": "nginx_volume", "nginx_volume": "nginx_bind"}[database], 1),
+			strings.Replace(rec.Payload, "target_copy", "target_instance", 1),
+			strings.Replace(rec.Payload, "app_tar", "mysql_sql", 1),
+			strings.Replace(rec.Payload, b.SHA256, "changed", 1),
+		} {
+			require.Equal(t, http.StatusForbidden, doAuthedJSON(t, h, actor, http.MethodPost, path, map[string]string{"operation": "instance.restore", "payload": forged}).Code)
+		}
+	} else if kind == instancebackup.KindRedisRDB {
+		require.Equal(t, `{"kind":"redis_rdb","backup_id":"`+b.ID+`","sha256":"`+b.SHA256+`","deployment_id":"d","node_id":"n","target_instance":"copy1"}`, rec.Payload)
 		for _, forged := range []string{
 			strings.Replace(rec.Payload, "redis_rdb", "mysql_sql", 1),
 			strings.Replace(rec.Payload, b.SHA256, "changed", 1),
@@ -382,7 +435,13 @@ func testRestoreApproval(t *testing.T, pkg, kind, system string) {
 	require.NoError(t, st.UpdateUserRole(ctx, "reviewer", "release", authz.Scope{}))
 	ok := restore("copy1", response.ID)
 	require.Equal(t, http.StatusOK, ok.Code, ok.Body.String())
-	if kind == instancebackup.KindRedisRDB {
+	if kind == instancebackup.KindAppTar {
+		if database == "nginx_volume" {
+			require.JSONEq(t, `{"id":"`+b.ID+`","target_copy":"copy1","restored":true,"storage":"volume","directory":"/var/lib/opsx-app-restores/copy1","volume":"opsx-app-restore-copy1"}`, ok.Body.String())
+		} else {
+			require.JSONEq(t, `{"id":"`+b.ID+`","target_copy":"copy1","restored":true,"storage":"bind","directory":"/var/lib/opsx-app-restores/copy1"}`, ok.Body.String())
+		}
+	} else if kind == instancebackup.KindRedisRDB {
 		require.JSONEq(t, `{"id":"`+b.ID+`","target_instance":"copy1","restored":true,"container":"opsx-redis-restore-copy1"}`, ok.Body.String())
 	} else {
 		require.JSONEq(t, `{"id":"`+b.ID+`","target_database":"copy1","restored":true}`, ok.Body.String())
