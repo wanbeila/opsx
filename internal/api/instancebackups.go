@@ -347,9 +347,30 @@ func verifyInstanceBackupHandler(svc *instancebackup.Service) http.HandlerFunc {
 	}
 }
 
+// Read exactly one case-sensitive key. Decoding into a struct would merge
+// duplicate keys and also accept other capitalizations of an approved field.
+func decodeRestoreTarget(body io.Reader, field string) (string, bool) {
+	d := json.NewDecoder(body)
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return "", false
+	}
+	if key, err := d.Token(); err != nil || key != field {
+		return "", false
+	}
+	var target string
+	if err := d.Decode(&target); err != nil || target == "" {
+		return "", false
+	}
+	if tok, err := d.Token(); err != nil || tok != json.Delim('}') {
+		return "", false
+	}
+	_, err := d.Token()
+	return target, err == io.EOF
+}
+
 // restoreInstanceBackupHandler serves POST /api/v1/instance-backups/{id}/restore.
 // Instance restore always requires an approved instance.restore approval
-// bound to the source, archive digest and exact new database. Without
+// bound to the source, archive digest and exact restore target. Without
 // X-Approval-Id it creates/reuses an open request and responds 202.
 func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -384,22 +405,22 @@ func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) 
 			})
 			return
 		}
-		var body struct {
-			Target string `json:"target_database"`
+		field := "target_database"
+		if b.Kind == instancebackup.KindRedisRDB {
+			field = "target_instance"
 		}
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&body) != nil || decoder.Decode(new(any)) != io.EOF {
-			writeError(w, http.StatusBadRequest, "请指定目标新库 target_database")
+		target, ok := decodeRestoreTarget(r.Body, field)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "请仅指定恢复目标 "+field)
 			return
 		}
-		if err := instancebackup.ValidateRestoreTarget(b, body.Target); err != nil {
+		if err := instancebackup.ValidateRestoreTarget(b, target); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		approvalID := strings.TrimSpace(r.Header.Get("X-Approval-Id"))
 		if approvalID == "" {
-			payload := instancebackup.RestorePayload(b, body.Target)
+			payload := instancebackup.RestorePayload(b, target)
 			user, ok := loadActionUser(w, r, st)
 			if !ok {
 				return
@@ -411,7 +432,7 @@ func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) 
 			writePendingApproval(w, r, st, sess.Username, "instance.restore", payload, time.Now())
 			return
 		}
-		if err := svc.RestoreTo(r.Context(), id, body.Target, approvalID, sess.Username); err != nil {
+		if err := svc.RestoreTo(r.Context(), id, target, approvalID, sess.Username); err != nil {
 			if backupForbidden(w, err) {
 				return
 			}
@@ -427,6 +448,10 @@ func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) 
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"id": id, "target_database": body.Target, "restored": true})
+		result := map[string]any{"id": id, field: target, "restored": true}
+		if b.Kind == instancebackup.KindRedisRDB {
+			result["container"] = instancebackup.RedisRestoreContainer(target)
+		}
+		writeJSON(w, http.StatusOK, result)
 	}
 }

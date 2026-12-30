@@ -314,3 +314,23 @@ func TestMySQLBackupPackageScriptApproval(t *testing.T) {
 		require.Equal(t, "pending", rec.Status)
 	}
 }
+
+func TestRedisRestoreScope(t *testing.T) {
+	ctx, st := t.Context(), openTestStore(t)
+	createTestNode(t, st, testAPINode("n", store.StatusOnline, "blue"))
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "d", Name: "cache", PackageID: builtin.RedisPackageID}))
+	require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: "d", NodeID: "n"}))
+	_, err := st.DB().Exec(`INSERT INTO instance_backups(id, schedule_id, path, sha256, created_at, kind, deployment_id, node_id, package_id, database_name, source_identity, dest_kind)
+		VALUES ('copy', 'deleted', 'private.rdb', 'abc', 123, 'redis_rdb', 'd', 'n', ?, 'all', 'identity', 'local')`, builtin.RedisPackageID)
+	require.NoError(t, err)
+	require.NoError(t, st.CreateUser(ctx, store.User{Username: "other", Role: "ops", PasswordHash: []byte("test"), Scope: authz.Scope{Groups: []string{"red"}}}))
+	sess, err := auth.CreateSession(ctx, st, "other")
+	require.NoError(t, err)
+	h := NewRouter(st, RouterOptions{InstanceBackups: instancebackup.New(st, instancebackup.Options{})})
+	w := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/instance-backups/copy/restore", map[string]string{"target_instance": "drill-01"})
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.NotContains(t, w.Body.String(), "private")
+	rows, err := st.ListApprovals(ctx)
+	require.NoError(t, err)
+	require.Empty(t, rows)
+}

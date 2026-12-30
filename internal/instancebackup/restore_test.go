@@ -43,6 +43,18 @@ func restoreFixtureFor(t *testing.T, kind string) (*Service, Backup) {
 	ctx := t.Context()
 	svc, sch := postgresService(t)
 	pkg := "pg"
+	if kind == KindRedisRDB {
+		pkg = "redis-7.4.2-1"
+		svc.resolve = func(context.Context, string) (Source, error) {
+			return Source{DeploymentID: "d", NodeID: "n", PackageID: pkg, Database: RedisDatabase, Identity: "identity"}, nil
+		}
+		svc.archiveKind = func(id string) (string, error) { require.Equal(t, pkg, id); return kind, nil }
+		svc.dump = func(_ context.Context, _ Source, w io.Writer) error {
+			_, err := io.WriteString(w, testRDB)
+			return err
+		}
+		svc.checkDump = func(_ context.Context, _ Source, r io.Reader) error { return CheckRedisRDB(r) }
+	}
 	if kind == KindMySQLSQL {
 		pkg = "mysql-8.0.40-1"
 		svc.resolve = func(context.Context, string) (Source, error) {
@@ -59,6 +71,8 @@ func restoreFixtureFor(t *testing.T, kind string) (*Service, Backup) {
 		svc.checkDump = func(_ context.Context, src Source, r io.Reader) error {
 			return CheckMySQLDumpFor(r, src.Database)
 		}
+	}
+	if kind != KindPostgresCustom {
 		require.NoError(t, svc.DeleteSchedule(ctx, sch.ID))
 		require.NoError(t, svc.SaveSchedule(ctx, sch, true))
 	}
@@ -72,6 +86,10 @@ func restoreFixtureFor(t *testing.T, kind string) (*Service, Backup) {
 	b, err := svc.Run(ctx, sch.ID, time.Now())
 	require.NoError(t, err)
 	svc.restoreNew = func(context.Context, Source, string, io.Reader) error { t.Fatal("unexpected restore"); return nil }
+	svc.restoreRedis = func(context.Context, Source, Backup, string, io.Reader) error {
+		t.Fatal("unexpected Redis restore")
+		return nil
+	}
 	return svc, b
 }
 
@@ -112,7 +130,16 @@ func testRestoreApprovalAndTarget(t *testing.T, kind string) {
 }
 
 func TestRestoreStopsWhenPreBackupFails(t *testing.T) {
-	svc, b := restoreFixture(t)
+	testRestoreStopsWhenPreBackupFails(t, KindPostgresCustom)
+}
+
+func TestRedisRestoreStopsWhenPreBackupFails(t *testing.T) {
+	testRestoreStopsWhenPreBackupFails(t, KindRedisRDB)
+}
+
+func testRestoreStopsWhenPreBackupFails(t *testing.T, kind string) {
+	t.Helper()
+	svc, b := restoreFixtureFor(t, kind)
 	approveRestore(t, svc, "ok", RestorePayload(b, "copy1"), time.Now())
 	svc.dump = func(context.Context, Source, io.Writer) error { return io.ErrShortWrite }
 	require.ErrorContains(t, svc.RestoreTo(t.Context(), b.ID, "copy1", "ok", "actor"), "恢复前备份失败")
@@ -159,6 +186,11 @@ func TestMySQLRestoreStreamChanged(t *testing.T) {
 			require.NotContains(t, logs[0].Params, "INSERT INTO")
 		})
 	}
+}
+
+func TestRedisRestoreRechecksAfterBackup(t *testing.T) {
+	testRestoreRechecksAfterBackup(t, KindRedisRDB)
+	testRestoreAccountExpiresDuringProtection(t, KindRedisRDB)
 }
 
 func TestRestoreRechecksAfterBackup(t *testing.T) {
@@ -247,6 +279,10 @@ func TestMySQLKeepOneAfterScheduleDeletion(t *testing.T) {
 	testRestoreAfterPlanDeletionAndPartialFailure(t, KindMySQLSQL)
 }
 
+func TestRedisKeepOneAfterScheduleDeletion(t *testing.T) {
+	testRestoreAfterPlanDeletionAndPartialFailure(t, KindRedisRDB)
+}
+
 func testRestoreAfterPlanDeletionAndPartialFailure(t *testing.T, kind string) {
 	t.Helper()
 	for _, partial := range []bool{false, true} {
@@ -255,11 +291,13 @@ func testRestoreAfterPlanDeletionAndPartialFailure(t *testing.T, kind string) {
 		approveRestore(t, svc, "ok", RestorePayload(b, "copy1"), time.Now())
 		require.NoError(t, svc.DeleteSchedule(ctx, b.ScheduleID))
 		calls := 0
-		svc.restoreNew = func(ctx context.Context, src Source, target string, r io.Reader) error {
+		restore := func(ctx context.Context, src Source, target string, r io.Reader) error {
 			calls++
 			require.Equal(t, "copy1", target)
 			require.Equal(t, b.Database, src.Database)
-			if kind == KindMySQLSQL {
+			if kind == KindRedisRDB {
+				require.NoError(t, CheckRedisRDB(r))
+			} else if kind == KindMySQLSQL {
 				require.NoError(t, CheckMySQLDumpFor(r, src.Database))
 			} else {
 				data, err := io.ReadAll(r)
@@ -273,6 +311,27 @@ func testRestoreAfterPlanDeletionAndPartialFailure(t *testing.T, kind string) {
 				return io.ErrUnexpectedEOF
 			}
 			return nil
+		}
+		if kind == KindRedisRDB {
+			svc.restoreNew = nil
+			var protectionDeadline time.Time
+			dump := svc.dump
+			svc.dump = func(ctx context.Context, src Source, w io.Writer) error {
+				protectionDeadline, _ = ctx.Deadline()
+				require.WithinDuration(t, time.Now().Add(time.Hour), protectionDeadline, 5*time.Second)
+				return dump(ctx, src, w)
+			}
+			svc.restoreRedis = func(ctx context.Context, src Source, archived Backup, target string, r io.Reader) error {
+				deadline, ok := ctx.Deadline()
+				require.True(t, ok)
+				require.Equal(t, protectionDeadline, deadline)
+				require.Equal(t, b.ID, archived.ID)
+				require.Equal(t, b.SizeBytes, archived.SizeBytes)
+				require.Equal(t, b.SHA256, archived.SHA256)
+				return restore(ctx, src, target, r)
+			}
+		} else {
+			svc.restoreNew = restore
 		}
 		err := svc.RestoreTo(ctx, b.ID, "copy1", "ok", "actor")
 		result := "success"
@@ -291,6 +350,10 @@ func testRestoreAfterPlanDeletionAndPartialFailure(t *testing.T, kind string) {
 		require.NoError(t, err)
 		require.Len(t, created, 1)
 		require.Contains(t, created[0].Params, "copy1")
+		if kind == KindRedisRDB {
+			require.Contains(t, created[0].Params, "target_instance")
+			require.NotContains(t, created[0].Params, "target_database")
+		}
 		logs, err := audit.ListAction(ctx, svc.st, "instance.restore", time.Time{})
 		require.NoError(t, err)
 		require.NotEmpty(t, logs)
@@ -463,4 +526,89 @@ func TestArchiveKindIsolationRestore(t *testing.T) {
 	rec, err := svc.st.GetApproval(t.Context(), "ok")
 	require.NoError(t, err)
 	require.Equal(t, "approved", rec.Status)
+}
+
+func TestRedisRestoreStreamChanged(t *testing.T) {
+	for _, truncate := range []bool{false, true} {
+		svc, b := restoreFixtureFor(t, KindRedisRDB)
+		approveRestore(t, svc, "ok", RestorePayload(b, "drill-01"), time.Now())
+		svc.restoreRedis = func(_ context.Context, _ Source, _ Backup, _ string, r io.Reader) error {
+			_, err := io.CopyN(io.Discard, r, 9)
+			require.NoError(t, err)
+			changed := []byte(testRDB)
+			changed[9]++
+			if truncate {
+				changed = changed[:9]
+			}
+			require.NoError(t, os.WriteFile(b.Path, changed, 0600))
+			_, err = io.Copy(io.Discard, r)
+			require.NoError(t, err)
+			return os.WriteFile(b.Path, []byte(testRDB), 0600)
+		}
+		err := svc.RestoreTo(t.Context(), b.ID, "drill-01", "ok", "actor")
+		require.ErrorContains(t, err, "校验失败")
+		require.ErrorContains(t, err, "opsx-redis-restore-drill-01")
+		require.ErrorIs(t, svc.RestoreTo(t.Context(), b.ID, "drill-01", "ok", "actor"), ErrRestoreApproval)
+	}
+}
+
+func TestRedisTaskDeadline(t *testing.T) {
+	for _, mode := range []string{"manual", "protection", "leader"} {
+		t.Run(mode, func(t *testing.T) {
+			svc, b := restoreFixtureFor(t, KindRedisRDB)
+			ctx := t.Context()
+			approveRestore(t, svc, "ok", RestorePayload(b, "copy1"), time.Now())
+			term, demote := context.WithCancel(ctx)
+			defer demote()
+			svc.leaderContext = func() context.Context { return term }
+			want := context.DeadlineExceeded
+			if mode == "leader" {
+				want = context.Canceled
+			}
+			entered := false
+			svc.dump = func(work context.Context, src Source, w io.Writer) error {
+				entered = true
+				deadline, ok := work.Deadline()
+				require.True(t, ok)
+				if mode == "leader" {
+					require.WithinDuration(t, time.Now().Add(time.Hour), deadline, 5*time.Second)
+					demote()
+				}
+				_, err := io.WriteString(w, testRDB)
+				require.NoError(t, err)
+				select {
+				case <-work.Done():
+					return nil // even a successful writer cannot publish after cancellation
+				case <-time.After(3 * time.Second):
+					t.Fatal("task did not stop")
+					return nil
+				}
+			}
+			var err error
+			if mode == "manual" {
+				svc.dueTimeout = 200 * time.Millisecond
+				_, err = svc.Run(ctx, b.ScheduleID, time.Now())
+			} else {
+				if mode == "protection" {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, 200*time.Millisecond)
+					defer cancel()
+				}
+				err = svc.RestoreTo(ctx, b.ID, "copy1", "ok", "actor")
+			}
+			require.ErrorIs(t, err, want)
+			require.True(t, entered)
+			ctx = t.Context()
+			tasks, err := svc.st.ActiveTasksByNode(ctx, "n")
+			require.NoError(t, err)
+			require.Empty(t, tasks)
+			rows, err := svc.List(ctx, b.ScheduleID)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.NoError(t, svc.Verify(ctx, b.ID))
+			rec, err := svc.st.GetApproval(ctx, "ok")
+			require.NoError(t, err)
+			require.Equal(t, "approved", rec.Status)
+		})
+	}
 }

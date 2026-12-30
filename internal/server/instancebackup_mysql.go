@@ -74,6 +74,8 @@ func (s *Server) dumpBackup(ctx context.Context, src instancebackup.Source, out 
 		return err
 	}
 	switch kind {
+	case instancebackup.KindRedisRDB:
+		return s.dumpRedis(ctx, src, out)
 	case instancebackup.KindPostgresCustom:
 		return s.dumpPostgres(ctx, src, out)
 	case instancebackup.KindMySQLSQL:
@@ -94,6 +96,8 @@ func (s *Server) checkBackupDump(ctx context.Context, src instancebackup.Source,
 		return err
 	}
 	switch kind {
+	case instancebackup.KindRedisRDB:
+		return s.checkRedisDump(ctx, src, in)
 	case instancebackup.KindPostgresCustom:
 		return s.checkPostgresDump(ctx, src, in)
 	case instancebackup.KindMySQLSQL:

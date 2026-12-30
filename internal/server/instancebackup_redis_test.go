@@ -180,3 +180,18 @@ func TestRedisDumpSource(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, s.checkRedisDump(cancelled, src, strings.NewReader(empty)), context.Canceled)
 }
+
+func TestRedisBackupDispatch(t *testing.T) {
+	ctx, s := t.Context(), redisBackupTestServer(t)
+	opts := s.instanceBackupOptions()
+	src, err := opts.Resolve(ctx, "d3")
+	require.NoError(t, err)
+	require.Equal(t, instancebackup.RedisDatabase, src.Database)
+	require.NoError(t, opts.CheckDump(ctx, src, strings.NewReader("REDIS0012\xff12345678")))
+	require.ErrorContains(t, opts.CheckDump(ctx, src, strings.NewReader("private")), "Redis RDB")
+	require.NoError(t, s.store.PutSecret(ctx, "dep:d3:password", []byte("corrupted")))
+	require.ErrorContains(t, opts.Dump(ctx, src, io.Discard), "Redis 托管密码")
+	require.NotNil(t, opts.RestoreRedis)
+	b := instancebackup.Backup{Kind: instancebackup.KindRedisRDB, PackageID: src.PackageID, Database: src.Database}
+	require.ErrorContains(t, opts.RestoreRedis(ctx, src, b, "copy", strings.NewReader("")), "Redis 托管密码")
+}

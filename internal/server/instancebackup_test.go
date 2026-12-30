@@ -460,12 +460,8 @@ func TestRedisBackupRejectsSQLDispatch(t *testing.T) {
 	ctx, s := t.Context(), redisBackupTestServer(t)
 	src, err := s.redisBackupSource(ctx, "d3")
 	require.NoError(t, err)
-	// Until all Redis callbacks are wired, production must never fall through to SQL.
+	// SQL restore must never infer a database from a Redis instance name.
 	opts := s.instanceBackupOptions()
-	_, err = opts.Resolve(ctx, "d3")
-	require.Error(t, err)
-	require.ErrorContains(t, opts.Dump(ctx, src, io.Discard), "不支持")
-	require.ErrorContains(t, opts.CheckDump(ctx, src, strings.NewReader("")), "不支持")
 	require.ErrorContains(t, opts.RestoreNew(ctx, src, "copy", strings.NewReader("")), "不支持")
 }
 

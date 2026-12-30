@@ -113,6 +113,7 @@ type Options struct {
 	WriteDeployment func(ctx context.Context, deployment, dest string) (declaredSHA string, err error)
 	SameDisk        func(dest string) bool
 	RestoreNew      func(context.Context, Source, string, io.Reader) error
+	RestoreRedis    func(context.Context, Source, Backup, string, io.Reader) error
 	S3Key           string
 	S3Secret        string
 }
@@ -134,6 +135,7 @@ type Service struct {
 	writeDep       func(context.Context, string, string) (string, error)
 	sameDisk       func(dest string) bool
 	restoreNew     func(context.Context, Source, string, io.Reader) error
+	restoreRedis   func(context.Context, Source, Backup, string, io.Reader) error
 	s3Key          string
 	s3Secret       string
 }
@@ -156,6 +158,7 @@ func New(st *store.Store, opts Options) *Service {
 		writeDep:       opts.WriteDeployment,
 		sameDisk:       opts.SameDisk,
 		restoreNew:     opts.RestoreNew,
+		restoreRedis:   opts.RestoreRedis,
 		s3Key:          opts.S3Key,
 		s3Secret:       opts.S3Secret,
 	}
@@ -260,9 +263,20 @@ func (s *Service) SaveSchedule(ctx context.Context, sch Schedule, sameDiskAck bo
 // Run produces one archive for the schedule, keeps it only when the
 // on-disk sha256 matches the writer, then drops older copies past Keep.
 func (s *Service) Run(ctx context.Context, scheduleID string, now time.Time) (Backup, error) {
-	sch, err := s.load(ctx, scheduleID)
+	work, cancel := s.taskContext(ctx)
+	defer cancel()
+	sch, err := s.load(work, scheduleID)
 	if err != nil {
 		return Backup{}, err
+	}
+	if s.resolve != nil {
+		kind, err := s.dataKind(sch.PackageID)
+		if err != nil {
+			return Backup{}, err
+		}
+		if kind == KindRedisRDB {
+			ctx = work
+		}
 	}
 	return s.runSchedule(ctx, sch, now, false)
 }

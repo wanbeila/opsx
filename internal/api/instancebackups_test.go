@@ -28,6 +28,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -254,6 +255,10 @@ func TestMySQLRestoreApproval(t *testing.T) {
 	testRestoreApproval(t, "mysql-8.0.40-1", instancebackup.KindMySQLSQL, "mysql")
 }
 
+func TestRedisRestoreApproval(t *testing.T) {
+	testRestoreApproval(t, "redis-7.4.2-1", instancebackup.KindRedisRDB, "invalid_target")
+}
+
 func testRestoreApproval(t *testing.T, pkg, kind, system string) {
 	t.Helper()
 	ctx := t.Context()
@@ -262,13 +267,25 @@ func testRestoreApproval(t *testing.T, pkg, kind, system string) {
 	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "d", Name: "pg", PackageID: pkg}))
 	require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: "d", NodeID: "n"}))
 	calls := 0
+	database, field, otherField := "app", "target_database", "target_instance"
+	invalid := []string{"", system, "a b", strings.Repeat("a", 65)}
+	if kind == instancebackup.KindRedisRDB {
+		database, field, otherField = instancebackup.RedisDatabase, otherField, field
+		invalid = append(invalid, strings.Repeat("a", 33), "A", "-test", "0", "x/y")
+	} else {
+		invalid = append(invalid, database)
+	}
 	svc := instancebackup.New(st, instancebackup.Options{
 		ArchiveKind: func(string) (string, error) { return kind, nil },
 		ArchiveRoot: filepath.Join(t.TempDir(), "instance-backups"),
 		Resolve: func(context.Context, string) (instancebackup.Source, error) {
-			return instancebackup.Source{DeploymentID: "d", NodeID: "n", PackageID: pkg, Database: "app", Identity: "stable"}, nil
+			return instancebackup.Source{DeploymentID: "d", NodeID: "n", PackageID: pkg, Database: database, Identity: "stable"}, nil
 		},
 		Dump: func(_ context.Context, _ instancebackup.Source, w io.Writer) error {
+			if kind == instancebackup.KindRedisRDB {
+				_, err := io.WriteString(w, "REDIS0012\xff12345678")
+				return err
+			}
 			if kind == instancebackup.KindMySQLSQL {
 				_, err := io.WriteString(w, "-- mysql fixture\n")
 				return err
@@ -280,7 +297,14 @@ func testRestoreApproval(t *testing.T, pkg, kind, system string) {
 			_, err := io.Copy(io.Discard, r)
 			return err
 		},
+		RestoreRedis: func(_ context.Context, _ instancebackup.Source, b instancebackup.Backup, target string, r io.Reader) error {
+			calls++
+			require.Equal(t, instancebackup.KindRedisRDB, b.Kind)
+			require.Equal(t, "copy1", target)
+			return instancebackup.CheckRedisRDB(r)
+		},
 		RestoreNew: func(_ context.Context, _ instancebackup.Source, target string, r io.Reader) error {
+			require.NotEqual(t, instancebackup.KindRedisRDB, kind)
 			calls++
 			require.Equal(t, "copy1", target)
 			_, err := io.Copy(io.Discard, r)
@@ -298,16 +322,27 @@ func testRestoreApproval(t *testing.T, pkg, kind, system string) {
 		return sess
 	}
 	actor, reviewer, other, reader := login("actor", "blue", "ops"), login("reviewer", "blue", "release"), login("other", "red", "ops"), login("reader", "blue", "readonly")
-	restore := func(target, id string) *httptest.ResponseRecorder {
-		raw, err := json.Marshal(map[string]string{"target_database": target})
-		require.NoError(t, err)
+	post := func(raw []byte, id string) *httptest.ResponseRecorder {
 		req := withSession(httptest.NewRequest(http.MethodPost, "/api/v1/instance-backups/"+b.ID+"/restore", bytes.NewReader(raw)), actor)
 		req.Header.Set("X-Approval-Id", id)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 		return w
 	}
-	for _, target := range []string{"", "app", system, "a b"} {
+	restore := func(target, id string) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(map[string]string{field: target})
+		require.NoError(t, err)
+		return post(raw, id)
+	}
+	for _, body := range []string{
+		`{}`, `{"` + otherField + `":"copy1"}`, `{"` + field + `":"copy1","` + otherField + `":null}`,
+		`{"` + field + `":null}`, `{"` + field + `":"copy1","image":"override"}`,
+		`{"` + field + `":"copy2","` + field + `":"copy1"}`, `{"` + field + `":"copy1"}{}`,
+		`{"` + strings.ToUpper(field) + `":"copy1"}`,
+	} {
+		require.Equal(t, http.StatusBadRequest, post([]byte(body), "").Code, body)
+	}
+	for _, target := range invalid {
 		require.Equal(t, http.StatusBadRequest, restore(target, "").Code)
 	}
 	pending := restore("copy1", "")
@@ -319,6 +354,18 @@ func testRestoreApproval(t *testing.T, pkg, kind, system string) {
 	require.Equal(t, instancebackup.RestorePayload(b, "copy1"), rec.Payload)
 	require.Contains(t, rec.Payload, "copy1")
 	const path = "/api/v1/approvals"
+	if kind == instancebackup.KindRedisRDB {
+		require.JSONEq(t, `{"kind":"redis_rdb","backup_id":"`+b.ID+`","sha256":"`+b.SHA256+`","deployment_id":"d","node_id":"n","target_instance":"copy1"}`, rec.Payload)
+		for _, forged := range []string{
+			strings.Replace(rec.Payload, "redis_rdb", "mysql_sql", 1),
+			strings.Replace(rec.Payload, b.SHA256, "changed", 1),
+			strings.Replace(rec.Payload, "target_instance", "target_database", 1),
+		} {
+			require.Equal(t, http.StatusForbidden, doAuthedJSON(t, h, actor, http.MethodPost, path, map[string]string{"operation": "instance.restore", "payload": forged}).Code)
+		}
+	} else {
+		require.Equal(t, `{"backup_id":"`+b.ID+`","sha256":"`+b.SHA256+`","deployment_id":"d","node_id":"n","target_database":"copy1"}`, rec.Payload)
+	}
 	require.NoError(t, st.CreateApproval(ctx, "old", "instance.restore", b.ID, "actor", time.Now()))
 	require.Equal(t, http.StatusForbidden, doAuthedJSON(t, h, reviewer, http.MethodPost, path+"/old/approve", nil).Code)
 	require.Equal(t, http.StatusForbidden, doAuthedJSON(t, h, other, http.MethodPost, path, map[string]string{"operation": "instance.restore", "payload": rec.Payload}).Code)
@@ -335,8 +382,11 @@ func testRestoreApproval(t *testing.T, pkg, kind, system string) {
 	require.NoError(t, st.UpdateUserRole(ctx, "reviewer", "release", authz.Scope{}))
 	ok := restore("copy1", response.ID)
 	require.Equal(t, http.StatusOK, ok.Code, ok.Body.String())
-	require.Contains(t, ok.Body.String(), "copy1")
-	require.Contains(t, ok.Body.String(), `"restored":true`)
+	if kind == instancebackup.KindRedisRDB {
+		require.JSONEq(t, `{"id":"`+b.ID+`","target_instance":"copy1","restored":true,"container":"opsx-redis-restore-copy1"}`, ok.Body.String())
+	} else {
+		require.JSONEq(t, `{"id":"`+b.ID+`","target_database":"copy1","restored":true}`, ok.Body.String())
+	}
 	require.Equal(t, http.StatusConflict, restore("copy1", response.ID).Code)
 	require.Equal(t, 1, calls)
 }

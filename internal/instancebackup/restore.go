@@ -42,9 +42,19 @@ var ErrMetadataOnly = errors.New("部署元数据不包含可恢复的业务数�
 // ErrRestoreApproval indicates that no matching single-use grant is available.
 var ErrRestoreApproval = errors.New("恢复批准不可用或与本次请求不符")
 var targetName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+var redisTargetName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
-// ValidateRestoreTarget excludes the original and engine-specific system databases.
+// RedisRestoreContainer names the isolated container for a validated short name.
+func RedisRestoreContainer(target string) string { return "opsx-redis-restore-" + target }
+
+// ValidateRestoreTarget accepts a short Redis instance name or a new SQL database.
 func ValidateRestoreTarget(b Backup, target string) error {
+	if b.Kind == KindRedisRDB {
+		if !redisTargetName.MatchString(target) {
+			return errors.New("请指定 Redis 隔离实例名，以小写字母开头，仅含小写字母、数字和连字符，最长 32 个字符")
+		}
+		return nil
+	}
 	if b.Kind == KindMySQLSQL {
 		if !mysqlarchive.ValidTarget(b.Database, target) {
 			return errors.New("请指定与源库和系统库不同的 MySQL 新库名，以小写字母开头，仅含小写字母、数字和下划线，最长 64 个字符")
@@ -61,16 +71,25 @@ func ValidateRestoreTarget(b Backup, target string) error {
 }
 
 type restoreRequest struct {
+	Kind         string `json:"kind,omitempty"`
 	BackupID     string `json:"backup_id"`
 	SHA256       string `json:"sha256"`
 	DeploymentID string `json:"deployment_id"`
 	NodeID       string `json:"node_id"`
-	Target       string `json:"target_database"`
+	Database     string `json:"target_database,omitempty"`
+	Instance     string `json:"target_instance,omitempty"`
 }
 
 // RestorePayload is the exact string shown to the reviewer and consumed once.
 func RestorePayload(b Backup, target string) string {
-	data, _ := json.Marshal(restoreRequest{b.ID, b.SHA256, b.DeploymentID, b.NodeID, target})
+	req := restoreRequest{BackupID: b.ID, SHA256: b.SHA256, DeploymentID: b.DeploymentID, NodeID: b.NodeID}
+	if b.Kind == KindRedisRDB {
+		req.Kind, req.Instance = b.Kind, target
+	} else {
+		// Preserve the exact SQL payload, including field order.
+		req.Database = target
+	}
+	data, _ := json.Marshal(req)
 	return string(data)
 }
 
@@ -82,12 +101,19 @@ func RestoreAllowed(ctx context.Context, st *store.Store, payload string, users 
 		return false
 	}
 	b, err := getBackup(ctx, st.DB(), req.BackupID)
-	return err == nil && payload == RestorePayload(b, req.Target) && ValidateRestoreTarget(b, req.Target) == nil && mayRestore(ctx, st, b, users...)
+	target := req.Database
+	if b.Kind == KindRedisRDB {
+		target = req.Instance
+	}
+	return err == nil && payload == RestorePayload(b, target) && ValidateRestoreTarget(b, target) == nil && mayRestore(ctx, st, b, users...)
 }
 
 func mayRestore(ctx context.Context, st *store.Store, b Backup, users ...store.User) bool {
 	action, ok := approval.ActionFor("instance.restore")
 	if !ok || len(users) == 0 {
+		return false
+	}
+	if b.Kind == KindRedisRDB && b.Database != RedisDatabase {
 		return false
 	}
 	if b.DeploymentID == "" || b.PackageID == "" || b.NodeID == "" || b.Database == "" || b.SourceIdentity == "" || b.DestKind != "local" {
@@ -152,8 +178,10 @@ func (s *Service) Restore(ctx context.Context, backupID, approvalID, actor strin
 
 // RestoreTo holds the same task lock as deployment and scheduled backups.
 // A failed or interrupted import never authorizes cleanup of a named database.
-func (s *Service) RestoreTo(ctx context.Context, backupID, database, approvalID, actor string) (err error) {
-	b, err := s.GetBackup(ctx, backupID)
+func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, actor string) (err error) {
+	work, cancel := s.taskContext(ctx)
+	defer cancel()
+	b, err := s.GetBackup(work, backupID)
 	if err != nil {
 		return err
 	}
@@ -163,18 +191,29 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, database, approvalID,
 	if err := s.checkKindBinding(b); err != nil {
 		return err
 	}
-	if s.resolve == nil || s.restoreNew == nil {
+	if b.Kind == KindRedisRDB {
+		ctx = work
+		if s.resolve == nil || s.restoreRedis == nil {
+			return errors.New("未配置 Redis 隔离恢复")
+		}
+	} else if s.resolve == nil || s.restoreNew == nil {
 		return errors.New("未配置数据库新库恢复")
 	}
-	if err := ValidateRestoreTarget(b, database); err != nil {
+	if err := ValidateRestoreTarget(b, target); err != nil {
 		return err
 	}
-	payload := RestorePayload(b, database)
+	payload := RestorePayload(b, target)
 	var protection Backup
 	logRestore := func(action, result string, failure error) error {
 		params := map[string]string{
 			"backup_id": b.ID, "deployment_id": b.DeploymentID, "node_id": b.NodeID,
-			"target_database": database, "approval_id": approvalID, "protection_backup_id": protection.ID,
+			"approval_id": approvalID, "protection_backup_id": protection.ID,
+		}
+		if b.Kind == KindRedisRDB {
+			params["target_instance"] = target
+			params["container"] = RedisRestoreContainer(target)
+		} else {
+			params["target_database"] = target
 		}
 		if failure != nil {
 			params["reason"] = failure.Error()
@@ -259,17 +298,32 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, database, approvalID,
 		if err := logRestore("instance.restore.create", "started", nil); err != nil {
 			return err
 		}
+		if b.Kind == KindRedisRDB {
+			err = verifyArchiveFile(file, b, func(in io.Reader) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := s.restoreRedis(ctx, src, b, target, in); err != nil {
+					return err
+				}
+				return ctx.Err()
+			})
+			if err != nil {
+				return fmt.Errorf("Redis 恢复失败，请人工核查容器 %s 和目录 /var/lib/opsx-redis-restores/%s 是否残留，%w", RedisRestoreContainer(target), target, err)
+			}
+			return nil
+		}
 		if b.Kind == KindMySQLSQL {
 			// A complete SQL statement can be followed by a premature EOF
 			// without an import error. Verify the bytes actually consumed.
 			err = verifyArchiveFile(file, b, func(in io.Reader) error {
-				return s.restoreNew(ctx, src, database, in)
+				return s.restoreNew(ctx, src, target, in)
 			})
 		} else {
-			err = s.restoreNew(ctx, src, database, file)
+			err = s.restoreNew(ctx, src, target, file)
 		}
 		if err != nil {
-			return fmt.Errorf("恢复失败，目标库 %s 可能已存在或残留，请人工核查，%w", database, err)
+			return fmt.Errorf("恢复失败，目标库 %s 可能已存在或残留，请人工核查，%w", target, err)
 		}
 		return nil
 	})

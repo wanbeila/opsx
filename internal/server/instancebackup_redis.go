@@ -162,3 +162,17 @@ func (s *Server) checkRedisDump(ctx context.Context, src instancebackup.Source, 
 	}
 	return ctx.Err()
 }
+
+func (s *Server) restoreRedis(ctx context.Context, src instancebackup.Source, b instancebackup.Backup, target string, in io.Reader) error {
+	if b.Kind != instancebackup.KindRedisRDB || b.PackageID != builtin.RedisPackageID || b.Database != instancebackup.RedisDatabase {
+		return errors.New("Redis 归档来源无效")
+	}
+	client, live, err := s.dialRedis(ctx, src)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return client.RestoreRedis(ctx, live, sshdeploy.RedisRestore{
+		Target: target, BackupID: b.ID, SHA256: b.SHA256, SizeBytes: b.SizeBytes,
+	}, in)
+}

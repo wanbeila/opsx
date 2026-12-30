@@ -4184,7 +4184,7 @@ const openAPISpec = `{
     "/api/v1/instance-backups/sources": {
       "get": {
         "tags": ["instance-backups"],
-        "summary": "列出权限范围内可备份的 PostgreSQL 和 MySQL 实例",
+        "summary": "列出权限范围内可备份的 PostgreSQL、MySQL 和 Redis 实例",
         "operationId": "listInstanceBackupSources",
         "responses": {
           "200": {
@@ -4196,7 +4196,7 @@ const openAPISpec = `{
                 "properties": {
                   "deployment_id": { "type": "string" }, "name": { "type": "string" },
                   "node_id": { "type": "string" }, "package_id": { "type": "string" },
-                  "database": { "type": "string" }
+                  "database": { "type": "string", "description": "Redis 固定为 all，包含全部逻辑库。" }
                 }
               } } }
             } } }
@@ -4295,7 +4295,7 @@ const openAPISpec = `{
     "/api/v1/instance-backups/{id}/restore": {
       "post": {
         "tags": ["instance-backups"],
-        "summary": "双人审批后将 PostgreSQL 或 MySQL 归档恢复到同实例新库，恢复前自动保护备份",
+        "summary": "双人审批并完成保护备份后，恢复到同实例新库或同节点隔离 Redis 容器",
         "operationId": "restoreInstanceBackup",
         "security": [{ "sessionCookie": [], "csrfToken": [] }],
         "parameters": [
@@ -4303,17 +4303,41 @@ const openAPISpec = `{
           { "in": "header", "name": "X-Approval-Id", "description": "另一人批准后，携带批准 ID 和相同请求体重试", "schema": { "type": "string" } }
         ],
         "requestBody": { "required": true, "content": { "application/json": { "schema": {
-          "type": "object", "required": ["target_database"], "additionalProperties": false,
-          "properties": { "target_database": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "description": "PostgreSQL 最长 63 个字符，MySQL 最长 64 个字符。不得使用源库名或系统库名。", "example": "opsx_check_restore" } }
+          "oneOf": [
+            {
+              "type": "object", "required": ["target_database"], "additionalProperties": false,
+              "properties": { "target_database": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "description": "PostgreSQL 最长 63 个字符，MySQL 最长 64 个字符。不得使用源库名或系统库名。", "example": "opsx_check_restore" } }
+            },
+            {
+              "type": "object", "required": ["target_instance"], "additionalProperties": false,
+              "properties": { "target_instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$", "description": "仅用于 Redis 整实例恢复，指定隔离实例短名。", "example": "drill-01" } }
+            }
+          ]
         } } } },
         "responses": {
-          "200": { "description": "已导入新库并检查用户对象", "content": { "application/json": { "example": {
-            "id": "backup-id", "target_database": "opsx_check_restore", "restored": true
+          "200": { "description": "新库导入校验通过，或隔离 Redis 容器完成 RDB 加载和 AOF 重启校验", "content": { "application/json": { "schema": {
+            "oneOf": [
+              {
+                "type": "object", "required": ["id", "restored", "target_database"], "additionalProperties": false,
+                "properties": {
+                  "id": { "type": "string" }, "restored": { "type": "boolean", "enum": [true] },
+                  "target_database": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" }
+                }
+              },
+              {
+                "type": "object", "required": ["id", "restored", "target_instance", "container"], "additionalProperties": false,
+                "properties": {
+                  "id": { "type": "string" }, "restored": { "type": "boolean", "enum": [true] },
+                  "target_instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+                  "container": { "type": "string", "pattern": "^opsx-redis-restore-[a-z][a-z0-9-]{0,31}$", "example": "opsx-redis-restore-drill-01" }
+                }
+              }
+            ]
           } } } },
           "202": { "description": "等待另一人批准或携带已批准的 ID 重试", "content": { "application/json": { "example": {
             "id": "approval-id", "approval_required": true, "operation": "instance.restore", "status": "pending"
           } } } },
-          "400": { "description": "新库名无效、目标已存在或恢复失败。请检查是否残留目标库。" },
+          "400": { "description": "目标无效、已存在或恢复失败。请核查是否残留目标库、容器或目录。批准已消费时须重新申请。" },
           "403": { "description": "申请人或审批人无相应权限" },
           "404": { "$ref": "#/components/responses/NotFound" },
           "409": {
@@ -4845,11 +4869,11 @@ const openAPISpec = `{
         "properties": {
           "id": { "type": "string" },
           "schedule_id": { "type": "string" },
-          "kind": { "type": "string", "enum": ["metadata", "postgres_custom", "mysql_sql"] },
+          "kind": { "type": "string", "enum": ["metadata", "postgres_custom", "mysql_sql", "redis_rdb"] },
           "deployment_id": { "type": "string" },
           "node_id": { "type": "string" },
           "package_id": { "type": "string" },
-          "database": { "type": "string" },
+          "database": { "type": "string", "description": "Redis 固定为 all，包含全部逻辑库。" },
           "dest_kind": { "type": "string" },
           "size_bytes": { "type": "integer", "format": "int64" },
           "path": { "type": "string" },

@@ -30,6 +30,12 @@ import (
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
+// Use one budget for the whole operation, including the protective dump.
+// An earlier caller deadline always takes precedence.
+func (s *Service) taskContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, s.dueTimeout)
+}
+
 // withInstanceTask owns the deployment lock until all remote work has
 // stopped. Restore calls runLocked inside fn for its protective backup.
 func (s *Service) withInstanceTask(ctx context.Context, src Source, fn func(context.Context) error) (err error) {
@@ -129,7 +135,7 @@ func (s *Service) RunDue(ctx context.Context, now time.Time) error {
 				continue
 			}
 			// A blocked dump must not consume the rest of this scheduling pass.
-			work, cancel := context.WithTimeout(ctx, s.dueTimeout)
+			work, cancel := s.taskContext(ctx)
 			b, err = s.runSchedule(work, sch, now, true)
 			cancel()
 			if err == nil && b.ID == "" {

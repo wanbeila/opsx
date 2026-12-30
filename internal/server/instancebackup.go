@@ -46,6 +46,7 @@ func (s *Server) instanceBackupOptions() instancebackup.Options {
 		Dump:           s.dumpBackup,
 		CheckDump:      s.checkBackupDump,
 		RestoreNew:     s.restoreBackup,
+		RestoreRedis:   s.restoreRedis,
 		ArchiveRoot:    filepath.Join(dataDir, instancebackup.PostgresDestination),
 		SameDisk: func(dest string) bool {
 			return isInsideDir(dataDir, dest)
@@ -147,11 +148,6 @@ func (s *Server) resolveBackupSource(ctx context.Context, id string) (instanceba
 	}
 	if err != nil {
 		return zero, err
-	}
-	// Keep Redis unavailable to production schedules until its dump and
-	// isolated restore callbacks are both installed.
-	if dep.PackageID == builtin.RedisPackageID {
-		return zero, errors.New("暂不支持 Redis 实例备份")
 	}
 	return s.managedBackupSource(ctx, dep)
 }
