@@ -452,7 +452,9 @@ func TestLifecycleEventReplay(t *testing.T) {
 	}
 	create("d")
 	submit := func(action string) store.Task {
-		job, err := svc.CreateLifecycle(ctx, "d", "n", "app", action, testSteps())
+		dn, err := st.GetDeploymentNode(ctx, "d", "n")
+		require.NoError(t, err)
+		job, err := svc.CreateLifecycle(ctx, dn, "app", action, testSteps())
 		require.NoError(t, err)
 		return job
 	}
@@ -502,10 +504,10 @@ func TestLifecycleEventReplay(t *testing.T) {
 	waitStatus(t, st, queued.ID, store.TaskStatusCancelled)
 	require.Nil(t, client.spec())
 	ingest(queued, EventTaskSucceeded, 1)
-	_, err := st.GetDeploymentNode(ctx, "replacement", "n")
+	replacement, err := st.GetDeploymentNode(ctx, "replacement", "n")
 	require.NoError(t, err)
 
-	valid, err := svc.CreateLifecycle(ctx, "replacement", "n", "app", "uninstall", testSteps())
+	valid, err := svc.CreateLifecycle(ctx, replacement, "app", "uninstall", testSteps())
 	require.NoError(t, err)
 	client.eventsFn = func(id string) []*agentv1.TaskEvent { return []*agentv1.TaskEvent{taskEvent(id, EventTaskStarted, 1)} }
 	restarted.Reconcile(ctx, "n")
@@ -542,7 +544,7 @@ func TestLifecycleRedeploy(t *testing.T) {
 	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "d", Name: "app", Runtime: "compose", Targets: "{}"}))
 	dn := store.DeploymentNode{DeploymentID: "d", NodeID: "n", Status: "running"}
 	require.NoError(t, st.UpsertDeploymentNode(ctx, dn))
-	job, err := svc.CreateLifecycle(ctx, "d", "n", "app", "uninstall", testSteps())
+	job, err := svc.CreateLifecycle(ctx, dn, "app", "uninstall", testSteps())
 	require.NoError(t, err)
 	dn, err = st.GetDeploymentNode(ctx, "d", "n")
 	require.NoError(t, err)

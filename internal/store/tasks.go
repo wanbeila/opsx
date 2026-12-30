@@ -79,6 +79,22 @@ const taskEventColumns = `task_id, seq, step_id, type, timestamp, message, exit_
 // node, and an active node-level task blocks every new task on the node.
 // An empty Status defaults to pending.
 func (s *Store) CreateTask(ctx context.Context, t Task) error {
+	if t.LifecycleAction != "" {
+		return errors.New("store: lifecycle task requires a deployment node snapshot")
+	}
+	return s.createTask(ctx, t, nil)
+}
+
+// CreateLifecycleTask binds the task only if the node used to build its
+// steps is still current. A stale snapshot rolls back the task insert.
+func (s *Store) CreateLifecycleTask(ctx context.Context, t Task, node DeploymentNode) error {
+	if t.LifecycleAction == "" || t.DeploymentID != node.DeploymentID || t.NodeID != node.NodeID {
+		return errors.New("store: lifecycle task does not match deployment node")
+	}
+	return s.createTask(ctx, t, &node)
+}
+
+func (s *Store) createTask(ctx context.Context, t Task, node *DeploymentNode) error {
 	if t.Status == "" {
 		t.Status = TaskStatusPending
 	}
@@ -114,10 +130,11 @@ func (s *Store) CreateTask(ctx context.Context, t Task) error {
 		t.ID, t.NodeID, t.DeploymentID, t.LifecycleAction, t.Instance, t.Status, t.Spec, t.CreatedAt.UnixMilli(), t.UpdatedAt.UnixMilli()); err != nil {
 		return fmt.Errorf("store: create task %q: %w", t.ID, err)
 	}
-	if t.LifecycleAction != "" {
+	if node != nil {
 		res, err := tx.ExecContext(ctx, `UPDATE deployment_nodes SET lifecycle_task_id = ?
-			WHERE deployment_id = ? AND node_id = ? AND EXISTS (SELECT 1 FROM deployments WHERE id = ? AND name = ?)`,
-			t.ID, t.DeploymentID, t.NodeID, t.DeploymentID, t.Instance)
+			WHERE deployment_id = ? AND node_id = ? AND updated_at = ? AND lifecycle_task_id = ?
+			AND EXISTS (SELECT 1 FROM deployments WHERE id = ? AND name = ?)`,
+			t.ID, t.DeploymentID, t.NodeID, node.UpdatedAt.UnixMilli(), node.LifecycleTaskID, t.DeploymentID, t.Instance)
 		if err := checkUpdated(res, err, "bind lifecycle task", t.ID); err != nil {
 			return err
 		}

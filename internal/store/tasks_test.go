@@ -270,11 +270,12 @@ func testLifecycleConcurrentUninstall(t *testing.T, s *Store) {
 		require.NoError(t, err)
 	})
 	for _, node := range []string{"a", "b", "c"} {
-		require.NoError(t, s.UpsertDeploymentNode(ctx, DeploymentNode{DeploymentID: id, NodeID: node, Status: "running"}))
+		snapshot := DeploymentNode{DeploymentID: id, NodeID: node, Status: "running", UpdatedAt: time.Now()}
+		require.NoError(t, s.UpsertDeploymentNode(ctx, snapshot))
 		job := testTask(id+node, node, id, time.Now())
 		job.DeploymentID = id
 		job.LifecycleAction = "uninstall"
-		require.NoError(t, s.CreateTask(ctx, job))
+		require.NoError(t, s.CreateLifecycleTask(ctx, job, snapshot))
 		dn, err := s.GetDeploymentNode(ctx, id, node)
 		require.NoError(t, err)
 		require.Equal(t, job.ID, dn.LifecycleTaskID)
@@ -307,10 +308,11 @@ func TestLifecycleBinding(t *testing.T) {
 	job := testTask("job", "n", "app", time.Now())
 	job.DeploymentID = "d"
 	job.LifecycleAction = "uninstall"
-	require.ErrorIs(t, s.CreateTask(ctx, job), ErrNotFound)
+	snapshot := DeploymentNode{DeploymentID: "d", NodeID: "n", Status: "running", UpdatedAt: time.Now()}
+	require.ErrorIs(t, s.CreateLifecycleTask(ctx, job, snapshot), ErrNotFound)
 	_, err := s.GetTask(ctx, job.ID)
 	require.ErrorIs(t, err, ErrNotFound)
-	require.NoError(t, s.UpsertDeploymentNode(ctx, DeploymentNode{DeploymentID: "d", NodeID: "n", Status: "running"}))
+	require.NoError(t, s.UpsertDeploymentNode(ctx, snapshot))
 	for _, depID := range []string{"", "d"} {
 		ordinary := testTask("backup"+depID, "n", "app", time.Now())
 		ordinary.DeploymentID = depID
@@ -320,11 +322,17 @@ func TestLifecycleBinding(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, dn.LifecycleTaskID)
 	}
-	require.NoError(t, s.CreateTask(ctx, job))
+	require.Error(t, s.CreateTask(ctx, job))
+	require.NoError(t, s.CreateLifecycleTask(ctx, job, snapshot))
 	require.NoError(t, s.UpdateTaskStatus(ctx, job.ID, TaskStatusFailed, time.Now()))
 	require.NoError(t, s.UpdateTaskStatus(ctx, job.ID, TaskStatusSucceeded, time.Now()))
 	dn, err := s.GetDeploymentNode(ctx, "d", "n")
 	require.NoError(t, err)
 	require.Equal(t, "running", dn.Status)
 	require.Equal(t, "failed", dn.LifecycleStatus)
+	// Failure changes only the binding. The original timestamp still matches.
+	require.Equal(t, snapshot.UpdatedAt.UnixMilli(), dn.UpdatedAt.UnixMilli())
+	job.ID = "next"
+	require.ErrorIs(t, s.CreateLifecycleTask(ctx, job, snapshot), ErrNotFound)
+	require.NoError(t, s.CreateLifecycleTask(ctx, job, dn))
 }

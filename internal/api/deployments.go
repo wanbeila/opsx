@@ -153,20 +153,23 @@ type deploymentView struct {
 // the API representation. Empty or corrupt JSON sections fall back to
 // empty objects (rollout to its defaults) so responses always carry
 // parsed objects.
-func newDeploymentView(rec store.DeploymentRecord, nodes []store.DeploymentNode) deploymentView {
+func newDeploymentView(ctx context.Context, st *store.Store, user store.User, rec store.DeploymentRecord, nodes []store.DeploymentNode) deploymentView {
 	nodeViews := make([]deploymentNodeView, 0, len(nodes))
 	for _, n := range nodes {
-		nodeViews = append(nodeViews, deploymentNodeView{
-			LifecycleTaskID: n.LifecycleTaskID,
-			LifecycleAction: n.LifecycleAction,
-			LifecycleStatus: n.LifecycleStatus,
+		view := deploymentNodeView{
 			NodeID:          n.NodeID,
 			CurrentVersion:  n.CurrentVersion,
 			PreviousVersion: n.PreviousVersion,
 			Status:          n.Status,
 			ReleaseDir:      n.ReleaseDir,
 			UpdatedAt:       n.UpdatedAt,
-		})
+		}
+		if n.LifecycleTaskID != "" && taskAllowed(ctx, st, user, store.Task{DeploymentID: rec.ID, NodeID: n.NodeID}) {
+			view.LifecycleTaskID = n.LifecycleTaskID
+			view.LifecycleAction = n.LifecycleAction
+			view.LifecycleStatus = n.LifecycleStatus
+		}
+		nodeViews = append(nodeViews, view)
 	}
 	return deploymentView{
 		ID:          rec.ID,
@@ -428,7 +431,7 @@ func createDeploymentHandler(svc *deployment.Service, ext *external.Service, st 
 			return
 		}
 		// Secret params are write-only: never echo their plaintext back.
-		writeJSON(w, http.StatusCreated, newDeploymentView(svc.MaskSecrets(r.Context(), rec), nil))
+		writeJSON(w, http.StatusCreated, newDeploymentView(r.Context(), st, user, svc.MaskSecrets(r.Context(), rec), nil))
 	}
 }
 
@@ -460,7 +463,7 @@ func listDeploymentsHandler(svc *deployment.Service, st *store.Store) http.Handl
 				writeError(w, http.StatusInternalServerError, "internal error")
 				return
 			}
-			views = append(views, newDeploymentView(rec, nodes))
+			views = append(views, newDeploymentView(r.Context(), st, user, rec, nodes))
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"deployments": views})
 	}
@@ -470,7 +473,7 @@ func listDeploymentsHandler(svc *deployment.Service, st *store.Store) http.Handl
 // record object including its per-node rollout state (same shape as
 // create). Unknown ids yield 404. When no deployment service is
 // configured the endpoint reports 501.
-func getDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
+func getDeploymentHandler(svc *deployment.Service, st *store.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if svc == nil {
 			writeError(w, http.StatusNotImplemented, "deployment service not configured")
@@ -493,7 +496,11 @@ func getDeploymentHandler(svc *deployment.Service) http.HandlerFunc {
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		writeJSON(w, http.StatusOK, newDeploymentView(rec, nodes))
+		user, ok := loadActionUser(w, r, st)
+		if !ok {
+			return
+		}
+		writeJSON(w, http.StatusOK, newDeploymentView(r.Context(), st, user, rec, nodes))
 	}
 }
 
@@ -1582,9 +1589,12 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 				results = append(results, res)
 				continue
 			}
-			t, terr := tasks.CreateLifecycle(r.Context(), id, node.ID, rec.Name, action, steps)
+			t, terr := tasks.CreateLifecycle(r.Context(), dn, rec.Name, action, steps)
 			if terr != nil {
 				res.Error = terr.Error()
+				if errors.Is(terr, store.ErrNotFound) {
+					res.Error = "实例状态已变化，请刷新后重新确认操作"
+				}
 				failed++
 				results = append(results, res)
 				continue

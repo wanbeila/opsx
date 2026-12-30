@@ -352,6 +352,54 @@ func testIsolatedRestoreScope(t *testing.T, pkg, kind, scope, field string) {
 	require.Empty(t, rows)
 }
 
+func TestLifecycleDeploymentViewScope(t *testing.T) {
+	ctx, st := t.Context(), openTestStore(t)
+	h, _, _ := newDeploymentTestRouter(t, st, offlineSessions{})
+	admin := newSession(t, st)
+	reader := sessionFor(t, st, "reader", "ops", authz.Scope{Groups: []string{"blue"}, Deployments: []string{"d"}})
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "d", Name: "app", Runtime: "compose"}))
+	for _, group := range []string{"blue", "red"} {
+		createTestNode(t, st, testAPINode(group, store.StatusOffline, group))
+		require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: "d", NodeID: group, ReleaseDir: "/opt/app", Status: "running"}))
+	}
+	const base = "/api/v1/deployments"
+	w := postTask(t, h, admin, base+"/d/actions", map[string]any{"action": "stop"})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var result struct{ Results []deploymentActionNodeResult }
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+	require.Len(t, result.Results, 2)
+	for _, res := range result.Results {
+		require.NotEmpty(t, res.TaskID)
+	}
+	for _, path := range []string{base, base + "/d"} {
+		t.Run(path, func(t *testing.T) {
+			w := getTask(t, h, reader, path)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			type view struct{ Nodes []map[string]any }
+			var dep view
+			if path == base {
+				var list struct{ Deployments []view }
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &list))
+				require.Len(t, list.Deployments, 1)
+				dep = list.Deployments[0]
+			} else {
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &dep))
+			}
+			require.Len(t, dep.Nodes, 2)
+			blue, red := dep.Nodes[0], dep.Nodes[1]
+			require.Equal(t, "blue", blue["node_id"])
+			require.Equal(t, result.Results[0].TaskID, blue["lifecycle_task_id"])
+			require.Equal(t, "stop", blue["lifecycle_action"])
+			require.Equal(t, "pending", blue["lifecycle_status"])
+			require.Equal(t, "red", red["node_id"])
+			require.Equal(t, "running", red["status"])
+			for _, key := range []string{"lifecycle_task_id", "lifecycle_action", "lifecycle_status"} {
+				require.NotContains(t, red, key)
+			}
+		})
+	}
+}
+
 func TestLifecycleApprovalScope(t *testing.T) {
 	st := openTestStore(t)
 	ctx := t.Context()

@@ -119,14 +119,19 @@ func (s *Service) Create(ctx context.Context, nodeID, instance string, steps []*
 
 // CreateLifecycle persists the operation and its exact deployment node
 // before the Agent can report a result.
-func (s *Service) CreateLifecycle(ctx context.Context, deploymentID, nodeID, instance, action string, steps []*agentv1.Step) (store.Task, error) {
+func (s *Service) CreateLifecycle(ctx context.Context, node store.DeploymentNode, instance, action string, steps []*agentv1.Step) (store.Task, error) {
 	switch action {
 	case "start", "stop", "restart", "uninstall":
 	default:
 		return store.Task{}, fmt.Errorf("task: unsupported lifecycle action %q", action)
 	}
-	t, err := s.persist(ctx, store.Task{DeploymentID: deploymentID, NodeID: nodeID, Instance: instance, LifecycleAction: action}, steps)
+	t, err := newPendingTask(node.NodeID, instance, steps)
 	if err != nil {
+		return store.Task{}, err
+	}
+	t.DeploymentID = node.DeploymentID
+	t.LifecycleAction = action
+	if err := s.store.CreateLifecycleTask(ctx, t, node); err != nil {
 		return store.Task{}, err
 	}
 	s.dispatchPending(t)
@@ -141,10 +146,17 @@ func (s *Service) dispatchPending(t store.Task) {
 
 // createRecord persists a new pending task without dispatching it.
 func (s *Service) createRecord(ctx context.Context, nodeID, instance string, steps []*agentv1.Step) (store.Task, error) {
-	return s.persist(ctx, store.Task{NodeID: nodeID, Instance: instance}, steps)
+	t, err := newPendingTask(nodeID, instance, steps)
+	if err != nil {
+		return store.Task{}, err
+	}
+	if err := s.store.CreateTask(ctx, t); err != nil {
+		return store.Task{}, err
+	}
+	return t, nil
 }
 
-func (s *Service) persist(ctx context.Context, t store.Task, steps []*agentv1.Step) (store.Task, error) {
+func newPendingTask(nodeID, instance string, steps []*agentv1.Step) (store.Task, error) {
 	u, err := uuid.NewV7()
 	if err != nil {
 		return store.Task{}, fmt.Errorf("task: generate task id: %w", err)
@@ -153,15 +165,11 @@ func (s *Service) persist(ctx context.Context, t store.Task, steps []*agentv1.St
 	if err != nil {
 		return store.Task{}, fmt.Errorf("task: marshal steps: %w", err)
 	}
-	t.ID = u.String()
-	t.Status = store.TaskStatusPending
-	t.Spec = spec
-	t.CreatedAt = time.Now()
-	t.UpdatedAt = t.CreatedAt
-	if err := s.store.CreateTask(ctx, t); err != nil {
-		return store.Task{}, err
-	}
-	return t, nil
+	now := time.Now()
+	return store.Task{
+		ID: u.String(), NodeID: nodeID, Instance: instance, Status: store.TaskStatusPending,
+		Spec: spec, CreatedAt: now, UpdatedAt: now,
+	}, nil
 }
 
 // dispatch streams RunTask events from the agent into the store. It runs

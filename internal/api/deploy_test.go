@@ -1875,6 +1875,36 @@ func TestMixedLifecycleUninstall(t *testing.T) {
 		require.NotContains(t, entry.Params, "private-")
 	}
 	fake.actionErr = nil
+	t.Run("redeploy later Agent target during SSH uninstall", func(t *testing.T) {
+		createTestNode(t, st, testAPINode("z-agent", store.StatusOffline, "prod"))
+		require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "other", Name: "other", Runtime: "compose", Targets: `{"nodes":["ssh","z-agent"]}`}))
+		for _, node := range []string{"ssh", "z-agent"} {
+			require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: "other", NodeID: node, ReleaseDir: "/opt/other", Status: "running"}))
+		}
+		fake.beforeActionReturn = func() {
+			dn, err := st.GetDeploymentNode(ctx, "other", "z-agent")
+			require.NoError(t, err)
+			dn.CurrentVersion = "2"
+			require.NoError(t, st.UpsertDeploymentNode(ctx, dn))
+		}
+		defer func() { fake.beforeActionReturn = nil }()
+		w := postTask(t, h, sess, "/api/v1/deployments/other/actions", map[string]any{"action": "uninstall"})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var body struct{ Results []deploymentActionNodeResult }
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		require.Len(t, body.Results, 2)
+		require.Equal(t, "uninstalled", body.Results[0].Status)
+		require.Equal(t, "z-agent", body.Results[1].NodeID)
+		require.Empty(t, body.Results[1].TaskID)
+		require.NotEmpty(t, body.Results[1].Error)
+		jobs, err := st.ListTasks(ctx, "z-agent", "")
+		require.NoError(t, err)
+		require.Empty(t, jobs)
+		dn, err := st.GetDeploymentNode(ctx, "other", "z-agent")
+		require.NoError(t, err)
+		require.Equal(t, "2", dn.CurrentVersion)
+		require.Empty(t, dn.LifecycleTaskID)
+	})
 	t.Run("redeploy while SSH uninstall is in flight", func(t *testing.T) {
 		// Hold the remote success until the same deployment node is replaced.
 		fake.beforeActionReturn = func() {

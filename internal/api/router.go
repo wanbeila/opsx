@@ -380,7 +380,7 @@ func NewRouter(st *store.Store, opts RouterOptions) http.Handler {
 		// polls the per-node state. Preview projects the plan read-only.
 		r.Post("/deployments", requireDeploymentAction(st, "deployment.apply", createDeploymentHandler(opts.Deployments, opts.ExternalServices, st)).ServeHTTP)
 		r.Get("/deployments", requireDeploymentAction(st, "deployment.read", listDeploymentsHandler(opts.Deployments, st)).ServeHTTP)
-		r.Get("/deployments/{id}", requireDeploymentAction(st, "deployment.read", requireDeploymentScope(st, getDeploymentHandler(opts.Deployments))).ServeHTTP)
+		r.Get("/deployments/{id}", requireDeploymentAction(st, "deployment.read", requireDeploymentScope(st, getDeploymentHandler(opts.Deployments, st))).ServeHTTP)
 		r.Delete("/deployments/{id}", requireDeploymentAction(st, "deployment.delete", requireDeploymentScope(st, deleteDeploymentHandler(opts.Deployments, st))).ServeHTTP)
 		r.Post("/deployments/{id}/deploy", requireDeploymentAction(st, "deployment.apply", requireDeploymentScope(st, deployDeploymentHandler(opts.Deployments, st))).ServeHTTP)
 		r.Post("/deployments/{id}/upgrade", requireDeploymentAction(st, "deployment.apply", requireDeploymentScope(st, upgradeDeploymentHandler(opts.Deployments, opts.ExternalServices, opts.Artifacts, st, opts.MasterKey))).ServeHTTP)
