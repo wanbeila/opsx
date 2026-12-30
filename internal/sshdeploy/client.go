@@ -71,6 +71,7 @@ type ConnParams struct {
 // secret-safe execution helpers.
 type Client struct {
 	postgresDB, postgresDataDir string
+	mysqlImage                  string
 	ssh                         *ssh.Client
 	jumpClient                  *ssh.Client
 	jumpHostKeyFP               string
@@ -426,6 +427,21 @@ func (c *Client) runPrivSplit(ctx context.Context, innerCmd string) (stdout, std
 // exit messages are safe to log (they can include database secrets). Drain
 // stderr without retaining it, even when the remote process is noisy.
 func (c *Client) runPrivStream(ctx context.Context, cmd string, in io.Reader, out io.Writer) error {
+	return c.runPrivStreamChecked(ctx, cmd, in, out, false)
+}
+
+// MySQL treats even a successful command with diagnostic output as an
+// incomplete export. PostgreSQL tools may issue non-fatal warnings.
+type streamDiagnostic bool
+
+func (d *streamDiagnostic) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		*d = true
+	}
+	return len(p), nil
+}
+
+func (c *Client) runPrivStreamChecked(ctx context.Context, cmd string, in io.Reader, out io.Writer, mysql bool) error {
 	if c == nil || c.ssh == nil || out == nil {
 		return errors.New("sshdeploy: invalid stream")
 	}
@@ -459,7 +475,8 @@ func (c *Client) runPrivStream(ctx context.Context, cmd string, in io.Reader, ou
 		return errors.New("sshdeploy: cannot open stream")
 	}
 	defer sess.Close()
-	sess.Stderr = io.Discard
+	var diagnostic streamDiagnostic
+	sess.Stderr = &diagnostic
 	stdin, err := sess.StdinPipe()
 	if err != nil {
 		return err
@@ -506,9 +523,18 @@ func (c *Client) runPrivStream(ctx context.Context, cmd string, in io.Reader, ou
 	if err != nil {
 		var exit *ssh.ExitError
 		if errors.As(err, &exit) {
+			if mysql {
+				return mysqlExit(exit.ExitStatus())
+			}
 			return postgresExit(exit.ExitStatus())
 		}
+		if mysql {
+			return errors.New("sshdeploy: MySQL 传输中断")
+		}
 		return errors.New("sshdeploy: PostgreSQL 传输中断")
+	}
+	if mysql && bool(diagnostic) {
+		return errors.New("MySQL 客户端或容器报告异常，操作未通过校验")
 	}
 	return nil
 }

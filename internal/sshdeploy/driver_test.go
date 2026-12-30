@@ -136,7 +136,7 @@ func startMockSSHServerSplit(t *testing.T, wantUser, wantPass string, handler ex
 							var stdinBytes []byte
 							// Read stdin only for commands expected to stream stdin so
 							// non-stdin commands don't block waiting for EOF on mock channels.
-							if strings.Contains(p.Cmd, "pg_restore ") || strings.Contains(p.Cmd, "cat >") || strings.Contains(p.Cmd, "sudo -S") || strings.Contains(p.Cmd, "sudo -k -S") {
+							if strings.Contains(p.Cmd, "exec -T mysql ") || strings.Contains(p.Cmd, "pg_restore ") || strings.Contains(p.Cmd, "cat >") || strings.Contains(p.Cmd, "sudo -S") || strings.Contains(p.Cmd, "sudo -k -S") {
 								stdinBytes, _ = io.ReadAll(channel)
 							}
 

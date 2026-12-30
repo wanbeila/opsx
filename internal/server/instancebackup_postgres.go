@@ -52,6 +52,14 @@ func (s *Server) resolvePostgresBackupSource(ctx context.Context, id string) (in
 }
 
 func (s *Server) dialPostgres(ctx context.Context, src instancebackup.Source) (*sshdeploy.Client, error) {
+	client, err := s.dialBackup(ctx, src, "PostgreSQL")
+	if err != nil {
+		return nil, err
+	}
+	return client.ForPostgres(src.Database, src.DataDir), nil
+}
+
+func (s *Server) dialBackup(ctx context.Context, src instancebackup.Source, engine string) (*sshdeploy.Client, error) {
 	node, err := s.store.GetNode(ctx, src.NodeID)
 	if err != nil {
 		return nil, err
@@ -61,17 +69,17 @@ func (s *Server) dialPostgres(ctx context.Context, src instancebackup.Source) (*
 		return nil, err
 	}
 	if backupSourceIdentity(src.ReleaseDir, src.DataDir, conn.HostKeyFP) != src.Identity {
-		return nil, errors.New("PostgreSQL 节点身份已变更")
+		return nil, errors.New(engine + " 节点身份已变更")
 	}
 	client, observed, err := sshdeploy.Dial(ctx, conn)
 	if err != nil {
-		return nil, errors.New("无法建立 PostgreSQL 节点 SSH 连接，请检查节点、凭据和指纹")
+		return nil, errors.New("无法建立 " + engine + " 节点 SSH 连接，请检查节点、凭据和指纹")
 	}
 	if observed != conn.HostKeyFP || (conn.Jump != nil && client.JumpHostKeyFP() != conn.Jump.HostKeyFP) {
 		_ = client.Close()
-		return nil, errors.New("PostgreSQL 节点指纹已变更")
+		return nil, errors.New(engine + " 节点指纹已变更")
 	}
-	return client.ForPostgres(src.Database, src.DataDir), nil
+	return client, nil
 }
 
 func (s *Server) dumpPostgres(ctx context.Context, src instancebackup.Source, out io.Writer) error {

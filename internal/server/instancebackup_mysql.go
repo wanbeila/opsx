@@ -15,9 +15,16 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"regexp"
 	"strings"
+
+	"github.com/suaniao-tech/opsx/internal/instancebackup"
+	"github.com/suaniao-tech/opsx/internal/server/builtin"
+	"github.com/suaniao-tech/opsx/internal/sshdeploy"
 )
 
 var (
@@ -39,4 +46,54 @@ func validateMySQLBackup(database, image string) error {
 		return errors.New("仅支持 MySQL 8.0.40 镜像")
 	}
 	return nil
+}
+
+func (s *Server) dialMySQL(ctx context.Context, src instancebackup.Source) (*sshdeploy.Client, error) {
+	dep, err := s.store.GetDeployment(ctx, src.DeploymentID)
+	if err != nil {
+		return nil, err
+	}
+	var values struct {
+		Image, Database string
+		DataDir         string `json:"data_dir"`
+	}
+	if dep.PackageID != builtin.MySQLPackageID || dep.PackageID != src.PackageID || json.Unmarshal([]byte(dep.Values), &values) != nil ||
+		values.Database != src.Database || values.DataDir != src.DataDir || validateMySQLBackup(values.Database, values.Image) != nil {
+		return nil, errors.New("MySQL 部署参数已变更")
+	}
+	client, err := s.dialBackup(ctx, src, "MySQL")
+	if err != nil {
+		return nil, err
+	}
+	return client.ForMySQL(values.Image), nil
+}
+
+func (s *Server) dumpBackup(ctx context.Context, src instancebackup.Source, out io.Writer) error {
+	kind, err := backupArchiveKind(src.PackageID)
+	if err != nil {
+		return err
+	}
+	if kind == instancebackup.KindPostgresCustom {
+		return s.dumpPostgres(ctx, src, out)
+	}
+	client, err := s.dialMySQL(ctx, src)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return client.DumpMySQL(ctx, src.ReleaseDir, src.DataDir, src.Database, out)
+}
+
+func (s *Server) checkBackupDump(ctx context.Context, src instancebackup.Source, in io.Reader) error {
+	kind, err := backupArchiveKind(src.PackageID)
+	if err != nil {
+		return err
+	}
+	if kind == instancebackup.KindPostgresCustom {
+		return s.checkPostgresDump(ctx, src, in)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return instancebackup.CheckMySQLDumpFor(in, src.Database)
 }
