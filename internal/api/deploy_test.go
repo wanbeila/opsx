@@ -1156,8 +1156,9 @@ func TestDeployOnSSHNodeCreatesTaskAndStreamsEvents(t *testing.T) {
 	}
 	t.Cleanup(func() { sshDeployDialFn = origDial })
 
+	reviewer := sessionFor(t, st, "reviewer", "release", authz.Scope{})
 	// 1. Deploy nginx compose package with ignore_soft_preflight=true and one-shot ssh_credentials.
-	w := postTask(t, h, sess, "/api/v1/packages/deploy", map[string]any{
+	w := approvedPackageDeploy(t, h, st, sess, reviewer, map[string]any{
 		"package_id":            "nginx-1.27.3-1",
 		"node_ids":              []string{"ssh-ephem-1"},
 		"instance":              "web-01",
@@ -1280,8 +1281,7 @@ func TestDeployOnSSHNodeCreatesTaskAndStreamsEvents(t *testing.T) {
 	// that rendered file.write content in tasks.spec and GET /api/v1/tasks/{id}
 	// never leaks the plaintext secret while DeployCompose still receives it.
 	redisPass := "Redis-App-Secret!4455"
-	reviewer := sessionFor(t, st, "reviewer", "release", authz.Scope{})
-	wRedis := approvedRedisDeploy(t, h, st, sess, reviewer, map[string]any{
+	wRedis := approvedPackageDeploy(t, h, st, sess, reviewer, map[string]any{
 		"package_id": "redis-7.4.2-1",
 		"node_ids":   []string{"ssh-ephem-1"},
 		"runtime":    "compose",
@@ -1349,7 +1349,7 @@ func TestDeployOnSSHNodeCreatesTaskAndStreamsEvents(t *testing.T) {
 		fake.deployErr = nil
 		fake.mu.Unlock()
 	})
-	wFail := postTask(t, h, sess, "/api/v1/packages/deploy", map[string]any{
+	wFail := approvedPackageDeploy(t, h, st, sess, reviewer, map[string]any{
 		"package_id": "nginx-1.27.3-1",
 		"node_ids":   []string{"ssh-ephem-1"},
 		"instance":   "web-fail",
@@ -1551,4 +1551,214 @@ func TestSSHDeploymentLifecycleActionsRollbackAndSync(t *testing.T) {
 	require.Equal(t, http.StatusOK, wUninst.Code, wUninst.Body.String())
 	_, err = st.GetDeployment(ctx, dep.ID)
 	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+func TestNginxSSHMounts(t *testing.T) {
+	ctx, st := t.Context(), openTestStore(t)
+	require.NoError(t, builtin.Register(ctx, st))
+	dp, _, err := loadDeployPackage(ctx, st, builtin.NginxPackageID)
+	require.NoError(t, err)
+	node := store.Node{}
+	node.SSH.DeployRoot = "/opt/apps"
+	render := func(params map[string]any) map[string]any {
+		t.Helper()
+		_, files, _, err := buildSSHComposePlan(dp, node, "amd64", "web", params, nil)
+		require.NoError(t, err)
+		for _, f := range files {
+			if f.Path == "/opt/apps/web/docker-compose.yml" {
+				var doc map[string]any
+				require.NoError(t, yaml.Unmarshal([]byte(f.Content), &doc))
+				return doc
+			}
+		}
+		t.Fatal("missing compose file")
+		return nil
+	}
+	params := mergeDeployParams(dp.pkg, "amd64", nil)
+	require.Equal(t, "bind", params["html_storage"])
+	delete(params, "html_storage")
+	delete(params, "bind")
+	const conf = "/opt/apps/web/shared/default.conf:/etc/nginx/conf.d/default.conf:ro"
+	doc := render(params)
+	service := doc["services"].(map[string]any)["nginx"].(map[string]any)
+	require.Equal(t, []any{"8080:80"}, service["ports"])
+	require.Equal(t, []any{conf, "/data/opsx-nginx/html:/usr/share/nginx/html"}, service["volumes"])
+	require.NotContains(t, doc, "volumes")
+	params["image"] = `my"repo/$img:1`
+	params["data_dir"] = `/data/quote"\$a#x`
+	params["bind"] = "127.0.0.1"
+	doc = render(params)
+	service = doc["services"].(map[string]any)["nginx"].(map[string]any)
+	require.Equal(t, `my"repo/$$img:1`, service["image"])
+	require.Equal(t, []any{"127.0.0.1:8080:80"}, service["ports"])
+	require.Equal(t, []any{conf, `/data/quote"\$$a#x/html:/usr/share/nginx/html`}, service["volumes"])
+	params["html_storage"] = "volume"
+	doc = render(params)
+	service = doc["services"].(map[string]any)["nginx"].(map[string]any)
+	require.Equal(t, []any{conf, map[string]any{"type": "volume", "source": "site_html", "target": "/usr/share/nginx/html", "volume": map[string]any{"nocopy": true}}}, service["volumes"])
+	require.Equal(t, map[string]any{"site_html": map[string]any{"driver": "local"}}, doc["volumes"])
+	params["bind"] = "::1"
+	steps, _, _, err := buildSSHComposePlan(dp, node, "amd64", "web", params, nil)
+	require.NoError(t, err)
+	require.Equal(t, "[::1]:8080", extractSSHHealthCheck(steps).Addr)
+	params["bind"] = "127.0.0.1"
+	dp.rec.SignerKeyID = "other"
+	_, _, _, err = buildSSHComposePlan(dp, node, "amd64", "web", params, nil)
+	require.Error(t, err)
+	dp.rec.SignerKeyID = builtin.TrustBuiltin
+	for _, bad := range []any{"", "external", nil, 1} {
+		params["html_storage"] = bad
+		_, _, _, err := buildSSHComposePlan(dp, node, "amd64", "web", params, nil)
+		require.Error(t, err)
+	}
+	params["html_storage"] = "bind"
+	for _, bad := range []any{false, nil, "127.0.0.1:33"} {
+		params["bind"] = bad
+		_, _, _, err = buildSSHComposePlan(dp, node, "amd64", "web", params, nil)
+		require.Error(t, err)
+	}
+}
+
+type nginxDockerClient struct {
+	fakeSSHDeployClient
+	volumes, projectIDs, users, volume, container string
+	probeErrDocker                                error
+	beforeUp                                      func()
+}
+
+func (c *nginxDockerClient) DeployCompose(ctx context.Context, in sshdeploy.DeployInput) error {
+	if c.beforeUp != nil {
+		c.beforeUp()
+	}
+	if in.BeforeUp != nil {
+		if err := in.BeforeUp(ctx); err != nil {
+			return err
+		}
+	}
+	return c.fakeSSHDeployClient.DeployCompose(ctx, in)
+}
+
+func (c *nginxDockerClient) RunPriv(_ context.Context, cmd string) (string, error) {
+	if c.probeErrDocker != nil {
+		return "", c.probeErrDocker
+	}
+	switch {
+	case strings.HasPrefix(cmd, "docker volume ls ") && strings.Contains(cmd, "name=web_site_html"):
+		return c.volumes, nil
+	case strings.HasPrefix(cmd, "docker ps ") && (strings.Contains(cmd, "label=com.docker.compose.project=web") || strings.Contains(cmd, "label=com.docker.compose.project=old")):
+		return c.projectIDs, nil
+	case strings.HasPrefix(cmd, "docker ps ") && strings.Contains(cmd, "volume=web_site_html"):
+		return c.users, nil
+	case strings.HasPrefix(cmd, "docker volume inspect ") && strings.Contains(cmd, "web_site_html"):
+		return c.volume, nil
+	case strings.HasPrefix(cmd, "docker inspect --type container ") && strings.Contains(cmd, c.projectIDs):
+		return c.container, nil
+	}
+	return "", fmt.Errorf("unexpected Docker probe")
+}
+
+func TestNginxSSHVolumeOwnership(t *testing.T) {
+	ctx, st, key := t.Context(), openTestStore(t), testMasterKey(t)
+	require.NoError(t, builtin.Register(ctx, st))
+	tasks := task.NewService(st, offlineSessions{}, nil)
+	h := NewRouter(st, RouterOptions{Tasks: tasks, MasterKey: key})
+	admin := newSession(t, st)
+	reviewer := sessionFor(t, st, "reviewer", "release", authz.Scope{})
+	node := doAuthedJSON(t, h, admin, http.MethodPost, "/api/v1/nodes/ssh", map[string]any{
+		"id": "ssh-web", "hostname": "web", "host": "localhost", "port": 22, "user": "ops", "auth_type": "password",
+		"credential_mode": "stored", "password": "synthetic", "deploy_root": "/srv/apps",
+	})
+	require.Equal(t, http.StatusCreated, node.Code, node.Body.String())
+	saveNodeFacts(t, st, "ssh-web", "linux", "amd64")
+	fake := &nginxDockerClient{}
+	orig := sshDeployDialFn
+	sshDeployDialFn = func(context.Context, sshdeploy.ConnParams) (sshDeployClient, string, error) {
+		return fake, "SHA256:test", nil
+	}
+	t.Cleanup(func() { sshDeployDialFn = orig })
+	deploy := func(project, mode, want string) {
+		t.Helper()
+		params := map[string]any{"bind": "127.0.0.1"}
+		if mode != "" {
+			params["html_storage"] = mode
+		}
+		w := approvedPackageDeploy(t, h, st, admin, reviewer, map[string]any{
+			"package_id": builtin.NginxPackageID, "node_ids": []string{"ssh-web"}, "runtime": "compose", "instance": project, "params": params,
+		})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		res := decodeDeployResults(t, w)
+		require.Len(t, res, 1)
+		if want == "" {
+			require.Empty(t, res[0].TaskID)
+			require.NotEmpty(t, res[0].Error)
+			return
+		}
+		id := res[0].TaskID
+		require.NotEmpty(t, id, res[0].Error)
+		require.Eventually(t, func() bool { return !SSHDeployRunning(id) }, 3*time.Second, 10*time.Millisecond)
+		got, events, err := tasks.Get(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, want, got.Status, events)
+		for _, event := range events {
+			require.NotContains(t, event.Message, "private-marker")
+		}
+	}
+	dp, _, err := loadDeployPackage(ctx, st, builtin.NginxPackageID)
+	require.NoError(t, err)
+	recordInstalledApp(ctx, st, "old", dp, "ssh-web", "compose", "/srv/apps/old", store.DeploymentNodeStatusRunning, map[string]any{"http_port": 8080})
+	deploy("old", "volume", "")
+	deploy("web", "remote", "")
+	deploy("bad;cmd", "volume", "")
+	fake.volumes = "web_site_html\n"
+	deploy("web", "volume", store.TaskStatusFailed)
+	fake.volumes = ""
+	fake.probeErrDocker = fmt.Errorf("private-marker")
+	deploy("web", "volume", store.TaskStatusFailed)
+	require.Empty(t, fake.deployInputs)
+	fake.probeErrDocker = nil
+	fake.beforeUp = func() { fake.volumes = "web_site_html\n" }
+	deploy("web", "volume", store.TaskStatusFailed)
+	require.Empty(t, fake.deployInputs)
+	fake.beforeUp = nil
+	fake.volumes = "web_site_html_backup\n"
+	deploy("web", "volume", store.TaskStatusSucceeded)
+	deploy("web", "", "")
+	deploy("web", "volume", store.TaskStatusFailed) // recorded volume disappeared
+	const vol = `{"Name":"web_site_html","Scope":"local","Driver":"local","Options":null,"Labels":{"com.docker.compose.project":"web","com.docker.compose.volume":"site_html"},"Mountpoint":"/srv/vol/data","CreatedAt":"2026-01-01T00:00:00Z"}`
+	const container = `{"Project":"web","Service":"nginx","Mounts":[{"Type":"bind","Source":"/srv/apps/web/shared/default.conf","Destination":"/etc/nginx/conf.d/default.conf","RW":false},{"Type":"volume","Name":"web_site_html","Source":"/srv/vol/data","Destination":"/usr/share/nginx/html","RW":true}]}`
+	fake.volumes = "web_site_html\n"
+	fake.projectIDs = strings.Repeat("a", 64)
+	fake.users = fake.projectIDs
+	fake.container = container
+	for _, bad := range []string{
+		strings.Replace(vol, `"web"`, `"other"`, 1),
+		strings.Replace(vol, `"site_html"`, `"other"`, 1),
+		strings.Replace(vol, `"Driver":"local"`, `"Driver":"nfs"`, 1),
+		strings.Replace(vol, `null`, `{"device":"private-marker"}`, 1),
+		strings.Replace(vol, `/srv/vol/data`, `/other`, 1),
+	} {
+		fake.volume = bad
+		deploy("web", "volume", store.TaskStatusFailed)
+	}
+	fake.volume = vol
+	for _, bad := range []string{"", strings.Replace(container, "/srv/apps", "/other", 1), strings.Replace(container, "web_site_html", "foreign", 1), strings.Replace(container, "nginx", "other", 1), strings.Replace(container, `"web"`, `"other"`, 1)} {
+		fake.container = bad
+		deploy("web", "volume", store.TaskStatusFailed)
+	}
+	fake.container = container
+	fake.users += "\n" + strings.Repeat("b", 64)
+	deploy("web", "volume", store.TaskStatusFailed)
+	require.Len(t, fake.deployInputs, 1)
+	fake.users = fake.projectIDs
+	fake.beforeUp = func() { fake.volume = strings.Replace(vol, "2026-01", "2026-02", 1) }
+	deploy("web", "volume", store.TaskStatusFailed)
+	require.Len(t, fake.deployInputs, 1)
+	fake.beforeUp = nil
+	fake.volume = vol
+	deploy("web", "volume", store.TaskStatusSucceeded)
+	require.Len(t, fake.deployInputs, 2)
+	fake.container = strings.ReplaceAll(container, "web", "old")
+	deploy("old", "", store.TaskStatusFailed)
+	fake.container = strings.Replace(fake.container, `"Type":"volume","Name":"old_site_html","Source":"/srv/vol/data"`, `"Type":"bind","Source":"/data/opsx-nginx/html"`, 1)
+	deploy("old", "", store.TaskStatusSucceeded)
 }

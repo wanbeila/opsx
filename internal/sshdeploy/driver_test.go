@@ -962,3 +962,31 @@ func TestSSHPreflightIgnoresSudoStderrAndRejectsMissingPortTools(t *testing.T) {
 	require.False(t, res[1].OK, "missing ss/netstat must fail instead of false-passing")
 	require.Contains(t, res[1].Message, "ss and netstat")
 }
+
+func TestSSHDeployComposeRechecksBeforeUp(t *testing.T) {
+	srv := startMockSSHServer(t, "root", "pass123", func(cmd string, in []byte) (string, uint32) {
+		if strings.Contains(cmd, "cat >") {
+			h := sha256.Sum256(in)
+			return hex.EncodeToString(h[:]) + "  /tmp/part\n", 0
+		}
+		return "", 0
+	})
+	client, _, err := Dial(t.Context(), ConnParams{Host: srv.host, Port: srv.port, User: "root", AuthType: "password", Password: "pass123"})
+	require.NoError(t, err)
+	defer client.Close()
+	changed := errors.New("volume changed")
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance: "web", DeployRoot: "/srv/apps",
+		Files:      []deploy.RenderedFile{{Path: "docker-compose.yml", Content: "services: {}"}},
+		Registries: []deploy.RegistryCredential{{Server: "example.test"}},
+		BeforeUp: func(context.Context) error {
+			calls := srv.recordedCalls()
+			require.Contains(t, calls[len(calls)-1].Cmd, "pull")
+			return changed
+		},
+	})
+	require.ErrorIs(t, err, changed)
+	for _, call := range srv.recordedCalls() {
+		require.NotContains(t, call.Cmd, "up -d")
+	}
+}

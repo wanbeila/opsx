@@ -263,3 +263,11 @@ func IsRedisPackage(rec store.PackageRecord) bool {
 		rec.Name == "redis" && rec.Version == "7.4.2" && rec.Revision == 1 &&
 		bytes.Equal(rec.Manifest, redisYAML) && len(rec.Templates) == 0
 }
+
+// IsNginxPackage pins the embedded manifest and templates. Offline locks
+// may vary without changing the trusted file and mount contract.
+func IsNginxPackage(rec store.PackageRecord) bool {
+	return rec.ID == NginxPackageID && rec.Trust == TrustBuiltin && rec.SignerKeyID == TrustBuiltin &&
+		rec.Name == "nginx" && rec.Version == "1.27.3" && rec.Revision == 1 &&
+		bytes.Equal(rec.Manifest, nginxYAML) && len(rec.Templates) == 0
+}

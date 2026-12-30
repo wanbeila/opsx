@@ -84,6 +84,18 @@ system-server-1.4.0-1.opsx         # tar.gz，外加独立的签名文件
 | `upgrade` | 否 | 升级路径和回滚方式（第 15 节） |
 | `hooks` | 否 | 钩子脚本，例如 `backup`、`restore` |
 
+### 4.1 内置应用文件钩子
+
+内置 `nginx-1.27.3-1` 声明两项必须一起处理的备份内容。
+
+```yaml
+hooks:
+  backup:  { builtin: nginx.files.dump, roots: [site_config, site_html] }
+  restore: { builtin: nginx.files.restore }
+```
+
+`hooks.backup.roots` 仅接受内置逻辑名。列表必须同时包含 `site_config` 和 `site_html`，每项恰好一次。前者指实例的 `shared/default.conf`，后者指 Nginx 的 HTML 挂载。清单不能通过该字段指定宿主机路径、卷名或脚本。只有白名单中的原始内置包可以执行对应操作，平台核对包标识、信任级别、签名标识、原始清单和模板来源。复制钩子声明不会授予执行权限。带钩子的包部署沿用 `package.script` 审批策略。
+
 ## 5. 参数
 
 参数用 JSON Schema 子集描述，界面表单、校验和文档都从这里生成（D-09）。
@@ -161,6 +173,8 @@ runtimes:
 ```
 
 镜像通过 `docker load` 从制品导入，部署过程中不执行 `docker pull`。compose 项目名固定为实例名。
+
+内置 Nginx 的 SSH 快装始终只读绑定配置文件。参数 `bind` 为空时沿用原有端口发布方式，设为 `127.0.0.1` 时仅在回环地址发布。`html_storage` 默认为 `bind`，旧实例沿用 `<data_dir>/html`。选择 `volume` 时，Compose 创建本地卷 `<项目名>_site_html`，设置 `volume.nocopy: true` 防止填入镜像默认站点，不允许外部卷和驱动参数。SSH 快装禁止同实例切换存储模式。首次部署遇到同名卷时拒绝启动，重复部署只复用项目、卷标签、唯一使用者和挂载均匹配的本地卷。
 
 ### 7.3 资源限制的映射
 

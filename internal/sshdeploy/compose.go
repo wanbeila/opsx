@@ -60,6 +60,8 @@ type DeployInput struct {
 	Registries       []deploy.RegistryCredential
 	Health           *HealthCheck
 	Emit             func(stepID, msg string)
+	// BeforeUp rechecks deployment preconditions after uploads and pulls.
+	BeforeUp func(context.Context) error
 }
 
 // ContainerStatus is one container entry returned by ComposeStatus.
@@ -286,6 +288,11 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 	}
 
 	// 5. Bring the compose project up.
+	if in.BeforeUp != nil {
+		if err := in.BeforeUp(ctx); err != nil {
+			return err
+		}
+	}
 	emit("compose.up", fmt.Sprintf("启动 Compose 实例 %s", instance))
 	upCmd := fmt.Sprintf("docker compose -p %s -f %s up -d", shellQuote(instance), shellQuote(composeFile))
 	out, err := c.RunPriv(ctx, upCmd)

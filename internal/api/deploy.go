@@ -1248,6 +1248,11 @@ func buildSSHComposePlan(
 	merged map[string]any,
 	creds []deploy.RegistryCredential,
 ) ([]*agentv1.Step, []deploy.RenderedFile, render.ValidateContext, error) {
+	if dp.rec.ID == builtin.NginxPackageID {
+		if err := validateNginxSSHParams(dp.rec, merged); err != nil {
+			return nil, nil, render.ValidateContext{}, err
+		}
+	}
 	deployRoot := sshNodeDeployRoot(node)
 	instanceDir := path.Join(deployRoot, instance)
 	sharedDir := path.Join(instanceDir, "shared")
@@ -1505,25 +1510,26 @@ func writeDeployAudit(r *http.Request, st *store.Store, req deployRequest, insta
 }
 
 type sshDeployJob struct {
-	taskID          string
-	node            store.Node
-	instance        string
-	conn            sshdeploy.ConnParams
-	preflight       []pkgformat.PreflightItem
-	isDockerInstall     bool
-	isDockerOffline     bool
-	dockerMirror        string
-	dockerDataRoot      string
-	dockerInstallOpts   sshdeploy.DockerInstallOptions
-	dockerOfflineArt    sshdeploy.ArtifactUpload
-	composeInput        sshdeploy.DeployInput
-	secrets         []string
-	dp              *deployPackage
-	runtime         string
-	releaseDir      string
-	mergedParams    map[string]any
+	taskID            string
+	node              store.Node
+	instance          string
+	conn              sshdeploy.ConnParams
+	preflight         []pkgformat.PreflightItem
+	isDockerInstall   bool
+	isDockerOffline   bool
+	dockerMirror      string
+	dockerDataRoot    string
+	dockerInstallOpts sshdeploy.DockerInstallOptions
+	dockerOfflineArt  sshdeploy.ArtifactUpload
+	composeInput      sshdeploy.DeployInput
+	secrets           []string
+	dp                *deployPackage
+	runtime           string
+	releaseDir        string
+	mergedParams      map[string]any
 
 	redisDeploymentID string
+	nginx             *nginxDeployment
 }
 
 // deployToSSHNode validates and creates a tracked store.Task for an agentless
@@ -1576,6 +1582,13 @@ func deployToSSHNode(
 	job.node = node
 	job.instance = instance
 	job.conn = sshConn.params
+	if builtin.IsNginxPackage(dp.rec) {
+		job.nginx, err = planNginxDeployment(ctx, st, node, instance, merged)
+		if err != nil {
+			res.Error = err.Error()
+			return res
+		}
+	}
 
 	switch {
 	case dp.pkg.Metadata.Name == "docker-engine" && rt == "systemd":
@@ -1948,6 +1961,15 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 			currentStep string
 		)
 		in := job.composeInput
+		if job.nginx != nil {
+			in.BeforeUp = func(ctx context.Context) error {
+				return job.nginx.check(ctx, st, client)
+			}
+			if err := in.BeforeUp(bgCtx); err != nil {
+				failTask("nginx.storage", err.Error(), "Nginx 存储检查失败")
+				return
+			}
+		}
 		in.Emit = func(stepID, msg string) {
 			stepMu.Lock()
 			prev := currentStep

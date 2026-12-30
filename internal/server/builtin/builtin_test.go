@@ -484,3 +484,42 @@ func testBackupRegistration(t *testing.T, id, engine, version string) {
 func TestRedisBackupRegistration(t *testing.T) {
 	testBackupRegistration(t, RedisPackageID, "redis", "7.4.2")
 }
+
+func TestNginxFileRegistration(t *testing.T) {
+	ctx, st := t.Context(), openTestStore(t)
+	old := store.PackageRecord{ID: NginxPackageID, Name: "nginx", Version: "1.27.3", Revision: 1, Trust: "signed", SignerKeyID: "signed", Manifest: []byte("old manifest"), Lock: []byte("artifacts:\n  extra: {size: 10, arch: amd64}\n")}
+	require.NoError(t, st.PutPackage(ctx, old))
+	require.NoError(t, Register(ctx, st))
+	rec, err := st.GetPackage(ctx, NginxPackageID)
+	require.NoError(t, err)
+	require.Equal(t, old.Manifest, rec.Manifest)
+	require.False(t, IsNginxPackage(rec))
+	old.Trust, old.SignerKeyID = TrustBuiltin, TrustBuiltin
+	require.NoError(t, st.PutPackage(ctx, old))
+	require.NoError(t, Register(ctx, st))
+	rec, err = st.GetPackage(ctx, NginxPackageID)
+	require.NoError(t, err)
+	require.True(t, IsNginxPackage(rec))
+	require.Equal(t, old.Lock, rec.Lock)
+	p, err := pkgformat.ParsePackage(rec.Manifest)
+	require.NoError(t, err)
+	for name, want := range map[string]string{"backup": "nginx.files.dump", "restore": "nginx.files.restore"} {
+		got, err := pkgformat.HookBuiltin(p.Hooks, name)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	roots, err := pkgformat.AppFileRoots(p.Hooks)
+	require.NoError(t, err)
+	require.Equal(t, []string{"site_config", "site_html"}, roots)
+	for _, modify := range []func(*store.PackageRecord){
+		func(r *store.PackageRecord) { r.ID = "other" },
+		func(r *store.PackageRecord) { r.Trust = "signed" },
+		func(r *store.PackageRecord) { r.SignerKeyID = "other" },
+		func(r *store.PackageRecord) { r.Manifest = []byte(string(r.Manifest) + "\n# override") },
+		func(r *store.PackageRecord) { r.Templates = []byte(`{"templates/nginx-compose.yml.tmpl":"custom"}`) },
+	} {
+		altered := rec
+		modify(&altered)
+		require.False(t, IsNginxPackage(altered))
+	}
+}

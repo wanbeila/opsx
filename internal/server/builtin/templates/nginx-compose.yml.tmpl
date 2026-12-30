@@ -1,9 +1,20 @@
 services:
   nginx:
-    image: {{ .Params.image }}
+    image: {{ .Params.image | replace "$" "$$" | toJson }}
     restart: unless-stopped
     ports:
-      - "{{ .Params.http_port }}:80"
+      - {{ with index .Params "bind" }}{{ printf "%s:80" (hostport . $.Params.http_port) | replace "$" "$$" | toJson }}{{ else }}{{ printf "%v:80" .Params.http_port | replace "$" "$$" | toJson }}{{ end }}
     volumes:
-      - "{{ .Instance.Shared }}/default.conf:/etc/nginx/conf.d/default.conf:ro"
-      - "{{ .Params.data_dir }}/html:/usr/share/nginx/html"
+      - {{ printf "%s/default.conf:/etc/nginx/conf.d/default.conf:ro" .Instance.Shared | replace "$" "$$" | toJson }}
+{{- if eq (index .Params "html_storage") "volume" }}
+      - type: volume
+        source: site_html
+        target: /usr/share/nginx/html
+        volume:
+          nocopy: true
+volumes:
+  site_html:
+    driver: local
+{{- else }}
+      - {{ printf "%s/html:/usr/share/nginx/html" .Params.data_dir | replace "$" "$$" | toJson }}
+{{- end }}

@@ -12,6 +12,8 @@ params:
   properties:
     image:       { type: string, default: "nginx:1.27-alpine" }
     http_port:   { type: integer, default: 8080 }
+    bind:        { type: string, default: "" }
+    html_storage: { type: string, enum: [bind, volume], default: bind }
     server_name: { type: string, default: "_" }
     data_dir:    { type: string, default: "/data/opsx-nginx" }
 
@@ -31,9 +33,14 @@ preflight:
 
 health:
   readiness:
-    tcp: { addr: "127.0.0.1:{{ .Params.http_port }}" }
+    tcp:
+      addr: '{{ $ip := index .Params "bind" }}{{ if or (not $ip) (eq $ip "0.0.0.0") }}127.0.0.1:{{ .Params.http_port }}{{ else if eq $ip "::" }}[::1]:{{ .Params.http_port }}{{ else }}{{ hostport $ip .Params.http_port }}{{ end }}'
     period: 3s
     failures: 20
 
 upgrade:
   rollback: switch
+
+hooks:
+  backup:  { builtin: nginx.files.dump, roots: [site_config, site_html] }
+  restore: { builtin: nginx.files.restore }

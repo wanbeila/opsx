@@ -80,6 +80,9 @@ func Validate(p *Package, l *Lock) error {
 	default:
 		return fmt.Errorf("pkgformat: upgrade.rollback must be switch, restore_required or none, got %q", p.Upgrade.Rollback)
 	}
+	if _, err := AppFileRoots(p.Hooks); err != nil {
+		return err
+	}
 	specs, err := ParseParamSpecs(p.Params)
 	if err != nil {
 		return err

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"testing"
 	"time"
 
@@ -35,7 +36,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/task"
 )
 
-func approvedRedisDeploy(t *testing.T, h http.Handler, st *store.Store, admin, reviewer *auth.Session, body map[string]any) *httptest.ResponseRecorder {
+func approvedPackageDeploy(t *testing.T, h http.Handler, st *store.Store, admin, reviewer *auth.Session, body map[string]any) *httptest.ResponseRecorder {
 	t.Helper()
 	ctx := t.Context()
 	const route = "/api/v1/packages/deploy"
@@ -45,7 +46,7 @@ func approvedRedisDeploy(t *testing.T, h http.Handler, st *store.Store, admin, r
 	rec, err := st.GetApproval(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, "package.script", rec.Operation)
-	require.Regexp(t, "^package:redis-7\\.4\\.2-1[|]sha256:[0-9a-f]{64}$", rec.Payload)
+	require.Regexp(t, "^package:"+regexp.QuoteMeta(body["package_id"].(string))+"[|]sha256:[0-9a-f]{64}$", rec.Payload)
 	ok := doAuthedJSON(t, h, reviewer, http.MethodPost, "/api/v1/approvals/"+id+"/approve", nil)
 	require.Equal(t, http.StatusOK, ok.Code, ok.Body.String())
 	raw, err := json.Marshal(body)
@@ -88,7 +89,7 @@ func TestRedisSSHDeployCredential(t *testing.T) {
 		})
 		require.Equal(t, http.StatusOK, preview.Code)
 		require.NotContains(t, preview.Body.String(), "private-marker")
-		w := approvedRedisDeploy(t, h, st, admin, reviewer, body)
+		w := approvedPackageDeploy(t, h, st, admin, reviewer, body)
 		require.Equal(t, http.StatusOK, w.Code)
 		require.NotContains(t, w.Body.String(), "private-marker")
 		results := decodeDeployResults(t, w)
