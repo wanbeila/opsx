@@ -23,6 +23,8 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,6 +69,55 @@ func Open(ctx context.Context, sqlitePath, dsn string) (*Store, error) {
 		return nil, errNotPostgres
 	}
 	return openPostgres(ctx, dsn)
+}
+
+// OpenReadOnly opens an existing SQLite file without creating or migrating it.
+// Maintenance probes must not advance the schema of the running service.
+func OpenReadOnly(srcPath string) (*Store, error) {
+	abs, err := filepath.Abs(srcPath)
+	if err != nil {
+		return nil, fmt.Errorf("store: resolve database path: %w", err)
+	}
+	// The modernc.org/sqlite driver only honors SQLite URI parameters such
+	// as mode=ro for file: URIs; a plain "path?mode=ro" would silently open
+	// read-write. Build a percent-encoded file:/// URI that works on both
+	// POSIX and Windows paths.
+	segments := strings.Split(strings.TrimPrefix(filepath.ToSlash(abs), "/"), "/")
+	for i, s := range segments {
+		segments[i] = url.PathEscape(s)
+	}
+	dsn := "file:///" + strings.Join(segments, "/") + "?mode=ro&_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: open database read-only: %w", err)
+	}
+
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: ping database: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+// LatestSchemaVersion reports the newest migration in this build.
+func LatestSchemaVersion() (int, error) {
+	entries, err := migrationFS.ReadDir("migrations")
+	if err != nil {
+		return 0, err
+	}
+	latest := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.SplitN(entry.Name(), "_", 2)[0])
+		if err != nil {
+			return 0, err
+		}
+		latest = max(latest, n)
+	}
+	return latest, nil
 }
 
 // openSQLite opens (or creates) the SQLite database at path and applies all

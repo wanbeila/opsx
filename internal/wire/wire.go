@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+
+	"github.com/suaniao-tech/opsx/internal/version"
 )
 
 const (
@@ -86,41 +88,47 @@ func CheckProto(v string) error {
 	return nil
 }
 
-// AgentOutdated checks if the agent version is too old compared to the server.
-// Returns true if the agent is outdated by more than 2 minor versions.
-func AgentOutdated(serverVersion, agentVersion string) bool {
-	serverMajor, serverMinor, err := parseSemVer(serverVersion)
+type Compatibility string
+
+const (
+	Compatible   Compatibility = "compatible"
+	Incompatible Compatibility = "incompatible"
+	Unknown      Compatibility = "unknown"
+)
+
+// AgentCompatibility is shared by deployment preflight and Hello.
+// An unversioned historical build needs operator review, not a hard veto.
+func AgentCompatibility(serverVersion, agentVersion string) Compatibility {
+	sm, sn, err := parseSemVer(serverVersion)
 	if err != nil {
-		return true
+		return Unknown
 	}
-	agentMajor, agentMinor, err := parseSemVer(agentVersion)
+	am, an, err := parseSemVer(agentVersion)
 	if err != nil {
-		return true
+		return Unknown
 	}
-	if serverMajor != agentMajor {
-		return true
+	if sm != am || sn-an > 2 {
+		return Incompatible
 	}
-	// Agent is newer than server, not outdated
-	if agentMinor > serverMinor {
-		return false
-	}
-	return serverMinor-agentMinor > 2
+	return Compatible
 }
 
-func parseSemVer(v string) (major, minor int, err error) {
-	parts := strings.Split(v, ".")
-	if len(parts) < 2 {
-		return 0, 0, fmt.Errorf("invalid semver: %s", v)
+func AgentOutdated(serverVersion, agentVersion string) bool {
+	return AgentCompatibility(serverVersion, agentVersion) != Compatible
+}
+
+func parseSemVer(raw string) (major, minor int, err error) {
+	v, err := version.Normalize(raw)
+	if err != nil {
+		return 0, 0, err
 	}
+	parts := strings.SplitN(v, ".", 3)
 	major, err = strconv.Atoi(parts[0])
 	if err != nil {
 		return 0, 0, err
 	}
 	minor, err = strconv.Atoi(parts[1])
-	if err != nil {
-		return 0, 0, err
-	}
-	return major, minor, nil
+	return major, minor, err
 }
 
 // Backoff calculates exponential backoff with jitter.

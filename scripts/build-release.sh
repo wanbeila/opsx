@@ -4,11 +4,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
-VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo 0.1.0-dev)}"
+VERSION="${VERSION:-$(git describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)}"
+NORMALIZED="$(go run ./scripts/build-version "$VERSION")"
+VERSION="${VERSION:-$NORMALIZED}"
 COMMIT="${COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}"
 DATE="${DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 PKG_VER="github.com/suaniao-tech/opsx/internal/version"
-LDFLAGS="-s -w -X ${PKG_VER}.Version=${VERSION} -X ${PKG_VER}.Commit=${COMMIT} -X ${PKG_VER}.BuildDate=${DATE}"
+LDFLAGS="-s -w -X ${PKG_VER}.Version=${NORMALIZED} -X ${PKG_VER}.Commit=${COMMIT} -X ${PKG_VER}.BuildDate=${DATE}"
 
 ARCHES=("amd64" "arm64" "loong64")
 mkdir -p bin/release
