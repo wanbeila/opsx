@@ -481,6 +481,10 @@ func TestLifecycleEventReplay(t *testing.T) {
 
 	stale := submit("uninstall")
 	ingest(stale, EventTaskStarted, 1)
+	// The stored event for this sequence wins, even if a duplicate
+	// claims the uninstall succeeded.
+	ingest(stale, EventTaskSucceeded, 1)
+	check("running", "running")
 	svc.settleRunning(stale.ID, 1)
 	check("running", "unknown")
 	newer := submit("stop")

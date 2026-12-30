@@ -214,7 +214,8 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, id, status string, now tim
 		return err
 	}
 	if action != "" && status == TaskStatusSucceeded {
-		if _, _, err := s.applyLifecycleSuccess(ctx, tx, deploymentID, nodeID, id, action, now); err != nil {
+		node := DeploymentNode{DeploymentID: deploymentID, NodeID: nodeID, LifecycleTaskID: id}
+		if _, _, err := s.applyLifecycleSuccess(ctx, tx, node, action, now); err != nil {
 			return err
 		}
 	}
@@ -273,7 +274,13 @@ func (s *Store) AppendTaskEvents(ctx context.Context, evs []TaskEventRecord) (in
 	return inserted, nil
 }
 
-// TaskEvents returns the events of a task in ascending seq order.
+// TaskEventType returns the event type that won deduplication for this sequence.
+func (s *Store) TaskEventType(ctx context.Context, taskID string, seq int64) (string, error) {
+	var typ string
+	err := s.db.QueryRowContext(ctx, `SELECT type FROM task_events WHERE task_id = ? AND seq = ?`, taskID, seq).Scan(&typ)
+	return typ, err
+}
+
 // RedactTaskEventResults replaces the JSON result of every step_succeeded
 // event for a task. Drift checks use it to drop file bodies after the
 // control plane has copied them into drift records.
@@ -286,6 +293,7 @@ func (s *Store) RedactTaskEventResults(ctx context.Context, taskID string, resul
 	return nil
 }
 
+// TaskEvents returns the events of a task in ascending seq order.
 func (s *Store) TaskEvents(ctx context.Context, taskID string) ([]TaskEventRecord, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+taskEventColumns+` FROM task_events WHERE task_id = ? ORDER BY seq`, taskID)
@@ -403,12 +411,12 @@ func (s *Store) RecoverOrphanSSHTasksExcept(ctx context.Context, now time.Time, 
 	}
 
 	res, err := tx.ExecContext(ctx,
-		`UPDATE deployment_nodes SET status = ?, updated_at = ?
+		`UPDATE deployment_nodes SET status = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
 		 WHERE status = ? AND node_id IN (SELECT id FROM nodes WHERE access_mode = ?)
 		   AND NOT EXISTS (SELECT 1 FROM tasks t JOIN deployments d ON d.name = t.instance
 		         WHERE d.id = deployment_nodes.deployment_id AND t.node_id = deployment_nodes.node_id
 		           AND t.status IN (?, ?))`,
-		DeploymentNodeStatusFailed, nowMs, DeploymentNodeStatusDeploying, AccessModeSSH, TaskStatusPending, TaskStatusRunning)
+		DeploymentNodeStatusFailed, nowMs, nowMs, DeploymentNodeStatusDeploying, AccessModeSSH, TaskStatusPending, TaskStatusRunning)
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: recover orphan ssh deployments: %w", err)
 	}

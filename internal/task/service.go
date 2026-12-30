@@ -253,7 +253,8 @@ func (s *Service) IngestEvents(nodeID string, evs []*agentv1.TaskEvent) error {
 		rec.Message = s.maskMessage(taskID, rec.Message)
 		records = append(records, rec)
 	}
-	if _, err := s.store.AppendTaskEvents(ctx, records); err != nil {
+	inserted, err := s.store.AppendTaskEvents(ctx, records)
+	if err != nil {
 		return fmt.Errorf("task: ingest events: %w", err)
 	}
 
@@ -267,6 +268,17 @@ func (s *Service) IngestEvents(nodeID string, evs []*agentv1.TaskEvent) error {
 		t := tasks[ev.GetTaskId()]
 		if isTerminal(t.Status) {
 			continue
+		}
+		// A conflicting duplicate cannot drive a transition. An identical
+		// replay can retry a status transaction that previously failed.
+		if inserted < len(records) {
+			stored, err := s.store.TaskEventType(ctx, t.ID, ev.GetSeq())
+			if err != nil {
+				return fmt.Errorf("task: verify replay: %w", err)
+			}
+			if stored != ev.GetType() {
+				continue
+			}
 		}
 		if err := s.store.UpdateTaskStatus(ctx, t.ID, status, time.Now()); err != nil {
 			return fmt.Errorf("task: update status: %w", err)

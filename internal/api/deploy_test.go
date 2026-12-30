@@ -906,9 +906,10 @@ type fakeSSHDeployClient struct {
 	probeResults []sshdeploy.PreflightResult
 	probeErr     error
 
-	deployInputs []sshdeploy.DeployInput
-	deployErr    error
-	actionErr    error
+	deployInputs       []sshdeploy.DeployInput
+	deployErr          error
+	actionErr          error
+	beforeActionReturn func()
 
 	dockerInstalls []struct {
 		mirror   string
@@ -983,6 +984,9 @@ func (f *fakeSSHDeployClient) ComposeLogs(_ context.Context, instanceDir string,
 }
 
 func (f *fakeSSHDeployClient) ComposeAction(_ context.Context, _ string, _ string, _ bool) (string, error) {
+	if f.beforeActionReturn != nil {
+		f.beforeActionReturn()
+	}
 	return "ok", f.actionErr
 }
 
@@ -1859,6 +1863,26 @@ func TestMixedLifecycleUninstall(t *testing.T) {
 	}
 	require.NotEmpty(t, uninstall("ssh")[0].Error)
 	fake.actionErr = nil
+	t.Run("redeploy while SSH uninstall is in flight", func(t *testing.T) {
+		// Hold the remote success until the same deployment node is replaced.
+		fake.beforeActionReturn = func() {
+			dn, err := st.GetDeploymentNode(ctx, "d", "ssh")
+			require.NoError(t, err)
+			require.Empty(t, dn.LifecycleTaskID)
+			dn.CurrentVersion = "2"
+			// Preserve the timestamp to exercise same-millisecond updates.
+			require.NoError(t, st.UpsertDeploymentNode(ctx, dn))
+		}
+		defer func() { fake.beforeActionReturn = nil }()
+		result := uninstall("ssh")[0]
+		require.Equal(t, "unknown", result.Status)
+		require.NotEmpty(t, result.Error)
+		require.Empty(t, result.TaskID)
+		dn, err := st.GetDeploymentNode(ctx, "d", "ssh")
+		require.NoError(t, err)
+		require.Equal(t, "2", dn.CurrentVersion)
+		require.Equal(t, "running", dn.Status)
+	})
 	results := uninstall()
 	require.Len(t, results, 3)
 	require.Equal(t, "pending", results[0].Status)

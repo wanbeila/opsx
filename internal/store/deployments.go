@@ -233,15 +233,33 @@ func deleteDeployment(ctx context.Context, tx *sql.Tx, id string) error {
 	return nil
 }
 
-// CompleteSSHLifecycle records a synchronous SSH result. An empty task ID
-// prevents it from overwriting a newer Agent operation.
-func (s *Store) CompleteSSHLifecycle(ctx context.Context, deploymentID, nodeID, action string) (string, bool, error) {
+// BeginSSHLifecycle advances the target snapshot before issuing a remote
+// command. A newer operation or rollout invalidates the result without
+// holding a transaction or a task lock across SSH.
+func (s *Store) BeginSSHLifecycle(ctx context.Context, n DeploymentNode) (DeploymentNode, error) {
+	previous := n.UpdatedAt.UnixMilli()
+	next := max(time.Now().UnixMilli(), previous+1)
+	res, err := s.db.ExecContext(ctx, `UPDATE deployment_nodes SET updated_at = ?, lifecycle_task_id = ''
+		WHERE deployment_id = ? AND node_id = ? AND updated_at = ? AND lifecycle_task_id = ?
+		AND NOT EXISTS (SELECT 1 FROM tasks WHERE id = deployment_nodes.lifecycle_task_id AND status IN (?, ?))`,
+		next, n.DeploymentID, n.NodeID, previous, n.LifecycleTaskID, TaskStatusPending, TaskStatusRunning)
+	if err := checkUpdated(res, err, "begin SSH lifecycle", n.NodeID); err != nil {
+		return DeploymentNode{}, err
+	}
+	n.UpdatedAt = time.UnixMilli(next)
+	n.LifecycleTaskID, n.LifecycleAction, n.LifecycleStatus = "", "", ""
+	return n, nil
+}
+
+// CompleteSSHLifecycle records a synchronous result for the snapshot
+// returned by BeginSSHLifecycle.
+func (s *Store) CompleteSSHLifecycle(ctx context.Context, n DeploymentNode, action string) (string, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", false, err
 	}
 	defer tx.Rollback()
-	status, deleted, err := s.applyLifecycleSuccess(ctx, tx, deploymentID, nodeID, "", action, time.Now())
+	status, deleted, err := s.applyLifecycleSuccess(ctx, tx, n, action, time.Now())
 	if err != nil {
 		return "", false, err
 	}
@@ -251,18 +269,20 @@ func (s *Store) CompleteSSHLifecycle(ctx context.Context, deploymentID, nodeID, 
 	return status, deleted, nil
 }
 
-// applyLifecycleSuccess only touches the node still bound to taskID. It
+// applyLifecycleSuccess checks the Agent binding or SSH snapshot. It
 // returns the new node status and whether the deployment was removed.
-func (s *Store) applyLifecycleSuccess(ctx context.Context, tx *sql.Tx, deploymentID, nodeID, taskID, action string, now time.Time) (string, bool, error) {
+func (s *Store) applyLifecycleSuccess(ctx context.Context, tx *sql.Tx, n DeploymentNode, action string, now time.Time) (string, bool, error) {
+	deploymentID, nodeID, taskID := n.DeploymentID, n.NodeID, n.LifecycleTaskID
 	// Serialize results for this deployment before reading its current
 	// targets. SQLite uses a single connection.
-	query := `SELECT d.targets FROM deployments d JOIN deployment_nodes dn ON dn.deployment_id = d.id
+	query := `SELECT d.targets, dn.updated_at FROM deployments d JOIN deployment_nodes dn ON dn.deployment_id = d.id
 		WHERE d.id = ? AND dn.node_id = ? AND dn.lifecycle_task_id = ?`
 	if _, pg := s.db.Driver().(pgDialectDriver); pg {
 		query += " FOR UPDATE"
 	}
 	var raw string
-	err := tx.QueryRowContext(ctx, query, deploymentID, nodeID, taskID).Scan(&raw)
+	var updatedAt int64
+	err := tx.QueryRowContext(ctx, query, deploymentID, nodeID, taskID).Scan(&raw, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		if taskID != "" {
 			// A replacement task or deployment owns the node now. Only
@@ -274,13 +294,16 @@ func (s *Store) applyLifecycleSuccess(ctx context.Context, tx *sql.Tx, deploymen
 	if err != nil {
 		return "", false, err
 	}
+	if taskID == "" && updatedAt != n.UpdatedAt.UnixMilli() {
+		return "", false, ErrNotFound
+	}
 	if action != "uninstall" {
 		status := DeploymentNodeStatusRunning
 		if action == "stop" {
 			status = DeploymentNodeStatusStopped
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE deployment_nodes SET status = ?, updated_at = ?
-			WHERE deployment_id = ? AND node_id = ? AND lifecycle_task_id = ?`, status, now.UnixMilli(), deploymentID, nodeID, taskID)
+			WHERE deployment_id = ? AND node_id = ? AND lifecycle_task_id = ?`, status, max(now.UnixMilli(), updatedAt+1), deploymentID, nodeID, taskID)
 		return status, false, checkUpdated(res, err, "update lifecycle node", nodeID)
 	}
 
@@ -336,7 +359,8 @@ func (s *Store) UpdateDeploymentValues(ctx context.Context, id, values string) e
 
 // UpsertDeploymentNode inserts or replaces the rollout state of one node
 // within a deployment, keyed by (deployment_id, node_id). An empty Status
-// defaults to pending.
+// defaults to pending. Advance updated_at even within one millisecond so
+// an in-flight SSH result cannot affect the replacement.
 func (s *Store) UpsertDeploymentNode(ctx context.Context, n DeploymentNode) error {
 	if n.Status == "" {
 		n.Status = DeploymentNodeStatusPending
@@ -350,7 +374,8 @@ func (s *Store) UpsertDeploymentNode(ctx context.Context, n DeploymentNode) erro
 		   status = excluded.status,
 		   release_dir = excluded.release_dir,
 		   previous_release_dir = excluded.previous_release_dir,
-		   updated_at = excluded.updated_at`,
+		   updated_at = CASE WHEN deployment_nodes.updated_at >= excluded.updated_at
+			 THEN deployment_nodes.updated_at + 1 ELSE excluded.updated_at END`,
 		n.DeploymentID, n.NodeID, n.CurrentVersion, n.PreviousVersion, n.Status, n.ReleaseDir, n.PreviousReleaseDir, n.UpdatedAt.UnixMilli())
 	if err != nil {
 		return fmt.Errorf("store: upsert deployment node %q/%q: %w", n.DeploymentID, n.NodeID, err)
@@ -525,11 +550,11 @@ func (s *Store) UpdateDeploymentNodeStatusIfDeploying(ctx context.Context, insta
 	}
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE deployment_nodes
-		   SET status = ?, updated_at = ?
+		   SET status = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END
 		 WHERE node_id = ?
 		   AND status = ?
 		   AND deployment_id IN (SELECT id FROM deployments WHERE name = ?)`,
-		nextStatus, now.UnixMilli(), nodeID, DeploymentNodeStatusDeploying, instanceName)
+		nextStatus, now.UnixMilli(), now.UnixMilli(), nodeID, DeploymentNodeStatusDeploying, instanceName)
 	if err != nil {
 		return fmt.Errorf("store: update deployment node status %q/%q: %w", instanceName, nodeID, err)
 	}

@@ -1466,6 +1466,15 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 					results = append(results, res)
 					continue
 				}
+				snapshot, err := st.BeginSSHLifecycle(actCtx, dn)
+				if err != nil {
+					_ = client.Close()
+					cancel()
+					res.Error = "实例状态已变化或无法核对，未执行 SSH 操作"
+					failed++
+					results = append(results, res)
+					continue
+				}
 				out, aerr := client.ComposeAction(actCtx, releaseDir, action, req.RemoveVolumes)
 				_ = client.Close()
 				cancel()
@@ -1476,7 +1485,7 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 					continue
 				}
 				res.Output = scrubSecretsFromMessage(strings.TrimSpace(out), secrets...)
-				status, deleted, err := st.CompleteSSHLifecycle(r.Context(), id, node.ID, action)
+				status, deleted, err := st.CompleteSSHLifecycle(r.Context(), snapshot, action)
 				if err != nil {
 					slog.Error("api: record SSH lifecycle result", "id", id, "node", node.ID, "error", err)
 					res.Status = "unknown"
