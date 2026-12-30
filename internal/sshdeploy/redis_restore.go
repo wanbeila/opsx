@@ -224,7 +224,7 @@ awk -v root="$root" '
 ' /proc/self/mountinfo || exit 81
 existing=$(docker ps -a -q --filter "name=^/${name}$" </dev/null)
 [ -z "$existing" ] || exit 81
-[ -d "$root" ] || mkdir -m 700 "$root" || exit 81
+mkdir -p -m 700 "$root" || exit 81
 [ ! -L "$root" ] && [ "$(realpath "$root")" = "$root" ] && [ "$(stat -c '%u:%a' "$root")" = 0:700 ] || exit 81
 # Allow for both RDB and AOF, and copy-on-write while rewriting.
 available=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)

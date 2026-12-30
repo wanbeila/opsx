@@ -121,7 +121,9 @@ func TestRedisDumpFailure(t *testing.T) {
 
 // Execute both host and Alpine-style scripts with local command doubles.
 func TestRedisRuntimeMismatch(t *testing.T) {
-	for _, change := range []string{"", "password", "anonymous", "query", "image", "mount", "duplicate", "replaced", "restart", "version", "replica", "module", "function", "post_module", "post_function", "transient_function", "transient_module", "reset", "missing_stats", "aof", "checksum", "rewrite", "loading", "save", "persistence", "memory", "cgroup", "disk", "client", "checker", "signal"} {
+	for _, change := range []string{"", "password", "anonymous", "query", "image", "mount", "duplicate", "replaced", "restart", "version", "replica",
+		"post_role", "post_replica", "post_role_command", "transient_replicaof", "transient_slaveof", "late_replicaof", "sync_disconnect",
+		"module", "function", "post_module", "post_function", "transient_function", "transient_module", "reset", "missing_stats", "aof", "checksum", "rewrite", "loading", "save", "persistence", "memory", "cgroup", "disk", "client", "checker", "signal"} {
 		t.Run("change_"+change, func(t *testing.T) {
 			t.Parallel()
 			bin := t.TempDir()
@@ -161,9 +163,12 @@ func TestRedisRuntimeMismatch(t *testing.T) {
 			})
 			var out bytes.Buffer
 			err := c.DumpRedis(t.Context(), src, &out)
-			if change == "" {
+			if change == "" || change == "sync_disconnect" {
 				require.NoError(t, err)
 				require.Equal(t, redisBody, out.String())
+				if change == "sync_disconnect" {
+					require.FileExists(t, filepath.Join(dir, "disconnected"))
+				}
 				runtime, err := c.redisRuntime(t.Context(), src)
 				require.NoError(t, err)
 				require.Equal(t, fmt.Sprintf("%064d", 1), runtime.ContainerID)
@@ -174,9 +179,9 @@ func TestRedisRuntimeMismatch(t *testing.T) {
 				require.NotContains(t, err.Error(), "private data")
 				require.NotContains(t, err.Error(), "$word")
 				switch change {
-				case "replaced", "restart":
+				case "replaced", "restart", "post_role", "post_replica", "post_role_command", "late_replicaof":
 					require.Equal(t, redisBody, out.String())
-				case "client", "checker", "signal", "post_module", "post_function", "transient_function", "transient_module", "reset":
+				case "client", "checker", "signal", "post_module", "post_function", "transient_function", "transient_module", "reset", "transient_replicaof", "transient_slaveof":
 					require.FileExists(t, filepath.Join(dir, "exported"))
 					require.Empty(t, out.Bytes())
 				default:
@@ -218,12 +223,21 @@ fi
 [ "$1" = -e ] || exit 1
 shift
 case "$*" in
-  *PING) echo PONG; if [ "$CHANGE" = query ]; then exit 1; fi;;
+  *PING)
+    echo PONG
+    if [ "$CHANGE" = query ]; then exit 1; fi
+    if [ "$CHANGE" = late_replicaof ] && [ -f exported ]; then touch transferred; fi;;
   *"INFO commandstats")
     [ "$CHANGE" != missing_stats ] || exit 0
     printf '%s\r\n' '# Commandstats' 'cmdstat_ping:calls=2,usec=7' 'cmdstat_function|load:calls=1,usec=4'
+    # A round trip to replica and back after the first INFO role sample
+    # must be detected even if ROLE already sees a standalone master.
+    if [ "$CHANGE" = transient_replicaof ] && [ -f sampled ]; then echo 'cmdstat_replicaof:calls=2,usec=4'; fi
     if [ -f exported ]; then
+      echo 'cmdstat_sync:calls=1,usec=5'
       case "$CHANGE" in
+        transient_slaveof) echo 'cmdstat_slaveof:calls=2,usec=4';;
+        late_replicaof) if [ -f transferred ]; then echo 'cmdstat_replicaof:calls=2,usec=4'; fi;;
         transient_function) echo 'cmdstat_function|restore:calls=1,usec=4'; echo 'cmdstat_function|delete:calls=1,usec=1';;
         transient_module) echo 'cmdstat_module|loadex:calls=1,usec=4'; echo 'cmdstat_module|unload:calls=1,usec=1';;
         reset) echo 'cmdstat_config|resetstat:calls=1,usec=4';;
@@ -231,6 +245,7 @@ case "$*" in
       esac
     fi;;
   *INFO*)
+    touch sampled
     run=1
     if [ "$CHANGE" = restart ] && [ -f exported ]; then run=2; fi
     printf 'run_id:%040d\r\n' "$run"
@@ -239,6 +254,14 @@ case "$*" in
       memory) edit='s/used_memory:1024/used_memory:10485760/';;
       aof) edit='s/aof_enabled:1/aof_enabled:0/';;
       replica) edit='s/connected_slaves:0/connected_slaves:1/';;
+      post_role) edit=''; if [ -f exported ]; then edit='s/role:master/role:slave/'; fi;;
+      post_replica) edit=''; if [ -f exported ]; then edit='s/connected_slaves:0/connected_slaves:1/'; fi;;
+      sync_disconnect)
+        edit=''
+        if [ -f exported ] && [ ! -f disconnected ]; then
+          edit='s/connected_slaves:0/connected_slaves:1/'
+          touch disconnected
+        fi;;
       loading) edit='s/loading:0/loading:1/';;
       rewrite) edit='s/aof_rewrite_in_progress:0/aof_rewrite_in_progress:1/';;
       save) edit='s/rdb_bgsave_in_progress:0/rdb_bgsave_in_progress:1/';;
@@ -248,7 +271,8 @@ case "$*" in
     printf '%s\r\n' redis_mode:standalone redis_version:7.4.12 role:master connected_slaves:0 loading:0 async_loading:0 rdb_bgsave_in_progress:0 rdb_last_bgsave_status:ok aof_enabled:1 aof_rewrite_in_progress:0 aof_rewrite_scheduled:0 aof_last_bgrewrite_status:ok aof_last_write_status:ok used_memory:1024 |
       sed "$edit"
     ;;
-  *ROLE) echo '["master",0,[]]';;
+  *ROLE)
+    if [ "$CHANGE" = post_role_command ] && [ -f exported ]; then echo '["slave"]'; else echo '["master",0,[]]'; fi;;
   *"MODULE LIST") if [ "$CHANGE" = module ] || { [ "$CHANGE" = post_module ] && [ -f exported ]; }; then echo '[{}]'; else echo '[]'; fi;;
   *"FUNCTION LIST") if [ "$CHANGE" = function ] || { [ "$CHANGE" = post_function ] && [ -f exported ]; }; then echo '[{}]'; else echo '[]'; fi;;
   *"CONFIG GET dir") printf 'dir\n/data\n';;

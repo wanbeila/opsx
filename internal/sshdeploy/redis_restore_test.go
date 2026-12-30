@@ -144,6 +144,24 @@ func TestRedisRestoreExclusive(t *testing.T) {
 	}
 }
 
+func TestRedisRestoreConcurrentRoot(t *testing.T) {
+	c, src, dir := restoreFixture(t, "concurrent_root")
+	// Another target wins the first-use race just as mkdir is invoked.
+	script := `#!/bin/sh
+set -eu
+for path do :; done
+if [ "$path" = "${D%/*}" ]; then
+  /bin/mkdir -m 700 "$path"
+  /bin/mkdir -m 700 "$path/other"
+fi
+exec /bin/mkdir "$@"
+`
+	require.NoError(t, os.WriteFile(filepath.Dir(src.Dir)+"/mkdir", []byte(script), 0700))
+	require.NoError(t, c.RestoreRedis(t.Context(), src, redisRestoreRequest(), strings.NewReader(redisBody)))
+	require.DirExists(t, filepath.Dir(dir)+"/other")
+	require.FileExists(t, dir+".restarted")
+}
+
 func TestRedisRestoreAOF(t *testing.T) {
 	for _, change := range []string{"ok", "zero", "expired", "missing", "load", "fields", "collision", "rewrite", "rewrite_failed", "scheduled", "write_error", "manifest", "bad_label", "bad_probe", "lost_first", "lost_restart", "same_run", "resurrected", "missing_keyspace", "fork_memory"} {
 		t.Run(change, func(t *testing.T) {

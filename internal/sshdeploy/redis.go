@@ -115,7 +115,27 @@ authenticate() {
   [ "$pong" = PONG ] || exit 72
 }
 field() { printf '%s\n' "$info" | awk -F: -v key="$1" '$1 == key { sub(/\r$/, "", $2); print $2 }'; }
+# Bracket role and extension checks with counters so even a temporary
+# switch to replica or a library loaded only during SYNC invalidates the
+# snapshot. Require the authenticated PING and ignore SYNC itself.
+mutation_stats() {
+  stats=$(cli --raw INFO commandstats) || return 1
+  printf '%s\n' "$stats" | awk '
+    /^cmdstat_ping:calls=[1-9]/ { ping = 1 }
+    /^cmdstat_(replicaof|slaveof):/ ||
+    /^cmdstat_function[|](load|restore|delete|flush):/ ||
+    /^cmdstat_module[|](load|loadex|unload):/ ||
+    /^cmdstat_config[|]resetstat:/ { print }
+    END { if (!ping) exit 1 }
+  '
+}
+standalone() {
+  [ "$(field role)" = master ] && [ "$(field connected_slaves)" = 0 ] || return 1
+  role=$(cli --json ROLE) || return 1
+  printf '%s\n' "$role" | grep -Eq '^\["master",[0-9]+,\[\]\]$'
+}
 authenticate
+baseline=$(mutation_stats) || exit 73
 info=$(cli --raw INFO server replication persistence memory) || exit 73
 run_id=$(field run_id)
 case "$run_id" in *[!0-9a-f]*) exit 73;; esac
@@ -123,10 +143,7 @@ case "$run_id" in *[!0-9a-f]*) exit 73;; esac
 version=$(field redis_version)
 printf '%s\n' "$version" | grep -Eq '^7\.4\.[0-9]+$' || exit 73
 [ "$1" = 7.4 ] || [ "$version" = "$1" ] || exit 73
-[ "$(field redis_mode)" = standalone ] && [ "$(field role)" = master ] &&
-[ "$(field connected_slaves)" = 0 ] || exit 73
-role=$(cli --json ROLE) || exit 73
-printf '%s\n' "$role" | grep -Eq '^\["master",[0-9]+,\[\]\]$' || exit 73
+[ "$(field redis_mode)" = standalone ] && standalone || exit 73
 for key in loading async_loading rdb_bgsave_in_progress aof_rewrite_in_progress aof_rewrite_scheduled; do
   [ "$(field "$key")" = 0 ] || exit 74
 done
@@ -140,20 +157,6 @@ check_extensions() {
     [ "$items" = '[]' ] || exit 73
   done
 }
-# A library can be loaded and removed while SYNC is running. Bracket
-# both list checks with mutation counters. PING was issued above and
-# must be present even on a new server. Ignore ordinary reads and writes.
-extension_stats() {
-  stats=$(cli --raw INFO commandstats) || return 1
-  printf '%s\n' "$stats" | awk '
-    /^cmdstat_ping:calls=[1-9]/ { ping = 1 }
-    /^cmdstat_function[|](load|restore|delete|flush):/ ||
-    /^cmdstat_module[|](load|loadex|unload):/ ||
-    /^cmdstat_config[|]resetstat:/ { print }
-    END { if (!ping) exit 1 }
-  '
-}
-baseline=$(extension_stats) || exit 73
 check_extensions
 config() {
   result=$(cli --raw CONFIG GET "$1") || exit 73
@@ -196,7 +199,7 @@ trap cleanup EXIT
 trap 'exit 76' HUP INT TERM PIPE
 cli --rdb "$file" >/dev/null 2>&1 || exit 76
 check_extensions
-after=$(extension_stats) || exit 77
+after=$(mutation_stats) || exit 77
 [ "$baseline" = "$after" ] || exit 77
 redis-check-rdb "$file" >/dev/null 2>&1 || exit 76
 size=$(wc -c <"$file") || exit 76
@@ -205,8 +208,17 @@ sum=$(sha256sum "$file") || exit 76
 printf '%020d %s\n' "$size" "${sum%% *}"
 cat "$file" || exit 76
 authenticate
-info=$(cli --raw INFO server) || exit 77
-[ "$(field run_id)" = "$run_id" ] || exit 77
+info=$(cli --raw INFO server replication) || exit 77
+# The RDB client's SYNC connection may still be draining. Allow a single
+# bounded recheck for that connection, never for a changed role or run ID.
+if [ "$(field connected_slaves)" = 1 ]; then
+  [ "$(field run_id)" = "$run_id" ] && [ "$(field role)" = master ] || exit 77
+  sleep 1
+  info=$(cli --raw INFO server replication) || exit 77
+fi
+[ "$(field run_id)" = "$run_id" ] && standalone || exit 77
+after=$(mutation_stats) || exit 77
+[ "$baseline" = "$after" ] || exit 77
 `
 
 func (c *Client) DumpRedis(ctx context.Context, src RedisSource, out io.Writer) error {
