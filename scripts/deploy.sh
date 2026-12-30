@@ -67,7 +67,7 @@ cleanup() {
 trap cleanup EXIT
 git show "$commit:scripts/opsx_host.py" > "$work/host.py"
 bootstrap=$work/host.py
-remote check "$task" "$listen" "$advertise" | tr -d '\r' | tee "$work/plan"
+remote check "$task" "$listen" "$advertise" | tr -d '\r' | tee "$work/plan" | sed '/^OPSX_PLAN /d'
 read -r marker arch plan current kind < <(grep '^OPSX_PLAN ' "$work/plan")
 [[ $arch =~ ^(amd64|arm64|loong64)$ && $plan =~ ^[a-f0-9]{64}$ && $current =~ ^([a-f0-9]{7,40}|unknown)$ ]] || die '无法解析远端预检'
 history=known

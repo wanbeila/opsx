@@ -54,8 +54,15 @@ def confirm(message, answer="yes"):
 
 def run(*args, timeout=30):
     # Never copy service logs, secrets or subprocess output into a job record.
-    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        env=CLEAN, timeout=timeout, text=True)
+    if p.returncode and args[1] == "maintenance":
+        for reason in ("拒绝数据库降级", "主密钥无法解开本站 CA", "CA 证书与私钥不匹配",
+                       "仍有任务、部署或产品变更未完成", "隔离迁移校验失败"):
+            if reason in p.stderr:
+                raise Refused(reason)
+        if "backup:" in p.stderr:
+            raise Refused("严格备份失败，请核对快照制品、时序文件与空间")
     require(p.returncode == 0, f"{Path(args[0]).name} {args[1]} 执行失败")
     return p.stdout.strip()
 
@@ -250,7 +257,14 @@ def config(info, guarded=False):
     require(info["UnitFileState"] in ("enabled", "disabled"), "不支持当前服务启用状态")
     for path in (UNIT, BIN, ENV):
         trusted(path)
-    require(info["EnvironmentFiles"].split()[0] == str(ENV), "不支持的服务环境文件")
+    require(info["EnvironmentFiles"] == f"{ENV} (ignore_errors=yes)", "不支持的服务环境文件")
+    for line in UNIT.read_text().splitlines():
+        key = line.strip().partition("=")[0].strip()
+        if not key or key.startswith(("[", "#", ";")):
+            continue
+        require(key in {"Description", "After", "Wants", "Type", "EnvironmentFile", "ExecStart",
+                        "Restart", "RestartSec", "LimitNOFILE", "CPUQuota", "MemoryMax", "WantedBy"},
+                "不支持的服务配置，请核对 opsx.service")
     for line in ENV.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith(("#", ";")):
@@ -331,6 +345,7 @@ def preview(task, listen, advertise):
         require(repair and guard_owned(task), "已有启动保护，禁止普通部署")
     plan = dict(arch=ARCHES[platform.machine()][0], current="unknown", previous=previous and previous["id"])
     if info["LoadState"] == "not-found":
+        check_dropins(info)
         require(not repair and not os.path.lexists(SITE), "站点记录与服务不符")
         for path in (BIN, UNIT, ENV.parent, DATA, Path("/etc/opsx/master.key"),
                      ROOT.parent / "opsx.db", DROP.parent):
@@ -662,7 +677,7 @@ def status(task):
     elif job["phase"] == "done":
         cfg = job["cfg"]
         print("控制面已就绪 https://" + cfg["advertise"].split(",")[0], "CA", job["ca"], "TLS", job["leaf"])
-        if job["kind"] == "install":
+        if job["kind"] == "install" and not site_data(Path(cfg["data-dir"]))[0]["initialized"]:
             print("核对 TLS 指纹后在 SSH 终端生成一次性令牌，访问 /init：")
             print(f"sudo env -u OPSX_META_DSN -u OPSX_MASTER_KEY {BIN} init-token --data-dir {cfg['data-dir']}")
             print("初始化后在未占用的路径导出加密托管文件：")
@@ -760,7 +775,13 @@ def main(action, *args):
             shutil.rmtree(stage)
     elif action == "check":
         plan = preview(*args)
-        print("计划", json.dumps(plan, ensure_ascii=False))
+        cfg = plan.get("cfg", plan)
+        print("计划", plan["kind"], "· linux/" + plan["arch"], "· 监听", cfg["listen"],
+              "· 通告", cfg["advertise"])
+        if "cfg" in plan:
+            print("当前版本", plan.get("version", "未知"), plan["current"], "PID", plan.get("pid", "-"))
+            print("程序 SHA-256", plan["old"], "站点 CA", plan["ca"])
+            print("SQLite", cfg["data-dir"], "结构版本", plan["schema"], "主密钥", cfg["master-key-file"])
         print("OPSX_PLAN", plan["arch"], fingerprint(plan), plan["current"], plan["kind"])
     elif action == "status":
         status(*args)

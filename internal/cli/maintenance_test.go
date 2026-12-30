@@ -42,6 +42,11 @@ func TestMaintenanceReadOnly(t *testing.T) {
     ('1','agent','1','abc','offline'),('2','ssh','2','9.0.0','online'),
     ('3','agent','','9.0.0','offline'),('4','agent','4','0.2.0','stopped')`)
 	require.NoError(t, err)
+	initial, err := probe()
+	require.NoError(t, err)
+	require.NoError(t, initial.rehearse(ctx, dir, key, t.TempDir()))
+	initial.CA = "another-site"
+	require.ErrorContains(t, initial.rehearse(ctx, dir, key, t.TempDir()), "站点")
 	_, err = st.DB().Exec("DELETE FROM schema_version WHERE version = ?", latest)
 	require.NoError(t, err)
 	r, err := probe()

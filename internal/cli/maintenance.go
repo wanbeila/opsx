@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
 	"github.com/suaniao-tech/opsx/internal/backup"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
@@ -56,6 +57,11 @@ func newMaintenanceCommand() *cobra.Command {
 					return err
 				}
 				if output != "" {
+					// Rehearse migrations on a separate copy, never on the
+					// live database or the rollback archive.
+					if err := report.rehearse(cmd.Context(), dir, key, output); err != nil {
+						return fmt.Errorf("隔离迁移校验失败: %w", err)
+					}
 					report.Backup, err = backup.Create(backup.BackupOptions{DataDir: dir, OutputDir: output, Strict: true})
 					if err != nil {
 						return err
@@ -135,4 +141,39 @@ func (r *inspection) inspect(ctx context.Context, dir, keyPath string) error {
 		r.Agents = append(r.Agents, a)
 	}
 	return rows.Err()
+}
+
+// rehearse uses an empty, private directory even when the operator supplied
+// a custom data path. Only the temporary snapshot is opened for migration.
+func (r inspection) rehearse(ctx context.Context, dir, keyPath, output string) error {
+	tmp, err := os.MkdirTemp(output, ".rehearsal-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	dst := filepath.Join(tmp, "opsx.db")
+	src, err := store.OpenReadOnly(filepath.Join(dir, "opsx.db"))
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	if _, err := src.DB().ExecContext(ctx, "VACUUM INTO ?", dst); err != nil {
+		return err
+	}
+	copyStore, err := store.Open(ctx, dst, "")
+	if err != nil {
+		return err
+	}
+	if err := copyStore.Close(); err != nil {
+		return err
+	}
+	original := r.CA
+	r.Agents = nil
+	if err := r.inspect(ctx, tmp, keyPath); err != nil {
+		return err
+	}
+	if r.Schema != r.TargetSchema || r.CA != original {
+		return errors.New("迁移后站点或数据库版本不符")
+	}
+	return nil
 }
