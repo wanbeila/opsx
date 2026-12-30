@@ -36,7 +36,7 @@ const tableDump = "-- MySQL dump 10.13\nCREATE TABLE `items` (\n  `id` int\n) EN
 func TestMySQLDumpStream(t *testing.T) {
 	for _, scenario := range []string{"ok", "disk", "stderr", "exit", "empty", "truncated", "drift", "column"} {
 		t.Run(scenario, func(t *testing.T) {
-			metadata := inventory + fmt.Sprintf("V\tq\tutf8mb4\tutf8mb4_bin\tNONE\t%x\nU\tq\tapp\titems\n", "select `app`.`items`.`id` AS `id`, '`app`.`items`' AS `literal` from `app`.`items`")
+			metadata := inventory + fmt.Sprintf("V\tq\tutf8mb4\tutf8mb4_bin\tNONE\tYES\t%x\nU\tq\tapp\titems\n", "select `app`.`items`.`id` AS `id`, '`app`.`items`' AS `literal` from `app`.`items`")
 			var seen atomic.Bool
 			srv := startMockSSHServerSplit(t, "root", "test", func(cmd string, in []byte) (string, string, uint32) {
 				if !bytes.Contains(in, []byte("mysqldump ")) {
@@ -83,7 +83,7 @@ func TestMySQLDumpStream(t *testing.T) {
 				require.NotContains(t, call.Cmd, "SELECT")
 				require.NotContains(t, call.Cmd, "PASSWORD")
 			}
-			for _, fragment := range []string{"information_schema.COLUMNS", "VIEW_ROUTINE_USAGE WHERE TABLE_SCHEMA=DATABASE()", "EXPRESSION", "VIEW_TABLE_USAGE"} {
+			for _, fragment := range []string{"information_schema.COLUMNS", "VIEW_ROUTINE_USAGE WHERE TABLE_SCHEMA=DATABASE()", "EXPRESSION", "VIEW_TABLE_USAGE", "IS_UPDATABLE"} {
 				require.Contains(t, string(calls[0].Stdin), fragment)
 			}
 			for _, flag := range strings.Fields("--single-transaction --quick --hex-blob --no-tablespaces --set-gtid-purged=OFF --skip-triggers --skip-add-drop-table --skip-lock-tables --skip-add-locks --skip-disable-keys --skip-dump-date") {
@@ -187,7 +187,7 @@ func TestMySQLRuntimeMismatch(t *testing.T) {
 
 func TestMySQLViewDefinition(t *testing.T) {
 	view := func(sql string) (mysqlarchive.Manifest, error) {
-		raw := inventory + fmt.Sprintf("V\tv\tutf8mb4\tutf8mb4_bin\tNONE\t%x\nU\tv\tapp\titems\n", sql)
+		raw := inventory + fmt.Sprintf("V\tv\tutf8mb4\tutf8mb4_bin\tNONE\tYES\t%x\nU\tv\tapp\titems\n", sql)
 		m, _, err := parseMySQLInventory(raw, "app")
 		return m, err
 	}
@@ -217,7 +217,7 @@ func TestMySQLViewAliasMatchesDatabase(t *testing.T) {
 	const join = " from (`app`.`items` `app` join `app`.`other` `o`)"
 	view := func(expr string) (mysqlarchive.Manifest, error) {
 		sql := "select " + expr + " AS `x`" + join
-		raw := inventory + "T\tother\tInnoDB\n" + fmt.Sprintf("V\tv\tutf8mb4\tutf8mb4_bin\tNONE\t%x\nU\tv\tapp\titems\nU\tv\tapp\tother\n", sql)
+		raw := inventory + "T\tother\tInnoDB\n" + fmt.Sprintf("V\tv\tutf8mb4\tutf8mb4_bin\tNONE\tYES\t%x\nU\tv\tapp\titems\nU\tv\tapp\tother\n", sql)
 		m, _, err := parseMySQLInventory(raw, "app")
 		return m, err
 	}
@@ -253,9 +253,68 @@ func TestMySQLTableInventory(t *testing.T) {
 	}
 }
 
+func mysqlViewInventory(db, updatable, sql string) string {
+	return strings.Replace(inventory, "app", db, 1) + fmt.Sprintf("V\tq\tutf8mb4\tutf8mb4_bin\tNONE\t%s\t%x\nU\tq\t%s\titems\n", updatable, strings.ReplaceAll(sql, "`app`", "`"+db+"`"), db)
+}
+
+func TestMySQLRestoreViewTargetConflict(t *testing.T) {
+	sql := "select `i`.`id` AS `id`, '`copy1`.`id`' AS `literal` from `app`.`items` `i`"
+	m, _, err := parseMySQLInventory(mysqlViewInventory("app", "YES", sql), "app")
+	require.NoError(t, err)
+	var archive bytes.Buffer
+	require.NoError(t, mysqlarchive.Write(m, &archive, func(w io.Writer) error { _, err := io.WriteString(w, tableDump); return err }))
+	srv := startMockSSHServerSplit(t, "root", "test", func(cmd string, in []byte) (string, string, uint32) {
+		return mysqlViewInventory("copy1", "YES", sql), "", 0
+	})
+	c, _, err := Dial(t.Context(), ConnParams{Host: srv.host, Port: srv.port, User: "root", Password: "test", HostKeyFP: srv.hostFP})
+	require.NoError(t, err)
+	defer c.Close()
+	err = c.RestoreMySQL(t.Context(), "/srv/app", "/data/mysql", "app", "i", bytes.NewReader(archive.Bytes()))
+	require.Error(t, err)
+	require.Len(t, srv.recordedCalls(), 0, "ambiguous alias must stop before CREATE DATABASE")
+	require.NoError(t, c.RestoreMySQL(t.Context(), "/srv/app", "/data/mysql", "app", "copy1", &archive))
+}
+
+func TestMySQLViewUpdatability(t *testing.T) {
+	sql := "select `app`.`items`.`id` AS `id` from `app`.`items`"
+	m, _, err := parseMySQLInventory(mysqlViewInventory("app", "NO", sql), "app")
+	require.NoError(t, err)
+	var archive bytes.Buffer
+	require.NoError(t, mysqlarchive.Write(m, &archive, func(w io.Writer) error { _, err := io.WriteString(w, tableDump); return err }))
+	for _, updatable := range []string{"NO", "YES"} {
+		t.Run(updatable, func(t *testing.T) {
+			srv := startMockSSHServerSplit(t, "root", "test", func(cmd string, in []byte) (string, string, uint32) {
+				return mysqlViewInventory("copy1", updatable, sql), "", 0
+			})
+			c, _, err := Dial(t.Context(), ConnParams{Host: srv.host, Port: srv.port, User: "root", Password: "test", HostKeyFP: srv.hostFP})
+			require.NoError(t, err)
+			defer c.Close()
+			err = c.RestoreMySQL(t.Context(), "/srv/app", "/data/mysql", "app", "copy1", bytes.NewReader(archive.Bytes()))
+			if updatable == "NO" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			calls := srv.recordedCalls()
+			require.Len(t, calls, 1)
+			require.Contains(t, string(calls[0].Stdin), "CREATE ALGORITHM=TEMPTABLE SQL SECURITY INVOKER VIEW `q`")
+		})
+	}
+}
+
+func TestMySQLViewMissingUpdatability(t *testing.T) {
+	const draft = "-- OPSX MYSQL 1 " + `{"Database":"app","Charset":"utf8mb4","Collation":"utf8mb4_bin","Tables":["items"],"Indexes":null,"Views":[{"Name":"q","Charset":"utf8mb4","Collation":"utf8mb4_bin","Check":"NONE","Definition":"select * from items","Tables":["items"]}]}` + "\n"
+	_, _, err := mysqlarchive.Open(strings.NewReader(draft), "app")
+	require.Error(t, err)
+	for _, flag := range []string{"", "UNKNOWN"} {
+		_, _, err := parseMySQLInventory(mysqlViewInventory("app", flag, "select * from `app`.`items`"), "app")
+		require.Error(t, err)
+	}
+}
+
 func TestMySQLViewIsolation(t *testing.T) {
 	meta := func(db string) string {
-		return strings.Replace(inventory, "app", db, 1) + fmt.Sprintf("V\tq\tutf8mb4\tutf8mb4_bin\tLOCAL\t%x\nU\tq\t%s\titems\n", strings.ReplaceAll("select `app`.`items`.`id` AS `id` from `app`.`items`", "app", db), db)
+		return strings.Replace(inventory, "app", db, 1) + fmt.Sprintf("V\tq\tutf8mb4\tutf8mb4_bin\tLOCAL\tYES\t%x\nU\tq\t%s\titems\n", strings.ReplaceAll("select `app`.`items`.`id` AS `id` from `app`.`items`", "app", db), db)
 	}
 	m, _, err := parseMySQLInventory(meta("app"), "app")
 	require.NoError(t, err)
@@ -304,7 +363,7 @@ func TestMySQLViewIsolation(t *testing.T) {
 // Exercise the container script with real shell redirections and a fake
 // mysql. A TERM sent to the parent emulates the remote cancellation path.
 func TestMySQLGrantScope(t *testing.T) {
-	meta := inventory + fmt.Sprintf("V\tq\tutf8mb4\tutf8mb4_bin\tCASCADED\t%x\nU\tq\tapp\titems\n", "select `app`.`items`.`id` AS `id` from `app`.`items`")
+	meta := inventory + fmt.Sprintf("V\tq\tutf8mb4\tutf8mb4_bin\tCASCADED\tYES\t%x\nU\tq\tapp\titems\n", "select `app`.`items`.`id` AS `id` from `app`.`items`")
 	m, _, err := parseMySQLInventory(meta, "app")
 	require.NoError(t, err)
 	script, views := mysqlRestoreScript(m, "sales_1", "opsx_i_example", "opsx_v_example")

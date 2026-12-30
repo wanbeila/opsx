@@ -259,7 +259,16 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, database, approvalID,
 		if err := logRestore("instance.restore.create", "started", nil); err != nil {
 			return err
 		}
-		if err := s.restoreNew(ctx, src, database, file); err != nil {
+		if b.Kind == KindMySQLSQL {
+			// A complete SQL statement can be followed by a premature EOF
+			// without an import error. Verify the bytes actually consumed.
+			err = verifyArchiveFile(file, b, func(in io.Reader) error {
+				return s.restoreNew(ctx, src, database, in)
+			})
+		} else {
+			err = s.restoreNew(ctx, src, database, file)
+		}
+		if err != nil {
 			return fmt.Errorf("恢复失败，目标库 %s 可能已存在或残留，请人工核查，%w", database, err)
 		}
 		return nil

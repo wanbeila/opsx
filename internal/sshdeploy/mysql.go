@@ -160,7 +160,7 @@ SELECT 'C',SHA2(JSON_ARRAY(TABLE_NAME,ORDINAL_POSITION,COLUMN_NAME,COLUMN_TYPE,I
  FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() ORDER BY BINARY TABLE_NAME,ORDINAL_POSITION;
 SELECT 'I',TABLE_NAME,INDEX_NAME,SEQ_IN_INDEX,IF(EXPRESSION IS NULL AND COLUMN_NAME IS NOT NULL,COLUMN_NAME,''),NON_UNIQUE FROM information_schema.STATISTICS
  WHERE TABLE_SCHEMA=DATABASE() ORDER BY BINARY TABLE_NAME,BINARY INDEX_NAME,SEQ_IN_INDEX;
-SELECT 'V',TABLE_NAME,CHARACTER_SET_CLIENT,COLLATION_CONNECTION,CHECK_OPTION,HEX(VIEW_DEFINITION)
+SELECT 'V',TABLE_NAME,CHARACTER_SET_CLIENT,COLLATION_CONNECTION,CHECK_OPTION,IS_UPDATABLE,HEX(VIEW_DEFINITION)
  FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() ORDER BY BINARY TABLE_NAME;
 SELECT 'U',VIEW_NAME,TABLE_SCHEMA,TABLE_NAME FROM information_schema.VIEW_TABLE_USAGE
  WHERE VIEW_SCHEMA=DATABASE() ORDER BY BINARY VIEW_NAME,BINARY TABLE_SCHEMA,BINARY TABLE_NAME;
@@ -232,13 +232,13 @@ func parseMySQLInventory(raw, database string) (mysqlarchive.Manifest, string, e
 				return m, "", errors.New("不支持表达式索引或索引信息无效")
 			}
 			m.Indexes = append(m.Indexes, mysqlarchive.Index{Table: f[1], Name: f[2], Sequence: seq, Column: f[4], NonUnique: f[5] == "1"})
-		case f[0] == "V" && len(f) == 6:
-			sql, err := hex.DecodeString(f[5])
+		case f[0] == "V" && len(f) == 7:
+			sql, err := hex.DecodeString(f[6])
 			if err != nil {
 				return m, "", invalid
 			}
 			views[f[1]] = len(m.Views)
-			m.Views = append(m.Views, mysqlarchive.View{Name: f[1], Charset: f[2], Collation: f[3], Check: f[4], Definition: string(sql)})
+			m.Views = append(m.Views, mysqlarchive.View{Name: f[1], Charset: f[2], Collation: f[3], Check: f[4], Updatable: f[5], Definition: string(sql)})
 		case f[0] == "U" && len(f) == 4:
 			i, ok := views[f[1]]
 			if !ok || f[2] != database {
@@ -272,6 +272,12 @@ func (c *Client) RestoreMySQL(ctx context.Context, dir, dataDir, source, target 
 		return err
 	}
 
+	for _, v := range m.Views {
+		if err := v.ValidateTarget(target); err != nil {
+			return err
+		}
+	}
+
 	var nonce [12]byte
 	rand.Read(nonce[:])
 	suffix := hex.EncodeToString(nonce[:])
@@ -287,7 +293,7 @@ func (c *Client) RestoreMySQL(ctx context.Context, dir, dataDir, source, target 
 	}
 	if got.Charset != m.Charset || got.Collation != m.Collation || !slices.Equal(got.Tables, m.Tables) || !slices.Equal(got.Indexes, m.Indexes) ||
 		!slices.EqualFunc(got.Views, m.Views, func(a, b mysqlarchive.View) bool {
-			return a.Name == b.Name && a.Collation == b.Collation && a.Check == b.Check && a.Definition == b.Definition && slices.Equal(a.Tables, b.Tables)
+			return a.Name == b.Name && a.Collation == b.Collation && a.Check == b.Check && a.Updatable == b.Updatable && a.Definition == b.Definition && slices.Equal(a.Tables, b.Tables)
 		}) {
 		return errors.New("MySQL 新库字符集、排序规则、表、索引或视图与归档不符")
 	}
@@ -371,7 +377,13 @@ func mysqlRestoreScript(m mysqlarchive.Manifest, target, importer, reader string
 	// become shell code, even inside a here-document. The dump and view
 	// definitions use UTF-8 on the wire regardless of the source client.
 	for _, v := range m.Views {
-		fmt.Fprintf(&views, "\nSET character_set_client=utf8mb4, collation_connection='%s';\nCREATE SQL SECURITY INVOKER VIEW `%s` AS %s", v.Collation, v.Name, v.Definition)
+		// VIEW_DEFINITION omits the source algorithm. Without TEMPTABLE a
+		// simple read-only projection could become updatable on restore.
+		algorithm := ""
+		if v.Updatable == "NO" {
+			algorithm = " ALGORITHM=TEMPTABLE"
+		}
+		fmt.Fprintf(&views, "\nSET character_set_client=utf8mb4, collation_connection='%s';\nCREATE%s SQL SECURITY INVOKER VIEW `%s` AS %s", v.Collation, algorithm, v.Name, v.Definition)
 		if v.Check != "NONE" {
 			fmt.Fprintf(&views, " WITH %s CHECK OPTION", v.Check)
 		}

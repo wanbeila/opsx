@@ -52,7 +52,7 @@ func restoreFixtureFor(t *testing.T, kind string) (*Service, Backup) {
 		svc.dump = func(_ context.Context, src Source, w io.Writer) error {
 			m := mysqlarchive.Manifest{Database: src.Database, Charset: "utf8mb4", Collation: "utf8mb4_bin", Tables: []string{"items"}}
 			return mysqlarchive.Write(m, w, func(dst io.Writer) error {
-				_, err := io.WriteString(dst, "-- MySQL dump 10.13\nCREATE TABLE `items` (\n `id` int\n) ENGINE=InnoDB;\n-- Dumping data for table `items`\n-- Dump completed\n")
+				_, err := io.WriteString(dst, "-- MySQL dump 10.13\nCREATE TABLE `items` (\n `id` int\n) ENGINE=InnoDB;\n-- Dumping data for table `items`\nINSERT INTO `items` VALUES (1);\n-- Dump completed\n")
 				return err
 			})
 		}
@@ -120,6 +120,45 @@ func TestRestoreStopsWhenPreBackupFails(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "approved", rec.Status)
 	require.NoError(t, svc.Verify(t.Context(), b.ID))
+}
+
+func TestMySQLRestoreStreamChanged(t *testing.T) {
+	for _, scenario := range []string{"truncate", "rewrite"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			svc, b := restoreFixtureFor(t, KindMySQLSQL)
+			approveRestore(t, svc, "ok", RestorePayload(b, "copy1"), time.Now())
+			original, err := os.ReadFile(b.Path)
+			require.NoError(t, err)
+			offset := strings.Index(string(original), "INSERT INTO")
+			require.Positive(t, offset)
+			svc.restoreNew = func(_ context.Context, _ Source, _ string, r io.Reader) error {
+				// Simulate an in-place change after the importer read the schema.
+				_, err := io.CopyN(io.Discard, r, int64(offset))
+				require.NoError(t, err)
+				if scenario == "truncate" {
+					require.NoError(t, os.Truncate(b.Path, int64(offset)))
+				} else {
+					changed := strings.Replace(string(original), "VALUES (1)", "VALUES (2)", 1)
+					require.NotEqual(t, string(original), changed)
+					require.NoError(t, os.WriteFile(b.Path, []byte(changed), 0600))
+				}
+				_, err = io.Copy(io.Discard, r)
+				require.NoError(t, err)
+				// A later read of the file would see the approved bytes again.
+				require.NoError(t, os.WriteFile(b.Path, original, 0600))
+				return nil
+			}
+			err = svc.RestoreTo(ctx, b.ID, "copy1", "ok", "actor")
+			require.ErrorContains(t, err, "校验失败")
+			require.ErrorContains(t, err, "目标库 copy1 可能已存在或残留")
+			logs, err := audit.ListAction(ctx, svc.st, "instance.restore", time.Time{})
+			require.NoError(t, err)
+			require.Len(t, logs, 1)
+			require.Equal(t, "failed", logs[0].Result)
+			require.NotContains(t, logs[0].Params, "INSERT INTO")
+		})
+	}
 }
 
 func TestRestoreRechecksAfterBackup(t *testing.T) {
