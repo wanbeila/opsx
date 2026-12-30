@@ -22,7 +22,6 @@ import (
 
 	"github.com/suaniao-tech/opsx/internal/api"
 	"github.com/suaniao-tech/opsx/internal/instancebackup"
-	"github.com/suaniao-tech/opsx/internal/server/builtin"
 	"github.com/suaniao-tech/opsx/internal/sshdeploy"
 )
 
@@ -39,16 +38,6 @@ func validatePostgresBackup(database, image string) error {
 		return errors.New("仅支持 PostgreSQL 16 镜像")
 	}
 	return nil
-}
-
-// Keep the production service PostgreSQL-only until both MySQL export
-// and restore are connected.
-func (s *Server) resolvePostgresBackupSource(ctx context.Context, id string) (instancebackup.Source, error) {
-	src, err := s.resolveBackupSource(ctx, id)
-	if err == nil && src.PackageID != builtin.PostgresPackageID {
-		return instancebackup.Source{}, errors.New("仅支持内置 PostgreSQL 16 Compose 实例")
-	}
-	return src, err
 }
 
 func (s *Server) dialPostgres(ctx context.Context, src instancebackup.Source) (*sshdeploy.Client, error) {

@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -75,7 +76,7 @@ func TestPostgresBackupSource(t *testing.T) {
 	require.Equal(t, "via", conn.Jump.Password)
 	require.Equal(t, "SHA256:jump", conn.Jump.HostKeyFP)
 
-	src, err := s.resolvePostgresBackupSource(ctx, "d1")
+	src, err := s.instanceBackupOptions().Resolve(ctx, "d1")
 	require.NoError(t, err)
 	require.NotEmpty(t, src.Identity)
 	require.Equal(t, instancebackup.Source{Environment: "default", Identity: src.Identity, DataDir: "/srv/data/pg", DeploymentID: "d1", NodeID: "n1", PackageID: builtin.PostgresPackageID, Database: "app", ReleaseDir: "/srv/apps/pg-main"}, src)
@@ -169,7 +170,7 @@ func TestBackupSourceInPlaceRedeploy(t *testing.T) {
 			require.NoError(t, svc.SaveSchedule(ctx, sch, true))
 			_, err := s.store.DB().Exec(stmt)
 			require.NoError(t, err)
-			_, err = s.resolvePostgresBackupSource(ctx, "d1")
+			_, err = s.instanceBackupOptions().Resolve(ctx, "d1")
 			require.NoError(t, err)
 			require.ErrorContains(t, svc.RunDue(ctx, time.Now()), "来源")
 			sch.Keep = 2
@@ -215,7 +216,7 @@ func TestPostgresBackupDestination(t *testing.T) {
 	sch.Dest.Path = instancebackup.PostgresDestination
 	require.ErrorIs(t, svc.SaveSchedule(ctx, sch, false), instancebackup.ErrSameDiskAckRequired)
 	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
-	src, err := s.resolvePostgresBackupSource(ctx, "d1")
+	src, err := s.instanceBackupOptions().Resolve(ctx, "d1")
 	require.NoError(t, err)
 	_, err = s.store.DB().Exec("UPDATE nodes SET ssh_host_key_fp='SHA256:other'")
 	require.NoError(t, err)
@@ -372,9 +373,7 @@ func TestMySQLBackupSource(t *testing.T) {
 	ctx := t.Context()
 	s := mysqlBackupTestServer(t)
 	opts := s.instanceBackupOptions()
-	_, err := s.resolvePostgresBackupSource(ctx, "d2")
-	require.Error(t, err, "the PostgreSQL-only resolver must reject MySQL")
-	opts.Resolve, opts.ArchiveKind = s.resolveBackupSource, backupArchiveKind
+	require.NotNil(t, opts.ArchiveKind)
 	kind, err := opts.ArchiveKind(builtin.MySQLPackageID)
 	require.NoError(t, err)
 	require.Equal(t, instancebackup.KindMySQLSQL, kind)
@@ -442,6 +441,21 @@ func TestMySQLBackupSource(t *testing.T) {
 	}
 }
 
+func TestMySQLBackupDispatch(t *testing.T) {
+	ctx := t.Context()
+	s := mysqlBackupTestServer(t)
+	opts := s.instanceBackupOptions()
+	src, err := opts.Resolve(ctx, "d2")
+	require.NoError(t, err)
+	// Guard against accidental PostgreSQL dials and distinguish the
+	// local archive check from the live deployment recheck.
+	src.Identity = "other"
+	src.Database = "changed"
+	require.ErrorContains(t, opts.CheckDump(ctx, src, strings.NewReader("")), "MySQL 归档")
+	require.ErrorContains(t, opts.Dump(ctx, src, io.Discard), "MySQL 部署参数")
+	require.ErrorContains(t, opts.RestoreNew(ctx, src, "copy1", strings.NewReader("")), "MySQL 部署参数")
+}
+
 func TestMySQLBackupSourceDrift(t *testing.T) {
 	for name, stmt := range map[string]string{
 		"data":     `UPDATE deployments SET "values"='{"database":"sales_1","image":"mysql:8.0.40","data_dir":"/srv/data/new"}' WHERE id='d2'`,
@@ -452,7 +466,7 @@ func TestMySQLBackupSourceDrift(t *testing.T) {
 			ctx := t.Context()
 			s := mysqlBackupTestServer(t)
 			opts := s.instanceBackupOptions()
-			opts.Resolve, opts.ArchiveKind = s.resolveBackupSource, backupArchiveKind
+			require.NotNil(t, opts.ArchiveKind)
 			opts.Dump = func(context.Context, instancebackup.Source, io.Writer) error {
 				t.Fatal("attempted dump after identity change")
 				return nil

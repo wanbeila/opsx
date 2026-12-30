@@ -41,10 +41,11 @@ func (s *Server) instanceBackupOptions() instancebackup.Options {
 	return instancebackup.Options{
 		LeaderContext:  s.backupLeaderContext,
 		RegisterCancel: s.tasks.RegisterLocalCancel,
-		Resolve:        s.resolvePostgresBackupSource,
-		Dump:           s.dumpPostgres,
-		CheckDump:      s.checkPostgresDump,
-		RestoreNew:     s.restorePostgres,
+		Resolve:        s.resolveBackupSource,
+		ArchiveKind:    backupArchiveKind,
+		Dump:           s.dumpBackup,
+		CheckDump:      s.checkBackupDump,
+		RestoreNew:     s.restoreBackup,
 		ArchiveRoot:    filepath.Join(dataDir, instancebackup.PostgresDestination),
 		SameDisk: func(dest string) bool {
 			return isInsideDir(dataDir, dest)

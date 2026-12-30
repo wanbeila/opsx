@@ -32,6 +32,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/change"
+	"github.com/suaniao-tech/opsx/internal/mysqlarchive"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -42,8 +43,14 @@ var ErrMetadataOnly = errors.New("部署元数据不包含可恢复的业务数�
 var ErrRestoreApproval = errors.New("恢复批准不可用或与本次请求不符")
 var targetName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 
-// ValidateRestoreTarget excludes the original and PostgreSQL system databases.
+// ValidateRestoreTarget excludes the original and engine-specific system databases.
 func ValidateRestoreTarget(b Backup, target string) error {
+	if b.Kind == KindMySQLSQL {
+		if !mysqlarchive.ValidTarget(b.Database, target) {
+			return errors.New("请指定与源库和系统库不同的 MySQL 新库名，以小写字母开头，仅含小写字母、数字和下划线，最长 64 个字符")
+		}
+		return nil
+	}
 	if b.Kind != KindPostgresCustom {
 		return ErrMetadataOnly
 	}

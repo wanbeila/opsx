@@ -57,3 +57,13 @@ func TestMySQLTruncatedDump(t *testing.T) {
 	require.Len(t, files, 1)
 	require.NoError(t, svc.Verify(t.Context(), first.ID))
 }
+
+func TestMySQLRestoreNewOnly(t *testing.T) {
+	b := Backup{Kind: KindMySQLSQL, Database: "Sales_1"}
+	for _, name := range []string{"", "sales_1", "sys", "mysql", "information_schema", "performance_schema", "_abc", "Copy", "a-b", strings.Repeat("a", 65)} {
+		require.Error(t, ValidateRestoreTarget(b, name))
+	}
+	for _, name := range []string{"a", "copy_2", "postgres", strings.Repeat("a", 64)} {
+		require.NoError(t, ValidateRestoreTarget(b, name))
+	}
+}

@@ -247,18 +247,32 @@ func TestLegacyRestoreAPI(t *testing.T) {
 }
 
 func TestRestoreApprovalBoundToTarget(t *testing.T) {
+	testRestoreApproval(t, "pg16", instancebackup.KindPostgresCustom, "postgres")
+}
+
+func TestMySQLRestoreApproval(t *testing.T) {
+	testRestoreApproval(t, "mysql-8.0.40-1", instancebackup.KindMySQLSQL, "mysql")
+}
+
+func testRestoreApproval(t *testing.T, pkg, kind, system string) {
+	t.Helper()
 	ctx := t.Context()
 	st := openTestStore(t)
 	createTestNode(t, st, testAPINode("n", store.StatusOnline, "blue"))
-	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "d", Name: "pg", PackageID: "pg16"}))
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "d", Name: "pg", PackageID: pkg}))
 	require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: "d", NodeID: "n"}))
 	calls := 0
 	svc := instancebackup.New(st, instancebackup.Options{
+		ArchiveKind: func(string) (string, error) { return kind, nil },
 		ArchiveRoot: filepath.Join(t.TempDir(), "instance-backups"),
 		Resolve: func(context.Context, string) (instancebackup.Source, error) {
-			return instancebackup.Source{DeploymentID: "d", NodeID: "n", PackageID: "pg16", Database: "app", Identity: "stable"}, nil
+			return instancebackup.Source{DeploymentID: "d", NodeID: "n", PackageID: pkg, Database: "app", Identity: "stable"}, nil
 		},
 		Dump: func(_ context.Context, _ instancebackup.Source, w io.Writer) error {
+			if kind == instancebackup.KindMySQLSQL {
+				_, err := io.WriteString(w, "-- mysql fixture\n")
+				return err
+			}
 			_, err := io.WriteString(w, "PGDMP\x01\x0f\x00\x04\x08\x01payload")
 			return err
 		},
@@ -293,7 +307,7 @@ func TestRestoreApprovalBoundToTarget(t *testing.T) {
 		h.ServeHTTP(w, req)
 		return w
 	}
-	for _, target := range []string{"", "app", "postgres", "a b"} {
+	for _, target := range []string{"", "app", system, "a b"} {
 		require.Equal(t, http.StatusBadRequest, restore(target, "").Code)
 	}
 	pending := restore("copy1", "")
@@ -322,6 +336,7 @@ func TestRestoreApprovalBoundToTarget(t *testing.T) {
 	ok := restore("copy1", response.ID)
 	require.Equal(t, http.StatusOK, ok.Code, ok.Body.String())
 	require.Contains(t, ok.Body.String(), "copy1")
+	require.Contains(t, ok.Body.String(), `"restored":true`)
 	require.Equal(t, http.StatusConflict, restore("copy1", response.ID).Code)
 	require.Equal(t, 1, calls)
 }

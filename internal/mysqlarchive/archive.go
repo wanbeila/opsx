@@ -62,6 +62,13 @@ func ValidDatabase(s string) bool {
 	return identifier.MatchString(s)
 }
 
+var targetName = regexp.MustCompile("^[a-z][a-z0-9_]{0,63}$")
+
+// ValidTarget is shared by approval validation and the SSH import boundary.
+func ValidTarget(source, target string) bool {
+	return targetName.MatchString(target) && ValidDatabase(target) && !strings.EqualFold(source, target)
+}
+
 func (m Manifest) Validate() error {
 	if !ValidDatabase(m.Database) || !identifier.MatchString(m.Charset) || !identifier.MatchString(m.Collation) || len(m.Tables) == 0 {
 		return errors.New("需要有效的 MySQL 业务库及至少一张 InnoDB 基表")
