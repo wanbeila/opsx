@@ -6,11 +6,14 @@ const source = { deployment_id: 'dep-1', node_id: 'node-1', package_id: 'postgre
 const candidate = { ...source, name: 'pg-demo' }
 const mysql = { deployment_id: 'dep-2', node_id: 'node-2', package_id: 'mysql-8.0.40-1', database: 'Orders' }
 const mysqlCandidate = { ...mysql, name: 'mysql-demo' }
+const redis = { deployment_id: 'dep-3', node_id: 'node-3', package_id: 'redis-7.4.2-1', database: 'all' }
+const redisCandidate = { ...redis, name: 'redis-demo' }
 const schedule = {
   id: 'daily', ...source, deployment: candidate.name, every_seconds: 3600, keep: 7, verify: true,
   dest_kind: 'local', dest_path: 'instance-backups', dest_endpoint: '', same_disk_ack: true,
 }
 const mysqlSchedule = { ...schedule, ...mysql, id: 'hourly-mysql', deployment: mysqlCandidate.name }
+const redisSchedule = { ...schedule, ...redis, id: 'hourly-redis', deployment: redisCandidate.name }
 const backup = {
   ...source, id: 'archive-1', schedule_id: 'daily', kind: 'postgres_custom', size_bytes: 4096,
   dest_kind: 'local', path: 'archive-1.dump', sha256: 'f'.repeat(64), created_at: '2026-12-01T12:00:00Z',
@@ -23,6 +26,13 @@ const mysqlBackup = {
   ...backup, ...mysql, id: 'archive-2', schedule_id: mysqlSchedule.id, kind: 'mysql_sql', path: 'archive-2.sql',
 }
 
+const redisBackup = {
+  ...backup, ...redis, id: 'archive-3', schedule_id: redisSchedule.id, kind: 'redis_rdb', path: 'archive-3.rdb',
+}
+const redisRestoreURL = '**/instance-backups/archive-3/restore'
+const redisRunURL = '**/instance-backups/schedules/hourly-redis/run'
+const redisResult = { id: redisBackup.id, restored: true, target_instance: 'drill-01', container: 'opsx-redis-restore-drill-01' }
+
 test.beforeEach(async ({ page }) => {
   await page.route('**/api/v1/**', async route => {
     const path = new URL(route.request().url()).pathname.replace('/api/v1/', '')
@@ -32,10 +42,12 @@ test.beforeEach(async ({ page }) => {
     const responses: Record<string, unknown> = {
       'auth/me': { username: 'tester', role: 'ops', scope: { groups: ['stage'], envs: ['stage'] } },
       settings: { settings: { ui_mode: 'full' } },
-      'instance-backups/sources': { sources: [candidate, mysqlCandidate] },
-      'instance-backups/schedules': { schedules: [schedule, mysqlSchedule] },
+      'instance-backups/sources': { sources: [candidate, mysqlCandidate, redisCandidate] },
+      'instance-backups/schedules': { schedules: [schedule, mysqlSchedule, redisSchedule] },
       'instance-backups/schedules/hourly-mysql/run': { backup: mysqlBackup },
-      'instance-backups': { backups: [legacy, backup, mysqlBackup] },
+      'instance-backups/schedules/hourly-redis/run': { backup: redisBackup },
+      'instance-backups': { backups: [legacy, backup, mysqlBackup, redisBackup] },
+      'instance-backups/old-json/verify': { id: legacy.id, verified: true },
       'instance-backups/archive-1/verify': { id: backup.id, verified: true },
     }
     await route.fulfill({ json: responses[path] ?? {} })
@@ -56,7 +68,7 @@ test('计划只列出授权的单节点运行实例，按部署 ID 保存到固�
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('计划 ID').fill('hourly')
   await dialog.getByLabel('关联部署').press('ArrowDown')
-  await expect(page.locator('.ant-select-item-option')).toHaveCount(2)
+  await expect(page.locator('.ant-select-item-option')).toHaveCount(3)
   await page.locator('.ant-select-item-option').filter({ hasText: 'pg-demo' }).click()
   await expect(dialog).toContainText('instance-backups')
   await dialog.getByRole('button', { name: /保\s*存/ }).click()
@@ -80,15 +92,17 @@ test('计划只列出授权的单节点运行实例，按部署 ID 保存到固�
 async function openRestore(page: Page, id = backup.id) {
   await page.getByRole('tab', { name: /备份记录/ }).click()
   const row = page.getByRole('row').filter({ hasText: id })
-  await row.getByRole('button', { name: '恢复到新库' }).click()
+  await row.getByRole('button', { name: id === redisBackup.id ? '恢复到隔离实例' : '恢复到新库' }).click()
   return page.getByRole('dialog')
 }
 
-test('旧元数据只能校验，业务归档可查看来源、大小和校验结果', async ({ page }) => {
+test('旧 JSON 仅校验，业务归档可查看来源、大小和校验结果', async ({ page }) => {
   await page.getByRole('tab', { name: /备份记录/ }).click()
   const legacyRow = page.getByRole('row').filter({ hasText: legacy.id })
   await expect(legacyRow).toContainText('部署元数据')
-  await expect(legacyRow.getByRole('button', { name: '恢复到新库' })).toHaveCount(0)
+  await expect(legacyRow.getByRole('button', { name: /恢复/ })).toHaveCount(0)
+  await legacyRow.getByRole('button', { name: '校验完整性' }).click()
+  await expect(legacyRow).toContainText('校验通过')
   const row = page.getByRole('row').filter({ hasText: backup.id })
   for (const value of ['PostgreSQL 数据', source.node_id, source.database, '4,096 B']) {
     await expect(row).toContainText(value)
@@ -212,7 +226,7 @@ test('只读用户可以查看归档，无法备份或恢复', async ({ page }) 
   await expect(page.getByRole('button', { name: '新建备份计划' })).toBeDisabled()
   await page.getByRole('tab', { name: /备份记录/ }).click()
   await expect(page.getByRole('row').filter({ hasText: backup.id })).toContainText('PostgreSQL 数据')
-  await expect(page.getByRole('button', { name: '恢复到新库' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /恢复到/ })).toHaveCount(0)
 })
 
 test('旧计划须重新指定部署，不能自动选择同名实例', async ({ page }) => {
@@ -229,4 +243,144 @@ test('旧计划须重新指定部署，不能自动选择同名实例', async ({
   await expect(dialog.getByRole('checkbox', { name: /同盘/ })).not.toBeChecked()
   await dialog.getByRole('button', { name: /保\s*存/ }).click()
   await expect(dialog.getByText('请选择部署', { exact: true })).toBeVisible()
+})
+
+test('三种引擎同屏，Redis 计划覆盖全部逻辑库', async ({ page }) => {
+  const row = page.getByRole('row').filter({ hasText: redisSchedule.id })
+  await expect(row).toContainText('Redis 全部逻辑库')
+  await row.getByRole('button', { name: '立即备份' }).click()
+  await expect(page.getByText(/Redis 备份完成.*archive-3/)).toBeVisible()
+  await page.getByRole('button', { name: '新建备份计划' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('关联部署').press('ArrowDown')
+  const options = page.locator('.ant-select-item-option')
+  for (const engine of ['PostgreSQL 16', 'MySQL 8', 'Redis 7.4']) {
+    await expect(options.filter({ hasText: engine })).toHaveCount(1)
+  }
+  await options.filter({ hasText: 'Redis 全部逻辑库' }).click()
+  for (const hint of ['未加密', '内存', '磁盘']) await expect(dialog).toContainText(hint)
+})
+
+test('Redis 恢复到隔离实例，改名需重新审批，确认后仅提交对应批准', async ({ page }) => {
+  const requests: unknown[] = []
+  await page.route(redisRestoreURL, async route => {
+    const approval = route.request().headers()['x-approval-id']
+    requests.push([route.request().postDataJSON(), approval])
+    if (approval) return route.fulfill({ json: redisResult })
+    await route.fulfill({ status: 202, json: {
+      approval_required: true, id: requests.length === 1 ? 'first' : 'second', status: 'pending',
+    } })
+  })
+  const dialog = await openRestore(page, redisBackup.id)
+  const row = page.getByRole('row').filter({ hasText: redisBackup.id })
+  for (const value of ['Redis RDB', 'Redis 全部逻辑库', '控制面本地']) await expect(row).toContainText(value)
+  const target = dialog.getByLabel('隔离实例短名')
+  const apply = dialog.getByRole('button', { name: '申请恢复' })
+  for (const value of ['1bad', 'A', 'bad_name', 'a'.repeat(33)]) {
+    await target.fill(value)
+    await expect(apply).toBeDisabled()
+  }
+  await target.fill('a'.repeat(32))
+  await apply.click()
+  await expect(dialog).toContainText('等待审批')
+  await dialog.getByRole('button', { name: /关\s*闭/ }).click()
+  await openRestore(page, redisBackup.id)
+  await expect(dialog).toContainText('first')
+  await target.fill(redisResult.target_instance)
+  await expect(dialog).not.toContainText('first')
+  for (const hint of [redisResult.container, redis.node_id, '保护性备份', '自然过期', '不对外', '人工清理']) {
+    await expect(dialog).toContainText(hint)
+  }
+  await apply.click()
+  await expect(dialog).toContainText('second')
+  await dialog.getByRole('button', { name: '确认执行恢复' }).click()
+  await expect(page.getByText(/恢复成功.*opsx-redis-restore-drill-01/)).toBeVisible()
+  expect(requests).toEqual([
+    [{ target_instance: 'a'.repeat(32) }, undefined],
+    [{ target_instance: 'drill-01' }, undefined],
+    [{ target_instance: 'drill-01' }, 'second'],
+  ])
+})
+
+async function startRedisRestore(page: Page) {
+  const dialog = await openRestore(page, redisBackup.id)
+  await dialog.getByLabel('隔离实例短名').fill(redisResult.target_instance)
+  await dialog.getByRole('button', { name: '申请恢复' }).click()
+  await dialog.getByRole('button', { name: '确认执行恢复' }).click()
+  return dialog
+}
+
+const approved = { status: 202, json: { approval_required: true, id: 'approved-id', status: 'approved' } }
+
+test('Redis 校验恢复结果的归档、短名、容器和成功标志', async ({ page }) => {
+  const invalid = [{ id: 'other' }, { target_instance: 'other' }, { container: 'other' }, { restored: false }]
+  await page.route(redisRestoreURL, route => route.fulfill(route.request().headers()['x-approval-id']
+    ? { json: { ...redisResult, ...invalid.shift() } } : approved))
+  const dialog = await openRestore(page, redisBackup.id)
+  await dialog.getByLabel('隔离实例短名').fill(redisResult.target_instance)
+  for (let i = 0; i < 4; i++) {
+    await dialog.getByRole('button', { name: '申请恢复' }).click()
+    await dialog.getByRole('button', { name: '确认执行恢复' }).click()
+    await expect(dialog).toContainText('未确认恢复结果')
+    await expect(page.getByText(/恢复成功/)).toHaveCount(0)
+  }
+  expect(invalid).toHaveLength(0)
+})
+
+test('Redis 恢复失败残留检查，断连后不重放', async ({ page }) => {
+  let attempts = 0
+  await page.route(redisRestoreURL, route => {
+    if (!route.request().headers()['x-approval-id']) return route.fulfill(approved)
+    if (++attempts === 1) return route.fulfill({ status: 400, json: { error: 'AOF 转换失败' } })
+    return route.abort('connectionreset')
+  })
+  const dialog = await startRedisRestore(page)
+  for (const hint of ['AOF 转换失败', '暂停重试', '临时容器', '目录', '残留', '保留现场']) {
+    await expect(dialog).toContainText(hint)
+  }
+  await dialog.getByRole('button', { name: '申请恢复' }).click()
+  await dialog.getByRole('button', { name: '确认执行恢复' }).click()
+  for (const hint of ['连接中断', '任务', '审计', '容器']) await expect(dialog).toContainText(hint)
+  await expect(page.getByText(/恢复成功/)).toHaveCount(0)
+  expect(attempts).toBe(2)
+})
+
+test('Redis 手动备份和恢复超过 30 秒仍等待且可取消', async ({ page }) => {
+  test.setTimeout(60_000)
+  let release!: () => void
+  const waiting = new Promise<void>(resolve => { release = resolve })
+  let requests = 0
+  await page.route(redisRunURL, async route => {
+    requests++
+    await waiting
+    await route.fulfill({ json: { backup: redisBackup } })
+  })
+  await page.route(redisRestoreURL, async route => {
+    if (!route.request().headers()['x-approval-id']) return route.fulfill(approved)
+    requests++
+    await waiting
+    await route.fulfill({ json: redisResult })
+  })
+  try {
+    const run = page.getByRole('row').filter({ hasText: redisSchedule.id }).getByRole('button', { name: '立即备份' })
+    await run.click()
+    await expect(run).toBeDisabled()
+    const dialog = await startRedisRestore(page)
+    await expect.poll(() => requests).toBe(2)
+    // The browser's native XHR timeout uses real time even with a mocked page clock.
+    await page.waitForTimeout(31_000)
+    await expect(dialog).toContainText('正在执行恢复')
+    await expect(dialog.getByLabel('隔离实例短名')).toBeDisabled()
+    await expect(dialog.getByRole('button', { name: '确认执行恢复' })).toBeDisabled()
+    await dialog.getByRole('button', { name: '取消恢复' }).click()
+    await expect(dialog).toContainText('已取消')
+    await dialog.getByRole('button', { name: /关\s*闭/ }).click()
+    await page.getByRole('tab', { name: /备份计划/ }).click()
+    await page.getByRole('button', { name: '取消备份' }).click()
+    await expect(page.getByText(/已取消.*任务.*审计.*容器/)).toBeVisible()
+    await expect(run).toBeEnabled()
+    expect(requests).toBe(2)
+  } finally {
+    release()
+  }
 })

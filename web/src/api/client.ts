@@ -2080,7 +2080,7 @@ export interface SaveInstanceBackupScheduleRequest {
 export interface InstanceBackupView extends InstanceBackupSource {
   id: string
   schedule_id: string
-  kind: 'metadata' | 'postgres_custom' | 'mysql_sql'
+  kind: 'metadata' | 'postgres_custom' | 'mysql_sql' | 'redis_rdb'
   dest_kind: string
   size_bytes: number
   path: string
@@ -2100,9 +2100,11 @@ export function deleteInstanceBackupSchedule(id: string) {
   return client.delete(`/instance-backups/schedules/${encodeURIComponent(id)}`)
 }
 
-export function runInstanceBackupSchedule(id: string) {
+export function runInstanceBackupSchedule(id: string, options?: { redis: boolean; signal?: AbortSignal }) {
   return client.post<{ backup: InstanceBackupView }>(
     `/instance-backups/schedules/${encodeURIComponent(id)}/run`,
+    undefined,
+    options?.redis ? { timeout: 0, signal: options.signal } : undefined,
   )
 }
 
@@ -2129,6 +2131,21 @@ export function restoreInstanceBackup(id: string, targetDatabase: string, approv
     `/instance-backups/${encodeURIComponent(id)}/restore`,
     { target_database: targetDatabase },
     approvalConfig(approvalId),
+  )
+}
+
+export function restoreRedisInstanceBackup(id: string, targetInstance: string, approvalId?: string, signal?: AbortSignal) {
+  return client.post<{
+    id: string
+    restored?: boolean
+    target_instance?: string
+    container?: string
+    approval_required?: boolean
+    status?: string
+  }>(
+    `/instance-backups/${encodeURIComponent(id)}/restore`,
+    { target_instance: targetInstance },
+    { ...approvalConfig(approvalId), timeout: 0, signal },
   )
 }
 

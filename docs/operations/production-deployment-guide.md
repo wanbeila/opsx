@@ -154,6 +154,32 @@ curl -k https://127.0.0.1:8443/readyz
 
 **中断或导入失败**　立即暂停重试，按 §5.3 核对审计、保护副本及目标库状态。系统不会自动删除已有库或建库后残留的新库。容器被强制终止或清理失败时，可能残留本次 `opsx_i_`（导入）或 `opsx_v_`（视图检查）账号。请 DBA 按错误信息中的完整账号名和主机 `localhost` 逐一核查权限、会话及写入，确认归属并获准后清理。禁止按前缀批量删除。验证完成前保留现场，不切换业务连接。
 
+### 5.5 Redis 7.4 整实例备份与隔离恢复（仅限合成数据演练）
+
+**适用范围**　沿用 §5.3 的菜单、权限、SSH 托管凭据和指纹要求。源端须为内置 `redis-7.4.2-1` 单节点 Compose 部署，服务 `redis` 正在运行，单个数据目录绑定至 `/data`，密码已托管且有效。确认实际版本为 Redis 7.4、镜像 ID 与台账一致，源端口仅绑定回环。排除 systemd、外部实例、集群、哨兵、主从、模块和函数库。RDB 覆盖全部逻辑库，不支持按库号、前缀或键恢复。归档不含源密码、ACL、配置文件、AOF 历史或宿主机目录。隔离实例仅供人工检查，不能直接切换业务连接。
+
+1. **预留空间**　全量同步会触发 fork，写时复制会增加内存使用量。检查源节点内存、磁盘与控制面空间，计入新快照、保护副本、隔离实例和 AOF 重写。避免与源端持久化重写争用资源。核对节点时钟，键按原绝对时刻自然过期。
+2. **备份与校验**　在「应用实例 → 实例备份」新建计划，核对「Redis 全部逻辑库」、部署 ID 和节点。间隔至少 1 分钟，保留至少 1 份。归档仅存于控制面 `<data-dir>/instance-backups/`，目录 `0700`、文件 `0600`，未加密。确认同盘故障可能同时丢失控制面数据与归档。点「立即备份」，再等一次调度并刷新。逐份核对「Redis RDB」的来源、长度和 SHA-256，点「校验完整性」。校验只证明文件一致，另须演练恢复。旧 JSON 部署元数据仅可校验。
+3. **双人审批**　选择归档，点「恢复到隔离实例」。输入尚未使用的短名（`^[a-z][a-z0-9-]{0,31}$`），核对容器 `opsx-redis-restore-<短名>` 和原节点，点「申请恢复」。按 §5.3 第 4 步由另一账号核对来源、归档 ID、摘要及 `target_instance` 后批准。申请人点「确认执行恢复」，改名需重新申请。审批不可重放。执行受变更窗口、冻结、主备状态和实例锁约束。保护性备份或来源复核失败即停止。每次备份和整次恢复分别最长 1 小时，恢复包含保护副本耗时。保留 1 份时本次恢复仍保护所选归档，后续调度会继续轮转。
+4. **核对归属**　在原节点用 `docker ps -a --no-trunc --filter "label=opsx.redis.backup=$backup_id" --format '{{.ID}} {{.Names}}'` 查候选容器，`backup_id` 取所选归档 ID。将候选的完整容器 ID 赋给 `cid`，逐个核对下列输出。标签应依次对应源 Compose 项目（部署目录末级名）、归档 ID、本次操作标识。结合创建时间、审批、任务和审计排除先前同名或同一归档的其他演练。目标和临时加载容器共用本次操作标识。镜像须与源镜像 ID 一致，网络为 `none`，无端口绑定，仅将独立目录 `/var/lib/opsx-redis-restores/<短名>` 绑定至 `/data`。
+
+```bash
+docker inspect --type container --format '{{.Id}} {{.Name}} {{.Created}} {{.Image}} {{index .Config.Labels "opsx.redis.source"}} {{index .Config.Labels "opsx.redis.backup"}} {{index .Config.Labels "opsx.redis.operation"}} {{.HostConfig.NetworkMode}} {{json .HostConfig.PortBindings}} {{json .Mounts}}' "$cid"
+```
+
+**检查数据与持久化**　系统先用临时容器载入 RDB 并生成 AOF，校验后启动目标，再重启目标复核。成功后目标保留，不注册为正式部署。确认 `cid` 为本次目标的完整 ID 后，仅通过容器内 Unix 套接字检查。以下命令只读取状态，不需要源密码。
+
+```bash
+docker exec "$cid" redis-cli -s /tmp/opsx-redis.sock -e INFO server persistence keyspace
+docker exec "$cid" redis-cli -s /tmp/opsx-redis.sock -e CONFIG GET appendonly port
+docker exec "$cid" redis-cli -s /tmp/opsx-redis.sock -e -n 0 DBSIZE
+docker exec "$cid" redis-cli -s /tmp/opsx-redis.sock -e -n 2 DBSIZE
+```
+
+确认 `loading=0`、`appendonly=yes`、`port=0`、`aof_enabled=1`、`aof_rewrite_in_progress=0`、`aof_rewrite_scheduled=0`，`aof_last_bgrewrite_status` 和 `aof_last_write_status` 均为 `ok`。按 [Linux 验收场景八](../acceptance/e2e-linux-checklist.md)逐库核对类型、有序数据摘要及 `PEXPIRETIME`。未到期键的毫秒时刻不变，已过期键不存在，永久键 `PTTL` 为 `-1`。仅在隔离目标追加合成对照键，复核归属后执行 `docker restart --timeout -1 "$cid"`。待加载完成，复查 `run_id` 已变化、AOF 正常、原数据与对照键均可读且源库未变。禁止把键值、凭据或 RDB 正文写入命令行、日志或报告。
+
+**失败与清理**　取消请求、断连或结果不明时立即暂停重试，保留现场。客户端停止等待后服务端可能仍在收尾。先核对任务、审批、审计、归档及保护副本，检查目标、临时容器 `opsx-redis-loader-<操作标识>` 和专属目录是否残留。确认没有在途任务，按上述完整 ID、标签和挂载重新核对归属。即使演练成功也需人工清理。经授权后逐个正常停止并按完整 ID 移除本轮专属容器，再确认专属目录没有其他挂载或引用、路径无软链接且与源目录分离，才可清理该目录。遇到同名容器、已有目录、旧 AOF 或归属不清，保持原状。禁止按名称、前缀或通配符批量清理。需回退时先停调度，保全新增归档和审计，使用迁移前控制面副本与对应主密钥恢复原版本，保留源实例和业务连接。
+
 ---
 
 ## 6. 常见故障排查
