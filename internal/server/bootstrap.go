@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
@@ -208,6 +209,9 @@ func serverHosts(advertise []string) []string {
 	seen := make(map[string]bool)
 	hosts := make([]string, 0, len(advertise)+2)
 	for _, h := range append(append([]string{}, advertise...), "localhost", "127.0.0.1") {
+		if host, _, err := net.SplitHostPort(h); err == nil {
+			h = host
+		}
 		if h == "" || seen[h] {
 			continue
 		}

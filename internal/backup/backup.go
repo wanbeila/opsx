@@ -22,7 +22,6 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -30,13 +29,12 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 // BackupOptions configures Create.
@@ -47,6 +45,9 @@ type BackupOptions struct {
 	// OutputDir is the directory the backup archive is written to. It is
 	// created if missing.
 	OutputDir string
+	// Strict rejects unreadable or non-regular entries and verifies the
+	// finished archive against its own SQLite snapshot before returning.
+	Strict bool
 }
 
 // Create builds a backup archive of the control-plane data in opts.DataDir
@@ -57,7 +58,7 @@ type BackupOptions struct {
 // connection, so a running server keeps writing without lock conflicts.
 // TSDB files are copied as-is; the TSDB replays its WAL on open, so it does
 // not need to be stopped. Unreadable TSDB files are logged as warnings and
-// skipped. Master key material is never included: only opsx.db, tsdb/ and
+// skipped. Master key material is never included: only opsx.db, tsdb/, artifacts/ and
 // manifest.json are archived.
 func Create(opts BackupOptions) (string, error) {
 	if opts.DataDir == "" {
@@ -77,7 +78,14 @@ func Create(opts BackupOptions) (string, error) {
 		return "", fmt.Errorf("backup: stat database: %w", err)
 	}
 
-	stageDir, err := os.MkdirTemp("", "opsx-backup-")
+	stageRoot := ""
+	if opts.Strict {
+		stageRoot = opts.OutputDir
+		if err := os.MkdirAll(stageRoot, 0700); err != nil {
+			return "", err
+		}
+	}
+	stageDir, err := os.MkdirTemp(stageRoot, "opsx-backup-")
 	if err != nil {
 		return "", fmt.Errorf("backup: create staging dir: %w", err)
 	}
@@ -95,14 +103,14 @@ func Create(opts BackupOptions) (string, error) {
 	entries := []FileEntry{dbEntry}
 
 	// 2. TSDB directory (optional).
-	tsdbEntries, err := collectSubdir(opts.DataDir, stageDir, "tsdb")
+	tsdbEntries, err := collectSubdir(opts.DataDir, stageDir, "tsdb", opts.Strict)
 	if err != nil {
 		return "", err
 	}
 	entries = append(entries, tsdbEntries...)
 
 	// 2b. Artifacts directory (optional).
-	artEntries, err := collectSubdir(opts.DataDir, stageDir, "artifacts")
+	artEntries, err := collectSubdir(opts.DataDir, stageDir, "artifacts", opts.Strict)
 	if err != nil {
 		return "", err
 	}
@@ -135,8 +143,16 @@ func Create(opts BackupOptions) (string, error) {
 		outPath = filepath.Join(opts.OutputDir, fmt.Sprintf("opsx-backup-%s-%s.tar.gz", ts, hex.EncodeToString(rnd[:])))
 	}
 	if err := writeArchive(stageDir, outPath); err != nil {
-		os.Remove(outPath)
+		if !os.IsExist(err) {
+			os.Remove(outPath)
+		}
 		return "", err
+	}
+	if opts.Strict {
+		if err := verifyUpgradeArchive(outPath); err != nil {
+			os.Remove(outPath)
+			return "", err
+		}
 	}
 	return outPath, nil
 }
@@ -145,28 +161,12 @@ func Create(opts BackupOptions) (string, error) {
 // read-only connection, avoiding lock conflicts with a running store.
 // destPath must not already exist.
 func vacuumInto(srcPath, destPath string) error {
-	abs, err := filepath.Abs(srcPath)
+	st, err := store.OpenReadOnly(srcPath)
 	if err != nil {
-		return fmt.Errorf("backup: resolve database path: %w", err)
+		return err
 	}
-	// The modernc.org/sqlite driver only honors SQLite URI parameters such
-	// as mode=ro for file: URIs; a plain "path?mode=ro" would silently open
-	// read-write. Build a percent-encoded file:/// URI that works on both
-	// POSIX and Windows paths.
-	segments := strings.Split(strings.TrimPrefix(filepath.ToSlash(abs), "/"), "/")
-	for i, s := range segments {
-		segments[i] = url.PathEscape(s)
-	}
-	dsn := "file:///" + strings.Join(segments, "/") + "?mode=ro&_pragma=busy_timeout(5000)"
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return fmt.Errorf("backup: open database read-only: %w", err)
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	if err := db.Ping(); err != nil {
-		return fmt.Errorf("backup: ping database: %w", err)
-	}
+	defer st.Close()
+	db := st.DB()
 	if _, err := db.Exec("VACUUM INTO ?", destPath); err != nil {
 		return fmt.Errorf("backup: vacuum into: %w", err)
 	}
@@ -176,9 +176,9 @@ func vacuumInto(srcPath, destPath string) error {
 // collectSubdir copies DataDir/<subName> into the staging directory, preserving
 // paths relative to DataDir. A missing directory is skipped. Files that
 // cannot be read (locked, or removed mid-walk) are logged as warnings and skipped.
-func collectSubdir(dataDir, stageDir, subName string) ([]FileEntry, error) {
+func collectSubdir(dataDir, stageDir, subName string, strict bool) ([]FileEntry, error) {
 	srcDir := filepath.Join(dataDir, subName)
-	info, err := os.Stat(srcDir)
+	info, err := os.Lstat(srcDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -191,6 +191,9 @@ func collectSubdir(dataDir, stageDir, subName string) ([]FileEntry, error) {
 	var entries []FileEntry
 	walkErr := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if strict {
+				return err
+			}
 			slog.Warn("backup: skipping unreadable path", "subdir", subName, "path", path, "error", err)
 			return nil
 		}
@@ -206,11 +209,17 @@ func collectSubdir(dataDir, stageDir, subName string) ([]FileEntry, error) {
 			return nil
 		}
 		if !d.Type().IsRegular() {
+			if strict {
+				return fmt.Errorf("backup: non-regular file %s", path)
+			}
 			slog.Warn("backup: skipping non-regular file", "subdir", subName, "path", path)
 			return nil
 		}
 		entry, err := copyFile(filepath.ToSlash(rel), path, dest)
 		if err != nil {
+			if strict {
+				return err
+			}
 			slog.Warn("backup: skipping unreadable file", "subdir", subName, "path", path, "error", err)
 			return nil
 		}
@@ -227,7 +236,7 @@ func collectSubdir(dataDir, stageDir, subName string) ([]FileEntry, error) {
 // Archive member names are slash-separated paths relative to the staging
 // root (opsx.db, tsdb/..., manifest.json).
 func writeArchive(stageDir, outPath string) error {
-	f, err := os.Create(outPath)
+	f, err := os.OpenFile(outPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("backup: create archive: %w", err)
 	}
