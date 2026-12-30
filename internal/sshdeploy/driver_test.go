@@ -47,6 +47,8 @@ type execHandler func(cmd string, stdin []byte) (stdout string, exitCode uint32)
 
 type execSplitHandler func(cmd string, stdin []byte) (stdout, stderr string, exitCode uint32)
 
+type execStreamHandler func(cmd string, channel ssh.Channel) uint32
+
 type mockSSHServer struct {
 	host         string
 	port         int
@@ -66,6 +68,11 @@ func startMockSSHServer(t *testing.T, wantUser, wantPass string, handler execHan
 }
 
 func startMockSSHServerSplit(t *testing.T, wantUser, wantPass string, handler execSplitHandler) *mockSSHServer {
+	t.Helper()
+	return startMockSSHServerStream(t, wantUser, wantPass, handler, nil)
+}
+
+func startMockSSHServerStream(t *testing.T, wantUser, wantPass string, handler execSplitHandler, stream execStreamHandler) *mockSSHServer {
 	t.Helper()
 	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
@@ -132,6 +139,13 @@ func startMockSSHServerSplit(t *testing.T, wantUser, wantPass string, handler ex
 							var p struct{ Cmd string }
 							_ = ssh.Unmarshal(req.Payload, &p)
 							_ = req.Reply(true, nil)
+
+							if stream != nil {
+								code := stream(p.Cmd, channel)
+								_ = channel.CloseWrite()
+								_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{Code: code}))
+								return
+							}
 
 							var stdinBytes []byte
 							// Read stdin only for commands expected to stream stdin so

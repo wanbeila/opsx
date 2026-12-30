@@ -17,11 +17,13 @@ package sshdeploy
 import (
 	"context"
 	_ "embed"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"regexp"
+	"time"
 
 	"github.com/suaniao-tech/opsx/internal/apparchive"
 )
@@ -35,26 +37,66 @@ type AppRestore struct {
 var appRestore string
 
 var (
-	appRestoreName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
-	appLabelID     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
+	appRestoreName  = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+	appLabelID      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
+	errRestoreReply = errors.New("invalid restore control frame")
 )
 
 const appImport = `
 try:
     require_platform()
-    restore_app(json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.stdin.buffer)
+    restore_app(json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.stdin.buffer.raw)
+    sys.stdout.buffer.write(b"!")
+    sys.stdout.buffer.flush()
 except ConfigMismatch:
     sys.exit(82)
 except Exception:
     sys.exit(84)
 `
 
-// SSH closes stdin on both EOF and read errors. Withhold the final chunk
-// until the local reader proves the expected length with a clean EOF.
+// Withhold the final chunk until the local reader proves the expected length
+// with a clean EOF. The wire then switches from archive bytes to control frames.
 type appRestoreInput struct {
-	ctx  context.Context
-	in   io.Reader
-	left int64
+	ctx        context.Context
+	in         io.Reader
+	left       int64
+	validUntil time.Time
+}
+
+// Each '?' carries a fresh 16-byte challenge. Echo it with the remaining
+// budget in milliseconds. The remote measures both the budget and the short
+// write permission from before sending the challenge, independent of clock skew.
+func (r *appRestoreInput) confirm(stdin io.Writer, stdout io.Reader) error {
+	deadline, _ := r.ctx.Deadline()
+	var tag [1]byte
+	var reply [20]byte
+	for {
+		if _, err := io.ReadFull(stdout, tag[:]); err != nil {
+			return io.ErrUnexpectedEOF
+		}
+		if tag[0] == '!' && !r.validUntil.IsZero() {
+			if n, err := stdout.Read(tag[:]); n == 0 && err == io.EOF {
+				return nil
+			}
+			return errRestoreReply
+		}
+		if tag[0] != '?' {
+			return errRestoreReply
+		}
+		if _, err := io.ReadFull(stdout, reply[:16]); err != nil {
+			return err
+		}
+		now := time.Now()
+		ms := deadline.Sub(now).Milliseconds()
+		if r.ctx.Err() != nil || ms <= 0 {
+			return context.Canceled
+		}
+		binary.BigEndian.PutUint32(reply[16:], uint32(ms))
+		r.validUntil = now.Add(min(2*time.Second, deadline.Sub(now)))
+		if n, err := stdin.Write(reply[:]); err != nil || n != len(reply) {
+			return io.ErrShortWrite
+		}
+	}
 }
 
 func (r *appRestoreInput) Read(p []byte) (int, error) {
@@ -92,14 +134,23 @@ func (c *Client) RestoreApp(ctx context.Context, src AppSource, req AppRestore, 
 	if err != nil {
 		return err
 	}
-	payload, _ := json.Marshal(req)
+	ctx, cancel := context.WithTimeout(ctx, time.Hour)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	payload, _ := json.Marshal(struct {
+		AppRestore
+		TimeoutMS int64
+	}{req, time.Until(deadline).Milliseconds()})
 	cmd += " " + shellQuote(string(payload))
 	input := &appRestoreInput{ctx: ctx, in: in, left: req.SizeBytes}
-	err = c.runPrivStreamChecked(ctx, cmd, input, &apparchive.BoundedWriter{Out: io.Discard}, streamApp)
+	err = c.runPrivStreamChecked(ctx, cmd, input, io.Discard, streamApp)
 	if err == nil && input.left != 0 {
 		err = errors.New("Nginx 归档传输长度不符")
 	}
 	if err != nil {
+		// A disconnected SSH server may keep the process alive. Keep the
+		// instance lock until even the last outstanding permission expires.
+		time.Sleep(time.Until(input.validUntil))
 		location := "/var/lib/opsx-app-restores/" + req.Target
 		if src.Scope == apparchive.ScopeVolume {
 			location += " 和卷 opsx-app-restore-" + req.Target

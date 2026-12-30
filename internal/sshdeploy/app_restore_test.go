@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/suaniao-tech/opsx/internal/apparchive"
+	"golang.org/x/crypto/ssh"
 )
 
 func restoreSample(t *testing.T, scope string) []byte {
@@ -67,6 +69,7 @@ from pathlib import Path
 root = Path(sys.argv[3]).resolve()
 case = sys.argv[4]
 src, req = map(json.loads,sys.argv[1:3])
+req["TimeoutMS"] = 300 if case == "deadline" else 30000
 BASE = str(root / "restores")
 ROOT_UID = os.getuid()
 os.umask(0)  # macOS applies umask to symlinks, Linux always uses 0777.
@@ -157,6 +160,26 @@ if case == "staging":
         stream.write(b"foobar")
         return original(src,stream)
 
+def pause():
+    import time
+    (root / "paused").touch()
+    while not (root / "resume").exists():
+        time.sleep(0.01)
+if case in ("pause-preflight", "deadline"):
+    real_staged = check_staged
+    def check_staged(stream, req):
+        real_staged(stream, req)
+        pause()
+if case in ("pause-extract", "pause-owner"):
+    real_sync = os.fsync
+    def pause_sync(fd):
+        real_sync(fd)
+        path = ".opsx-owner.json" if case == "pause-owner" else "config/default.conf"
+        target = Path(BASE) / req["Target"] / path
+        if target.exists() and os.path.samestat(target.stat(), os.fstat(fd)):
+            pause()
+    os.fsync = pause_sync
+
 if case == "late":
     original_scan = scan_app
     def scan_app(*args, **kwargs):
@@ -189,7 +212,8 @@ def verify_restore(*args):
     return original_verify(*args)
 
 try:
-    restore_app(src,req,sys.stdin.buffer)
+    restore_app(src,req,sys.stdin.buffer.raw)
+    sys.stdout.buffer.write(b"!")
 except (OSError, ValueError, KeyError):
     if case == "ok": raise
     sys.exit(84)
@@ -246,7 +270,11 @@ func restoreCommand(t *testing.T, root, scope, target, tc string, raw []byte) *e
 
 func runRestore(t *testing.T, root, scope, tc string, raw []byte, success bool) {
 	t.Helper()
-	out, err := restoreCommand(t, root, scope, "demo-a", tc, raw).CombinedOutput()
+	cmd := restoreCommand(t, root, scope, "demo-a", tc, raw)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := <-startRestore(t, cmd)
+	out := stderr.String()
 	if success {
 		require.NoError(t, err, "%s", out)
 	} else {
@@ -255,6 +283,35 @@ func runRestore(t *testing.T, root, scope, tc string, raw []byte, success bool) 
 		require.Equal(t, 84, exit.ExitCode(), "%s", out)
 	}
 	require.Empty(t, out)
+}
+
+// Drive the same post-upload exchange as the SSH client. Send the fixture
+// input verbatim, including any deliberately injected trailing bytes.
+func startRestore(t *testing.T, cmd *exec.Cmd) <-chan error {
+	t.Helper()
+	raw := cmd.Stdin
+	cmd.Stdin = nil
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	result := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		n, sendErr := io.Copy(stdin, raw)
+		if sendErr == nil && n >= 10240 {
+			sendErr = (&appRestoreInput{ctx: ctx}).confirm(stdin, stdout)
+		}
+		_ = stdin.Close()
+		if err := cmd.Wait(); err != nil {
+			result <- err
+		} else {
+			result <- sendErr
+		}
+	}()
+	return result
 }
 
 func TestAppRestoreIsolation(t *testing.T) {
@@ -346,18 +403,19 @@ func TestAppRestoreCollision(t *testing.T) {
 	for _, other := range []string{"demo-a", "demo-b"} {
 		root := restoreRoot(t)
 		raw := restoreSample(t, apparchive.ScopeBind)
-		var commands []*exec.Cmd
+		var commands []<-chan error
 		for _, target := range []string{"demo-a", other} {
 			cmd := restoreCommand(t, root, apparchive.ScopeBind, target, "parallel", raw)
-			require.NoError(t, cmd.Start())
-			commands = append(commands, cmd)
+			commands = append(commands, startRestore(t, cmd))
 		}
 		success := 0
 		for _, cmd := range commands {
-			if cmd.Wait() == nil {
+			if err := <-cmd; err == nil {
 				success++
 			} else {
-				require.Equal(t, 84, cmd.ProcessState.ExitCode())
+				var exit *exec.ExitError
+				require.ErrorAs(t, err, &exit)
+				require.Equal(t, 84, exit.ExitCode())
 			}
 		}
 		if other == "demo-a" {
@@ -489,26 +547,205 @@ func TestAppRestoreInputFailure(t *testing.T) {
 	require.Less(t, len(srv.recordedCalls()[1].Stdin), len("test\n")+len(raw))
 }
 
+func TestAppRestoreRemoteDeadline(t *testing.T) {
+	root := restoreRoot(t)
+	cmd := restoreCommand(t, root, apparchive.ScopeBind, "demo-a", "deadline", restoreSample(t, apparchive.ScopeBind))
+	require.NoError(t, cmd.Start())
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		require.Equal(t, 84, cmd.ProcessState.ExitCode())
+		require.FileExists(t, filepath.Join(root, "paused"))
+		require.NoDirExists(t, filepath.Join(root, "restores", "demo-a"))
+	case <-time.After(2 * time.Second):
+		_ = cmd.Process.Kill()
+		<-done
+		t.Fatal("remote process exceeded its budget during preflight")
+	}
+}
+
+func TestAppRestoreRefusesUnconfirmedWrites(t *testing.T) {
+	for _, tc := range []string{"silent", "partial", "wrong-nonce", "expired", "stale"} {
+		t.Run(tc, func(t *testing.T) {
+			root := restoreRoot(t)
+			raw := restoreSample(t, apparchive.ScopeVolume)
+			cmd := restoreCommand(t, root, apparchive.ScopeVolume, "demo-a", tc, raw)
+			cmd.Stdin = nil
+			in, err := cmd.StdinPipe()
+			require.NoError(t, err)
+			defer in.Close()
+			out, err := cmd.StdoutPipe()
+			require.NoError(t, err)
+			require.NoError(t, cmd.Start())
+			_, err = in.Write(raw)
+			require.NoError(t, err)
+			var challenge [17]byte
+			_, err = io.ReadFull(out, challenge[:])
+			require.NoError(t, err)
+			ack := binary.BigEndian.AppendUint32(challenge[1:], 30000)
+			switch tc {
+			case "silent":
+				ack = nil
+			case "partial":
+				ack = ack[:10]
+			case "wrong-nonce":
+				ack[0] ^= 1
+			case "expired":
+				clear(ack[16:])
+			case "stale":
+				_, err = in.Write(ack)
+				require.NoError(t, err)
+				_, err = io.ReadFull(out, challenge[:])
+				require.NoError(t, err)
+				require.NotEqual(t, ack[:16], challenge[1:])
+			}
+			_, err = in.Write(ack)
+			require.NoError(t, err)
+			// Keep stdin open. The peer may have vanished without delivering EOF.
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			select {
+			case err := <-done:
+				require.Error(t, err)
+				require.Equal(t, 84, cmd.ProcessState.ExitCode())
+			case <-time.After(4 * time.Second):
+				_ = cmd.Process.Kill()
+				<-done
+				t.Fatal("waiting for an acknowledgement exceeded the control timeout")
+			}
+			dest := filepath.Join(root, "restores", "demo-a")
+			if tc == "stale" {
+				require.FileExists(t, filepath.Join(dest, ".opsx-owner.json"))
+			} else {
+				require.NoDirExists(t, dest)
+			}
+			require.NoDirExists(t, filepath.Join(root, "docker", "volumes", "opsx-app-restore-demo-a"))
+		})
+	}
+}
+
+// Closing the SSH channel must not stand in for stopping the remote command.
+// Let the real Python process resume after cancellation and wait for it to exit.
+func TestAppRestoreCancelAfterUpload(t *testing.T) {
+	for _, scope := range []string{apparchive.ScopeBind, apparchive.ScopeVolume} {
+		for _, tc := range []string{"pause-preflight", "pause-owner", "pause-extract"} {
+			t.Run(scope+"/"+tc, func(t *testing.T) {
+				root := restoreRoot(t)
+				raw := restoreSample(t, scope)
+				src, req := restoreRequest(scope, "demo-a", raw)
+				cmd := restoreCommand(t, root, scope, req.Target, tc, raw)
+				remote := make(chan error, 1)
+				srv := startMockSSHServerStream(t, "root", "test", nil, func(_ string, ch ssh.Channel) uint32 {
+					cmd.Stdin, cmd.Stdout = ch, ch
+					err := cmd.Run()
+					remote <- err
+					if err != nil {
+						return 84
+					}
+					return 0
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				c, _, err := Dial(ctx, ConnParams{Host: srv.host, Port: srv.port, User: "root", Password: "test", HostKeyFP: srv.hostFP})
+				require.NoError(t, err)
+				defer c.Close()
+				local := make(chan error, 1)
+				go func() { local <- c.RestoreApp(ctx, src, req, bytes.NewReader(raw)) }()
+				require.Eventually(t, func() bool {
+					_, err := os.Stat(filepath.Join(root, "paused"))
+					return err == nil
+				}, 5*time.Second, 10*time.Millisecond)
+				cancel()
+				err = <-local
+				require.ErrorIs(t, err, context.Canceled)
+				require.Contains(t, err.Error(), "/var/lib/opsx-app-restores/demo-a")
+				require.NoError(t, os.WriteFile(filepath.Join(root, "resume"), nil, 0600))
+				select {
+				case err = <-remote:
+				case <-time.After(5 * time.Second):
+					t.Fatal("remote process still running")
+				}
+				target := filepath.Join(root, "restores", req.Target)
+				volume := filepath.Join(root, "docker", "volumes", "opsx-app-restore-demo-a")
+				site := filepath.Join(target, "html")
+				if scope == apparchive.ScopeVolume {
+					site = filepath.Join(volume, "_data")
+				}
+				switch tc {
+				case "pause-preflight":
+					require.NoDirExists(t, target)
+					require.NoDirExists(t, volume)
+				case "pause-owner":
+					require.FileExists(t, filepath.Join(target, ".opsx-owner.json"))
+					require.NoDirExists(t, site)
+					require.NoDirExists(t, filepath.Join(target, "config"))
+				case "pause-extract":
+					require.FileExists(t, filepath.Join(target, "config", "default.conf"))
+					list, readErr := os.ReadDir(site)
+					require.NoError(t, readErr)
+					require.Empty(t, list)
+				}
+				require.Error(t, err)
+			})
+		}
+	}
+}
+
 func TestAppRestoreSSH(t *testing.T) {
 	raw := restoreSample(t, apparchive.ScopeBind)
-	for _, tc := range []string{"success", "target", "fingerprint", "size", "cancel", "diagnostic", "exit", "stdout", "overlong"} {
+	for _, tc := range []string{"success", "target", "fingerprint", "size", "cancel", "diagnostic", "exit", "stdout", "noisy", "overlong", "silent", "premature"} {
 		t.Run(tc, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			src, req := restoreRequest(apparchive.ScopeBind, "demo-a", raw)
-			c, srv := redisSSH(t, func(cmd string, in []byte) (string, string, uint32) {
+			uploads := make(chan []byte, 1)
+			srv := startMockSSHServerStream(t, "ops", "test", nil, func(cmd string, ch ssh.Channel) uint32 {
+				if cmd == "sudo -n true" {
+					return 1
+				}
+				in := make([]byte, len("test\n")+len(raw))
+				n, err := io.ReadFull(ch, in)
+				uploads <- in[:n]
+				if err != nil {
+					return 84
+				}
 				switch tc {
 				case "cancel":
 					cancel()
+					return 0
 				case "diagnostic":
-					return "", "private", 0
+					_, _ = io.WriteString(ch.Stderr(), "private")
 				case "exit":
-					return "", "private", 84
+					_, _ = io.WriteString(ch.Stderr(), "private")
+					return 84
 				case "stdout":
-					return "private", "", 0
+					_, _ = io.WriteString(ch, "private")
+					return 0
+				case "noisy":
+					// Exceed the SSH receive window with a protocol violation.
+					_, _ = io.WriteString(ch, strings.Repeat("private", 500000))
+					return 0
+				case "silent":
+					return 0
+				case "premature":
+					_, _ = io.WriteString(ch, "!")
+					return 0
 				}
-				return "", "", 0
+				const nonce = "0123456789abcdef"
+				_, _ = io.WriteString(ch, "?"+nonce)
+				var ack [20]byte
+				if _, err := io.ReadFull(ch, ack[:]); err != nil || string(ack[:16]) != nonce ||
+					binary.BigEndian.Uint32(ack[16:]) > 5000 || binary.BigEndian.Uint32(ack[16:]) == 0 {
+					return 84
+				}
+				_, _ = io.WriteString(ch, "!")
+				return 0
 			})
+			c, _, err := Dial(ctx, ConnParams{Host: srv.host, Port: srv.port, User: "ops", Password: "test", HostKeyFP: srv.hostFP})
+			require.NoError(t, err)
+			defer c.Close()
 			body := bytes.Clone(raw)
 			switch tc {
 			case "target":
@@ -520,17 +757,18 @@ func TestAppRestoreSSH(t *testing.T) {
 			case "overlong":
 				body = append(body, 1, 2, 3)
 			}
-			err := c.RestoreApp(ctx, src, req, bytes.NewReader(body))
+			err = c.RestoreApp(ctx, src, req, bytes.NewReader(body))
 			if tc == "success" {
 				require.NoError(t, err)
-				require.Equal(t, append([]byte("test\n"), raw...), srv.recordedCalls()[1].Stdin)
+				require.Equal(t, append([]byte("test\n"), raw...), <-uploads)
 				return
 			}
 			require.Error(t, err)
+			require.NotErrorIs(t, err, context.DeadlineExceeded)
 			require.NotContains(t, err.Error(), "private")
 			switch tc {
 			case "target", "fingerprint", "size":
-				require.Empty(t, srv.recordedCalls())
+				require.Empty(t, uploads)
 			case "cancel":
 				require.ErrorIs(t, err, context.Canceled)
 			default:

@@ -470,6 +470,7 @@ func (c *Client) runPrivStreamChecked(ctx context.Context, cmd string, in io.Rea
 	// unblocks session setup and reads when a peer ignores channel close.
 	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer stop()
+	restore, _ := in.(*appRestoreInput) // before the optional sudo prefix
 	if c.user != "root" {
 		if _, err := c.Exec(ctx, "sudo -n true", nil); err == nil {
 			cmd = "sudo -n sh -c " + shellQuote(cmd)
@@ -505,7 +506,23 @@ func (c *Client) runPrivStreamChecked(ctx context.Context, cmd string, in io.Rea
 	if err != nil {
 		return setupError(err)
 	}
-	if err = sess.Start(cmd); err == nil {
+	if err = sess.Start(cmd); err == nil && restore != nil {
+		// Only application restore needs a live, bidirectional channel after
+		// upload. Other engines rely on stdin EOF to start or finish work.
+		_, sendErr := io.Copy(stdin, in)
+		if sendErr == nil && restore.left == 0 {
+			sendErr = restore.confirm(stdin, stdout)
+			if errors.Is(sendErr, errRestoreReply) {
+				// Unread output can fill the SSH window and block Wait.
+				_ = c.Close()
+			}
+		}
+		_ = stdin.Close()
+		err = sess.Wait()
+		if err == nil {
+			err = sendErr
+		}
+	} else if err == nil {
 		// Join the input copier explicitly: Session.Stdin can still be
 		// reading (and hashing) the archive when Session.Wait returns.
 		sent := make(chan error, 1)

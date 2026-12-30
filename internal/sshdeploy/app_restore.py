@@ -15,6 +15,9 @@
 """Receive, preflight and restore a single restricted USTAR archive."""
 
 import secrets
+import select
+import signal
+import time
 from contextlib import ExitStack
 from typing import NamedTuple
 
@@ -22,6 +25,48 @@ BASE = "/var/lib/opsx-app-restores"
 ROOT_UID = 0
 OWNER = ".opsx-owner.json"
 CONFIG_FILE = "config/default.conf"
+
+
+class RestoreControl:
+    """Fail closed on EOF, unsolicited input, silence, or an expired budget."""
+
+    def __init__(self, inp, timeout_ms):
+        check(0 < timeout_ms <= 3600000)
+        self.inp = inp
+        self.refresh = 0
+        self.deadline = time.monotonic() + timeout_ms / 1000
+        signal.signal(signal.SIGALRM, self.expired)
+        signal.setitimer(signal.ITIMER_REAL, timeout_ms / 1000)
+
+    @staticmethod
+    def expired(*_):
+        raise TimeoutError()
+
+    def guard(self, fresh=False):
+        # Unbuffered stdin is idle between replies. EOF is readable too.
+        check(not select.select([self.inp], [], [], 0)[0])
+        start = time.monotonic()
+        check(start < self.deadline)
+        if not fresh and start < self.refresh:
+            return
+        # Bound the entire round trip, not just the first byte. Start both
+        # timers before sending so delayed replies cannot extend either one.
+        nonce = secrets.token_bytes(16)
+        limit = min(self.deadline, start + 2)
+        signal.setitimer(signal.ITIMER_REAL, max(0.000001, limit - time.monotonic()))
+        sys.stdout.buffer.write(b"?" + nonce)
+        sys.stdout.buffer.flush()
+        reply = b""
+        while len(reply) < 20:
+            chunk = self.inp.read(20 - len(reply))
+            check(chunk)
+            reply += chunk
+        check(reply[:16] == nonce)
+        self.deadline = min(self.deadline, start + int.from_bytes(reply[16:], "big") / 1000)
+        now = time.monotonic()
+        check(now < min(limit, self.deadline) and not select.select([self.inp], [], [], 0)[0])
+        signal.setitimer(signal.ITIMER_REAL, self.deadline - now)
+        self.refresh = start + 0.5
 
 
 class Member(NamedTuple):
@@ -146,7 +191,6 @@ def receive(parent, req, inp, stack):
         check(stream.write(chunk) == len(chunk))
         left -= len(chunk)
     stream.flush()
-    check(not inp.read(1))
     check(os.fstat(stream.fileno()).st_size == size)
     return stream
 
@@ -214,7 +258,7 @@ def apply_metadata(fd, m):
     os.utime(fd, (m.mtime, m.mtime))
 
 
-def restore_tree(stream, members, config, site):
+def restore_tree(stream, members, config, site, control):
     # Keep descriptors proportional to depth, not to the number of members.
     # Check each directory identity again on the links/metadata pass.
     children = {}
@@ -224,6 +268,7 @@ def restore_tree(stream, members, config, site):
 
     def populate(parent, prefix, finish):
         for path in children.get(prefix, ()):
+            control.guard()
             name, m = os.path.basename(path), members[path]
             if m.kind == "5":
                 with ExitStack() as stack:
@@ -236,6 +281,7 @@ def restore_tree(stream, members, config, site):
                         pins[path] = file_identity(os.fstat(fd))
                     populate(fd, path, finish)
                     if finish:
+                        control.guard()
                         apply_metadata(fd, m)
             elif m.kind == "0" and not finish:
                 stream.seek(m.offset)
@@ -244,9 +290,11 @@ def restore_tree(stream, members, config, site):
                     left = m.size
                     while left:
                         chunk = stream.read(min(left, 65536))
+                        control.guard()
                         check(chunk and out.write(chunk) == len(chunk))
                         left -= len(chunk)
                     out.flush()
+                    control.guard()
                     apply_metadata(out.fileno(), m)
                     # Cached readback alone can hide delayed allocation errors.
                     os.fsync(out.fileno())
@@ -259,6 +307,7 @@ def restore_tree(stream, members, config, site):
     populate(config, "config", False)
     populate(site, "html", False)
     populate(site, "html", True)
+    control.guard()
     apply_metadata(site, members["html"])
     return pins
 
@@ -279,6 +328,7 @@ def verify_restore(src, members, pins, conf, html):
 
 
 def restore_app(src, req, inp):
+    control = RestoreControl(inp, req["TimeoutMS"])
     target, size = req["Target"], req["SizeBytes"]
     check(src["Fingerprint"] and re.fullmatch("[a-z][a-z0-9-]{0,31}", target))
     check(0 < size <= MAX_ARCHIVE and size % 10240 == 0 and re.fullmatch("[0-9a-fA-F]{64}", req["SHA256"]))
@@ -311,10 +361,12 @@ def restore_app(src, req, inp):
             pool = keep(stack, open_path(docker_root))
             capacity(pool, size, len(members) + 2)
 
+        control.guard(fresh=True)
         root = new_dir(base, target, stack)
         owner = dict(operation=secrets.token_hex(16), source=src["DeploymentID"],
                      backup=req["BackupID"], scope=src["Scope"], target=target)
         record = json.dumps(owner, sort_keys=True).encode()
+        control.guard()
         with create_file(root, OWNER) as out:
             out.write(record)
             out.flush()
@@ -327,6 +379,7 @@ def restore_app(src, req, inp):
             args = ["volume", "create", "--driver", "local"]
             for key, value in labels.items():
                 args.extend(["--label", key + "=" + value])
+            control.guard(fresh=True)
             check(docker(*args, volume) == volume)
             html, created = check_volume(volume, labels, docker_root)
             check(not overlaps(BASE, html))
@@ -336,7 +389,9 @@ def restore_app(src, req, inp):
             check(os.fstat(site).st_uid == ROOT_UID and not os.listdir(site))
             capacity(site, size, len(members))
         else:
+            control.guard()
             site = new_dir(root, "html", stack)
+        control.guard()
         config = new_dir(root, "config", stack)
 
         def check_target():
@@ -354,9 +409,11 @@ def restore_app(src, req, inp):
 
         check_target()
         check(not os.listdir(site))
-        pins = restore_tree(stream, members, config, site)
+        control.guard(fresh=True)
+        pins = restore_tree(stream, members, config, site, control)
         check_target()
         check(set(os.listdir(root)) == ({OWNER, "config"} if volume else {OWNER, "config", "html"}))
         check(os.listdir(config) == ["default.conf"])
         verify_restore(src, members, pins, dest + "/" + CONFIG_FILE, html)
         check_target()
+        control.guard(fresh=True)
