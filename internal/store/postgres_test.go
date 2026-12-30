@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -92,6 +93,17 @@ func TestPostgresRoundTrip(t *testing.T) {
 	savedPkg, err := s.GetPackage(ctx, pkg.ID)
 	require.NoError(t, err)
 	require.Equal(t, pkg, savedPkg)
+
+	now := time.Now().Truncate(time.Millisecond)
+	session := LoginSession{
+		ID: uuid.NewString(), Username: name, Purpose: "full",
+		CreatedAt: now, LastActiveAt: now.Add(time.Minute), ExpiresAt: now.Add(time.Hour),
+	}
+	require.NoError(t, s.CreateLoginSession(ctx, session))
+	t.Cleanup(func() { require.NoError(t, s.DeleteLoginSession(ctx, session.ID)) })
+	savedSession, err := s.GetLoginSession(ctx, session.ID)
+	require.NoError(t, err)
+	require.Equal(t, session, savedSession)
 
 	const ms = int64(1700000000123)
 	for _, kind := range []string{"metadata", "postgres_custom", "mysql_sql", "redis_rdb", "app_tar"} {

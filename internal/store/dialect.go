@@ -31,6 +31,29 @@ import (
 // rewritten.
 const pgDialectDriverName = "opsx-pg"
 
+// PostgreSQL INTEGER cannot hold Unix milliseconds. Widen the columns used
+// by startup, login and SSH instance backup/restore in migration 0045, including
+// on existing 0044 databases. instance_backups.created_at is already BIGINT.
+const postgresMigration45 = `
+ALTER TABLE packages ALTER COLUMN created_at TYPE BIGINT;
+ALTER TABLE secrets ALTER COLUMN created_at TYPE BIGINT;
+ALTER TABLE audit_logs ALTER COLUMN timestamp TYPE BIGINT;
+ALTER TABLE users ALTER COLUMN created_at TYPE BIGINT, ALTER COLUMN last_login_at TYPE BIGINT, ALTER COLUMN expires_at TYPE BIGINT;
+ALTER TABLE sessions ALTER COLUMN created_at TYPE BIGINT, ALTER COLUMN last_active_at TYPE BIGINT, ALTER COLUMN expires_at TYPE BIGINT;
+ALTER TABLE login_failures ALTER COLUMN last_failure_at TYPE BIGINT;
+ALTER TABLE login_challenges ALTER COLUMN expires_at TYPE BIGINT;
+ALTER TABLE nodes ALTER COLUMN created_at TYPE BIGINT, ALTER COLUMN cert_not_after TYPE BIGINT, ALTER COLUMN last_seen TYPE BIGINT;
+ALTER TABLE node_facts ALTER COLUMN updated_at TYPE BIGINT;
+ALTER TABLE node_facts_history ALTER COLUMN changed_at TYPE BIGINT;
+ALTER TABLE deployments ALTER COLUMN created_at TYPE BIGINT, ALTER COLUMN updated_at TYPE BIGINT;
+ALTER TABLE deployment_nodes ALTER COLUMN updated_at TYPE BIGINT;
+ALTER TABLE expected_files ALTER COLUMN updated_at TYPE BIGINT;
+ALTER TABLE tasks ALTER COLUMN created_at TYPE BIGINT, ALTER COLUMN updated_at TYPE BIGINT;
+ALTER TABLE task_events ALTER COLUMN timestamp TYPE BIGINT;
+ALTER TABLE approvals ALTER COLUMN created_at TYPE BIGINT, ALTER COLUMN expires_at TYPE BIGINT;
+ALTER TABLE backup_schedules ALTER COLUMN every_ms TYPE BIGINT;
+`
+
 func init() {
 	sql.Register(pgDialectDriverName, pgDialectDriver{})
 }

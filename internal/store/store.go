@@ -223,6 +223,9 @@ func (s *Store) applyMigration(version int, body string) error {
 		return fmt.Errorf("store: begin migration %d: %w", version, err)
 	}
 	defer tx.Rollback()
+	if _, postgres := s.db.Driver().(pgDialectDriver); postgres && version == 45 {
+		body += postgresMigration45
+	}
 	if _, err := tx.Exec(body); err != nil {
 		return fmt.Errorf("store: apply migration %d: %w", version, err)
 	}
