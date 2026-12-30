@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -253,4 +254,77 @@ func TestTaskLifecycle(t *testing.T) {
 	active, err = s.ActiveTasksByNode(ctx, "n1")
 	require.NoError(t, err)
 	require.Empty(t, active)
+}
+
+func TestLifecycleConcurrentUninstall(t *testing.T) {
+	testLifecycleConcurrentUninstall(t, openTestStore(t))
+}
+
+func testLifecycleConcurrentUninstall(t *testing.T, s *Store) {
+	t.Helper()
+	ctx := context.Background()
+	id := uuid.NewString()
+	require.NoError(t, s.CreateDeployment(ctx, DeploymentRecord{ID: id, Name: id, Runtime: "compose", Targets: `{"group":"prod","nodes":["a","b","c"]}`}))
+	t.Cleanup(func() {
+		_, err := s.db.ExecContext(ctx, "DELETE FROM tasks WHERE deployment_id=?", id)
+		require.NoError(t, err)
+	})
+	for _, node := range []string{"a", "b", "c"} {
+		require.NoError(t, s.UpsertDeploymentNode(ctx, DeploymentNode{DeploymentID: id, NodeID: node, Status: "running"}))
+		job := testTask(id+node, node, id, time.Now())
+		job.DeploymentID = id
+		job.LifecycleAction = "uninstall"
+		require.NoError(t, s.CreateTask(ctx, job))
+		dn, err := s.GetDeploymentNode(ctx, id, node)
+		require.NoError(t, err)
+		require.Equal(t, job.ID, dn.LifecycleTaskID)
+		require.Equal(t, "uninstall", dn.LifecycleAction)
+		require.Equal(t, "pending", dn.LifecycleStatus)
+	}
+	errs := make(chan error, 2)
+	for _, node := range []string{"a", "b"} {
+		go func() { errs <- s.UpdateTaskStatus(ctx, id+node, TaskStatusSucceeded, time.Now()) }()
+	}
+	first, second := <-errs, <-errs
+	require.NoError(t, first)
+	require.NoError(t, second)
+	dep, err := s.GetDeployment(ctx, id)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"group":"prod","nodes":["c"]}`, dep.Targets)
+	nodes, err := s.ListDeploymentNodes(ctx, id)
+	require.NoError(t, err)
+	require.Len(t, nodes, 1)
+	require.Equal(t, "c", nodes[0].NodeID)
+	require.NoError(t, s.UpdateTaskStatus(ctx, id+"c", TaskStatusSucceeded, time.Now()))
+	_, err = s.GetDeployment(ctx, id)
+	require.ErrorIs(t, err, ErrNotFound)
+}
+
+func TestLifecycleBinding(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	require.NoError(t, s.CreateDeployment(ctx, DeploymentRecord{ID: "d", Name: "app", Runtime: "compose", Targets: "{}"}))
+	job := testTask("job", "n", "app", time.Now())
+	job.DeploymentID = "d"
+	job.LifecycleAction = "uninstall"
+	require.ErrorIs(t, s.CreateTask(ctx, job), ErrNotFound)
+	_, err := s.GetTask(ctx, job.ID)
+	require.ErrorIs(t, err, ErrNotFound)
+	require.NoError(t, s.UpsertDeploymentNode(ctx, DeploymentNode{DeploymentID: "d", NodeID: "n", Status: "running"}))
+	for _, depID := range []string{"", "d"} {
+		ordinary := testTask("backup"+depID, "n", "app", time.Now())
+		ordinary.DeploymentID = depID
+		require.NoError(t, s.CreateTask(ctx, ordinary))
+		require.NoError(t, s.UpdateTaskStatus(ctx, ordinary.ID, TaskStatusSucceeded, time.Now()))
+		dn, err := s.GetDeploymentNode(ctx, "d", "n")
+		require.NoError(t, err)
+		require.Empty(t, dn.LifecycleTaskID)
+	}
+	require.NoError(t, s.CreateTask(ctx, job))
+	require.NoError(t, s.UpdateTaskStatus(ctx, job.ID, TaskStatusFailed, time.Now()))
+	require.NoError(t, s.UpdateTaskStatus(ctx, job.ID, TaskStatusSucceeded, time.Now()))
+	dn, err := s.GetDeploymentNode(ctx, "d", "n")
+	require.NoError(t, err)
+	require.Equal(t, "running", dn.Status)
+	require.Equal(t, "failed", dn.LifecycleStatus)
 }

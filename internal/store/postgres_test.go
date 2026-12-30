@@ -81,6 +81,7 @@ func TestPostgresRoundTrip(t *testing.T) {
 	var versions int
 	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM schema_version`).Scan(&versions))
 	require.Greater(t, versions, 0)
+	t.Run("LifecycleConcurrentUninstall", func(t *testing.T) { testLifecycleConcurrentUninstall(t, s) })
 
 	name := "sample-" + uuid.NewString()
 	pkg := testPackage(name+"-1.0.0-1", name, "1.0.0", 1, nil)

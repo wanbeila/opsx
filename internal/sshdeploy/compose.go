@@ -438,7 +438,7 @@ func (r rawComposePS) toContainerStatus() ContainerStatus {
 // `docker compose [-p <project>] [-f <file>] <subcmd>`.
 func composeMetaCommand(instanceDir, subcmd string) string {
 	return fmt.Sprintf(
-		`cd %s && OPSX_P=""; OPSX_F=""; if [ -f .opsx-compose.env ]; then OPSX_P=$(sed -n 's/^OPSX_COMPOSE_PROJECT=//p' .opsx-compose.env | head -n 1); OPSX_F=$(sed -n 's/^OPSX_COMPOSE_FILE=//p' .opsx-compose.env | head -n 1); fi; if [ -n "$OPSX_P" ] || [ -n "$OPSX_F" ]; then set --; [ -n "$OPSX_P" ] && set -- "$@" -p "$OPSX_P"; [ -n "$OPSX_F" ] && set -- "$@" -f "$OPSX_F"; docker compose "$@" %s; else docker compose %s; fi`,
+		`cd %s || exit 1; OPSX_P=""; OPSX_F=""; if [ -f .opsx-compose.env ]; then OPSX_P=$(sed -n 's/^OPSX_COMPOSE_PROJECT=//p' .opsx-compose.env | head -n 1); OPSX_F=$(sed -n 's/^OPSX_COMPOSE_FILE=//p' .opsx-compose.env | head -n 1); fi; if [ -n "$OPSX_P" ] || [ -n "$OPSX_F" ]; then set --; [ -n "$OPSX_P" ] && set -- "$@" -p "$OPSX_P"; [ -n "$OPSX_F" ] && set -- "$@" -f "$OPSX_F"; docker compose "$@" %s; else docker compose %s; fi`,
 		shellQuote(instanceDir), subcmd, subcmd,
 	)
 }
@@ -548,6 +548,18 @@ func (c *Client) ComposeAction(ctx context.Context, instanceDir, action string, 
 	if c == nil || c.ssh == nil {
 		return "", errors.New("sshdeploy: client is not connected")
 	}
+	cmd, err := composeActionCommand(instanceDir, action, removeVolumes)
+	if err != nil {
+		return "", err
+	}
+	out, err := c.RunPriv(ctx, cmd)
+	if err != nil {
+		return redactText(out, c.password), fmt.Errorf("sshdeploy: compose %s %s: %w (%s)", action, instanceDir, err, strings.TrimSpace(redactText(out, c.password)))
+	}
+	return redactText(out, c.password), nil
+}
+
+func composeActionCommand(instanceDir, action string, removeVolumes bool) (string, error) {
 	if err := validateRemotePath(instanceDir); err != nil {
 		return "", err
 	}
@@ -566,19 +578,15 @@ func (c *Client) ComposeAction(ctx context.Context, instanceDir, action string, 
 				return "", err
 			}
 			downCmd := composeMetaCommand(instanceDir, "down -v --remove-orphans")
-			cmd = fmt.Sprintf("if [ -d %s ]; then (%s || true); rm -rf %s; fi", qDir, downCmd, qDir)
+			cmd = fmt.Sprintf("(%s) && rm -rf %s", downCmd, qDir)
 		} else {
 			downCmd := composeMetaCommand(instanceDir, "down --remove-orphans")
-			cmd = fmt.Sprintf("if [ -d %s ]; then (%s || true); rm -rf %s/.opsx-prev %s/.opsx-compose.env %s/docker-compose.yml %s/docker-compose.yaml %s/compose.yml %s/compose.yaml; fi", qDir, downCmd, qDir, qDir, qDir, qDir, qDir, qDir)
+			cmd = fmt.Sprintf("(%s) && rm -rf %s/.opsx-prev %s/.opsx-compose.env %s/docker-compose.yml %s/docker-compose.yaml %s/compose.yml %s/compose.yaml", downCmd, qDir, qDir, qDir, qDir, qDir, qDir)
 		}
 	default:
 		return "", fmt.Errorf("sshdeploy: unsupported compose action %q", action)
 	}
-	out, err := c.RunPriv(ctx, cmd)
-	if err != nil {
-		return redactText(out, c.password), fmt.Errorf("sshdeploy: compose %s %s: %w (%s)", action, instanceDir, err, strings.TrimSpace(redactText(out, c.password)))
-	}
-	return redactText(out, c.password), nil
+	return cmd, nil
 }
 
 // RollbackCompose restores the previous compose snapshot from <instanceDir>/.opsx-prev

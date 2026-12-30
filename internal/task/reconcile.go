@@ -57,9 +57,7 @@ func (s *Service) Reconcile(ctx context.Context, nodeID string) {
 	for _, t := range tasks {
 		switch t.Status {
 		case store.TaskStatusPending:
-			if sess, ok := s.sessions.Session(nodeID); ok {
-				go s.dispatch(t, sess)
-			}
+			s.dispatchPending(t)
 		case store.TaskStatusRunning:
 			s.watchRunning(ctx, t)
 		}

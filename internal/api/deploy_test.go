@@ -908,6 +908,7 @@ type fakeSSHDeployClient struct {
 
 	deployInputs []sshdeploy.DeployInput
 	deployErr    error
+	actionErr    error
 
 	dockerInstalls []struct {
 		mirror   string
@@ -982,7 +983,7 @@ func (f *fakeSSHDeployClient) ComposeLogs(_ context.Context, instanceDir string,
 }
 
 func (f *fakeSSHDeployClient) ComposeAction(_ context.Context, _ string, _ string, _ bool) (string, error) {
-	return "ok", nil
+	return "ok", f.actionErr
 }
 
 func (f *fakeSSHDeployClient) RollbackCompose(_ context.Context, _ string) (string, error) {
@@ -1761,4 +1762,119 @@ func TestNginxSSHVolumeOwnership(t *testing.T) {
 	deploy("old", "", store.TaskStatusFailed)
 	fake.container = strings.Replace(fake.container, `"Type":"volume","Name":"old_site_html","Source":"/srv/vol/data"`, `"Type":"bind","Source":"/data/opsx-nginx/html"`, 1)
 	deploy("old", "", store.TaskStatusSucceeded)
+}
+
+func TestAgentLifecycleResult(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	svc := task.NewService(st, offlineSessions{}, nil)
+	deps := deployment.NewService(st, svc, offlineSessions{}, nil, nil, nil, nil)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Tasks: svc, Deployments: deps})
+	sess := newSession(t, st)
+	createTestNode(t, st, testAPINode("agent", store.StatusOffline, "prod"))
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "unit", Name: "unit", Runtime: "systemd"}))
+	t.Run("systemd", func(t *testing.T) {
+		w := postTask(t, h, sess, "/api/v1/deployments/unit/actions", map[string]any{"action": "uninstall"})
+		require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), "systemd")
+	})
+	require.NoError(t, st.PutSetting(ctx, store.ApprovalOperationsSetting, ""))
+
+	for _, tc := range []struct{ action, before, after string }{
+		{"start", "stopped", "running"}, {"stop", "running", "stopped"},
+		{"restart", "stopped", "running"}, {"uninstall", "running", ""},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			id := tc.action
+			require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: id, Name: id, Runtime: "compose", Targets: `{"nodes":["agent"]}`}))
+			require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: id, NodeID: "agent", Status: tc.before, ReleaseDir: "/opt/app"}))
+			path := "/api/v1/deployments/" + id
+			w := postTask(t, h, sess, path+"/actions", map[string]any{"action": tc.action})
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var body struct{ Results []deploymentActionNodeResult }
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			require.Len(t, body.Results, 1)
+			result := body.Results[0]
+			require.NotEmpty(t, result.TaskID)
+			require.Equal(t, "pending", result.Status)
+			var traced bool
+			for _, entry := range listRecentAudit(t, st) {
+				if entry.Action == "deployment.action" && entry.Result == "submitted" && strings.Contains(entry.Params, result.TaskID) {
+					traced = true
+				}
+			}
+			require.True(t, traced, "submitted task missing from audit")
+			getNode := func() map[string]any {
+				w := getTask(t, h, sess, path)
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				var view struct{ Nodes []map[string]any }
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &view))
+				require.Len(t, view.Nodes, 1)
+				return view.Nodes[0]
+			}
+			node := getNode()
+			require.Equal(t, tc.before, node["status"])
+			require.Equal(t, result.TaskID, node["lifecycle_task_id"])
+			require.Equal(t, tc.action, node["lifecycle_action"])
+			require.Equal(t, "pending", node["lifecycle_status"])
+			require.NoError(t, svc.IngestEvents("agent", []*agentv1.TaskEvent{{TaskId: result.TaskID, Type: task.EventTaskSucceeded, Seq: 1}}))
+			if tc.after == "" {
+				_, err := st.GetDeployment(ctx, id)
+				require.ErrorIs(t, err, store.ErrNotFound)
+			} else {
+				node = getNode()
+				require.Equal(t, tc.after, node["status"])
+				require.Equal(t, "succeeded", node["lifecycle_status"])
+			}
+		})
+	}
+}
+
+func TestMixedLifecycleUninstall(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	require.NoError(t, st.PutSetting(ctx, store.ApprovalOperationsSetting, ""))
+	svc := task.NewService(st, offlineSessions{}, nil)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Tasks: svc, Deployments: deployment.NewService(st, svc, offlineSessions{}, nil, nil, nil, nil), MasterKey: testMasterKey(t)})
+	sess := newSession(t, st)
+	createTestNode(t, st, testAPINode("agent", store.StatusOffline, "prod"))
+	w := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/nodes/ssh", map[string]any{"id": "ssh", "hostname": "host", "host": "10.50.0.10", "port": 22, "user": "ops", "auth_type": "password", "credential_mode": "stored", "password": "test-password"})
+	require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+	origDial := sshDeployDialFn
+	t.Cleanup(func() { sshDeployDialFn = origDial })
+	fake := &fakeSSHDeployClient{actionErr: fmt.Errorf("down failed")}
+	sshDeployDialFn = func(context.Context, sshdeploy.ConnParams) (sshDeployClient, string, error) {
+		return fake, "SHA256:fp", nil
+	}
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "d", Name: "app", Runtime: "compose", Targets: `{"group":"prod","nodes":["agent","missing","ssh"]}`}))
+	for _, id := range []string{"agent", "missing", "ssh"} {
+		require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: "d", NodeID: id, ReleaseDir: "/opt/app", Status: "running"}))
+	}
+	uninstall := func(ids ...string) []deploymentActionNodeResult {
+		w := postTask(t, h, sess, "/api/v1/deployments/d/actions", map[string]any{"action": "uninstall", "node_ids": ids})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var body struct{ Results []deploymentActionNodeResult }
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		return body.Results
+	}
+	require.NotEmpty(t, uninstall("ssh")[0].Error)
+	fake.actionErr = nil
+	results := uninstall()
+	require.Len(t, results, 3)
+	require.Equal(t, "pending", results[0].Status)
+	require.Equal(t, "unknown", results[1].Status)
+	require.NotEmpty(t, results[1].Error)
+	require.Equal(t, "uninstalled", results[2].Status)
+	require.Empty(t, results[2].TaskID)
+	dep, err := st.GetDeployment(ctx, "d")
+	require.NoError(t, err)
+	require.JSONEq(t, `{"group":"prod","nodes":["agent","missing"]}`, dep.Targets)
+	require.NoError(t, svc.IngestEvents("agent", []*agentv1.TaskEvent{{TaskId: results[0].TaskID, Type: task.EventTaskSucceeded, Seq: 1}}))
+	dep, err = st.GetDeployment(ctx, "d")
+	require.NoError(t, err)
+	require.JSONEq(t, `{"group":"prod","nodes":["missing"]}`, dep.Targets)
+	nodes, err := st.ListDeploymentNodes(ctx, "d")
+	require.NoError(t, err)
+	require.Len(t, nodes, 1)
+	require.Equal(t, "missing", nodes[0].NodeID)
 }

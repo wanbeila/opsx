@@ -117,6 +117,9 @@ type upgradeDeploymentRequest struct {
 // deploymentNodeView is the JSON representation of one node's rollout
 // state. Times are RFC3339, matching the other management API views.
 type deploymentNodeView struct {
+	LifecycleTaskID string    `json:"lifecycle_task_id,omitempty"`
+	LifecycleAction string    `json:"lifecycle_action,omitempty"`
+	LifecycleStatus string    `json:"lifecycle_status,omitempty"`
 	NodeID          string    `json:"node_id"`
 	CurrentVersion  string    `json:"current_version"`
 	PreviousVersion string    `json:"previous_version"`
@@ -154,6 +157,9 @@ func newDeploymentView(rec store.DeploymentRecord, nodes []store.DeploymentNode)
 	nodeViews := make([]deploymentNodeView, 0, len(nodes))
 	for _, n := range nodes {
 		nodeViews = append(nodeViews, deploymentNodeView{
+			LifecycleTaskID: n.LifecycleTaskID,
+			LifecycleAction: n.LifecycleAction,
+			LifecycleStatus: n.LifecycleStatus,
 			NodeID:          n.NodeID,
 			CurrentVersion:  n.CurrentVersion,
 			PreviousVersion: n.PreviousVersion,
@@ -1281,26 +1287,6 @@ func filterDeploymentNodesByID(nodes []store.DeploymentNode, ids []string) []sto
 	return out
 }
 
-func removeNodeFromTargetsJSON(targetsJSON, nodeID string) string {
-	var tObj struct {
-		Group string   `json:"group,omitempty"`
-		Nodes []string `json:"nodes,omitempty"`
-	}
-	_ = json.Unmarshal([]byte(targetsJSON), &tObj)
-	filtered := make([]string, 0, len(tObj.Nodes))
-	for _, id := range tObj.Nodes {
-		if id != nodeID {
-			filtered = append(filtered, id)
-		}
-	}
-	tObj.Nodes = filtered
-	b, err := json.Marshal(tObj)
-	if err != nil {
-		return targetsJSON
-	}
-	return string(b)
-}
-
 func buildAgentLifecycleSteps(rec store.DeploymentRecord, dn store.DeploymentNode, pkg *pkgformat.Package, action string, removeVolumes bool) ([]*agentv1.Step, error) {
 	if rec.Runtime == "compose" || rec.Runtime == "" {
 		releaseDir := strings.TrimSpace(dn.ReleaseDir)
@@ -1360,7 +1346,7 @@ func buildAgentLifecycleSteps(rec store.DeploymentRecord, dn store.DeploymentNod
 		}
 		mod := "systemd." + action
 		if action == "uninstall" {
-			mod = "systemd.stop"
+			return nil, errors.New("systemd 暂不支持卸载，可单独停止服务")
 		}
 		args, _ := json.Marshal(map[string]any{"unit": unit})
 		return []*agentv1.Step{{Id: "systemd-" + action, Module: mod, Args: args}}, nil
@@ -1414,6 +1400,10 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 			return
 		}
 		if action == "uninstall" {
+			if rec.Runtime == "systemd" {
+				writeError(w, http.StatusBadRequest, "systemd 暂不支持卸载，可单独停止服务")
+				return
+			}
 			if !requireReadyApproval(w, r, st, "deployment.delete", r.URL.Path) {
 				return
 			}
@@ -1437,20 +1427,15 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 
 		results := make([]deploymentActionNodeResult, 0, len(targets))
 		failed := 0
-		uninstalledNodes := make([]string, 0)
+		deploymentDeleted := false
+		taskIDs := make(map[string]string)
 
 		for _, dn := range targets {
 			res := deploymentActionNodeResult{NodeID: dn.NodeID}
 			node, nerr := st.GetNode(r.Context(), dn.NodeID)
 			if nerr != nil {
-				if errors.Is(nerr, store.ErrNotFound) && action == "uninstall" {
-					_ = st.DeleteDeploymentNode(r.Context(), id, dn.NodeID)
-					uninstalledNodes = append(uninstalledNodes, dn.NodeID)
-					res.Status = "uninstalled"
-					results = append(results, res)
-					continue
-				}
-				res.Error = "node not found"
+				res.Status = "unknown"
+				res.Error = "无法获取节点，执行结果未知"
 				failed++
 				results = append(results, res)
 				continue
@@ -1491,21 +1476,15 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 					continue
 				}
 				res.Output = scrubSecretsFromMessage(strings.TrimSpace(out), secrets...)
-				switch action {
-				case "start", "restart":
-					dn.Status = store.DeploymentNodeStatusRunning
-					dn.UpdatedAt = time.Now()
-					_ = st.UpsertDeploymentNode(r.Context(), dn)
-					res.Status = dn.Status
-				case "stop":
-					dn.Status = store.DeploymentNodeStatusStopped
-					dn.UpdatedAt = time.Now()
-					_ = st.UpsertDeploymentNode(r.Context(), dn)
-					res.Status = dn.Status
-				case "uninstall":
-					_ = st.DeleteDeploymentNode(r.Context(), id, node.ID)
-					uninstalledNodes = append(uninstalledNodes, node.ID)
-					res.Status = "uninstalled"
+				status, deleted, err := st.CompleteSSHLifecycle(r.Context(), id, node.ID, action)
+				if err != nil {
+					slog.Error("api: record SSH lifecycle result", "id", id, "node", node.ID, "error", err)
+					res.Status = "unknown"
+					res.Error = "SSH 操作已执行，台账更新失败，请核对实例状态"
+					failed++
+				} else {
+					res.Status = status
+					deploymentDeleted = deploymentDeleted || deleted
 				}
 				results = append(results, res)
 				continue
@@ -1525,7 +1504,7 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 				results = append(results, res)
 				continue
 			}
-			t, terr := tasks.Create(r.Context(), node.ID, rec.Name, steps)
+			t, terr := tasks.CreateLifecycle(r.Context(), id, node.ID, rec.Name, action, steps)
 			if terr != nil {
 				res.Error = terr.Error()
 				failed++
@@ -1533,51 +1512,26 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 				continue
 			}
 			res.TaskID = t.ID
-			switch action {
-			case "start", "restart":
-				dn.Status = store.DeploymentNodeStatusDeploying
-				dn.UpdatedAt = time.Now()
-				_ = st.UpsertDeploymentNode(r.Context(), dn)
-				res.Status = dn.Status
-			case "stop":
-				dn.Status = store.DeploymentNodeStatusStopped
-				dn.UpdatedAt = time.Now()
-				_ = st.UpsertDeploymentNode(r.Context(), dn)
-				res.Status = dn.Status
-			case "uninstall":
-				_ = st.DeleteDeploymentNode(r.Context(), id, node.ID)
-				uninstalledNodes = append(uninstalledNodes, node.ID)
-				res.Status = "uninstalled"
-			}
+			res.Status = t.Status
+			taskIDs[node.ID] = t.ID
 			results = append(results, res)
 		}
 
-		deploymentDeleted := false
-		if len(uninstalledNodes) > 0 {
-			newTargets := rec.Targets
-			for _, nid := range uninstalledNodes {
-				newTargets = removeNodeFromTargetsJSON(newTargets, nid)
-			}
-			_ = st.UpdateDeploymentTargets(r.Context(), id, newTargets)
-			if rem, rerr := st.ListDeploymentNodes(r.Context(), id); rerr == nil && len(rem) == 0 {
-				if svc != nil {
-					_ = svc.Delete(r.Context(), id)
-				} else {
-					_ = st.DeleteDeployment(r.Context(), id)
-				}
-				deploymentDeleted = true
-			}
-		}
-
 		outcome := "success"
-		if failed > 0 && failed == len(results) {
+		switch {
+		case failed == len(results):
 			outcome = "failure"
+		case failed > 0:
+			outcome = "partial"
+		case len(taskIDs) > 0:
+			outcome = "submitted"
 		}
 		writeDeploymentCustomAudit(r, st, "deployment.action", id, outcome, map[string]any{
 			"deployment_id":      id,
 			"name":               rec.Name,
 			"action":             action,
 			"remove_volumes":     req.RemoveVolumes,
+			"task_ids":           taskIDs,
 			"total":              len(results),
 			"failed":             failed,
 			"deployment_deleted": deploymentDeleted,

@@ -442,3 +442,111 @@ func TestCancelOnlineTask(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, store.TaskStatusCancelled, got.Status)
 }
+
+func TestLifecycleEventReplay(t *testing.T) {
+	ctx := context.Background()
+	svc, st := newTestService(t, fakeSessions{})
+	create := func(id string) {
+		require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: id, Name: "app", Runtime: "compose", Targets: `{"nodes":["n"]}`}))
+		require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: id, NodeID: "n", Status: "running"}))
+	}
+	create("d")
+	submit := func(action string) store.Task {
+		job, err := svc.CreateLifecycle(ctx, "d", "n", "app", action, testSteps())
+		require.NoError(t, err)
+		return job
+	}
+	check := func(status, progress string) {
+		dn, err := st.GetDeploymentNode(ctx, "d", "n")
+		require.NoError(t, err)
+		require.Equal(t, status, dn.Status)
+		require.Equal(t, progress, dn.LifecycleStatus)
+	}
+	ingest := func(job store.Task, typ string, seq int64) {
+		require.NoError(t, svc.IngestEvents("n", []*agentv1.TaskEvent{taskEvent(job.ID, typ, seq)}))
+	}
+
+	cancelled := submit("uninstall")
+	require.NoError(t, svc.Cancel(ctx, cancelled.ID))
+	ingest(cancelled, EventTaskSucceeded, 1)
+	check("running", "cancelled")
+	client := &fakeAgentClient{}
+	svc.dispatch(cancelled, &fakeSession{client: client})
+	require.Nil(t, client.spec())
+
+	failed := submit("uninstall")
+	ingest(failed, EventTaskFailed, 1)
+	ingest(failed, EventTaskSucceeded, 2)
+	check("running", "failed")
+
+	stale := submit("uninstall")
+	ingest(stale, EventTaskStarted, 1)
+	svc.settleRunning(stale.ID, 1)
+	check("running", "unknown")
+	newer := submit("stop")
+	ingest(stale, EventTaskStarted, 1)
+	ingest(stale, EventTaskSucceeded, 2)
+	check("running", "pending")
+	ingest(newer, EventTaskSucceeded, 1)
+	check("stopped", "succeeded")
+
+	queued := submit("uninstall")
+	require.NoError(t, st.DeleteDeployment(ctx, "d"))
+	create("replacement")
+	restarted := NewService(st, fakeSessions{"n": {client: client}}, nil)
+	restarted.Reconcile(ctx, "n")
+	waitStatus(t, st, queued.ID, store.TaskStatusCancelled)
+	require.Nil(t, client.spec())
+	ingest(queued, EventTaskSucceeded, 1)
+	_, err := st.GetDeploymentNode(ctx, "replacement", "n")
+	require.NoError(t, err)
+
+	valid, err := svc.CreateLifecycle(ctx, "replacement", "n", "app", "uninstall", testSteps())
+	require.NoError(t, err)
+	client.eventsFn = func(id string) []*agentv1.TaskEvent { return []*agentv1.TaskEvent{taskEvent(id, EventTaskStarted, 1)} }
+	restarted.Reconcile(ctx, "n")
+	waitStatus(t, st, valid.ID, store.TaskStatusRunning)
+	require.Equal(t, valid.ID, client.spec().TaskId)
+	restarted.settleRunning(valid.ID, 1)
+	waitStatus(t, st, valid.ID, store.TaskStatusUnknown)
+
+	// A failed cleanup must roll back both the task result and node removal.
+	_, err = st.DB().Exec("CREATE TRIGGER fail_cleanup BEFORE DELETE ON deployments BEGIN SELECT RAISE(ABORT, 'cleanup failed'); END")
+	require.NoError(t, err)
+	svc = NewService(st, fakeSessions{}, nil)
+	require.ErrorContains(t, svc.IngestEvents("n", []*agentv1.TaskEvent{taskEvent(valid.ID, EventTaskSucceeded, 2)}), "cleanup failed")
+	dn, err := st.GetDeploymentNode(ctx, "replacement", "n")
+	require.NoError(t, err)
+	require.Equal(t, "unknown", dn.LifecycleStatus)
+	_, err = st.DB().Exec("DROP TRIGGER fail_cleanup")
+	require.NoError(t, err)
+	// A zero-row delete is also a failed ledger write, even without a SQL error.
+	_, err = st.DB().Exec("CREATE TRIGGER skip_cleanup BEFORE DELETE ON deployments BEGIN SELECT RAISE(IGNORE); END")
+	require.NoError(t, err)
+	require.Error(t, svc.IngestEvents("n", []*agentv1.TaskEvent{taskEvent(valid.ID, EventTaskSucceeded, 2)}))
+	_, err = st.DB().Exec("DROP TRIGGER skip_cleanup")
+	require.NoError(t, err)
+	ingest(valid, EventTaskSucceeded, 2)
+	ingest(valid, EventTaskSucceeded, 2)
+	_, err = st.GetDeployment(ctx, "replacement")
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+func TestLifecycleRedeploy(t *testing.T) {
+	ctx := context.Background()
+	svc, st := newTestService(t, fakeSessions{})
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "d", Name: "app", Runtime: "compose", Targets: "{}"}))
+	dn := store.DeploymentNode{DeploymentID: "d", NodeID: "n", Status: "running"}
+	require.NoError(t, st.UpsertDeploymentNode(ctx, dn))
+	job, err := svc.CreateLifecycle(ctx, "d", "n", "app", "uninstall", testSteps())
+	require.NoError(t, err)
+	dn, err = st.GetDeploymentNode(ctx, "d", "n")
+	require.NoError(t, err)
+	dn.Status = "deploying"
+	require.NoError(t, st.UpsertDeploymentNode(ctx, dn))
+	require.NoError(t, svc.IngestEvents("n", []*agentv1.TaskEvent{taskEvent(job.ID, EventTaskSucceeded, 1)}))
+	dn, err = st.GetDeploymentNode(ctx, "d", "n")
+	require.NoError(t, err)
+	require.Empty(t, dn.LifecycleTaskID)
+	require.Equal(t, "deploying", dn.Status)
+}

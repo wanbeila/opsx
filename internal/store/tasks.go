@@ -40,14 +40,15 @@ const (
 // pending/running task may exist per (NodeID, Instance); an empty
 // Instance locks the whole node.
 type Task struct {
-	ID           string
-	NodeID       string
-	DeploymentID string // Fixed source for backup and restore tasks. Empty for legacy and generic tasks.
-	Instance     string
-	Status       string
-	Spec         []byte // JSON-serialized step list
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ID              string
+	NodeID          string
+	DeploymentID    string // Fixed source for lifecycle, backup and restore tasks.
+	LifecycleAction string
+	Instance        string
+	Status          string
+	Spec            []byte // JSON-serialized step list
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
 }
 
 // TaskEventRecord is one event reported by an agent for a task. Seq is
@@ -65,7 +66,7 @@ type TaskEventRecord struct {
 
 // taskColumns is the canonical column list used by task queries; it must
 // stay in sync with scanTask.
-const taskColumns = `id, node_id, deployment_id, instance, status, spec, created_at, updated_at`
+const taskColumns = `id, node_id, deployment_id, lifecycle_action, instance, status, spec, created_at, updated_at`
 
 // taskEventColumns is the canonical column list used by task event
 // queries; it must stay in sync with scanTaskEvent.
@@ -109,9 +110,17 @@ func (s *Store) CreateTask(ctx context.Context, t Task) error {
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO tasks (`+taskColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.NodeID, t.DeploymentID, t.Instance, t.Status, t.Spec, t.CreatedAt.UnixMilli(), t.UpdatedAt.UnixMilli()); err != nil {
+		`INSERT INTO tasks (`+taskColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.NodeID, t.DeploymentID, t.LifecycleAction, t.Instance, t.Status, t.Spec, t.CreatedAt.UnixMilli(), t.UpdatedAt.UnixMilli()); err != nil {
 		return fmt.Errorf("store: create task %q: %w", t.ID, err)
+	}
+	if t.LifecycleAction != "" {
+		res, err := tx.ExecContext(ctx, `UPDATE deployment_nodes SET lifecycle_task_id = ?
+			WHERE deployment_id = ? AND node_id = ? AND EXISTS (SELECT 1 FROM deployments WHERE id = ? AND name = ?)`,
+			t.ID, t.DeploymentID, t.NodeID, t.DeploymentID, t.Instance)
+		if err := checkUpdated(res, err, "bind lifecycle task", t.ID); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: create task %q: %w", t.ID, err)
@@ -168,10 +177,68 @@ func (s *Store) ListTasks(ctx context.Context, nodeID, status string) ([]Task, e
 // UpdateTaskStatus sets the task status and refreshes updated_at. It
 // returns ErrNotFound when no task has the given id.
 func (s *Store) UpdateTaskStatus(ctx context.Context, id, status string, now time.Time) error {
-	res, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Serialize competing results on the task row. Late terminal events can
+	// resolve unknown, but a replayed task_started must not reacquire the lock.
+	var deploymentID, nodeID, action, current string
+	query := `SELECT deployment_id, node_id, lifecycle_action, status FROM tasks WHERE id = ?`
+	if _, pg := s.db.Driver().(pgDialectDriver); pg {
+		query += " FOR UPDATE"
+	}
+	err = tx.QueryRowContext(ctx, query, id).Scan(&deploymentID, &nodeID, &action, &current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("store: read task status %q: %w", id, err)
+	}
+	if action != "" {
+		switch current {
+		case TaskStatusSucceeded, TaskStatusFailed, TaskStatusCancelled:
+			return nil
+		case TaskStatusUnknown:
+			if status == TaskStatusRunning {
+				return nil
+			}
+		}
+	}
+	res, err := tx.ExecContext(ctx,
 		`UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?`,
 		status, now.UnixMilli(), id)
-	return checkUpdated(res, err, "update task status", id)
+	if err := checkUpdated(res, err, "update task status", id); err != nil {
+		return err
+	}
+	if action != "" && status == TaskStatusSucceeded {
+		if _, _, err := s.applyLifecycleSuccess(ctx, tx, deploymentID, nodeID, id, action, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// TaskReadyForDispatch rechecks the pending task and its original target in
+// one read. A failed read leaves the task pending for the next reconnect.
+func (s *Store) TaskReadyForDispatch(ctx context.Context, id string) (bool, error) {
+	var status string
+	var valid bool
+	err := s.db.QueryRowContext(ctx, `SELECT status, lifecycle_action = '' OR EXISTS (
+		SELECT 1 FROM deployment_nodes dn JOIN deployments d ON d.id = dn.deployment_id
+		WHERE dn.deployment_id = tasks.deployment_id AND dn.node_id = tasks.node_id AND dn.lifecycle_task_id = tasks.id
+	) FROM tasks WHERE id = ?`, id).Scan(&status, &valid)
+	if err != nil || status != TaskStatusPending {
+		return false, err
+	}
+	if !valid {
+		_, err := s.db.ExecContext(ctx, `UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?`,
+			TaskStatusCancelled, time.Now().UnixMilli(), id, TaskStatusPending)
+		return false, err
+	}
+	return true, nil
 }
 
 // AppendTaskEvents inserts events, ignoring duplicates on the
@@ -357,7 +424,7 @@ func (s *Store) RecoverOrphanSSHTasksExcept(ctx context.Context, now time.Time, 
 func scanTask(row interface{ Scan(dest ...any) error }) (Task, error) {
 	var t Task
 	var createdAt, updatedAt int64
-	err := row.Scan(&t.ID, &t.NodeID, &t.DeploymentID, &t.Instance, &t.Status, &t.Spec, &createdAt, &updatedAt)
+	err := row.Scan(&t.ID, &t.NodeID, &t.DeploymentID, &t.LifecycleAction, &t.Instance, &t.Status, &t.Spec, &createdAt, &updatedAt)
 	if err != nil {
 		return Task{}, err
 	}

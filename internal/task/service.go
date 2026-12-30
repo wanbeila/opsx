@@ -113,17 +113,38 @@ func (s *Service) Create(ctx context.Context, nodeID, instance string, steps []*
 	if err != nil {
 		return store.Task{}, err
 	}
-	if sess, ok := s.sessions.Session(nodeID); ok {
-		go s.dispatch(t, sess)
-	}
+	s.dispatchPending(t)
 	return t, nil
 }
 
-// createRecord persists a new pending task without dispatching it. The
-// task ID is a UUIDv7; Spec is the JSON-serialized step list. CreateTask
-// enforces the (node_id, instance) lock and returns store.ErrTaskLocked
-// on conflict.
+// CreateLifecycle persists the operation and its exact deployment node
+// before the Agent can report a result.
+func (s *Service) CreateLifecycle(ctx context.Context, deploymentID, nodeID, instance, action string, steps []*agentv1.Step) (store.Task, error) {
+	switch action {
+	case "start", "stop", "restart", "uninstall":
+	default:
+		return store.Task{}, fmt.Errorf("task: unsupported lifecycle action %q", action)
+	}
+	t, err := s.persist(ctx, store.Task{DeploymentID: deploymentID, NodeID: nodeID, Instance: instance, LifecycleAction: action}, steps)
+	if err != nil {
+		return store.Task{}, err
+	}
+	s.dispatchPending(t)
+	return t, nil
+}
+
+func (s *Service) dispatchPending(t store.Task) {
+	if sess, ok := s.sessions.Session(t.NodeID); ok {
+		go s.dispatch(t, sess)
+	}
+}
+
+// createRecord persists a new pending task without dispatching it.
 func (s *Service) createRecord(ctx context.Context, nodeID, instance string, steps []*agentv1.Step) (store.Task, error) {
+	return s.persist(ctx, store.Task{NodeID: nodeID, Instance: instance}, steps)
+}
+
+func (s *Service) persist(ctx context.Context, t store.Task, steps []*agentv1.Step) (store.Task, error) {
 	u, err := uuid.NewV7()
 	if err != nil {
 		return store.Task{}, fmt.Errorf("task: generate task id: %w", err)
@@ -132,16 +153,11 @@ func (s *Service) createRecord(ctx context.Context, nodeID, instance string, ste
 	if err != nil {
 		return store.Task{}, fmt.Errorf("task: marshal steps: %w", err)
 	}
-	now := time.Now()
-	t := store.Task{
-		ID:        u.String(),
-		NodeID:    nodeID,
-		Instance:  instance,
-		Status:    store.TaskStatusPending,
-		Spec:      spec,
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
+	t.ID = u.String()
+	t.Status = store.TaskStatusPending
+	t.Spec = spec
+	t.CreatedAt = time.Now()
+	t.UpdatedAt = t.CreatedAt
 	if err := s.store.CreateTask(ctx, t); err != nil {
 		return store.Task{}, err
 	}
@@ -167,6 +183,14 @@ func (s *Service) dispatch(t store.Task, sess AgentSession) {
 	spec.TaskId = t.ID
 	spec.Instance = t.Instance
 
+	ready, err := s.store.TaskReadyForDispatch(ctx, t.ID)
+	if err != nil {
+		s.log.Error("task: check dispatch", "task_id", t.ID, "err", err)
+		return
+	}
+	if !ready {
+		return
+	}
 	stream, err := sess.AgentClient().RunTask(ctx, &spec)
 	if err != nil {
 		// The node may have gone offline between lookup and call; leave
@@ -252,7 +276,7 @@ func (s *Service) IngestEvents(nodeID string, evs []*agentv1.TaskEvent) error {
 		if isTerminal(status) {
 			// The task is finished: bound the in-memory plaintext lifetime.
 			s.clearTaskSecrets(t.ID)
-			if t.Instance != "" {
+			if t.Instance != "" && t.LifecycleAction == "" {
 				depStatus := store.DeploymentNodeStatusFailed
 				if status == store.TaskStatusSucceeded {
 					depStatus = store.DeploymentNodeStatusRunning

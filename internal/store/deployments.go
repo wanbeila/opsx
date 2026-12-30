@@ -17,8 +17,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -84,6 +86,9 @@ type DeploymentNode struct {
 	Status             string
 	ReleaseDir         string
 	PreviousReleaseDir string
+	LifecycleTaskID    string
+	LifecycleAction    string
+	LifecycleStatus    string
 	UpdatedAt          time.Time
 }
 
@@ -92,9 +97,14 @@ type DeploymentNode struct {
 // because it is a SQLite reserved word.
 const deploymentColumns = `id, name, package_id, runtime, targets, "values", bind, rollout, replicas, created_at, updated_at, environment`
 
-// deploymentNodeColumns is the canonical column list used by deployment
-// node queries; it must stay in sync with scanDeploymentNode.
+// Only task creation sets the binding. Rollout writes never copy it back.
 const deploymentNodeColumns = `deployment_id, node_id, current_version, previous_version, status, release_dir, previous_release_dir, updated_at`
+
+// deploymentNodeSelect joins read-only task progress for scanDeploymentNode.
+const deploymentNodeSelect = `SELECT dn.deployment_id, dn.node_id, dn.current_version, dn.previous_version,
+	dn.status, dn.release_dir, dn.previous_release_dir, dn.updated_at, dn.lifecycle_task_id,
+	COALESCE(t.lifecycle_action, ''), COALESCE(t.status, '')
+	FROM deployment_nodes dn LEFT JOIN tasks t ON t.id = dn.lifecycle_task_id`
 
 // CreateDeployment inserts a new deployment after checking name
 // uniqueness inside the same transaction: if another deployment already
@@ -198,6 +208,16 @@ func (s *Store) DeleteDeployment(ctx context.Context, id string) error {
 	}
 	defer tx.Rollback()
 
+	if err := deleteDeployment(ctx, tx, id); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: delete deployment %q: %w", id, err)
+	}
+	return nil
+}
+
+func deleteDeployment(ctx context.Context, tx *sql.Tx, id string) error {
 	res, err := tx.ExecContext(ctx, `DELETE FROM deployments WHERE id = ?`, id)
 	if err := checkUpdated(res, err, "delete deployment", id); err != nil {
 		return err
@@ -210,10 +230,87 @@ func (s *Store) DeleteDeployment(ctx context.Context, id string) error {
 			return fmt.Errorf("store: delete deployment %q: %w", id, err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store: delete deployment %q: %w", id, err)
-	}
 	return nil
+}
+
+// CompleteSSHLifecycle records a synchronous SSH result. An empty task ID
+// prevents it from overwriting a newer Agent operation.
+func (s *Store) CompleteSSHLifecycle(ctx context.Context, deploymentID, nodeID, action string) (string, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", false, err
+	}
+	defer tx.Rollback()
+	status, deleted, err := s.applyLifecycleSuccess(ctx, tx, deploymentID, nodeID, "", action, time.Now())
+	if err != nil {
+		return "", false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", false, err
+	}
+	return status, deleted, nil
+}
+
+// applyLifecycleSuccess only touches the node still bound to taskID. It
+// returns the new node status and whether the deployment was removed.
+func (s *Store) applyLifecycleSuccess(ctx context.Context, tx *sql.Tx, deploymentID, nodeID, taskID, action string, now time.Time) (string, bool, error) {
+	// Serialize results for this deployment before reading its current
+	// targets. SQLite uses a single connection.
+	query := `SELECT d.targets FROM deployments d JOIN deployment_nodes dn ON dn.deployment_id = d.id
+		WHERE d.id = ? AND dn.node_id = ? AND dn.lifecycle_task_id = ?`
+	if _, pg := s.db.Driver().(pgDialectDriver); pg {
+		query += " FOR UPDATE"
+	}
+	var raw string
+	err := tx.QueryRowContext(ctx, query, deploymentID, nodeID, taskID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		if taskID != "" {
+			// A replacement task or deployment owns the node now. Only
+			// the original task's own status can change.
+			return "", false, nil
+		}
+		return "", false, ErrNotFound
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if action != "uninstall" {
+		status := DeploymentNodeStatusRunning
+		if action == "stop" {
+			status = DeploymentNodeStatusStopped
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE deployment_nodes SET status = ?, updated_at = ?
+			WHERE deployment_id = ? AND node_id = ? AND lifecycle_task_id = ?`, status, now.UnixMilli(), deploymentID, nodeID, taskID)
+		return status, false, checkUpdated(res, err, "update lifecycle node", nodeID)
+	}
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM deployment_nodes
+		WHERE deployment_id = ? AND node_id = ? AND lifecycle_task_id = ?`, deploymentID, nodeID, taskID)
+	if err := checkUpdated(res, err, "uninstall node", nodeID); err != nil {
+		return "", false, err
+	}
+
+	var remaining int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM deployment_nodes WHERE deployment_id = ?`, deploymentID).Scan(&remaining); err != nil {
+		return "", false, err
+	}
+	if remaining == 0 {
+		return "uninstalled", true, deleteDeployment(ctx, tx, deploymentID)
+	}
+	var targets struct {
+		Group string   `json:"group,omitempty"`
+		Nodes []string `json:"nodes,omitempty"`
+	}
+	if err := json.Unmarshal([]byte(raw), &targets); err != nil {
+		return "", false, err
+	}
+	targets.Nodes = slices.DeleteFunc(targets.Nodes, func(id string) bool { return id == nodeID })
+	updated, err := json.Marshal(targets)
+	if err != nil {
+		return "", false, err
+	}
+	res, err = tx.ExecContext(ctx, `UPDATE deployments SET targets = ?, updated_at = ? WHERE id = ?`, string(updated), now.UnixMilli(), deploymentID)
+	return "uninstalled", false, checkUpdated(res, err, "update deployment targets", deploymentID)
 }
 
 // UpdateDeploymentPackage rebinds the deployment to a new package (after
@@ -247,6 +344,7 @@ func (s *Store) UpsertDeploymentNode(ctx context.Context, n DeploymentNode) erro
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO deployment_nodes (`+deploymentNodeColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(deployment_id, node_id) DO UPDATE SET
+		   lifecycle_task_id = '',
 		   current_version = excluded.current_version,
 		   previous_version = excluded.previous_version,
 		   status = excluded.status,
@@ -264,7 +362,7 @@ func (s *Store) UpsertDeploymentNode(ctx context.Context, n DeploymentNode) erro
 // deployment, or ErrNotFound.
 func (s *Store) GetDeploymentNode(ctx context.Context, deploymentID, nodeID string) (DeploymentNode, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT `+deploymentNodeColumns+` FROM deployment_nodes WHERE deployment_id = ? AND node_id = ?`,
+		deploymentNodeSelect+` WHERE dn.deployment_id = ? AND dn.node_id = ?`,
 		deploymentID, nodeID)
 	n, err := scanDeploymentNode(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -280,7 +378,7 @@ func (s *Store) GetDeploymentNode(ctx context.Context, deploymentID, nodeID stri
 // by node id.
 func (s *Store) ListDeploymentNodes(ctx context.Context, deploymentID string) ([]DeploymentNode, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+deploymentNodeColumns+` FROM deployment_nodes WHERE deployment_id = ? ORDER BY node_id`,
+		deploymentNodeSelect+` WHERE dn.deployment_id = ? ORDER BY dn.node_id`,
 		deploymentID)
 	if err != nil {
 		return nil, fmt.Errorf("store: list deployment nodes %q: %w", deploymentID, err)
@@ -303,7 +401,7 @@ func (s *Store) ListDeploymentNodes(ctx context.Context, deploymentID string) ([
 // ListDeploymentNodesByStatus returns rollout rows in one status.
 func (s *Store) ListDeploymentNodesByStatus(ctx context.Context, status string) ([]DeploymentNode, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+deploymentNodeColumns+` FROM deployment_nodes WHERE status = ? ORDER BY node_id`, status)
+		deploymentNodeSelect+` WHERE dn.status = ? ORDER BY dn.node_id`, status)
 	if err != nil {
 		return nil, fmt.Errorf("store: list deployment nodes status %q: %w", status, err)
 	}
@@ -457,7 +555,7 @@ func scanDeployment(row interface{ Scan(dest ...any) error }) (DeploymentRecord,
 func scanDeploymentNode(row interface{ Scan(dest ...any) error }) (DeploymentNode, error) {
 	var n DeploymentNode
 	var updatedAt int64
-	err := row.Scan(&n.DeploymentID, &n.NodeID, &n.CurrentVersion, &n.PreviousVersion, &n.Status, &n.ReleaseDir, &n.PreviousReleaseDir, &updatedAt)
+	err := row.Scan(&n.DeploymentID, &n.NodeID, &n.CurrentVersion, &n.PreviousVersion, &n.Status, &n.ReleaseDir, &n.PreviousReleaseDir, &updatedAt, &n.LifecycleTaskID, &n.LifecycleAction, &n.LifecycleStatus)
 	if err != nil {
 		return DeploymentNode{}, err
 	}
