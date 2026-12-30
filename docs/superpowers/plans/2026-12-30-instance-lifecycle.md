@@ -29,13 +29,13 @@
 
 ### Task 1 · 按 SSH 和 Agent 的执行结果更新实例
 
-**文件** 新建 `internal/store/migrations/0046_instance_lifecycle.sql`、`internal/sshdeploy/compose_test.go`。修改 `internal/store/{tasks.go,deployments.go,tasks_test.go,postgres_test.go}`、`internal/task/{service.go,service_test.go,reconcile.go}`、`internal/sshdeploy/compose.go` 和 `internal/api/{deployments.go,deploy_test.go}`。
+**文件** 新建 `internal/store/migrations/0046_instance_lifecycle.sql`、`internal/sshdeploy/compose_test.go`。修改 `internal/store/{tasks.go,deployments.go,tasks_test.go,postgres_test.go}`、`internal/task/{service.go,service_test.go,reconcile.go}`、`internal/sshdeploy/compose.go` 和 `internal/api/{deployments.go,deploy_test.go,router.go,rbac_scope_test.go}`。
 
-**接口** 新增 `(*task.Service).CreateLifecycle(ctx context.Context, deploymentID, nodeID, instance, action string, steps []*agentv1.Step) (store.Task, error)`。沿用 tasks.deployment_id，新增 tasks.lifecycle_action 和 deployment_nodes.lifecycle_task_id，均为 TEXT NOT NULL DEFAULT ''。普通任务不写关联。复用现有节点结果中的 task_id，Agent 提交返回 status=pending。SSH 同步返回执行结果。
+**接口** 新增 `(*task.Service).CreateLifecycle(ctx context.Context, node store.DeploymentNode, instance, action string, steps []*agentv1.Step) (store.Task, error)`。沿用 tasks.deployment_id，新增 tasks.lifecycle_action 和 deployment_nodes.lifecycle_task_id，均为 TEXT NOT NULL DEFAULT ''。普通任务不写关联。复用现有节点结果中的 task_id，Agent 提交返回 status=pending。SSH 同步返回执行结果。
 
 - [x] 写 `TestAgentLifecycleResult`、`TestLifecycleEventReplay`、`TestMixedLifecycleUninstall`。覆盖四种动作、离线重连、重启后补报、失败、离线取消、unknown 后迟到成功、旧任务晚于新任务、同名实例重建、两节点并发卸载和部分成功。验证普通任务、备份、SSH 路径不误触发清理。扩展 `TestPostgresRoundTrip` 验证迁移和并发收尾。
 - [x] 写 `TestSSHComposeLifecycleFailure`，用临时目录和本地替身 docker 运行实际生成的 shell，覆盖目录不存在、切目录失败、down 失败、清理失败和成功。保留卷和删卷两条路径都测。运行 `go test ./internal/store ./internal/task ./internal/api ./internal/sshdeploy -run Lifecycle`，确认失败。
-- [x] 在现有 CreateTask 持锁事务中插入任务并按部署 ID、节点 ID 绑定当前任务，提交后才派发。沿用最后一次已确认的实例状态，接口在节点上附加只读 lifecycle_task_id、lifecycle_action、lifecycle_status，供页面显示任务进度。重部署覆盖节点时清除过时关联。禁止通过解析步骤名称猜动作。
+- [x] 在现有 CreateTask 持锁事务中插入任务并按部署 ID、节点 ID、原更新时间及原任务关联绑定当前任务，提交后才派发。沿用最后一次已确认的实例状态，接口在节点上附加只读 lifecycle_task_id、lifecycle_action、lifecycle_status，供页面显示任务进度。列表和详情仅返回用户有权查看的任务信息。重部署覆盖节点时清除过时关联。禁止通过解析步骤名称猜动作。
 - [x] 首次派发与重连共用检查。发送 RunTask 前复核任务仍为 pending、原部署的该节点仍绑定该任务。已取消或失效时不下发，确认失效的 pending 任务结束并释放锁。临时读库失败不派发也不判定已失效。用假 Agent 断言离线卸载后清除记录并同名重建，重连时旧任务发送次数为 0。
 - [x] 在现有任务状态更新路径统一处理生命周期结果，包含直接失败、取消和重连。只允许当前绑定任务的首次有效终态改变节点。成功启动或重启记 running，成功停止记 stopped。失败和取消保留记录并显示任务结果。unknown 保留待核对，未被新操作取代时允许补报。生命周期任务跳过现有按实例名回写 running 的分支。事务失败不得确认完成，允许事件重放。
 - [x] SSH 的 composeMetaCommand 进入目录失败立即退出。ComposeAction 卸载去掉吞掉 down 错误的分支，成功后才执行原清理步骤，任何一步失败均保留台账。保持现有路径限制和删卷确认。

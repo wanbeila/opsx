@@ -26,7 +26,7 @@
 
 ## 数据库与模拟覆盖
 
-一次性 PostgreSQL 16 上设置 `OPSX_TEST_POSTGRES`，实跑 `TestPostgresRoundTrip`，最终用时 10.81 秒。子测试 `LifecycleConcurrentUninstall` 用时 2.18 秒，验证两个节点并发卸载收尾。五类备份记录的原有回归也通过。
+一次性 PostgreSQL 16 上设置 `OPSX_TEST_POSTGRES`，实跑 `TestPostgresRoundTrip`，整分支复审修复后复测用时 11.25 秒。子测试 `LifecycleConcurrentUninstall` 用时 2.33 秒，验证两个节点并发卸载收尾。五类备份记录的原有回归也通过。
 
 Go 测试使用模拟 Agent 和 SSH 客户端覆盖混合节点、部分失败、重部署后旧结果、同名重建、unknown 补报、同序号冲突事件和写入失败重放。SSH 命令测试在临时目录执行真实 shell，使用替身 docker 覆盖 down 和清理失败、保留卷与删卷。真机只验证默认保留卷。
 
@@ -34,9 +34,15 @@ Go 测试使用模拟 Agent 和 SSH 客户端覆盖混合节点、部分失败�
 
 浏览器测试使用模拟接口，覆盖实例页和节点详情的二次确认、任务链接、混合结果、空响应、断连不重放，以及异步卸载后立即、延迟或切换详情才返回 404。真机操作通过平台 API 执行。
 
+## 整分支复审补测
+
+- 模拟先执行 SSH 卸载，期间后续 Agent 节点完成重部署。原请求绑定任务时发现节点快照已变，事务回滚，未派发旧任务。仅任务关联变化而时间戳相同时也能拦截。
+- 同一部署中，用户只被授予其中一个节点组的权限。部署列表与详情都保留另一组的原有节点视图，省略任务 ID、动作与进度。
+- 以上两项是复审后的自动化补测。真机流程在这两项修复前完成。
+
 ## 分支回归
 
-在 `9ecf6dc` 运行以下检查。
+在 `9ecf6dc` 运行以下检查，整分支复审修复后以 `07a7fcb` 的源码复跑。
 
 - `make test` 通过，包括 go vet、58 个有测试的 Go 包和 TypeScript 检查。store、task、api、sshdeploy 四包的 `go test -race` 通过。
 - `make ui`、`diff -qr web/dist internal/ui/dist` 和 `make build` 通过。Vite 仍提示 Drift.tsx 同时被静态和动态导入，部分分包超过 500 kB。
