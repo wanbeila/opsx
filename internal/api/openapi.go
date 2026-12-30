@@ -4213,7 +4213,16 @@ const openAPISpec = `{
         "summary": "列出实例备份计划",
         "operationId": "listInstanceBackupSchedules",
         "responses": {
-          "200": { "description": "实例备份计划列表" },
+          "200": {
+            "description": "实例备份计划列表",
+            "content": { "application/json": { "schema": {
+              "type": "object", "required": ["schedules", "scheduler_paused"],
+              "properties": {
+                "schedules": { "type": "array", "items": { "type": "object" } },
+                "scheduler_paused": { "type": "boolean", "readOnly": true, "description": "已暂停自动备份和清理，仍可手动执行" }
+              }
+            } } }
+          },
           "401": { "$ref": "#/components/responses/Unauthorized" },
           "501": { "description": "未配置实例备份服务" }
         }
@@ -4888,7 +4897,7 @@ const openAPISpec = `{
       "InstanceBackupView": {
         "type": "object",
         "description": "来源与存储类型按生成时记录。旧记录缺失的字段为空字符串，大小未知时为 0。",
-        "required": ["id", "schedule_id", "kind", "deployment_id", "node_id", "package_id", "database", "dest_kind", "size_bytes", "path", "sha256", "created_at"],
+        "required": ["id", "schedule_id", "kind", "deployment_id", "node_id", "package_id", "database", "dest_kind", "size_bytes", "path", "sha256", "storage_format", "stored_bytes", "stored_sha256", "created_at"],
         "properties": {
           "id": { "type": "string" },
           "schedule_id": { "type": "string" },
@@ -4898,9 +4907,12 @@ const openAPISpec = `{
           "package_id": { "type": "string" },
           "database": { "type": "string", "description": "Redis 固定为 all，包含全部逻辑库。Nginx 的 nginx_bind 和 nginx_volume 分别表示站点目录和命名卷，两者均含配置文件。" },
           "dest_kind": { "type": "string" },
-          "size_bytes": { "type": "integer", "format": "int64" },
+          "size_bytes": { "type": "integer", "format": "int64", "description": "原文长度（字节）" },
           "path": { "type": "string" },
-          "sha256": { "type": "string" },
+          "sha256": { "type": "string", "description": "原文 SHA-256" },
+          "storage_format": { "type": "string", "readOnly": true, "description": "plain_v0 为历史明文或部署元数据，sealed_v1 为加密业务归档。未知格式仅可查看。" },
+          "stored_bytes": { "type": "integer", "format": "int64", "readOnly": true, "description": "密文文件长度（字节），plain_v0 为 0" },
+          "stored_sha256": { "type": "string", "readOnly": true, "description": "密文文件 SHA-256，plain_v0 为空字符串" },
           "created_at": { "type": "string", "format": "date-time" }
         }
       },

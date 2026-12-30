@@ -72,6 +72,22 @@ function archiveEngine(kind: InstanceBackupView['kind']) {
   if (kind === 'postgres_custom') return 'PostgreSQL'
 }
 
+function supportedStorage(b: InstanceBackupView) {
+  if (b.kind === 'metadata') return b.storage_format === 'plain_v0'
+  return !!archiveEngine(b.kind) && (b.storage_format === 'plain_v0' || b.storage_format === 'sealed_v1')
+}
+
+function archiveStats(label: string, bytes: number, sha: string) {
+  return (
+    <div>
+      {label} {bytes > 0 ? `${bytes.toLocaleString('zh-CN')} B` : '未知'}{' '}
+      {sha && <Typography.Text copyable={{ text: sha }} code style={{ fontSize: 12 }}>
+        {sha.slice(0, 14)}…
+      </Typography.Text>}
+    </div>
+  )
+}
+
 function formatEvery(seconds: number): string {
   if (seconds >= 86400 && seconds % 86400 === 0) return `每 ${seconds / 86400} 天`
   if (seconds >= 3600 && seconds % 3600 === 0) return `每 ${seconds / 3600} 小时`
@@ -319,6 +335,7 @@ export default function InstanceBackups() {
   const [form] = Form.useForm<ScheduleFormValues>()
   const selectedDeployment = Form.useWatch('deployment', form)
   const [schedules, setSchedules] = useState<InstanceBackupScheduleView[]>([])
+  const [schedulerPaused, setSchedulerPaused] = useState(false)
   const [backups, setBackups] = useState<InstanceBackupView[]>([])
   const [sources, setSources] = useState<InstanceBackupCandidate[]>([])
   const selectedSource = sources.find(source => source.deployment_id === selectedDeployment)
@@ -358,6 +375,7 @@ export default function InstanceBackups() {
     try {
       const res = await listInstanceBackupSchedules()
       setSchedules(res.data.schedules ?? [])
+      setSchedulerPaused(res.data.scheduler_paused)
     } catch (err) {
       notifyError(messageApi, err, '加载实例备份计划失败')
     } finally {
@@ -617,6 +635,17 @@ export default function InstanceBackups() {
       },
     },
     {
+      title: '保护状态',
+      key: 'storage',
+      width: 100,
+      render: (_, b) => {
+        if (!supportedStorage(b)) return <Tag color="error">未知格式</Tag>
+        if (b.kind === 'metadata') return <Tag>仅校验</Tag>
+        return b.storage_format === 'sealed_v1'
+          ? <Tag color="success">已加密</Tag> : <Tag color="warning">历史明文</Tag>
+      },
+    },
+    {
       title: '备份范围 / 节点 / 部署',
       key: 'source',
       width: 210,
@@ -630,10 +659,15 @@ export default function InstanceBackups() {
       ) : '未知',
     },
     {
-      title: '大小',
-      dataIndex: 'size_bytes',
-      width: 120,
-      render: (size: number) => (size > 0 ? `${size.toLocaleString('zh-CN')} B` : '未知'),
+      title: '大小 / SHA-256',
+      key: 'stats',
+      width: 300,
+      render: (_, b) => (
+        <>
+          {archiveStats('原文', b.size_bytes, b.sha256)}
+          {b.storage_format === 'sealed_v1' && archiveStats('密文', b.stored_bytes, b.stored_sha256)}
+        </>
+      ),
     },
     {
       title: '归档路径',
@@ -648,16 +682,6 @@ export default function InstanceBackups() {
             </Typography.Text>
           </span>
         </Tooltip>
-      ),
-    },
-    {
-      title: 'SHA-256',
-      dataIndex: 'sha256',
-      width: 170,
-      render: (sha: string) => (
-        <Typography.Text copyable={{ text: sha }} code style={{ fontSize: 12 }}>
-          {sha.slice(0, 14)}…
-        </Typography.Text>
       ),
     },
     {
@@ -684,13 +708,13 @@ export default function InstanceBackups() {
           <Button
             type="link"
             size="small"
-            disabled={!canApply}
+            disabled={!canApply || !supportedStorage(b)}
             loading={verifyingID === b.id}
             onClick={() => void handleVerify(b.id)}
           >
             校验完整性
           </Button>
-          {canApply && archiveEngine(b.kind) &&
+          {canApply && supportedStorage(b) && archiveEngine(b.kind) &&
             (b.kind !== 'app_tar' || (b.package_id === nginxPackage && appScope(b.database))) && (
             <Button
               type="link"
@@ -737,11 +761,14 @@ export default function InstanceBackups() {
         </Space>
       </div>
 
+      {schedulerPaused && (
+        <Alert type="info" showIcon message="已暂停自动备份和清理，仍可手动执行" style={{ marginBottom: 12 }} />
+      )}
       <Alert
         type="warning"
         showIcon
-        message="PostgreSQL、MySQL、Redis 和 Nginx 归档保存在控制面本地，未加密，仅用于合成数据演练"
-        description="Nginx 站点须在备份和恢复期间停写，请暂停发布和外部写入。Redis 快照会增加源节点的内存和磁盘开销，请先检查余量。部署元数据仅记录部署配置，不含业务数据，仅可校验。"
+        message="新业务归档在控制面本地加密保存，历史明文保持原样。仅用于合成数据演练。"
+        description="同盘故障可能同时丢失台账和归档。请异盘另存对应台账和归档，离线托管主密钥。Nginx 备份和恢复期间须暂停发布和外部写入。Redis 快照会增加源节点的内存和磁盘开销，请先检查余量。部署元数据不含业务数据，仅可校验。"
         style={{ marginBottom: 16 }}
       />
       {activeRun && (
@@ -800,7 +827,7 @@ export default function InstanceBackups() {
                   loading={loadingBackups}
                   columns={backupColumns}
                   dataSource={backups}
-                  scroll={{ x: 1750, y: TABLE_SCROLL_Y }}
+                  scroll={{ x: 1860, y: TABLE_SCROLL_Y }}
                   pagination={{ pageSize: 20, showSizeChanger: false }}
                 />
               </div>
@@ -881,7 +908,7 @@ export default function InstanceBackups() {
             type="warning"
             showIcon
             message="固定保存到控制面数据目录下的 instance-backups，自动校验"
-            description="归档未加密。与控制面数据同盘时，磁盘故障可能导致两者同时丢失。"
+            description="新业务归档加密保存。同盘故障可能同时丢失台账和归档，请异盘另存两者，离线托管主密钥并分开保管口令。"
             style={{ marginBottom: 12 }}
           />
           <Form.Item

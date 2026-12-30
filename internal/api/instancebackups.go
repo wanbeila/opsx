@@ -95,18 +95,21 @@ type instanceBackupScheduleView struct {
 }
 
 type instanceBackupView struct {
-	ID           string `json:"id"`
-	ScheduleID   string `json:"schedule_id"`
-	Kind         string `json:"kind"`
-	DeploymentID string `json:"deployment_id"`
-	NodeID       string `json:"node_id"`
-	PackageID    string `json:"package_id"`
-	Database     string `json:"database"`
-	DestKind     string `json:"dest_kind"`
-	SizeBytes    int64  `json:"size_bytes"`
-	Path         string `json:"path"`
-	SHA256       string `json:"sha256"`
-	CreatedAt    string `json:"created_at"`
+	ID            string `json:"id"`
+	ScheduleID    string `json:"schedule_id"`
+	Kind          string `json:"kind"`
+	DeploymentID  string `json:"deployment_id"`
+	NodeID        string `json:"node_id"`
+	PackageID     string `json:"package_id"`
+	Database      string `json:"database"`
+	DestKind      string `json:"dest_kind"`
+	SizeBytes     int64  `json:"size_bytes"`
+	Path          string `json:"path"`
+	SHA256        string `json:"sha256"`
+	StorageFormat string `json:"storage_format"`
+	StoredBytes   int64  `json:"stored_bytes"`
+	StoredSHA256  string `json:"stored_sha256"`
+	CreatedAt     string `json:"created_at"`
 }
 
 func toScheduleView(s instancebackup.Schedule) instanceBackupScheduleView {
@@ -133,18 +136,21 @@ func toBackupView(b instancebackup.Backup) instanceBackupView {
 		created = b.CreatedAt.UTC().Format(time.RFC3339)
 	}
 	return instanceBackupView{
-		ID:           b.ID,
-		ScheduleID:   b.ScheduleID,
-		Kind:         b.Kind,
-		DeploymentID: b.DeploymentID,
-		NodeID:       b.NodeID,
-		PackageID:    b.PackageID,
-		Database:     b.Database,
-		DestKind:     b.DestKind,
-		SizeBytes:    b.SizeBytes,
-		Path:         b.Path,
-		SHA256:       b.SHA256,
-		CreatedAt:    created,
+		ID:            b.ID,
+		ScheduleID:    b.ScheduleID,
+		Kind:          b.Kind,
+		DeploymentID:  b.DeploymentID,
+		NodeID:        b.NodeID,
+		PackageID:     b.PackageID,
+		Database:      b.Database,
+		DestKind:      b.DestKind,
+		SizeBytes:     b.SizeBytes,
+		Path:          b.Path,
+		SHA256:        b.SHA256,
+		StorageFormat: b.StorageFormat,
+		StoredBytes:   b.StoredBytes,
+		StoredSHA256:  b.StoredSHA256,
+		CreatedAt:     created,
 	}
 }
 
@@ -187,7 +193,7 @@ func listInstanceBackupSchedulesHandler(svc *instancebackup.Service) http.Handle
 		for _, s := range rows {
 			out = append(out, toScheduleView(s))
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"schedules": out})
+		writeJSON(w, http.StatusOK, map[string]any{"schedules": out, "scheduler_paused": svc.SchedulerPaused()})
 	}
 }
 

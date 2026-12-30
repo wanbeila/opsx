@@ -2093,11 +2093,14 @@ export interface InstanceBackupView extends InstanceBackupSource {
   size_bytes: number
   path: string
   sha256: string
+  storage_format: string
+  stored_bytes: number
+  stored_sha256: string
   created_at: string
 }
 
 export function listInstanceBackupSchedules() {
-  return client.get<{ schedules: InstanceBackupScheduleView[] }>('/instance-backups/schedules')
+  return client.get<{ schedules: InstanceBackupScheduleView[], scheduler_paused: boolean }>('/instance-backups/schedules')
 }
 
 export function saveInstanceBackupSchedule(req: SaveInstanceBackupScheduleRequest) {

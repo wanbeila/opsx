@@ -61,6 +61,52 @@ func loginAdminCookie(t *testing.T, st *store.Store, h http.Handler) *http.Cooki
 	return nil
 }
 
+func TestBackupStorageView(t *testing.T) {
+	st := openTestStore(t)
+	plain, stored := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	_, err := st.DB().Exec(`INSERT INTO instance_backups
+		(id, schedule_id, path, sha256, size_bytes, created_at, kind, storage_format, stored_bytes, stored_sha256, wrapped_keyset)
+		VALUES ('new', 'daily', 'new.opsxbk', ?, 1024, 4, 'postgres_custom', 'sealed_v1', 1100, ?, 'private-marker'),
+		       ('old', 'daily', 'old.dump', ?, 1024, 3, 'postgres_custom', 'plain_v0', 0, '', ''),
+		       ('meta', 'daily', 'meta.json', ?, 12, 2, 'metadata', 'plain_v0', 0, '', ''),
+		       ('other', 'daily', 'other.dump', ?, 1024, 1, 'postgres_custom', 'future', 0, '', '')`,
+		plain, stored, plain, plain, plain)
+	require.NoError(t, err)
+	svc := instancebackup.New(st, instancebackup.Options{PauseInstanceBackups: true})
+	h := NewRouter(st, RouterOptions{InstanceBackups: svc})
+	cookie := loginAdminCookie(t, st, h)
+	get := func(suffix string, out any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/instance-backups"+suffix, nil)
+		req.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		require.NotContains(t, w.Body.String(), "keyset")
+		require.NotContains(t, w.Body.String(), "private-marker")
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), out))
+	}
+	var res struct{ Backups []map[string]any }
+	get("", &res)
+	require.Len(t, res.Backups, 4)
+	b := res.Backups[0]
+	require.Equal(t, "sealed_v1", b["storage_format"])
+	require.Equal(t, plain, b["sha256"])
+	require.EqualValues(t, 1024, b["size_bytes"])
+	require.Equal(t, stored, b["stored_sha256"])
+	require.EqualValues(t, 1100, b["stored_bytes"])
+	for _, old := range res.Backups[1:3] {
+		require.Equal(t, "plain_v0", old["storage_format"])
+		require.Equal(t, "", old["stored_sha256"])
+		require.EqualValues(t, 0, old["stored_bytes"])
+	}
+	require.Equal(t, "metadata", res.Backups[2]["kind"])
+	require.Equal(t, "future", res.Backups[3]["storage_format"])
+	var schedules map[string]any
+	get("/schedules", &schedules)
+	require.Equal(t, true, schedules["scheduler_paused"])
+}
+
 func TestInstanceBackupAPILifecycle(t *testing.T) {
 	st := openTestStore(t)
 	destDir := t.TempDir()
@@ -123,8 +169,11 @@ func TestInstanceBackupAPILifecycle(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	var listResp struct {
 		Schedules []instanceBackupScheduleView `json:"schedules"`
+		Paused    *bool                        `json:"scheduler_paused"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &listResp))
+	require.NotNil(t, listResp.Paused)
+	require.False(t, *listResp.Paused)
 	require.Len(t, listResp.Schedules, 1)
 	require.Equal(t, "sch-1", listResp.Schedules[0].ID)
 

@@ -16,18 +16,20 @@ const mysqlSchedule = { ...schedule, ...mysql, id: 'hourly-mysql', deployment: m
 const redisSchedule = { ...schedule, ...redis, id: 'hourly-redis', deployment: redisCandidate.name }
 const backup = {
   ...source, id: 'archive-1', schedule_id: 'daily', kind: 'postgres_custom', size_bytes: 4096,
-  dest_kind: 'local', path: 'archive-1.dump', sha256: 'f'.repeat(64), created_at: '2026-12-01T12:00:00Z',
+  storage_format: 'sealed_v1', stored_bytes: 4176, stored_sha256: 'b'.repeat(64),
+  dest_kind: 'local', path: 'archive-1.opsxbk', sha256: 'f'.repeat(64), created_at: '2026-12-01T12:00:00Z',
 }
 const legacy = {
   id: 'old-json', schedule_id: 'daily', kind: 'metadata', size_bytes: 12, dest_kind: 'local',
+  storage_format: 'plain_v0', stored_bytes: 0, stored_sha256: '',
   path: 'old.json', sha256: 'a'.repeat(64), created_at: backup.created_at,
 }
 const mysqlBackup = {
-  ...backup, ...mysql, id: 'archive-2', schedule_id: mysqlSchedule.id, kind: 'mysql_sql', path: 'archive-2.sql',
+  ...backup, ...mysql, id: 'archive-2', schedule_id: mysqlSchedule.id, kind: 'mysql_sql', path: 'archive-2.opsxbk',
 }
 
 const redisBackup = {
-  ...backup, ...redis, id: 'archive-3', schedule_id: redisSchedule.id, kind: 'redis_rdb', path: 'archive-3.rdb',
+  ...backup, ...redis, id: 'archive-3', schedule_id: redisSchedule.id, kind: 'redis_rdb', path: 'archive-3.opsxbk',
 }
 const redisRestoreURL = '**/instance-backups/archive-3/restore'
 const redisRunURL = '**/instance-backups/schedules/hourly-redis/run'
@@ -39,7 +41,7 @@ const appSources = ['bind', 'volume'].map(storage => ({
 }))
 const appSchedules = appSources.map(site => ({ ...schedule, ...site, id: `hourly-${site.name}`, deployment: site.name }))
 const appBackups = appSources.map((site, i) => ({
-  ...backup, ...site, id: `archive-${site.name}`, schedule_id: appSchedules[i].id, kind: 'app_tar', path: `${site.name}.tar`,
+  ...backup, ...site, id: `archive-${site.name}`, schedule_id: appSchedules[i].id, kind: 'app_tar', path: `${site.name}.opsxbk`,
 }))
 const [bindBackup, volumeBackup] = appBackups
 const appRunURL = `**/instance-backups/schedules/${bindBackup.schedule_id}/run`
@@ -58,7 +60,7 @@ test.beforeEach(async ({ page }) => {
       'auth/me': { username: 'tester', role: 'ops', scope: { groups: ['stage'], envs: ['stage'] } },
       settings: { settings: { ui_mode: 'full' } },
       'instance-backups/sources': { sources: [candidate, mysqlCandidate, redisCandidate, ...appSources] },
-      'instance-backups/schedules': { schedules: [schedule, mysqlSchedule, redisSchedule, ...appSchedules] },
+      'instance-backups/schedules': { schedules: [schedule, mysqlSchedule, redisSchedule, ...appSchedules], scheduler_paused: false },
       'instance-backups/schedules/hourly-mysql/run': { backup: mysqlBackup },
       'instance-backups/schedules/hourly-redis/run': { backup: redisBackup },
       'instance-backups': { backups: [legacy, backup, mysqlBackup, redisBackup, ...appBackups] },
@@ -112,10 +114,35 @@ async function openRestore(page: Page, id = backup.id) {
   return page.getByRole('dialog')
 }
 
+test('维护期间可手动备份，按记录区分历史明文、密文和未知格式', async ({ page }) => {
+  const notice = page.getByText('已暂停自动备份和清理，仍可手动执行')
+  await expect(page.getByRole('tab', { name: /备份计划（5）/ })).toBeVisible()
+  await expect(notice).toBeHidden()
+  const plain = { ...backup, id: 'old-pg', path: 'old.dump', storage_format: 'plain_v0', stored_bytes: 0, stored_sha256: '' }
+  const unknown = { ...backup, id: 'future-pg', path: 'future.opsxbk', storage_format: 'future' }
+  await page.route('**/instance-backups/schedules', route => route.fulfill({ json: { schedules: [schedule], scheduler_paused: true } }))
+  await page.route('**/api/v1/instance-backups', route => route.fulfill({ json: { backups: [plain, backup, unknown] } }))
+  await page.reload()
+  await expect(notice).toBeVisible()
+  await expect(page.getByRole('button', { name: '立即备份' })).toBeEnabled()
+  await page.getByRole('tab', { name: /备份记录/ }).click()
+  const row = (id: string) => page.getByRole('row').filter({ hasText: id })
+  await expect(row(plain.id)).toContainText('历史明文')
+  await expect(row(plain.id)).not.toContainText('已加密')
+  await expect(row(plain.id).getByRole('button', { name: '恢复到新库' })).toBeEnabled()
+  for (const text of ['已加密', '原文 4,096 B', '密文 4,176 B', backup.sha256.slice(0, 14), backup.stored_sha256.slice(0, 14)]) {
+    await expect(row(backup.id)).toContainText(text)
+  }
+  await expect(row(unknown.id)).toContainText('未知格式')
+  await expect(row(unknown.id).getByRole('button', { name: /恢复/ })).toHaveCount(0)
+  await expect(row(unknown.id).getByRole('button', { name: '校验完整性' })).toBeDisabled()
+})
+
 test('旧 JSON 仅校验，业务归档可查看来源、大小和校验结果', async ({ page }) => {
   await page.getByRole('tab', { name: /备份记录/ }).click()
   const legacyRow = page.getByRole('row').filter({ hasText: legacy.id })
   await expect(legacyRow).toContainText('部署元数据')
+  await expect(legacyRow).not.toContainText(/已加密|历史明文/)
   await expect(legacyRow.getByRole('button', { name: /恢复/ })).toHaveCount(0)
   await legacyRow.getByRole('button', { name: '校验完整性' }).click()
   await expect(legacyRow).toContainText('校验通过')
@@ -141,7 +168,8 @@ test('MySQL 与 PostgreSQL 同屏，按计划选择引擎并显示实际备份�
   await expect(options.filter({ hasText: candidate.name })).toContainText('PostgreSQL 16')
   await options.filter({ hasText: mysqlCandidate.name }).click()
   await expect(dialog).toContainText('InnoDB')
-  await expect(dialog).toContainText('未加密')
+  await expect(dialog).toContainText('主密钥')
+  await expect(dialog).toContainText('离线托管')
 })
 
 test('MySQL 系统库不可恢复，归档独立于当前计划，目标名最多 64 字符', async ({ page }) => {
@@ -276,7 +304,7 @@ test('三种引擎同屏，Redis 计划覆盖全部逻辑库', async ({ page }) 
     await expect(options.filter({ hasText: engine })).toHaveCount(1)
   }
   await options.filter({ hasText: 'Redis 全部逻辑库' }).click()
-  for (const hint of ['未加密', '内存', '磁盘']) await expect(dialog).toContainText(hint)
+  for (const hint of ['加密保存', '内存', '磁盘']) await expect(dialog).toContainText(hint)
 })
 
 for (const [engine, archive, runURL] of [['Redis', redisBackup, redisRunURL], ['Nginx', bindBackup, appRunURL]] as const) {
@@ -466,7 +494,7 @@ test('四类来源同屏，Nginx 计划显示两种范围、停写和容量风�
     await expect(options.filter({ hasText: label })).toHaveCount(1)
   }
   await options.filter({ hasText: '站点命名卷' }).click()
-  for (const hint of ['shared/default.conf', 'HTML', '停写', '256 MiB', '未加密', '同盘']) {
+  for (const hint of ['shared/default.conf', 'HTML', '停写', '256 MiB', '加密保存', '同盘']) {
     await expect(dialog).toContainText(hint)
   }
 })
