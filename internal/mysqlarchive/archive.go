@@ -259,10 +259,39 @@ func (v View) LocalSQL(database string) (string, error) {
 	for _, t := range v.Tables {
 		deps[t] = database == ""
 	}
+	// Parentheses after FROM or JOIN group relations. Other parentheses
+	// start expressions, where even FROM can be a function keyword (EXTRACT).
+	type clause byte
+	const (
+		expression clause = iota
+		selectList
+		fromList
+		wantTable
+	)
+	var scope clause
+	var stack []clause
 	var out strings.Builder
 	for i := 0; i < len(sql); {
 		start := i
+		relation := scope == wantTable
+		if relation && sql[i] != ' ' {
+			scope = fromList
+		}
 		switch sql[i] {
+		case '(':
+			stack = append(stack, scope)
+			scope = expression
+			if relation {
+				scope = wantTable
+			}
+			i++
+		case ')':
+			if len(stack) == 0 {
+				return "", invalid
+			}
+			scope = stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			i++
 		case '\'':
 			i++
 			for {
@@ -294,8 +323,6 @@ func (v View) LocalSQL(database string) (string, error) {
 				if !ok || !identifier.MatchString(next) {
 					return "", invalid
 				}
-				prefix := sql[max(0, start-5):start]
-				relation := strings.HasSuffix(prefix, "from ") || strings.HasSuffix(prefix, "join ") || strings.HasSuffix(prefix, "(")
 				tail := sql[i+len(next)+3:]
 				if name == database {
 					if !relation && !strings.HasPrefix(tail, ".") {
@@ -308,7 +335,7 @@ func (v View) LocalSQL(database string) (string, error) {
 					i++
 					continue
 				}
-				if strings.HasSuffix(prefix, "from ") || strings.HasSuffix(prefix, "join ") || strings.HasPrefix(tail, ".") || strings.HasPrefix(tail, "(") {
+				if relation || strings.HasPrefix(tail, ".") || strings.HasPrefix(tail, "(") {
 					return "", invalid
 				}
 				i++
@@ -324,9 +351,24 @@ func (v View) LocalSQL(database string) (string, error) {
 			if strings.HasPrefix(sql[i:], "--") || strings.HasPrefix(sql[i:], "/*") {
 				return "", invalid
 			}
-			i++
+			switch {
+			case (i == 0 || sql[i-1] == '(' || sql[i-1] == ' ') && strings.HasPrefix(sql[i:], "select "):
+				scope = selectList
+				i += len("select ")
+			case scope == selectList && strings.HasPrefix(sql[i:], " from "):
+				scope = wantTable
+				i += len(" from ")
+			case scope == fromList && strings.HasPrefix(sql[i:], " join "):
+				scope = wantTable
+				i += len(" join ")
+			default:
+				i++
+			}
 		}
 		out.WriteString(sql[start:i])
+	}
+	if len(stack) != 0 {
+		return "", invalid
 	}
 	for _, seen := range deps {
 		if !seen {

@@ -210,6 +210,31 @@ func TestMySQLViewDefinition(t *testing.T) {
 	require.Equal(t, "select "+literal+" from `items`", m.Views[0].Definition)
 }
 
+// MySQL uses the same two-part spelling for a database.table reference
+// and for alias.column when the alias is also the database name.
+func TestMySQLViewAliasMatchesDatabase(t *testing.T) {
+	const join = " from (`app`.`items` `app` join `app`.`other` `o`)"
+	view := func(expr string) (mysqlarchive.Manifest, error) {
+		sql := "select " + expr + " AS `x`" + join
+		raw := inventory + "T\tother\tInnoDB\n" + fmt.Sprintf("V\tv\tutf8mb4\tutf8mb4_bin\tNONE\t%x\nU\tv\tapp\titems\nU\tv\tapp\tother\n", sql)
+		m, _, err := parseMySQLInventory(raw, "app")
+		return m, err
+	}
+	for _, expr := range []string{
+		"abs(`app`.`items`)",
+		"cast(`app`.`items` as signed)",
+		"((`app`.`items`))",
+		"extract(day from `app`.`items`)",
+		"trim(both 'x' from (`app`.`items`))",
+	} {
+		_, err := view(expr)
+		require.Error(t, err)
+	}
+	m, err := view("abs(`o`.`items`)")
+	require.NoError(t, err)
+	require.Equal(t, "select abs(`o`.`items`) AS `x` from (`items` `app` join `other` `o`)", m.Views[0].Definition)
+}
+
 func TestMySQLTableInventory(t *testing.T) {
 	m, _, err := parseMySQLInventory(inventory+"T\tunpopulated\tInnoDB\n", "app")
 	require.NoError(t, err)
