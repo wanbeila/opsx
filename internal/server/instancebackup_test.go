@@ -456,6 +456,19 @@ func TestMySQLBackupDispatch(t *testing.T) {
 	require.ErrorContains(t, opts.RestoreNew(ctx, src, "copy1", strings.NewReader("")), "MySQL 部署参数")
 }
 
+func TestRedisBackupRejectsSQLDispatch(t *testing.T) {
+	ctx, s := t.Context(), redisBackupTestServer(t)
+	src, err := s.redisBackupSource(ctx, "d3")
+	require.NoError(t, err)
+	// Until all Redis callbacks are wired, production must never fall through to SQL.
+	opts := s.instanceBackupOptions()
+	_, err = opts.Resolve(ctx, "d3")
+	require.Error(t, err)
+	require.ErrorContains(t, opts.Dump(ctx, src, io.Discard), "不支持")
+	require.ErrorContains(t, opts.CheckDump(ctx, src, strings.NewReader("")), "不支持")
+	require.ErrorContains(t, opts.RestoreNew(ctx, src, "copy", strings.NewReader("")), "不支持")
+}
+
 func TestMySQLBackupSourceDrift(t *testing.T) {
 	for name, stmt := range map[string]string{
 		"data":     `UPDATE deployments SET "values"='{"database":"sales_1","image":"mysql:8.0.40","data_dir":"/srv/data/new"}' WHERE id='d2'`,

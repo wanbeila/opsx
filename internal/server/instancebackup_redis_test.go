@@ -17,7 +17,6 @@ package server
 import (
 	"context"
 	"io"
-	"strings"
 	"testing"
 	"time"
 
@@ -53,13 +52,7 @@ func TestRedisBackupSource(t *testing.T) {
 	_, err = s.redisBackupSource(ctx, "d1")
 	require.Error(t, err)
 
-	// Until all Redis callbacks are wired, production must never fall through to SQL.
 	opts := s.instanceBackupOptions()
-	_, err = opts.Resolve(ctx, "d3")
-	require.Error(t, err)
-	require.ErrorContains(t, opts.Dump(ctx, src, io.Discard), "不支持")
-	require.ErrorContains(t, opts.CheckDump(ctx, src, strings.NewReader("")), "不支持")
-	require.ErrorContains(t, opts.RestoreNew(ctx, src, "copy", strings.NewReader("")), "不支持")
 	opts.Resolve = s.redisBackupSource
 	svc := instancebackup.New(s.store, opts)
 	scoped := instancebackup.WithScope(ctx, func(_, node string) bool { return node != "n1" })
