@@ -147,7 +147,11 @@ func (s *Service) RunDue(ctx context.Context, now time.Time) error {
 func (s *Service) due(ctx context.Context, sch Schedule, now time.Time) (bool, error) {
 	kind := KindMetadata
 	if s.resolve != nil {
-		kind = KindPostgresCustom
+		var err error
+		kind, err = s.dataKind(sch.PackageID)
+		if err != nil {
+			return false, err
+		}
 	}
 	var latest sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `SELECT MAX(created_at) FROM instance_backups

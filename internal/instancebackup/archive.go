@@ -1,0 +1,288 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package instancebackup
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// PostgresDestination is the shared local destination accepted from the API.
+// The actual location is set by the control plane, independently of the plan.
+const PostgresDestination = "instance-backups"
+
+func validateArchiveDestination(sch Schedule) error {
+	if sch.Dest != (Dest{Kind: "local", Path: PostgresDestination}) {
+		return errors.New("数据库归档仅支持控制面本地目录 instance-backups")
+	}
+	if sch.ID == "" || unsafeScheduleID(sch.ID) || sch.Keep < 1 {
+		return errors.New("无效的数据库备份计划")
+	}
+	return nil
+}
+
+func (s *Service) openArchiveRoot() (*os.Root, error) {
+	if s.archiveRoot == "" {
+		return nil, errors.New("未配置数据库归档目录")
+	}
+	parent, err := os.OpenRoot(filepath.Dir(s.archiveRoot))
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	name := filepath.Base(s.archiveRoot)
+	if err := parent.Mkdir(name, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	fi, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.IsDir() || fi.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("归档目录必须为仅所有者可访问的独立目录")
+	}
+	return parent.OpenRoot(name)
+}
+
+func archiveExtension(kind string) string {
+	switch kind {
+	case KindPostgresCustom:
+		return ".dump"
+	case KindMySQLSQL:
+		return ".sql"
+	default:
+		return ""
+	}
+}
+
+// Never use a database-provided path directly for reads or retention.
+func (s *Service) archiveName(b Backup) (string, error) {
+	name := b.ID + archiveExtension(b.Kind)
+	id, err := uuid.Parse(b.ID)
+	if err != nil || id.String() != b.ID || !IsDataKind(b.Kind) || b.DestKind != "local" || b.Path != filepath.Join(s.archiveRoot, name) {
+		return "", errors.New("归档路径无效")
+	}
+	return name, nil
+}
+
+// runLocked requires the caller to hold the instance task through pruning.
+// During restore, protectedID is the archive about to be imported.
+func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now time.Time, protectedID string) (Backup, error) {
+	if !sch.matches(src) {
+		return Backup{}, errors.New("备份来源已变更")
+	}
+	kind, err := s.dataKind(sch.PackageID)
+	if err != nil {
+		return Backup{}, err
+	}
+	if s.dump == nil {
+		return Backup{}, errors.New("未配置数据库备份写入器")
+	}
+	if s.checkDump == nil {
+		return Backup{}, errors.New("未配置数据库归档校验器")
+	}
+	if err := validateArchiveDestination(sch); err != nil {
+		return Backup{}, err
+	}
+	if s.sameDisk != nil && s.sameDisk(s.archiveRoot) && !sch.SameDiskAck {
+		return Backup{}, ErrSameDiskAckRequired
+	}
+	root, err := s.openArchiveRoot()
+	if err != nil {
+		return Backup{}, err
+	}
+	defer root.Close()
+	id, err := uuid.NewV7()
+	if err != nil {
+		return Backup{}, err
+	}
+	name := id.String() + archiveExtension(kind)
+	tmp := name + ".part"
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return Backup{}, err
+	}
+	defer root.Remove(tmp)
+	h := sha256.New()
+	if err = s.dump(ctx, src, io.MultiWriter(f, h)); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return Backup{}, err
+	}
+	if closeErr != nil {
+		return Backup{}, closeErr
+	}
+	b := Backup{
+		ID: id.String(), ScheduleID: sch.ID, Kind: kind, DestKind: "local",
+		DeploymentID: src.DeploymentID, NodeID: src.NodeID, PackageID: src.PackageID, Database: src.Database, SourceIdentity: src.Identity,
+		Path: filepath.Join(s.archiveRoot, name), SHA256: hex.EncodeToString(h.Sum(nil)), CreatedAt: now.UTC(),
+	}
+	fi, err := root.Lstat(tmp)
+	if err != nil {
+		return Backup{}, err
+	}
+	b.SizeBytes = fi.Size()
+	check := func(in io.Reader) error { return s.checkDump(ctx, src, in) }
+	if err := verifyArchive(root, tmp, b, check); err != nil {
+		return Backup{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Backup{}, err
+	}
+	if err := root.Rename(tmp, name); err != nil {
+		return Backup{}, err
+	}
+	if err := s.insertBackup(ctx, b); err != nil {
+		_ = root.Remove(name)
+		return Backup{}, err
+	}
+	return b, s.pruneArchive(ctx, root, sch, b, protectedID)
+}
+
+// Reopen the closed file and verify the same bytes supplied to the checker.
+func verifyArchive(root *os.Root, name string, b Backup, check func(io.Reader) error) error {
+	f, err := openArchiveFile(root, name, b.SizeBytes)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return verifyArchiveFile(f, b, check)
+}
+
+func openArchiveFile(root *os.Root, name string, size int64) (*os.File, error) {
+	fi, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0077 != 0 || fi.Size() != size || size <= 0 {
+		return nil, errors.New("无效的数据库归档文件")
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !os.SameFile(fi, info) {
+		_ = f.Close()
+		return nil, errors.New("数据库归档已更换")
+	}
+	return f, nil
+}
+
+func verifyArchiveFile(f *os.File, b Backup, check func(io.Reader) error) error {
+	switch b.Kind {
+	case KindPostgresCustom:
+		if err := checkPostgresHeader(f, b.SizeBytes); err != nil {
+			return err
+		}
+	case KindMySQLSQL:
+		// Require the opening SQL comment even if the caller accidentally
+		// wired both the PostgreSQL exporter and its matching checker.
+		var prefix [2]byte
+		if _, err := f.ReadAt(prefix[:], 0); err != nil || (string(prefix[:]) != "--" && string(prefix[:]) != "/*") {
+			return errors.New("MySQL 归档格式错误")
+		}
+		if check == nil {
+			return errors.New("未配置 MySQL 归档校验器")
+		}
+	default:
+		return errors.New("未知归档格式")
+	}
+	h := sha256.New()
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	// Hash the same bytes supplied to the format checker. A checker that stops
+	// reading early cannot produce the digest of the whole archive.
+	if check != nil {
+		if err := check(io.TeeReader(f, h)); err != nil {
+			return err
+		}
+	} else if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	read, err := f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	if read != b.SizeBytes || hex.EncodeToString(h.Sum(nil)) != b.SHA256 {
+		return errors.New("备份校验失败")
+	}
+	return nil
+}
+
+func (s *Service) pruneArchive(ctx context.Context, root *os.Root, sch Schedule, current Backup, protectedID string) error {
+	list, err := s.List(ctx, sch.ID)
+	if err != nil {
+		return err
+	}
+	// Count the just-written copy even if the control-plane clock moved back.
+	list = slices.DeleteFunc(list, func(b Backup) bool {
+		return b.ID == current.ID || !current.sameSource(b)
+	})
+	for _, b := range list[:max(0, len(list)-(sch.Keep-1))] {
+		if b.ID == protectedID {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name, err := s.archiveName(b)
+		if err != nil {
+			return err
+		}
+		if err := s.pruneLocal(ctx, root, name, b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) checkKindBinding(b Backup) error {
+	kind, err := s.dataKind(b.PackageID)
+	if err != nil {
+		return err
+	}
+	if kind != b.Kind {
+		return errors.New("归档格式与软件包不匹配")
+	}
+	return nil
+}
+
+// PostgreSQL needs a remote client for full validation only at publication.
+// MySQL checks its header, manifest and trailer locally on every read.
+func (s *Service) localChecker(ctx context.Context, b Backup) func(io.Reader) error {
+	if b.Kind != KindMySQLSQL || s.checkDump == nil {
+		return nil
+	}
+	return func(in io.Reader) error {
+		if err := s.checkKindBinding(b); err != nil {
+			return err
+		}
+		src := Source{DeploymentID: b.DeploymentID, NodeID: b.NodeID, PackageID: b.PackageID, Database: b.Database, Identity: b.SourceIdentity}
+		return s.checkDump(ctx, src, in)
+	}
+}

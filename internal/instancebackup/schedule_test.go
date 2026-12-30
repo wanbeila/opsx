@@ -565,3 +565,106 @@ func TestScheduledTimeoutCleansUpAndContinues(t *testing.T) {
 	require.Equal(t, "success", logs[1].Result)
 	require.NoError(t, audit.VerifyChain(ctx, svc.st))
 }
+
+func TestArchiveKindIsolation(t *testing.T) {
+	ctx := t.Context()
+	svc, sch := postgresService(t)
+	now := time.Now().Truncate(time.Millisecond)
+	pg, err := svc.Run(ctx, sch.ID, now)
+	require.NoError(t, err)
+	metadata := pg
+	metadata.ID, metadata.Kind, metadata.Path = "legacy", KindMetadata, filepath.Join(t.TempDir(), "metadata")
+	require.NoError(t, os.WriteFile(metadata.Path, []byte("{}"), 0600))
+	require.NoError(t, svc.insertBackup(ctx, metadata))
+	previous := pg
+	previous.ID, previous.Kind, previous.Path, previous.SourceIdentity = "previous", KindMySQLSQL, filepath.Join(t.TempDir(), "previous.sql"), "previous"
+	require.NoError(t, os.WriteFile(previous.Path, []byte("previous"), 0600))
+	require.NoError(t, svc.insertBackup(ctx, previous))
+	// Change only the binding, keeping the entire pinned source identical.
+	svc.archiveKind = func(id string) (string, error) {
+		require.Equal(t, pg.PackageID, id)
+		return KindMySQLSQL, nil
+	}
+	const dump = "-- begin\nbody\n-- end\n"
+	svc.dump = func(_ context.Context, _ Source, w io.Writer) error {
+		_, err := io.WriteString(w, dump)
+		return err
+	}
+	svc.checkDump = func(_ context.Context, src Source, r io.Reader) error {
+		require.Equal(t, pg.PackageID, src.PackageID)
+		body, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		if string(body) != dump {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	}
+	require.NoError(t, svc.RunDue(ctx, now.Add(time.Second)))
+	list, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Len(t, list, 4)
+	first := list[3]
+	require.Equal(t, KindMySQLSQL, first.Kind)
+	require.Equal(t, ".sql", filepath.Ext(first.Path))
+	require.NoError(t, svc.Verify(ctx, first.ID))
+	require.NoError(t, svc.Verify(ctx, pg.ID))
+	require.NoError(t, svc.RunDue(ctx, now.Add(2*time.Second)))
+	require.FileExists(t, first.Path)
+	require.NoError(t, svc.RunDue(ctx, now.Add(time.Minute+time.Second)))
+	require.NoFileExists(t, first.Path)
+	list, err = svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Len(t, list, 4)
+	for _, saved := range []Backup{metadata, previous, pg} {
+		require.FileExists(t, saved.Path)
+		require.Contains(t, list, saved)
+	}
+
+	// A valid checksum alone cannot establish the format. The checker
+	// must also read every byte, including the trailer.
+	last := list[3]
+	bad := []byte("-- begin\nbody\n-- bad\n")
+	require.NoError(t, os.WriteFile(last.Path, bad, 0600))
+	hash := sha256.Sum256(bad)
+	_, err = svc.db.Exec("UPDATE instance_backups SET sha256=? WHERE id=?", hex.EncodeToString(hash[:]), last.ID)
+	require.NoError(t, err)
+	require.ErrorIs(t, svc.Verify(ctx, last.ID), io.ErrUnexpectedEOF)
+	svc.checkDump = func(context.Context, Source, io.Reader) error { return nil }
+	require.Error(t, svc.Verify(ctx, last.ID))
+	_, err = svc.Run(ctx, sch.ID, now.Add(2*time.Minute))
+	require.Error(t, err)
+	require.FileExists(t, last.Path)
+	svc.checkDump = nil
+	require.Error(t, svc.Verify(ctx, last.ID))
+	_, err = svc.Run(ctx, sch.ID, now.Add(3*time.Minute))
+	require.Error(t, err)
+	require.FileExists(t, last.Path)
+}
+
+func TestArchiveKindIsolationUnknownPackage(t *testing.T) {
+	svc, sch := postgresService(t)
+	for _, kind := range []string{KindMetadata, "", "unknown"} {
+		svc.archiveKind = func(string) (string, error) { return kind, nil }
+		require.Error(t, svc.SaveSchedule(t.Context(), sch, true))
+		require.Error(t, svc.RunDue(t.Context(), time.Now()))
+		_, err := svc.Run(t.Context(), sch.ID, time.Now())
+		require.Error(t, err)
+	}
+	list, err := svc.List(t.Context(), sch.ID)
+	require.NoError(t, err)
+	require.Empty(t, list)
+}
+
+func TestArchiveKindIsolationRejectsPostgresExporterForMySQL(t *testing.T) {
+	svc, sch := postgresService(t)
+	// Switching just the binding must not publish a PostgreSQL dump as SQL,
+	// even when the still-configured PostgreSQL validator accepts it.
+	svc.archiveKind = func(string) (string, error) { return KindMySQLSQL, nil }
+	_, err := svc.Run(t.Context(), sch.ID, time.Now())
+	require.Error(t, err)
+	list, err := svc.List(t.Context(), sch.ID)
+	require.NoError(t, err)
+	require.Empty(t, list)
+}

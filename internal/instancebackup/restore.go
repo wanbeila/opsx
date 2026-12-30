@@ -150,11 +150,14 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, database, approvalID,
 	if err != nil {
 		return err
 	}
-	if b.Kind != KindPostgresCustom {
+	if !IsDataKind(b.Kind) {
 		return ErrMetadataOnly
 	}
+	if err := s.checkKindBinding(b); err != nil {
+		return err
+	}
 	if s.resolve == nil || s.restoreNew == nil {
-		return errors.New("未配置 PostgreSQL 新库恢复")
+		return errors.New("未配置数据库新库恢复")
 	}
 	if err := ValidateRestoreTarget(b, database); err != nil {
 		return err
@@ -206,12 +209,12 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, database, approvalID,
 		if err != nil {
 			return err
 		}
-		file, err := openPostgresFile(root, name, b.SizeBytes)
+		file, err := openArchiveFile(root, name, b.SizeBytes)
 		if err != nil {
 			return err
 		}
 		defer file.Close()
-		if err := verifyPostgresFile(file, b.SHA256, nil); err != nil {
+		if err := verifyArchiveFile(file, b, s.localChecker(ctx, b)); err != nil {
 			return err
 		}
 		protection, err = s.runLocked(ctx, sch, src, time.Now(), b.ID)
@@ -221,7 +224,7 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, database, approvalID,
 
 		// Recheck the bytes after the potentially long dump, then stream from
 		// that same open file, even if its pathname is subsequently replaced.
-		if err := verifyPostgresFile(file, b.SHA256, nil); err != nil {
+		if err := verifyArchiveFile(file, b, s.localChecker(ctx, b)); err != nil {
 			return err
 		}
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
@@ -238,6 +241,9 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, database, approvalID,
 			return err
 		}
 		if err := s.checkRestoreApproval(ctx, b, payload, approvalID, actor); err != nil {
+			return err
+		}
+		if err := s.checkKindBinding(b); err != nil {
 			return err
 		}
 		if err := s.st.ConsumeApproval(ctx, approvalID, actor, "instance.restore", payload, time.Now()); err != nil {
@@ -259,7 +265,7 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 	if err != nil {
 		return err
 	}
-	if b.Kind == KindPostgresCustom && s.archiveRoot != "" {
+	if b.Kind == KindMySQLSQL || (b.Kind == KindPostgresCustom && s.archiveRoot != "") {
 		root, err := s.openArchiveRoot()
 		if err != nil {
 			return err
@@ -269,7 +275,7 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 		if err != nil {
 			return err
 		}
-		return verifyPostgres(root, name, b.SHA256, b.SizeBytes, nil)
+		return verifyArchive(root, name, b, s.localChecker(ctx, b))
 	}
 	data, err := readLocalArchive(b)
 	if err != nil {

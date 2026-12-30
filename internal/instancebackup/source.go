@@ -60,7 +60,28 @@ func (s *Service) resolveSource(ctx context.Context, id string) (Source, error) 
 			}
 		}
 	}
-	return s.resolve(ctx, id)
+	src, err := s.resolve(ctx, id)
+	if err != nil {
+		return Source{}, err
+	}
+	if _, err := s.dataKind(src.PackageID); err != nil {
+		return Source{}, err
+	}
+	return src, nil
+}
+
+func (s *Service) dataKind(packageID string) (string, error) {
+	if s.archiveKind == nil {
+		return KindPostgresCustom, nil
+	}
+	kind, err := s.archiveKind(packageID)
+	if err != nil {
+		return "", err
+	}
+	if !IsDataKind(kind) {
+		return "", errors.New("该软件包不支持数据库备份")
+	}
+	return kind, nil
 }
 
 // Candidate contains only the fields the operator needs to identify a source.

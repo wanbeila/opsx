@@ -174,17 +174,18 @@ func TestMigrationsIdempotent(t *testing.T) {
 	}
 }
 
-func TestLegacyMetadataMigration(t *testing.T) {
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "legacy.db"))
+func storeBeforeMigration(t *testing.T, path, before string) *Store {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
 	require.NoError(t, err)
-	defer db.Close()
+	t.Cleanup(func() { db.Close() })
 	_, err = db.Exec("CREATE TABLE schema_version (version INTEGER PRIMARY KEY)")
 	require.NoError(t, err)
 	s := &Store{db: db}
 	entries, err := migrationFS.ReadDir("migrations")
 	require.NoError(t, err)
 	for _, entry := range entries {
-		if entry.Name() >= "0039" {
+		if entry.Name() >= before {
 			break
 		}
 		version, err := strconv.Atoi(entry.Name()[:4])
@@ -193,7 +194,13 @@ func TestLegacyMetadataMigration(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, s.applyMigration(version, string(body)))
 	}
-	_, err = db.Exec(`
+	return s
+}
+
+func TestLegacyMetadataMigration(t *testing.T) {
+	s := storeBeforeMigration(t, filepath.Join(t.TempDir(), "legacy.db"), "0039")
+	db := s.db
+	_, err := db.Exec(`
 		INSERT INTO tasks(id,node_id,instance,status,created_at,updated_at)
 			VALUES ('old-task','n','pg','succeeded',123,123);
 		INSERT INTO backup_schedules(id, deployment, every_ms, keep, dest_kind, dest_path)
@@ -215,4 +222,46 @@ func TestLegacyMetadataMigration(t *testing.T) {
 	require.NoError(t, db.QueryRow(`SELECT deployment_id, node_id, package_id, database_name, source_identity FROM backup_schedules WHERE id='s1'`).
 		Scan(&deployment, &node, &pkg, &database, &identity))
 	require.Empty(t, deployment+node+pkg+database+identity)
+}
+
+func TestMySQLBackupMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "opsx.db")
+	old := storeBeforeMigration(t, path, "0042")
+	const columns = `id, schedule_id, path, sha256, created_at, kind, deployment_id, node_id,
+		package_id, database_name, dest_kind, size_bytes, source_identity`
+	const insert = "INSERT INTO instance_backups (" + columns + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+	records := [][]any{
+		{"legacy", "s", "/old/metadata", "abc", int64(1700000000123), "metadata", "", "", "", "", "", int64(0), ""},
+		{"pg", "s", "/old/pg.dump", "def", int64(1700000000456), "postgres_custom", "d", "n", "pg16", "app", "local", int64(5000000000), "original"},
+	}
+	for _, row := range records {
+		_, err := old.db.Exec(insert, row...)
+		require.NoError(t, err)
+	}
+	require.NoError(t, old.Close())
+	s, err := Open(t.Context(), path, "")
+	require.NoError(t, err)
+	defer s.Close()
+	for _, row := range records {
+		got := make([]any, len(row))
+		dest := make([]any, len(row))
+		for i := range got {
+			dest[i] = &got[i]
+		}
+		require.NoError(t, s.db.QueryRow("SELECT "+columns+" FROM instance_backups WHERE id=?", row[0]).Scan(dest...))
+		require.Equal(t, row, got)
+	}
+	_, err = s.db.Exec(insert, "mysql", "s", "/new/mysql.sql", "ghi", 1700000000789, "mysql_sql", "d", "n", "mysql8", "shop", "local", 4096, "identity")
+	require.NoError(t, err)
+	_, err = s.db.Exec(insert, "unknown", "s", "/new/unknown", "jkl", 123, "unknown", "d", "n", "pkg", "db", "local", 4096, "identity")
+	require.Error(t, err)
+	require.NoError(t, s.Close())
+	again, err := Open(t.Context(), path, "")
+	require.NoError(t, err)
+	defer again.Close()
+	var versions, count int
+	require.NoError(t, again.db.QueryRow("SELECT COUNT(*) FROM schema_version WHERE version=42").Scan(&versions))
+	require.Equal(t, 1, versions)
+	require.NoError(t, again.db.QueryRow("SELECT COUNT(*) FROM instance_backups").Scan(&count))
+	require.Equal(t, 3, count)
 }

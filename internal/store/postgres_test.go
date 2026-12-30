@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -79,6 +80,28 @@ func TestPostgresRoundTrip(t *testing.T) {
 	var versions int
 	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM schema_version`).Scan(&versions))
 	require.Greater(t, versions, 0)
+
+	const ms = int64(1700000000123)
+	for _, kind := range []string{"metadata", "postgres_custom", "mysql_sql"} {
+		id := uuid.NewString()
+		_, err := s.db.ExecContext(ctx, `INSERT INTO instance_backups (id,schedule_id,path,sha256,created_at,kind,size_bytes)
+			VALUES (?, 'round-trip', 'sample', 'abc', ?, ?, ?)`, id, ms, kind, int64(5000000000))
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			result, err := s.db.ExecContext(ctx, "DELETE FROM instance_backups WHERE id=?", id)
+			require.NoError(t, err)
+			n, err := result.RowsAffected()
+			require.NoError(t, err)
+			require.Equal(t, int64(1), n)
+		})
+		var saved string
+		var created, size int64
+		require.NoError(t, s.db.QueryRowContext(ctx,
+			"SELECT kind, created_at, size_bytes FROM instance_backups WHERE id=?", id).Scan(&saved, &created, &size))
+		require.Equal(t, kind, saved)
+		require.Equal(t, ms, created)
+		require.Equal(t, int64(5000000000), size)
+	}
 }
 
 func TestRewritePostgresSnippets(t *testing.T) {

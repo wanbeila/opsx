@@ -349,3 +349,17 @@ func TestRestoreRepointedPlanUsesOnlyArchivedSource(t *testing.T) {
 		require.True(t, b.sameSource(selected))
 	}
 }
+
+func TestArchiveKindIsolationRestore(t *testing.T) {
+	svc, b := restoreFixture(t)
+	approveRestore(t, svc, "ok", RestorePayload(b, "copy1"), time.Now())
+	svc.archiveKind = func(id string) (string, error) {
+		require.Equal(t, b.PackageID, id)
+		return KindMySQLSQL, nil
+	}
+	svc.dump = func(context.Context, Source, io.Writer) error { t.Fatal("unexpected protective backup"); return nil }
+	require.Error(t, svc.RestoreTo(t.Context(), b.ID, "copy1", "ok", "actor"))
+	rec, err := svc.st.GetApproval(t.Context(), "ok")
+	require.NoError(t, err)
+	require.Equal(t, "approved", rec.Status)
+}

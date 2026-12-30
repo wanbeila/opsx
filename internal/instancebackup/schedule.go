@@ -64,7 +64,13 @@ type Dest struct {
 const (
 	KindMetadata       = "metadata"
 	KindPostgresCustom = "postgres_custom"
+	KindMySQLSQL       = "mysql_sql"
 )
+
+// IsDataKind reports whether the archive format contains database data.
+func IsDataKind(kind string) bool {
+	return kind == KindPostgresCustom || kind == KindMySQLSQL
+}
 
 // Backup records the archive and its source at the time of capture.
 type Backup struct {
@@ -92,7 +98,11 @@ type Options struct {
 	LeaderContext func() context.Context
 	// RegisterCancel connects a local task to the task cancellation API.
 	RegisterCancel func(string, context.CancelFunc) func()
+	// ArchiveKind selects the data format for a trusted package ID. A nil
+	// selector preserves the original PostgreSQL-only resolver contract.
+	ArchiveKind func(packageID string) (string, error)
 	// CheckDump must parse the entire saved archive without executing its SQL.
+	// MySQL checks are local and must only require fields pinned in Backup.
 	CheckDump       func(context.Context, Source, io.Reader) error
 	Dump            func(context.Context, Source, io.Writer) error
 	ArchiveRoot     string
@@ -111,6 +121,7 @@ type Service struct {
 	leaderContext  func() context.Context
 	dueTimeout     time.Duration
 	registerCancel func(string, context.CancelFunc) func()
+	archiveKind    func(string) (string, error)
 	checkDump      func(context.Context, Source, io.Reader) error
 	dump           func(context.Context, Source, io.Writer) error
 	archiveRoot    string
@@ -133,6 +144,7 @@ func New(st *store.Store, opts Options) *Service {
 		dueTimeout:     time.Hour,
 		registerCancel: opts.RegisterCancel,
 		resolve:        opts.Resolve,
+		archiveKind:    opts.ArchiveKind,
 		checkDump:      opts.CheckDump,
 		dump:           opts.Dump,
 		archiveRoot:    opts.ArchiveRoot,
@@ -201,7 +213,7 @@ func (s *Service) SaveSchedule(ctx context.Context, sch Schedule, sameDiskAck bo
 	}
 	dest := sch.Dest.Path
 	if s.dump != nil {
-		if err := validatePostgresDestination(sch); err != nil {
+		if err := validateArchiveDestination(sch); err != nil {
 			return err
 		}
 		dest = s.archiveRoot
