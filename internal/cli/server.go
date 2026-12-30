@@ -79,9 +79,19 @@ func NewServerCommand() *cobra.Command {
 		Use:          "opsx",
 		Short:        "opsx 控制面",
 		SilenceUsage: true,
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Name() == "maintenance" || cmd.Name() == "version" {
+				return nil
+			}
+			if _, err := os.Lstat("/etc/opsx/maintenance.block"); err == nil || (os.Geteuid() == 0 && !errors.Is(err, os.ErrNotExist)) {
+				return errors.New("控制面维护保护中，请先通过 scripts/deploy.sh HOST --status 核对任务")
+			}
+			return nil
+		},
 	}
 	root.AddCommand(
 		newServerRunCommand(),
+		newMaintenanceCommand(),
 		newServerInstallCommand(),
 		newServerUninstallCommand(),
 		newBackupCommand(),
@@ -591,11 +601,13 @@ func newServerRunCommand() *cobra.Command {
 				fmt.Fprintf(cmd.OutOrStdout(), "Agent 专用接入端口已启动，监听 %s（仅开放 Agent 协议与制品下载，不暴露管理台）\n", aa)
 			}
 
-			// First startup: the users table is empty, so print the
-			// one-time initialization token and point the operator at
-			// the /init wizard to set the admin password.
+			// Keep the interactive demo flow, but never put a token in journald.
 			if token := srv.InitToken(); token != "" && len(advertise) > 0 {
-				fmt.Fprintf(cmd.OutOrStdout(), "Initialization token: %s\n", token)
+				if os.Getenv("INVOCATION_ID") != "" || os.Getenv("JOURNAL_STREAM") != "" {
+					fmt.Fprintf(cmd.OutOrStdout(), "请在可信终端生成初始化令牌：opsx init-token --data-dir %q\n", dataDir)
+				} else {
+					fmt.Fprintf(cmd.OutOrStdout(), "Initialization token: %s\n", token)
+				}
 				fmt.Fprintf(cmd.OutOrStdout(), "请访问 https://%s/init 完成初始化（设置管理员密码）\n", advertise[0])
 			}
 
@@ -738,6 +750,9 @@ func newInitTokenCommand() *cobra.Command {
 		Use:   "init-token",
 		Short: "生成一次性初始化令牌",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := verifyManagedInit(cmd.Context(), dataDir); err != nil {
+				return err
+			}
 			st, err := openStore(dataDir)
 			if err != nil {
 				return err

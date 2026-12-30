@@ -264,3 +264,40 @@ func TestBackupRequiresOptions(t *testing.T) {
 	_, err = Create(BackupOptions{DataDir: t.TempDir()})
 	require.Error(t, err)
 }
+
+func TestStrictBackupRequiresSnapshotArtifacts(t *testing.T) {
+	data, st := setupDataDir(t)
+	opts := BackupOptions{DataDir: data, OutputDir: t.TempDir(), Strict: true}
+	_, err := Create(opts)
+	require.NoError(t, err, "empty artifact store")
+
+	content := []byte("good")
+	sha := fmt.Sprintf("%x", sha256.Sum256(content))
+	_, err = st.DB().Exec("INSERT INTO artifacts(sha256, size, created_at) VALUES(?,4,0)", sha)
+	require.NoError(t, err)
+	// Model deletion between VACUUM and the walk: a valid archive manifest
+	// and an empty live DB must not override what is in the archived DB.
+	path, err := Create(BackupOptions{DataDir: data, OutputDir: t.TempDir()})
+	require.NoError(t, err)
+	_, err = st.DB().Exec("DELETE FROM artifacts")
+	require.NoError(t, err)
+	require.ErrorIs(t, verifyUpgradeArchive(path), ErrBackupTampered)
+
+	_, err = st.DB().Exec("INSERT INTO artifacts(sha256, size, created_at) VALUES(?,4,0)", sha)
+	require.NoError(t, err)
+	_, err = Create(opts)
+	require.ErrorIs(t, err, ErrBackupTampered)
+	blob := filepath.Join(data, "artifacts", sha)
+	require.NoError(t, os.Mkdir(filepath.Dir(blob), 0700))
+	require.NoError(t, os.WriteFile(blob, []byte("evil"), 0600))
+	_, err = Create(opts)
+	require.ErrorIs(t, err, ErrBackupTampered, "same size but different content")
+	require.NoError(t, os.WriteFile(blob, content, 0600))
+	_, err = Create(opts)
+	require.NoError(t, err)
+
+	if err := os.Symlink(blob, filepath.Join(data, "artifacts", "link")); err == nil {
+		_, err = Create(opts)
+		require.ErrorContains(t, err, "non-regular")
+	}
+}

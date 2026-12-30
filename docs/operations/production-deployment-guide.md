@@ -71,32 +71,57 @@ sudo systemctl status opsx --no-pager
 
 ### 3.3 初始化与主密钥离线托管
 
-1. 查看初始化令牌：`sudo journalctl -u opsx | grep "Initialization token"`。
-2. 浏览器访问 `https://<advertise>/init` 设置管理员密码并开启 TOTP 二次验证。
-3. **立即离线备份主密钥**：
+1. 核对 SSH 主机身份、服务进程、数据目录及 HTTPS 就绪状态，在受控终端执行下方命令。systemd 日志只提示生成方法。再次签发或初始化前重启会使旧令牌失效。
+2. 核对服务证书指纹后访问 `https://<advertise>/init`，设置管理员密码并开启 TOTP。已初始化的站点拒绝签发新令牌。
+3. 使用服务实际的文件主密钥路径，选择未占用的输出文件，交互输入口令。把托管文件与口令分开离线保管。
 
 ```bash
-sudo chmod 0600 /etc/opsx/server/master.key
-# 使用口令加密导出主密钥用于离线保管：
-sudo /opt/opsx/bin/opsx key export --master-key-file /etc/opsx/server/master.key --out master-key-custody.enc
+sudo env -u OPSX_MASTER_KEY -u OPSX_META_DSN /opt/opsx/bin/opsx init-token --data-dir /var/lib/opsx/server
+# 管理员初始化完成后
+sudo env -u OPSX_MASTER_KEY /opt/opsx/bin/opsx key-export \
+  --master-key-file /etc/opsx/server/master.key --output /root/opsx-master-key-custody.enc
 ```
+
+在隔离环境使用 `opsx key-import --input ./opsx-master-key-custody.enc --master-key-file ./isolated/master.key` 验证托管口令。配合站点备份副本核对 CA 私钥可解密且与证书匹配。不要覆盖在线密钥。环境密钥站点沿用原托管流程。
 
 ---
 
 ## 4. 控制面升级 SOP
 
-1. 在控制台「系统设置 → 控制面备份」执行一次手动备份（并记下备份路径），或执行 `opsx backup create`。
-2. 校验备份包与审计哈希链（`POST /api/v1/audit/verify`）。
-3. 替换二进制并平滑重启：
+### 4.1 从 Mac 部署单机开发站点
+
+本地需 Git、OpenSSH、Bash、Go（版本见 `go.mod`）、Node.js 20+、npm、make 和 shasum，能取得锁文件指定的依赖。目标机需 Linux amd64、arm64 或 loong64、systemd（含 `systemd-run` 和 `busctl`）、GNU coreutils、`/usr/bin/python3`（建议 3.10+，含 sqlite3 和 ssl）。使用 root 或可交互 sudo 的管理账号。先核对 SSH 主机指纹，沿用原有密钥和跳板配置。目标机无需下载软件包。
 
 ```bash
-sudo install -m 0755 ./opsx-linux-amd64 /opt/opsx/bin/opsx.new
-sudo mv -f /opt/opsx/bin/opsx.new /opt/opsx/bin/opsx
-sudo systemctl restart opsx
-curl -k https://127.0.0.1:8443/readyz
+./scripts/deploy.sh opsx-test --check
+./scripts/deploy.sh opsx-test
+./scripts/deploy.sh user@host -p 2222 --listen 10.0.0.10:8443 --advertise 10.0.0.10:8443
+./scripts/deploy.sh opsx-test --status
+./scripts/deploy.sh opsx-test --status TASK_ID
 ```
 
-4. 检查新版本与状态：`/opt/opsx/bin/opsx version` 及 `systemctl status opsx`。
+- 首装默认监听并通告 `127.0.0.1:8443`。用 `ssh -L 127.0.0.1:18443:127.0.0.1:8443 opsx-test` 建立隧道，按 §3.3 签发令牌，浏览器打开 `https://127.0.0.1:18443/init`。远端 Agent 直连需要在首装时显式指定可达的 IPv4 监听地址和通告地址。脚本不开放防火墙。
+- 更新保留已安装的 unit、环境文件、启用状态、证书和数据路径。只接管来源可确认且管理员已初始化的标准手工开发站点，需独立核实原 CA 指纹。额外启动参数、环境密钥、外置库、主备、正式渠道或无法确定的状态会中止。手工变更程序会使渠道记录失配。
+- `--check` 只读，展示目标主机、站点、当前版本和 Git 顺序。正式执行取启动时的本地 HEAD，忽略工作区改动，不执行 pull。构建后再校验架构、传输摘要、主密钥和 Agent 兼容性。已知回退或不兼容会中止，未知来源顺序和未知节点版本须另行核实。同一制品且服务健康时 PID 不变。
+- 先安排维护窗口、暂停写操作。通过控制台或 `GET /api/v1/ssh-tunnels` 核对反向隧道、绑定端口、转发目标、跳板路径、主机指纹和凭据来源。缺少重建手段时取消。程序不会保存凭据或重建隧道。此处的反向隧道与浏览器访问所用的 SSH 本地转发相互独立。
+- 确认后由独立 systemd 单元持锁执行。升级会在隔离副本演练迁移，核对备份清单和快照中的制品，设置启动保护后短暂停服，原子替换程序。验收要求相同 PID 间隔至少 5 秒两次通过证书、HTTPS、站点和数据库版本检查。任务启动后断线可用 `--status` 查询，无需重新部署。
+- `/var/lib/opsx/maintenance/<任务号>/` 保存受限的任务记录、旧程序和升级备份。归档包含 SQLite 快照、时序和制品。配置、主密钥、实例备份与业务数据库另行保管。各目录的采集时间不同，恢复可能丢失快照后的变更。按空间和保留策略管理历史副本，保留渠道记录、最新任务和未结案任务的全部材料。
+
+### 4.2 中断与恢复
+
+```bash
+./scripts/deploy.sh opsx-test --status TASK_ID
+./scripts/deploy.sh opsx-test --reconcile TASK_ID
+./scripts/deploy.sh opsx-test --repair TASK_ID
+```
+
+三条命令按现场情况分别使用。先核对任务阶段、执行单元、保护标记、运行进程与磁盘摘要。执行单元仍活动时等待原任务结束。若显示 `nodes_pending`，控制面已就绪，按原端口重建依赖隧道并核对节点回连，再用 `--reconcile` 复核结案。该命令不启动服务，也不更换程序。
+
+备份失败会保留运行中的旧服务。仅当原执行者在写入替换意图前能复核原始状态时，才会尝试重启旧程序。替换后数据库可能已经迁移，禁止盲目换回旧程序。确认是程序切换故障、现场身份和故障程序与记录相符时，使用包含故障提交的后续修复提交执行 `--repair`。同一任务保留原备份和新尝试的副本。缺库、保护不完整、首装残留或无法证明现场状态时，保全现场，转人工核查。不得直接删除 `/etc/opsx/maintenance.block`、伪造渠道记录或用通用恢复命令绕过授权。
+
+### 4.3 正式站点
+
+SSH 开发构建不用于正式站点。正式交付继续依照已批准的版本、制品来源和变更窗口执行人工升级。先按 §5.1 备份并校验，保存旧程序、配置和托管材料，停服后原子替换已验证的同架构程序。启动后核对进程、HTTPS 就绪状态、站点 CA、数据目录、审计链及节点回连。当前没有后台升级、签名在线渠道或升级备份一键恢复。
 
 ---
 
@@ -107,22 +132,27 @@ curl -k https://127.0.0.1:8443/readyz
 - 控制面支持在 Web「系统设置 → 控制面备份」手动触发或开启每日定时备份；归档内包含一致性 SQLite 快照（`VACUUM INTO`）、`tsdb/`、`artifacts/` 以及带每文件 SHA-256 的 `manifest.json`（**不含 `master.key`**）。
 - **外置 PostgreSQL 模式（`OPSX_META_DSN`）**：请使用 `pg_dump` 备份元数据数据库，并同步备份 `/var/lib/opsx/server/artifacts/` 与 `/etc/opsx/server/master.key`。
 
-### 5.2 恢复演练与正式恢复
 
 ```bash
-# 1. 停止控制面（避免并发写入）
-sudo systemctl stop opsx
-
-# 2. 执行恢复（内部先同盘暂存校验再原子切换，不会中途损毁线上文件）
-sudo /opt/opsx/bin/opsx backup restore \
-  --archive /var/lib/opsx/server/backups/opsx-backup-YYYYMMDD-HHmmss.tar.gz \
-  --data-dir /var/lib/opsx/server \
-  --master-key-file /etc/opsx/server/master.key
-
-# 3. 启动并校验就绪与审计链
-sudo systemctl start opsx
-curl -k https://127.0.0.1:8443/readyz
+sudo /opt/opsx/bin/opsx backup --data-dir /var/lib/opsx/server --output-dir /var/lib/opsx/server/backups
 ```
+
+### 5.2 常规备份演练与恢复
+
+下例仅用于普通 SQLite 备份。替换示例文件名和审批 ID。先核对归档来源、完整摘要、站点、匹配的主密钥和维护窗口，演练使用独立空目录。正式恢复会覆盖数据，先留存现场副本，按策略取得 `backup.restore` 审批。失败时停止操作并核对现场。
+
+```bash
+archive=/var/lib/opsx/server/backups/opsx-backup-YYYYMMDD-HHmmss.tar.gz
+sudo /opt/opsx/bin/opsx restore --drill --backup-file "$archive" \
+  --data-dir /var/lib/opsx/isolated-drill --live-data-dir /var/lib/opsx/server
+
+# 经审批后单独执行正式恢复
+sudo systemctl stop opsx
+sudo /opt/opsx/bin/opsx restore --backup-file "$archive" --data-dir /var/lib/opsx/server \
+  --approval APPROVAL_ID && sudo systemctl start opsx
+```
+
+启动后使用受信证书校验 `/readyz`、站点 CA 和审计链。通用恢复仅按备份文件名匹配批准，不具备升级任务和摘要绑定能力，不能用它自动回退升级。
 
 ### 5.3 PostgreSQL 16 实例备份与新库恢复（仅限合成数据演练）
 

@@ -1,9 +1,9 @@
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.1.0-dev)
+VERSION ?= $(shell git describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null)
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
 PKG_VER := github.com/suaniao-tech/opsx/internal/version
-LDFLAGS := -s -w -X $(PKG_VER).Version=$(VERSION) -X $(PKG_VER).Commit=$(COMMIT) -X $(PKG_VER).BuildDate=$(DATE)
+LDFLAGS := -s -w -X $(PKG_VER).Version=$$normalized -X $(PKG_VER).Commit=$(COMMIT) -X $(PKG_VER).BuildDate=$(DATE)
 
 .PHONY: ui test vet build release clean
 
@@ -20,7 +20,8 @@ test: vet
 	cd web && npx tsc --noEmit
 
 build:
-	CGO_ENABLED=0 go build -buildvcs=false -ldflags "$(LDFLAGS)" -o bin/opsx ./cmd/opsx
+	normalized=$$(go run ./scripts/build-version "$(VERSION)") && \
+	CGO_ENABLED=0 go build -buildvcs=false -ldflags "$(LDFLAGS)" -o bin/opsx ./cmd/opsx && \
 	CGO_ENABLED=0 go build -buildvcs=false -ldflags "$(LDFLAGS)" -o bin/opsx-agent ./cmd/opsx-agent
 
 release: ui

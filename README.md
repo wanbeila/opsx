@@ -29,7 +29,19 @@ make build
 make release VERSION=v0.1.0
 ```
 
-### 2. Linux 控制面安装（systemd）
+### 2. 通过 SSH 安装或更新开发站点
+
+在仓库根目录执行。将 `opsx-test` 换成已核验的 SSH 主机别名。
+
+```bash
+./scripts/deploy.sh opsx-test --check   # 只读预检
+./scripts/deploy.sh opsx-test           # 确认后部署本地 HEAD
+./scripts/deploy.sh opsx-test --status  # 查询上次任务
+```
+
+适用于单机 Linux、systemd、内置 SQLite 和文件主密钥。服务器需已有 Python 3、SQLite 和 TLS 标准库。默认首装只监听 `127.0.0.1:8443`。脚本重建前端并交叉编译控制面，升级前备份，目标制品相同且健康时跳过重启。不会定时拉取代码、更新 Agent 或替换正式渠道程序。[适用条件、首次访问和故障处理](docs/operations/production-deployment-guide.md#4-控制面升级-sop)。
+
+### 3. Linux 控制面手工安装（systemd）
 
 ```bash
 # 安装二进制、生成 /etc/opsx/server/server.env 与 /etc/systemd/system/opsx.service
@@ -43,9 +55,9 @@ sudo systemctl start opsx
 sudo journalctl -u opsx -n 50 --no-pager
 ```
 
-首次启动日志会输出一次性初始化令牌（`Initialization token`），访问 `https://<advertise>/init` 完成管理员初始化。
+服务就绪后，在已核验的 SSH 终端执行 `sudo /opt/opsx/bin/opsx init-token --data-dir /var/lib/opsx/server`，访问 `https://<advertise>/init` 完成管理员初始化。systemd 日志只显示操作提示。
 
-### 3. 前台直接启动（测试 / 演示）
+### 4. 前台直接启动（测试 / 演示）
 
 ```bash
 ./opsx server \
