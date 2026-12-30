@@ -15,6 +15,7 @@
 package instancebackup
 
 import (
+	"context"
 	"errors"
 	"io"
 )
@@ -25,6 +26,29 @@ const RedisDatabase = "all"
 const redisHeader = "REDIS0012"
 
 var errRedisFormat = errors.New("Redis RDB 归档格式错误")
+
+// CheckRedisRDBContext stops a local scan between reads on cancellation.
+// Keep the context error even if a partial header looks like an invalid RDB.
+func CheckRedisRDBContext(ctx context.Context, in io.Reader) error {
+	err := CheckRedisRDB(redisScanReader{ctx, in})
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+// Expose only Read, so io.Copy cannot bypass cancellation through WriteTo.
+type redisScanReader struct {
+	ctx context.Context
+	in  io.Reader
+}
+
+func (r redisScanReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.in.Read(p)
+}
 
 // CheckRedisRDB checks only the Redis 7.4 envelope. The source runs the
 // native checker, and the archive ledger binds the complete stream by SHA-256.

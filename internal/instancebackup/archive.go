@@ -292,7 +292,7 @@ func (s *Service) localChecker(ctx context.Context, b Backup) func(io.Reader) er
 			return err
 		}
 		if b.Kind == KindRedisRDB {
-			return CheckRedisRDB(in)
+			return CheckRedisRDBContext(ctx, in)
 		}
 		src := Source{DeploymentID: b.DeploymentID, NodeID: b.NodeID, PackageID: b.PackageID, Database: b.Database, Identity: b.SourceIdentity}
 		return s.checkDump(ctx, src, in)

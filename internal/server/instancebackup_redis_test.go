@@ -195,3 +195,23 @@ func TestRedisBackupDispatch(t *testing.T) {
 	b := instancebackup.Backup{Kind: instancebackup.KindRedisRDB, PackageID: src.PackageID, Database: src.Database}
 	require.ErrorContains(t, opts.RestoreRedis(ctx, src, b, "copy", strings.NewReader("")), "Redis 托管密码")
 }
+
+type cancelRedisCheck func()
+
+func (cancel cancelRedisCheck) Write(p []byte) (int, error) {
+	cancel()
+	return len(p), nil
+}
+
+func TestRedisDumpScanCancellation(t *testing.T) {
+	s := redisBackupTestServer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	src, err := s.resolveBackupSource(ctx, "d3")
+	require.NoError(t, err)
+	body := io.TeeReader(strings.NewReader("body"), cancelRedisCheck(cancel))
+	tail := strings.NewReader("\xff12345678")
+	err = s.checkBackupDump(ctx, src, io.MultiReader(strings.NewReader("REDIS0012"), body, tail))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 9, tail.Len())
+}

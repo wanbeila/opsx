@@ -612,3 +612,73 @@ func TestRedisTaskDeadline(t *testing.T) {
 		})
 	}
 }
+
+type cancelRedisScan func()
+
+func (cancel cancelRedisScan) Write(p []byte) (int, error) {
+	cancel()
+	return len(p), nil
+}
+
+func TestRedisLocalScanCancellationReleasesLock(t *testing.T) {
+	svc, b := restoreFixtureFor(t, KindRedisRDB)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	src, err := svc.resolveSource(ctx, b.DeploymentID)
+	require.NoError(t, err)
+	tail := strings.NewReader(testRDB[12:])
+	err = svc.withInstanceTask(ctx, src, func(work context.Context) error {
+		body := io.TeeReader(strings.NewReader(testRDB[9:12]), cancelRedisScan(cancel))
+		err := svc.localChecker(work, b)(io.MultiReader(strings.NewReader(testRDB[:9]), body, tail))
+		require.ErrorIs(t, err, context.Canceled)
+		return err
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, len(testRDB)-12, tail.Len())
+	tasks, err := svc.st.ActiveTasksByNode(t.Context(), src.NodeID)
+	require.NoError(t, err)
+	require.Empty(t, tasks)
+}
+
+func TestRedisRestoreFinalizationFailure(t *testing.T) {
+	for _, phase := range []string{"task", "audit", "cancel"} {
+		t.Run(phase, func(t *testing.T) {
+			svc, b := restoreFixtureFor(t, KindRedisRDB)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			approveRestore(t, svc, "ok", RestorePayload(b, "drill-01"), time.Now())
+			svc.restoreRedis = func(_ context.Context, _ Source, _ Backup, _ string, r io.Reader) error {
+				require.NoError(t, CheckRedisRDB(r))
+				var err error
+				switch phase {
+				case "task":
+					_, err = svc.db.Exec(`CREATE TRIGGER fail_task BEFORE UPDATE OF status ON tasks
+						BEGIN SELECT RAISE(FAIL, 'task write'); END`)
+				case "audit":
+					_, err = svc.db.Exec(`CREATE TRIGGER fail_audit BEFORE INSERT ON audit_logs WHEN NEW.action='instance.restore'
+						BEGIN SELECT RAISE(FAIL, 'audit write'); END`)
+				case "cancel":
+					cancel()
+				}
+				require.NoError(t, err)
+				return nil
+			}
+			err := svc.RestoreTo(ctx, b.ID, "drill-01", "ok", "actor")
+			require.ErrorContains(t, err, "Redis 隔离恢复已完成")
+			require.ErrorContains(t, err, "opsx-redis-restore-drill-01")
+			require.ErrorContains(t, err, "/var/lib/opsx-redis-restores/drill-01")
+			if phase == "cancel" {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.ErrorContains(t, err, phase+" write")
+			}
+			if phase != "audit" {
+				logs, err := audit.ListAction(t.Context(), svc.st, "instance.restore", time.Time{})
+				require.NoError(t, err)
+				require.Len(t, logs, 1)
+				require.Equal(t, "failed", logs[0].Result)
+				require.Contains(t, logs[0].Params, "/var/lib/opsx-redis-restores/drill-01")
+			}
+		})
+	}
+}

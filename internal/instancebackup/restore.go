@@ -204,6 +204,17 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 	}
 	payload := RestorePayload(b, target)
 	var protection Backup
+	var redisStarted, redisVerified bool
+	withRedisHint := func(failure error) error {
+		if !redisStarted {
+			return failure
+		}
+		status := "Redis 恢复失败"
+		if redisVerified {
+			status = "Redis 隔离恢复已完成，但任务收尾失败"
+		}
+		return fmt.Errorf("%s，请人工核查容器 %s 和目录 /var/lib/opsx-redis-restores/%s，%w", status, RedisRestoreContainer(target), target, failure)
+	}
 	logRestore := func(action, result string, failure error) error {
 		params := map[string]string{
 			"backup_id": b.ID, "deployment_id": b.DeploymentID, "node_id": b.NodeID,
@@ -216,7 +227,7 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 			params["target_database"] = target
 		}
 		if failure != nil {
-			params["reason"] = failure.Error()
+			params["reason"] = withRedisHint(failure).Error()
 		}
 		data, _ := json.Marshal(params)
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -230,6 +241,9 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 		}
 		if auditErr := logRestore("instance.restore", result, err); auditErr != nil {
 			err = errors.Join(err, auditErr)
+		}
+		if err != nil {
+			err = withRedisHint(err)
 		}
 	}()
 
@@ -303,15 +317,16 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if err := s.restoreRedis(ctx, src, b, target, in); err != nil {
-					return err
-				}
-				return ctx.Err()
+				redisStarted = true
+				return s.restoreRedis(ctx, src, b, target, in)
 			})
 			if err != nil {
-				return fmt.Errorf("Redis 恢复失败，请人工核查容器 %s 和目录 /var/lib/opsx-redis-restores/%s 是否残留，%w", RedisRestoreContainer(target), target, err)
+				return err
 			}
-			return nil
+			// Both the remote checks and the actual stream matched. A later
+			// cancellation or bookkeeping error does not undo that import.
+			redisVerified = true
+			return ctx.Err()
 		}
 		if b.Kind == KindMySQLSQL {
 			// A complete SQL statement can be followed by a premature EOF

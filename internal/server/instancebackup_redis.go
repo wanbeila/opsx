@@ -157,10 +157,13 @@ func (s *Server) checkRedisDump(ctx context.Context, src instancebackup.Source, 
 	if src.PackageID != builtin.RedisPackageID || src.Database != instancebackup.RedisDatabase {
 		return errors.New("Redis 归档来源无效")
 	}
-	if err := instancebackup.CheckRedisRDB(in); err != nil {
+	if err := instancebackup.CheckRedisRDBContext(ctx, in); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return errors.New("Redis RDB 归档校验失败")
 	}
-	return ctx.Err()
+	return nil
 }
 
 func (s *Server) restoreRedis(ctx context.Context, src instancebackup.Source, b instancebackup.Backup, target string, in io.Reader) error {
