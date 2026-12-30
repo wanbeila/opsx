@@ -119,3 +119,12 @@ func (s *Store) DeleteSetting(ctx context.Context, name string) error {
 	}
 	return nil
 }
+
+// ClearDeploymentPassword invalidates the old binding after a passwordless
+// redeploy. A replaced deployment must never lose its credential.
+func (s *Store) ClearDeploymentPassword(ctx context.Context, deploymentID, packageID string) error {
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM secrets WHERE name = ? AND EXISTS (SELECT 1 FROM deployments WHERE id = ? AND package_id = ?)`,
+		"dep:"+deploymentID+":password", deploymentID, packageID)
+	return err
+}

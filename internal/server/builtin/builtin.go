@@ -255,3 +255,11 @@ func registerOne(ctx context.Context, st *store.Store, manifest, lock []byte) er
 	}
 	return nil
 }
+
+// IsRedisPackage excludes local overrides before trusting the embedded Redis
+// Compose contract with a deployment-scoped credential. Offline locks may vary.
+func IsRedisPackage(rec store.PackageRecord) bool {
+	return rec.ID == RedisPackageID && rec.Trust == TrustBuiltin && rec.SignerKeyID == TrustBuiltin &&
+		rec.Name == "redis" && rec.Version == "7.4.2" && rec.Revision == 1 &&
+		bytes.Equal(rec.Manifest, redisYAML) && len(rec.Templates) == 0
+}

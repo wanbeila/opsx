@@ -480,3 +480,7 @@ func testBackupRegistration(t *testing.T, id, engine, version string) {
 		})
 	}
 }
+
+func TestRedisBackupRegistration(t *testing.T) {
+	testBackupRegistration(t, RedisPackageID, "redis", "7.4.2")
+}

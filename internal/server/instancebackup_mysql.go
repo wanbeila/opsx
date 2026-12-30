@@ -73,15 +73,19 @@ func (s *Server) dumpBackup(ctx context.Context, src instancebackup.Source, out 
 	if err != nil {
 		return err
 	}
-	if kind == instancebackup.KindPostgresCustom {
+	switch kind {
+	case instancebackup.KindPostgresCustom:
 		return s.dumpPostgres(ctx, src, out)
+	case instancebackup.KindMySQLSQL:
+		client, err := s.dialMySQL(ctx, src)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		return client.DumpMySQL(ctx, src.ReleaseDir, src.DataDir, src.Database, out)
+	default:
+		return errors.New("不支持此备份格式")
 	}
-	client, err := s.dialMySQL(ctx, src)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-	return client.DumpMySQL(ctx, src.ReleaseDir, src.DataDir, src.Database, out)
 }
 
 func (s *Server) checkBackupDump(ctx context.Context, src instancebackup.Source, in io.Reader) error {
@@ -89,13 +93,17 @@ func (s *Server) checkBackupDump(ctx context.Context, src instancebackup.Source,
 	if err != nil {
 		return err
 	}
-	if kind == instancebackup.KindPostgresCustom {
+	switch kind {
+	case instancebackup.KindPostgresCustom:
 		return s.checkPostgresDump(ctx, src, in)
+	case instancebackup.KindMySQLSQL:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return instancebackup.CheckMySQLDumpFor(in, src.Database)
+	default:
+		return errors.New("不支持此备份格式")
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return instancebackup.CheckMySQLDumpFor(in, src.Database)
 }
 
 func (s *Server) restoreBackup(ctx context.Context, src instancebackup.Source, target string, in io.Reader) error {
@@ -103,13 +111,17 @@ func (s *Server) restoreBackup(ctx context.Context, src instancebackup.Source, t
 	if err != nil {
 		return err
 	}
-	if kind == instancebackup.KindPostgresCustom {
+	switch kind {
+	case instancebackup.KindPostgresCustom:
 		return s.restorePostgres(ctx, src, target, in)
+	case instancebackup.KindMySQLSQL:
+		client, err := s.dialMySQL(ctx, src)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		return client.RestoreMySQL(ctx, src.ReleaseDir, src.DataDir, src.Database, target, in)
+	default:
+		return errors.New("不支持此备份格式")
 	}
-	client, err := s.dialMySQL(ctx, src)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-	return client.RestoreMySQL(ctx, src.ReleaseDir, src.DataDir, src.Database, target, in)
 }

@@ -125,6 +125,8 @@ func backupEngineFor(packageID string) (backupEngine, error) {
 		return backupEngine{"postgres", instancebackup.KindPostgresCustom, validatePostgresBackup}, nil
 	case builtin.MySQLPackageID:
 		return backupEngine{"mysql", instancebackup.KindMySQLSQL, validateMySQLBackup}, nil
+	case builtin.RedisPackageID:
+		return backupEngine{"redis", instancebackup.KindRedisRDB, validateRedisBackup}, nil
 	default:
 		return backupEngine{}, errors.New("该软件包不支持数据库备份")
 	}
@@ -146,6 +148,16 @@ func (s *Server) resolveBackupSource(ctx context.Context, id string) (instanceba
 	if err != nil {
 		return zero, err
 	}
+	// Keep Redis unavailable to production schedules until its dump and
+	// isolated restore callbacks are both installed.
+	if dep.PackageID == builtin.RedisPackageID {
+		return zero, errors.New("暂不支持 Redis 实例备份")
+	}
+	return s.managedBackupSource(ctx, dep)
+}
+
+func (s *Server) managedBackupSource(ctx context.Context, dep store.DeploymentRecord) (instancebackup.Source, error) {
+	var zero instancebackup.Source
 	engine, err := backupEngineFor(dep.PackageID)
 	if err != nil {
 		return zero, err
@@ -153,7 +165,7 @@ func (s *Server) resolveBackupSource(ctx context.Context, id string) (instanceba
 	if dep.Runtime != "compose" {
 		return zero, errors.New("仅支持内置数据库的 Compose 实例")
 	}
-	nodes, err := s.store.ListDeploymentNodes(ctx, id)
+	nodes, err := s.store.ListDeploymentNodes(ctx, dep.ID)
 	if err != nil {
 		return zero, err
 	}
@@ -197,6 +209,18 @@ func (s *Server) resolveBackupSource(ctx context.Context, id string) (instanceba
 	}
 	if err := engine.validate(values.Database, values.Image); err != nil {
 		return zero, err
+	}
+	if dep.PackageID == builtin.RedisPackageID {
+		if !builtin.IsRedisPackage(rec) {
+			return zero, errors.New("仅支持原始内置 Redis 包")
+		}
+		if err := s.checkRedisRegistry(ctx, values.Image); err != nil {
+			return zero, err
+		}
+		if err := s.requireRedisPasswordBinding(ctx, dep.ID); err != nil {
+			return zero, err
+		}
+		values.Database = instancebackup.RedisDatabase
 	}
 	if !path.IsAbs(values.DataDir) || path.Clean(values.DataDir) != values.DataDir || values.DataDir == "/" || strings.ContainsAny(values.DataDir, ":\r\n\x00") {
 		return zero, errors.New("部署缺少有效的数据目录")

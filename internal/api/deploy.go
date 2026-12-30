@@ -41,6 +41,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
+	"github.com/suaniao-tech/opsx/internal/sitesecret"
 	"github.com/suaniao-tech/opsx/internal/sshdeploy"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
@@ -191,6 +192,8 @@ type deployPackage struct {
 	lock      *pkgformat.Lock
 	templates map[string]string
 	preflight []pkgformat.PreflightItem
+
+	redisSecrets *sitesecret.Service
 }
 
 // deployHandler serves POST /api/v1/packages/deploy: it reads the package
@@ -287,6 +290,9 @@ func deployHandler(svc *task.Service, st *store.Store, arts *artifact.Service, k
 				continue
 			}
 			if tgt.node.AccessMode == store.AccessModeSSH {
+				if len(targets) == 1 && tgt.node.SSH.CredentialMode == store.SSHCredentialStored && builtin.IsRedisPackage(dp.rec) {
+					dp.redisSecrets = sitesecret.NewService(st, key)
+				}
 				results = append(results, deployToSSHNode(
 					r.Context(), st, arts, dp, *tgt.node, sshConns[tgt.node.ID],
 					req.Params, instance, req.Runtime, creds, secrets, req.IgnoreSoftPreflight,
@@ -359,6 +365,9 @@ func deployPreviewHandler(svc *task.Service, st *store.Store, key seal.Key) http
 			return
 		}
 		merged := mergeDeployParams(dp.pkg, arch, req.Params)
+		if password, _ := merged["password"].(string); dp.rec.ID == builtin.RedisPackageID && password != "" {
+			merged["password"] = "******"
+		}
 		creds, _ := loadDeployRegistries(r.Context(), st, key, true)
 
 		var (
@@ -1513,6 +1522,8 @@ type sshDeployJob struct {
 	runtime         string
 	releaseDir      string
 	mergedParams    map[string]any
+
+	redisDeploymentID string
 }
 
 // deployToSSHNode validates and creates a tracked store.Task for an agentless
@@ -1550,6 +1561,12 @@ func deployToSSHNode(
 		return res
 	}
 	merged := mergeDeployParams(dp.pkg, arch, params)
+	if dp.redisSecrets != nil {
+		if password, ok := merged["password"].(string); !ok || password == "***" || password == "******" {
+			res.Error = "Redis 密码参数无效"
+			return res
+		}
+	}
 
 	var (
 		steps   []*agentv1.Step
@@ -1726,7 +1743,17 @@ func deployToSSHNode(
 		res.Error = "generate task id failed"
 		return res
 	}
-	specBytes, err := json.Marshal(redactStepsForStorage(steps, allSecrets))
+	storedSteps := redactStepsForStorage(steps, allSecrets)
+	if dp.rec.ID == builtin.RedisPackageID {
+		// Compose/YAML escaping changes password bytes. Never persist the
+		// rendered file in the SSH task, even if substring masking missed it.
+		for _, step := range storedSteps {
+			if step.Module == "file.write" {
+				step.Args = []byte(`{"content":"******"}`)
+			}
+		}
+	}
+	specBytes, err := json.Marshal(storedSteps)
 	if err != nil {
 		res.Error = "encode task spec failed"
 		return res
@@ -1848,6 +1875,15 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 		slog.Error("api: mark ssh deploy task running", "task_id", job.taskID, "error", err)
 	}
 
+	if job.dp != nil && job.dp.redisSecrets != nil && job.runtime == "compose" {
+		id, err := redisDeploymentID(bgCtx, st, job.instance, job.node.ID)
+		if err != nil {
+			failTask("redis.password", "无法确认 Redis 部署身份", "Redis 部署失败")
+			return
+		}
+		job.redisDeploymentID = id
+	}
+
 	emitter.emit(bgCtx, "step_started", "ssh.connect", fmt.Sprintf("连接 SSH 主机 %s:%d (%s)", job.conn.Host, job.conn.Port, job.conn.User), 0)
 	client, observedFP, err := sshDeployDialFn(bgCtx, job.conn)
 	if err != nil {
@@ -1949,6 +1985,12 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 
 	if errors.Is(bgCtx.Err(), context.Canceled) {
 		return
+	}
+	if job.redisDeploymentID != "" {
+		if err := job.saveRedisPassword(bgCtx, st); err != nil {
+			failTask("redis.password", "无法保存 Redis 托管密码", "Redis 已部署，请核对部署身份与托管密码")
+			return
+		}
 	}
 	emitter.emit(bgCtx, task.EventTaskSucceeded, "", fmt.Sprintf("实例 %s 已通过 SSH 成功部署", job.instance), 0)
 	if err := st.UpdateTaskStatus(bgCtx, job.taskID, store.TaskStatusSucceeded, time.Now()); err != nil {

@@ -37,6 +37,7 @@ import (
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/pkgimport"
@@ -1279,7 +1280,8 @@ func TestDeployOnSSHNodeCreatesTaskAndStreamsEvents(t *testing.T) {
 	// that rendered file.write content in tasks.spec and GET /api/v1/tasks/{id}
 	// never leaks the plaintext secret while DeployCompose still receives it.
 	redisPass := "Redis-App-Secret!4455"
-	wRedis := postTask(t, h, sess, "/api/v1/packages/deploy", map[string]any{
+	reviewer := sessionFor(t, st, "reviewer", "release", authz.Scope{})
+	wRedis := approvedRedisDeploy(t, h, st, sess, reviewer, map[string]any{
 		"package_id": "redis-7.4.2-1",
 		"node_ids":   []string{"ssh-ephem-1"},
 		"runtime":    "compose",
@@ -1307,6 +1309,9 @@ func TestDeployOnSSHNodeCreatesTaskAndStreamsEvents(t *testing.T) {
 
 	redisStored, redisEvs, err := svc.Get(ctx, redisTaskID)
 	require.NoError(t, err)
+	secretNames, err := st.ListSecretNames(ctx, "dep:")
+	require.NoError(t, err)
+	require.Empty(t, secretNames, "ephemeral SSH deployments must not bind managed passwords")
 	require.NotContains(t, string(redisStored.Spec), redisPass, "stored tasks.spec must redact secret param rendered in file.write content")
 	require.NotContains(t, string(redisStored.Spec), oneShotPass)
 	// Terminal event must already be present as soon as status is terminal.
