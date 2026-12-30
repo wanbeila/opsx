@@ -443,16 +443,25 @@ func TestBuiltinTemplatesEscapeSpecialCharsAndIPv6(t *testing.T) {
 }
 
 func TestPostgresBackupRegistration(t *testing.T) {
+	testBackupRegistration(t, PostgresPackageID, "postgres", "16.6.0")
+}
+
+func TestMySQLBackupRegistration(t *testing.T) {
+	testBackupRegistration(t, MySQLPackageID, "mysql", "8.0.40")
+}
+
+func testBackupRegistration(t *testing.T, id, engine, version string) {
+	t.Helper()
 	ctx := t.Context()
 	for _, trust := range []string{"fresh", TrustBuiltin, "signed"} {
 		t.Run(trust, func(t *testing.T) {
 			st := openTestStore(t)
-			old := store.PackageRecord{ID: PostgresPackageID, Name: "postgres", Version: "16.6.0", Revision: 1, Trust: trust, SignerKeyID: trust, Manifest: []byte("old manifest"), Lock: []byte("artifacts:\n  extra: {size: 10, arch: amd64}\n")}
+			old := store.PackageRecord{ID: id, Name: engine, Version: version, Revision: 1, Trust: trust, SignerKeyID: trust, Manifest: []byte("old manifest"), Lock: []byte("artifacts:\n  extra: {size: 10, arch: amd64}\n")}
 			if trust != "fresh" {
 				require.NoError(t, st.PutPackage(ctx, old))
 			}
 			require.NoError(t, Register(ctx, st))
-			rec, err := st.GetPackage(ctx, PostgresPackageID)
+			rec, err := st.GetPackage(ctx, id)
 			require.NoError(t, err)
 			if trust != "fresh" {
 				require.Equal(t, old.Lock, rec.Lock)
@@ -463,7 +472,7 @@ func TestPostgresBackupRegistration(t *testing.T) {
 			}
 			p, err := pkgformat.ParsePackage(rec.Manifest)
 			require.NoError(t, err)
-			for hook, want := range map[string]string{"backup": "postgres.dump", "restore": "postgres.restore"} {
+			for hook, want := range map[string]string{"backup": engine + ".dump", "restore": engine + ".restore"} {
 				got, err := pkgformat.HookBuiltin(p.Hooks, hook)
 				require.NoError(t, err)
 				require.Equal(t, want, got)

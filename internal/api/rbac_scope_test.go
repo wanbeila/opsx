@@ -32,6 +32,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/instancebackup"
+	"github.com/suaniao-tech/opsx/internal/server/builtin"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/task"
 )
@@ -260,4 +261,56 @@ func TestTaskCancelBeforePublication(t *testing.T) {
 	w := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/tasks/unpublished/cancel", nil)
 	require.Equal(t, http.StatusNotFound, w.Code)
 	require.NoError(t, work.Err())
+}
+
+func TestMySQLBackupScope(t *testing.T) {
+	ctx, st := t.Context(), openTestStore(t)
+	require.NoError(t, st.CreateEnvironment(ctx, store.Environment{Name: "restricted"}))
+	for _, env := range []string{"default", "restricted"} {
+		createTestNode(t, st, testAPINode(env, store.StatusOnline, "stage"))
+		require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: env, Name: "mysql-" + env, Environment: env, PackageID: builtin.MySQLPackageID, Runtime: "compose"}))
+		require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: env, NodeID: env, Status: store.DeploymentNodeStatusRunning}))
+	}
+	require.NoError(t, st.CreateUser(ctx, store.User{Username: "release-stage", Role: "release", PasswordHash: []byte("test"), CreatedAt: time.Now(), Scope: authz.Scope{Envs: []string{"default"}}}))
+	sess, err := auth.CreateSession(ctx, st, "release-stage")
+	require.NoError(t, err)
+	svc := instancebackup.New(st, instancebackup.Options{
+		Resolve: func(ctx context.Context, id string) (instancebackup.Source, error) {
+			require.Equal(t, "default", id, "must check scope before opening managed credentials")
+			return instancebackup.Source{DeploymentID: id, NodeID: id, PackageID: builtin.MySQLPackageID, Database: "sales_1", Identity: "private", DataDir: "/srv/data", ReleaseDir: "/apps/mysql"}, nil
+		},
+		ArchiveKind: func(id string) (string, error) {
+			require.Equal(t, builtin.MySQLPackageID, id)
+			return instancebackup.KindMySQLSQL, nil
+		},
+	})
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, InstanceBackups: svc})
+	const base = "/api/v1/instance-backups"
+	w := doAuthedJSON(t, h, sess, http.MethodGet, "/api/v1/nodes", nil)
+	require.Equal(t, http.StatusForbidden, w.Code)
+	w = doAuthedJSON(t, h, sess, http.MethodGet, base+"/sources", nil)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.JSONEq(t, `{"sources":[{"deployment_id":"default","node_id":"default","name":"mysql-default","database":"sales_1","package_id":"mysql-8.0.40-1"}]}`, w.Body.String())
+	w = doAuthedJSON(t, h, sess, http.MethodPost, base+"/schedules", map[string]any{"id": "daily", "deployment": "restricted", "keep": 1, "every_seconds": 60, "dest_path": instancebackup.PostgresDestination})
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+}
+
+func TestMySQLBackupPackageScriptApproval(t *testing.T) {
+	ctx, st := t.Context(), openTestStore(t)
+	require.NoError(t, builtin.Register(ctx, st))
+	h, _, _ := newDeploymentTestRouter(t, st, offlineSessions{})
+	sess := newSession(t, st)
+	for _, runtime := range []string{"compose", "systemd"} {
+		require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: runtime, Name: "mysql-" + runtime, PackageID: builtin.MySQLPackageID, Runtime: runtime, Targets: `{"nodes":["n1"]}`}))
+		w := postTask(t, h, sess, "/api/v1/deployments/"+runtime+"/deploy", nil)
+		require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), `"approval_required":true`)
+	}
+	approvals, err := st.ListApprovals(ctx)
+	require.NoError(t, err)
+	require.Len(t, approvals, 2)
+	for _, rec := range approvals {
+		require.Equal(t, "package.script", rec.Operation)
+		require.Equal(t, "pending", rec.Status)
+	}
 }

@@ -354,3 +354,119 @@ func TestBackupLeaderRenewAndDemote(t *testing.T) {
 	require.ErrorIs(t, term.Err(), context.Canceled)
 	require.Nil(t, s.backupLeaderContext())
 }
+
+func mysqlBackupTestServer(t *testing.T) *Server {
+	t.Helper()
+	s := backupTestServer(t)
+	require.NoError(t, s.store.CreateDeployment(t.Context(), store.DeploymentRecord{
+		ID: "d2", Name: "mysql-main", PackageID: builtin.MySQLPackageID, Runtime: "compose", Replicas: 1,
+		Targets: `{"nodes":["n1"]}`, Values: `{"database":"sales_1","image":"mysql:8.0.40","data_dir":"/srv/data/mysql","root_password":"synthetic"}`,
+	}))
+	require.NoError(t, s.store.UpsertDeploymentNode(t.Context(), store.DeploymentNode{
+		DeploymentID: "d2", NodeID: "n1", Status: store.DeploymentNodeStatusRunning, CurrentVersion: "8.0.40", ReleaseDir: "/srv/apps/mysql-main",
+	}))
+	return s
+}
+
+func TestMySQLBackupSource(t *testing.T) {
+	ctx := t.Context()
+	s := mysqlBackupTestServer(t)
+	opts := s.instanceBackupOptions()
+	_, err := s.resolvePostgresBackupSource(ctx, "d2")
+	require.Error(t, err, "the PostgreSQL-only resolver must reject MySQL")
+	opts.Resolve, opts.ArchiveKind = s.resolveBackupSource, backupArchiveKind
+	kind, err := opts.ArchiveKind(builtin.MySQLPackageID)
+	require.NoError(t, err)
+	require.Equal(t, instancebackup.KindMySQLSQL, kind)
+	kind, err = opts.ArchiveKind(builtin.PostgresPackageID)
+	require.NoError(t, err)
+	require.Equal(t, instancebackup.KindPostgresCustom, kind)
+	_, err = opts.ArchiveKind("custom-mysql-8.0.40-1")
+	require.Error(t, err)
+	src, err := opts.Resolve(ctx, "d2")
+	require.NoError(t, err)
+	require.NotEmpty(t, src.Identity)
+	require.Equal(t, instancebackup.Source{Environment: "default", Identity: src.Identity, DataDir: "/srv/data/mysql", DeploymentID: "d2", NodeID: "n1", PackageID: builtin.MySQLPackageID, Database: "sales_1", ReleaseDir: "/srv/apps/mysql-main"}, src)
+	svc := instancebackup.New(s.store, opts)
+	candidates, err := svc.ListSources(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []instancebackup.Candidate{
+		{DeploymentID: "d1", Name: "pg-main", NodeID: "n1", PackageID: builtin.PostgresPackageID, Database: "app"},
+		{DeploymentID: "d2", Name: "mysql-main", NodeID: "n1", PackageID: builtin.MySQLPackageID, Database: "sales_1"},
+	}, candidates)
+
+	for _, image := range []string{"mirror/mysql:8.0.40", "registry.example:5000/library/mysql:8.0.40"} {
+		require.NoError(t, s.store.UpdateDeploymentValues(ctx, "d2", `{"database":"sales_1","data_dir":"/srv/data/mysql","image":"`+image+`"}`))
+		viaMirror, err := opts.Resolve(ctx, "d2")
+		require.NoError(t, err)
+		require.Equal(t, src, viaMirror)
+	}
+	for name, stmt := range map[string]string{
+		"systemd":          `UPDATE deployments SET runtime='systemd'`,
+		"multiple":         `INSERT INTO deployment_nodes(deployment_id,node_id,status,updated_at) VALUES('d2','n2','running',1)`,
+		"replicas":         `UPDATE deployments SET replicas=2`,
+		"group":            `UPDATE deployments SET targets='{"group":"prod"}'`,
+		"pushed":           `UPDATE deployment_nodes SET status='pushed'`,
+		"agent":            `UPDATE nodes SET access_mode='agent'`,
+		"ephemeral":        `UPDATE nodes SET ssh_credential_mode='ephemeral'`,
+		"unknown_key":      `UPDATE nodes SET ssh_host_key_fp=''`,
+		"unknown_jump":     `UPDATE nodes SET ssh_jump_host_key_fp=''`,
+		"credentials":      `UPDATE nodes SET ssh_secret_sealed=X'00'`,
+		"release":          `UPDATE deployment_nodes SET release_dir='/srv/apps/other'`,
+		"version":          `UPDATE deployment_nodes SET current_version='8.0.41'`,
+		"foreign":          `UPDATE deployments SET package_id='custom-mysql-8.0.40-1'`,
+		"trust":            `UPDATE packages SET trust='signed'`,
+		"signer":           `UPDATE packages SET signer_key_id='other'`,
+		"missing_hook":     `UPDATE packages SET manifest=replace(CAST(manifest AS TEXT),'mysql.dump','other')`,
+		"system_db":        `UPDATE deployments SET "values"='{"database":"MySQL","image":"mysql:8.0.40","data_dir":"/data"}'`,
+		"invalid_db":       `UPDATE deployments SET "values"='{"database":"--all","image":"mysql:8.0.40","data_dir":"/data"}'`,
+		"wrong_image":      `UPDATE deployments SET "values"='{"database":"app","image":"mysql:8.0.4","data_dir":"/data"}'`,
+		"invalid_registry": `UPDATE deployments SET "values"='{"database":"app","image":"../mysql:8.0.40","data_dir":"/data"}'`,
+		"mariadb":          `UPDATE deployments SET "values"='{"database":"app","image":"mariadb:8.0.40","data_dir":"/data"}'`,
+		"invalid_dir":      `UPDATE deployments SET "values"='{"database":"app","image":"mysql:8.0.40","data_dir":"/srv/../data"}'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := mysqlBackupTestServer(t)
+			_, err := s.store.DB().Exec(stmt)
+			require.NoError(t, err)
+			_, err = s.resolveBackupSource(ctx, "d2")
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "synthetic")
+			svc := instancebackup.New(s.store, instancebackup.Options{Resolve: s.resolveBackupSource, ArchiveKind: backupArchiveKind})
+			candidates, err := svc.ListSources(ctx)
+			require.NoError(t, err)
+			for _, candidate := range candidates {
+				require.NotEqual(t, "d2", candidate.DeploymentID)
+			}
+		})
+	}
+}
+
+func TestMySQLBackupSourceDrift(t *testing.T) {
+	for name, stmt := range map[string]string{
+		"data":     `UPDATE deployments SET "values"='{"database":"sales_1","image":"mysql:8.0.40","data_dir":"/srv/data/new"}' WHERE id='d2'`,
+		"release":  `UPDATE nodes SET deploy_root='/srv/new'; UPDATE deployment_nodes SET release_dir='/srv/new/mysql-main' WHERE deployment_id='d2'`,
+		"host_key": `UPDATE nodes SET ssh_host_key_fp='SHA256:new'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			s := mysqlBackupTestServer(t)
+			opts := s.instanceBackupOptions()
+			opts.Resolve, opts.ArchiveKind = s.resolveBackupSource, backupArchiveKind
+			opts.Dump = func(context.Context, instancebackup.Source, io.Writer) error {
+				t.Fatal("attempted dump after identity change")
+				return nil
+			}
+			svc := instancebackup.New(s.store, opts)
+			sch := instancebackup.Schedule{ID: "daily", Deployment: "d2", Every: time.Minute, Keep: 1, Dest: instancebackup.Dest{Path: instancebackup.PostgresDestination}}
+			require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+			// Change the ledger only when the task acquires the instance lock.
+			_, err := s.store.DB().Exec("CREATE TRIGGER drift AFTER INSERT ON tasks BEGIN " + stmt + "; END")
+			require.NoError(t, err)
+			_, err = svc.Run(ctx, sch.ID, time.Now())
+			require.ErrorContains(t, err, "来源")
+			_, err = opts.Resolve(ctx, "d2")
+			require.NoError(t, err, "replacement must itself be a valid candidate")
+		})
+	}
+}

@@ -52,3 +52,7 @@ health:
 
 upgrade:
   rollback: switch
+
+hooks:
+  backup: { builtin: mysql.dump }
+  restore: { builtin: mysql.restore }

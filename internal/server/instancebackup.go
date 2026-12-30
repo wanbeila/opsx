@@ -16,12 +16,20 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/suaniao-tech/opsx/internal/api"
 	"github.com/suaniao-tech/opsx/internal/instancebackup"
+	"github.com/suaniao-tech/opsx/internal/pkgformat"
+	"github.com/suaniao-tech/opsx/internal/server/builtin"
+	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 func (s *Server) newInstanceBackupService() *instancebackup.Service {
@@ -101,4 +109,120 @@ func (s *Server) runInstanceBackups(svc *instancebackup.Service) {
 			}
 		}
 	}
+}
+
+type backupEngine struct {
+	hookPrefix string
+	kind       string
+	validate   func(database, image string) error
+}
+
+// Package IDs, never a user-supplied engine or hook name, select the format.
+func backupEngineFor(packageID string) (backupEngine, error) {
+	switch packageID {
+	case builtin.PostgresPackageID:
+		return backupEngine{"postgres", instancebackup.KindPostgresCustom, validatePostgresBackup}, nil
+	case builtin.MySQLPackageID:
+		return backupEngine{"mysql", instancebackup.KindMySQLSQL, validateMySQLBackup}, nil
+	default:
+		return backupEngine{}, errors.New("该软件包不支持数据库备份")
+	}
+}
+
+func backupArchiveKind(packageID string) (string, error) {
+	engine, err := backupEngineFor(packageID)
+	return engine.kind, err
+}
+
+// resolveBackupSource reads only the deployment ledger. The SSH
+// operation must still check the live container and database before dumping.
+func (s *Server) resolveBackupSource(ctx context.Context, id string) (instancebackup.Source, error) {
+	var zero instancebackup.Source
+	dep, err := s.store.GetDeployment(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return zero, errors.New("未找到原部署，仅支持平台托管的数据库实例")
+	}
+	if err != nil {
+		return zero, err
+	}
+	engine, err := backupEngineFor(dep.PackageID)
+	if err != nil {
+		return zero, err
+	}
+	if dep.Runtime != "compose" {
+		return zero, errors.New("仅支持内置数据库的 Compose 实例")
+	}
+	nodes, err := s.store.ListDeploymentNodes(ctx, id)
+	if err != nil {
+		return zero, err
+	}
+	if len(nodes) != 1 || dep.Replicas > 1 {
+		return zero, errors.New("备份仅支持单节点部署")
+	}
+	dn := nodes[0]
+	if dn.Status != store.DeploymentNodeStatusRunning {
+		return zero, errors.New("请先启动数据库实例")
+	}
+	var targets struct {
+		Nodes []string `json:"nodes"`
+		Group string   `json:"group"`
+	}
+	if json.Unmarshal([]byte(dep.Targets), &targets) != nil || targets.Group != "" || len(targets.Nodes) != 1 || targets.Nodes[0] != dn.NodeID {
+		return zero, errors.New("部署目标与实际运行节点不一致")
+	}
+	rec, err := s.store.GetPackage(ctx, dep.PackageID)
+	if err != nil {
+		return zero, fmt.Errorf("无法读取数据库包清单: %v", err)
+	}
+	if rec.Trust != builtin.TrustBuiltin || rec.SignerKeyID != builtin.TrustBuiltin {
+		return zero, errors.New("仅支持受信任的内置数据库包")
+	}
+	pkg, err := pkgformat.ParsePackage(rec.Manifest)
+	if err != nil || pkg.ID() != rec.ID || pkg.Metadata.Version != dn.CurrentVersion || rec.Version != dn.CurrentVersion {
+		return zero, errors.New("数据库版本与内置包不一致")
+	}
+	dump, errDump := pkgformat.HookBuiltin(pkg.Hooks, "backup")
+	restore, errRestore := pkgformat.HookBuiltin(pkg.Hooks, "restore")
+	if errDump != nil || errRestore != nil || dump != engine.hookPrefix+".dump" || restore != engine.hookPrefix+".restore" {
+		return zero, errors.New("此版本未声明数据库备份和恢复能力")
+	}
+	var values struct {
+		Database string `json:"database"`
+		Image    string `json:"image"`
+		DataDir  string `json:"data_dir"`
+	}
+	if json.Unmarshal([]byte(dep.Values), &values) != nil {
+		return zero, errors.New("数据库部署参数无效")
+	}
+	if err := engine.validate(values.Database, values.Image); err != nil {
+		return zero, err
+	}
+	if !path.IsAbs(values.DataDir) || path.Clean(values.DataDir) != values.DataDir || values.DataDir == "/" || strings.ContainsAny(values.DataDir, ":\r\n\x00") {
+		return zero, errors.New("部署缺少有效的数据目录")
+	}
+	node, err := s.store.GetNode(ctx, dn.NodeID)
+	if err != nil {
+		return zero, fmt.Errorf("无法读取部署节点: %v", err)
+	}
+	root := node.SSH.DeployRoot
+	if !path.IsAbs(root) || path.Clean(root) != root || root == "/" || dep.Name == "" || dep.Name == "." ||
+		strings.ContainsAny(dep.Name, "/\\") || strings.ContainsAny(dn.ReleaseDir, "\r\n\x00") ||
+		strings.Contains(dn.ReleaseDir, "..") || dn.ReleaseDir != path.Join(root, dep.Name) {
+		return zero, errors.New("实际部署目录与 SSH 实例目录不一致")
+	}
+	conn, err := api.StoredSSHConnParams(node, s.masterKey)
+	if err != nil {
+		return zero, err
+	}
+	return instancebackup.Source{
+		DeploymentID: dep.ID, Environment: dep.Environment, NodeID: node.ID, PackageID: dep.PackageID, Database: values.Database,
+		ReleaseDir: dn.ReleaseDir, DataDir: values.DataDir, Identity: backupSourceIdentity(dn.ReleaseDir, values.DataDir, conn.HostKeyFP),
+	}, nil
+}
+
+// Use a fixed-order encoding of nonsecret fields. Credential rotation
+// should not change the identity of the database.
+func backupSourceIdentity(dir, dataDir, hostKey string) string {
+	identity, _ := json.Marshal([]string{dir, dataDir, hostKey})
+	return fmt.Sprintf("%x", sha256.Sum256(identity))
 }
