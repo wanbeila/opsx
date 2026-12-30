@@ -225,16 +225,31 @@ func TestLegacyMetadataMigration(t *testing.T) {
 }
 
 func TestMySQLBackupMigration(t *testing.T) {
+	testBackupMigration(t, "0042")
+}
+
+func TestRedisBackupMigration(t *testing.T) {
+	testBackupMigration(t, "0043")
+}
+
+func testBackupMigration(t *testing.T, before string) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "opsx.db")
-	old := storeBeforeMigration(t, path, "0042")
+	old := storeBeforeMigration(t, path, before)
 	const columns = `id, schedule_id, path, sha256, created_at, kind, deployment_id, node_id,
 		package_id, database_name, dest_kind, size_bytes, source_identity`
 	const insert = "INSERT INTO instance_backups (" + columns + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 	records := [][]any{
 		{"legacy", "s", "/old/metadata", "abc", int64(1700000000123), "metadata", "", "", "", "", "", int64(0), ""},
 		{"pg", "s", "/old/pg.dump", "def", int64(1700000000456), "postgres_custom", "d", "n", "pg16", "app", "local", int64(5000000000), "original"},
+		{"mysql", "s", "/old/mysql.sql", "ghi", int64(1700000000789), "mysql_sql", "d2", "n2", "mysql8", "shop", "local", int64(5000000000), "identity"},
+		{"redis", "s", "/new/redis.rdb", "jkl", int64(1700000000999), "redis_rdb", "d3", "n3", "redis7", "all", "local", int64(5000000000), "redis-identity"},
 	}
-	for _, row := range records {
+	if before == "0042" {
+		records = records[:3]
+	}
+	previous := records[:len(records)-1]
+	for _, row := range previous {
 		_, err := old.db.Exec(insert, row...)
 		require.NoError(t, err)
 	}
@@ -242,7 +257,7 @@ func TestMySQLBackupMigration(t *testing.T) {
 	s, err := Open(t.Context(), path, "")
 	require.NoError(t, err)
 	defer s.Close()
-	for _, row := range records {
+	for _, row := range previous {
 		got := make([]any, len(row))
 		dest := make([]any, len(row))
 		for i := range got {
@@ -251,7 +266,7 @@ func TestMySQLBackupMigration(t *testing.T) {
 		require.NoError(t, s.db.QueryRow("SELECT "+columns+" FROM instance_backups WHERE id=?", row[0]).Scan(dest...))
 		require.Equal(t, row, got)
 	}
-	_, err = s.db.Exec(insert, "mysql", "s", "/new/mysql.sql", "ghi", 1700000000789, "mysql_sql", "d", "n", "mysql8", "shop", "local", 4096, "identity")
+	_, err = s.db.Exec(insert, records[len(records)-1]...)
 	require.NoError(t, err)
 	_, err = s.db.Exec(insert, "unknown", "s", "/new/unknown", "jkl", 123, "unknown", "d", "n", "pkg", "db", "local", 4096, "identity")
 	require.Error(t, err)
@@ -260,8 +275,8 @@ func TestMySQLBackupMigration(t *testing.T) {
 	require.NoError(t, err)
 	defer again.Close()
 	var versions, count int
-	require.NoError(t, again.db.QueryRow("SELECT COUNT(*) FROM schema_version WHERE version=42").Scan(&versions))
+	require.NoError(t, again.db.QueryRow("SELECT COUNT(*) FROM schema_version WHERE version=?", before).Scan(&versions))
 	require.Equal(t, 1, versions)
 	require.NoError(t, again.db.QueryRow("SELECT COUNT(*) FROM instance_backups").Scan(&count))
-	require.Equal(t, 3, count)
+	require.Equal(t, len(records), count)
 }

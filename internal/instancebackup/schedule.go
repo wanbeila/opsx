@@ -65,11 +65,12 @@ const (
 	KindMetadata       = "metadata"
 	KindPostgresCustom = "postgres_custom"
 	KindMySQLSQL       = "mysql_sql"
+	KindRedisRDB       = "redis_rdb"
 )
 
 // IsDataKind reports whether the archive format contains database data.
 func IsDataKind(kind string) bool {
-	return kind == KindPostgresCustom || kind == KindMySQLSQL
+	return kind == KindPostgresCustom || kind == KindMySQLSQL || kind == KindRedisRDB
 }
 
 // Backup records the archive and its source at the time of capture.

@@ -64,8 +64,12 @@ func (s *Service) resolveSource(ctx context.Context, id string) (Source, error) 
 	if err != nil {
 		return Source{}, err
 	}
-	if _, err := s.dataKind(src.PackageID); err != nil {
+	kind, err := s.dataKind(src.PackageID)
+	if err != nil {
 		return Source{}, err
+	}
+	if kind == KindRedisRDB && src.Database != RedisDatabase {
+		return Source{}, errors.New("Redis 仅支持备份全部逻辑库")
 	}
 	return src, nil
 }

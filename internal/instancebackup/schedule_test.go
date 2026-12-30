@@ -668,3 +668,91 @@ func TestArchiveKindIsolationRejectsPostgresExporterForMySQL(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, list)
 }
+
+func TestRedisArchiveIsolation(t *testing.T) {
+	ctx := t.Context()
+	svc, sch := postgresService(t)
+	require.NoError(t, svc.DeleteSchedule(ctx, sch.ID))
+	src := Source{DeploymentID: "d", NodeID: "n", PackageID: "redis", Identity: "identity", Database: "0"}
+	svc.resolve = func(context.Context, string) (Source, error) { return src, nil }
+	svc.archiveKind = func(string) (string, error) { return KindRedisRDB, nil }
+	require.Error(t, svc.SaveSchedule(ctx, sch, true))
+	src.Database = RedisDatabase
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	other := []Backup{
+		{ID: "legacy", Kind: KindMetadata, SourceIdentity: src.Identity},
+		{ID: "pg", Kind: KindPostgresCustom, SourceIdentity: src.Identity},
+		{ID: "mysql", Kind: KindMySQLSQL, SourceIdentity: src.Identity},
+		{ID: "previous", Kind: KindRedisRDB, SourceIdentity: "previous"},
+	}
+	for i := range other {
+		b := &other[i]
+		b.ScheduleID, b.CreatedAt, b.DestKind = sch.ID, now, "local"
+		b.DeploymentID, b.NodeID, b.PackageID, b.Database = src.DeploymentID, src.NodeID, src.PackageID, src.Database
+		b.Path = filepath.Join(t.TempDir(), b.ID)
+		require.NoError(t, os.WriteFile(b.Path, []byte("old"), 0600))
+		require.NoError(t, svc.insertBackup(ctx, *b))
+	}
+	// A mismatched exporter and its matching validator must not publish a PG dump.
+	_, err := svc.Run(ctx, sch.ID, now)
+	require.Error(t, err)
+	body := testRDB
+	svc.dump = func(_ context.Context, _ Source, w io.Writer) error {
+		_, err := io.WriteString(w, body)
+		return err
+	}
+	svc.checkDump = func(_ context.Context, _ Source, r io.Reader) error { return CheckRedisRDB(r) }
+	require.NoError(t, svc.RunDue(ctx, now.Add(time.Second)))
+	list, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Len(t, list, len(other)+1)
+	first := list[len(other)]
+	require.Equal(t, "redis_rdb", first.Kind)
+	require.Equal(t, "all", first.Database)
+	require.Equal(t, filepath.Join(svc.archiveRoot, first.ID+".rdb"), first.Path)
+	require.NoError(t, svc.RunDue(ctx, now.Add(2*time.Second)))
+	require.FileExists(t, first.Path)
+
+	for _, invalid := range []string{testRDB[:len(testRDB)-1], testRDB + "warning\n"} {
+		body = invalid
+		_, err = svc.Run(ctx, sch.ID, now.Add(3*time.Second))
+		require.Error(t, err)
+		require.NoError(t, svc.Verify(ctx, first.ID))
+	}
+	body = testRDB
+	require.NoError(t, svc.RunDue(ctx, now.Add(time.Minute+time.Second)))
+	require.NoFileExists(t, first.Path)
+	list, err = svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Len(t, list, len(other)+1)
+	for _, saved := range other {
+		require.Contains(t, list, saved)
+		require.FileExists(t, saved.Path)
+	}
+
+	last := list[len(other)]
+	// Verify must work after plan deletion with no live resolver or source checker.
+	require.NoError(t, svc.DeleteSchedule(ctx, sch.ID))
+	svc.resolve, svc.checkDump = nil, nil
+	require.NoError(t, svc.Verify(ctx, last.ID))
+	otherPath := filepath.Join(t.TempDir(), last.ID+".rdb")
+	require.NoError(t, os.WriteFile(otherPath, []byte(testRDB), 0600))
+	_, err = svc.db.Exec("UPDATE instance_backups SET path=? WHERE id=?", otherPath, last.ID)
+	require.NoError(t, err)
+	require.Error(t, svc.Verify(ctx, last.ID))
+	_, err = svc.db.Exec("UPDATE instance_backups SET path=? WHERE id=?", last.Path, last.ID)
+	require.NoError(t, err)
+	changed := []byte(testRDB)
+	changed[9]++
+	require.NoError(t, os.WriteFile(last.Path, changed, 0600))
+	require.Error(t, svc.Verify(ctx, last.ID))
+	// A matching ledger digest cannot make a malformed RDB valid.
+	changed[len(changed)-9] = 0
+	require.NoError(t, os.WriteFile(last.Path, changed, 0600))
+	hash := sha256.Sum256(changed)
+	_, err = svc.db.Exec("UPDATE instance_backups SET sha256=? WHERE id=?", hex.EncodeToString(hash[:]), last.ID)
+	require.NoError(t, err)
+	require.Error(t, svc.Verify(ctx, last.ID))
+}

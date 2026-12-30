@@ -281,7 +281,7 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 	if err != nil {
 		return err
 	}
-	if b.Kind == KindMySQLSQL || (b.Kind == KindPostgresCustom && s.archiveRoot != "") {
+	if b.Kind == KindRedisRDB || b.Kind == KindMySQLSQL || (b.Kind == KindPostgresCustom && s.archiveRoot != "") {
 		root, err := s.openArchiveRoot()
 		if err != nil {
 			return err

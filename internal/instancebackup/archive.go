@@ -71,6 +71,8 @@ func archiveExtension(kind string) string {
 		return ".dump"
 	case KindMySQLSQL:
 		return ".sql"
+	case KindRedisRDB:
+		return ".rdb"
 	default:
 		return ""
 	}
@@ -208,6 +210,13 @@ func verifyArchiveFile(f *os.File, b Backup, check func(io.Reader) error) error 
 		if check == nil {
 			return errors.New("未配置 MySQL 归档校验器")
 		}
+	case KindRedisRDB:
+		if check == nil || b.Database != RedisDatabase {
+			return errRedisFormat
+		}
+		if err := checkRedisFile(f, b.SizeBytes); err != nil {
+			return err
+		}
 	default:
 		return errors.New("未知归档格式")
 	}
@@ -273,14 +282,17 @@ func (s *Service) checkKindBinding(b Backup) error {
 }
 
 // PostgreSQL needs a remote client for full validation only at publication.
-// MySQL checks its header, manifest and trailer locally on every read.
+// MySQL and Redis validate local bytes without contacting the source.
 func (s *Service) localChecker(ctx context.Context, b Backup) func(io.Reader) error {
-	if b.Kind != KindMySQLSQL || s.checkDump == nil {
+	if b.Kind != KindRedisRDB && (b.Kind != KindMySQLSQL || s.checkDump == nil) {
 		return nil
 	}
 	return func(in io.Reader) error {
 		if err := s.checkKindBinding(b); err != nil {
 			return err
+		}
+		if b.Kind == KindRedisRDB {
+			return CheckRedisRDB(in)
 		}
 		src := Source{DeploymentID: b.DeploymentID, NodeID: b.NodeID, PackageID: b.PackageID, Database: b.Database, Identity: b.SourceIdentity}
 		return s.checkDump(ctx, src, in)
