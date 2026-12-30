@@ -33,27 +33,27 @@
 
 **接口** 新增 `(*task.Service).CreateLifecycle(ctx context.Context, deploymentID, nodeID, instance, action string, steps []*agentv1.Step) (store.Task, error)`。沿用 tasks.deployment_id，新增 tasks.lifecycle_action 和 deployment_nodes.lifecycle_task_id，均为 TEXT NOT NULL DEFAULT ''。普通任务不写关联。复用现有节点结果中的 task_id，Agent 提交返回 status=pending。SSH 同步返回执行结果。
 
-- [ ] 写 `TestAgentLifecycleResult`、`TestLifecycleEventReplay`、`TestMixedLifecycleUninstall`。覆盖四种动作、离线重连、重启后补报、失败、离线取消、unknown 后迟到成功、旧任务晚于新任务、同名实例重建、两节点并发卸载和部分成功。验证普通任务、备份、SSH 路径不误触发清理。扩展 `TestPostgresRoundTrip` 验证迁移和并发收尾。
-- [ ] 写 `TestSSHComposeLifecycleFailure`，用临时目录和本地替身 docker 运行实际生成的 shell，覆盖目录不存在、切目录失败、down 失败、清理失败和成功。保留卷和删卷两条路径都测。运行 `go test ./internal/store ./internal/task ./internal/api ./internal/sshdeploy -run Lifecycle`，确认失败。
-- [ ] 在现有 CreateTask 持锁事务中插入任务并按部署 ID、节点 ID 绑定当前任务，提交后才派发。沿用最后一次已确认的实例状态，接口在节点上附加只读 lifecycle_task_id、lifecycle_action、lifecycle_status，供页面显示任务进度。重部署覆盖节点时清除过时关联。禁止通过解析步骤名称猜动作。
-- [ ] 首次派发与重连共用检查。发送 RunTask 前复核任务仍为 pending、原部署的该节点仍绑定该任务。已取消或失效时不下发，确认失效的 pending 任务结束并释放锁。临时读库失败不派发也不判定已失效。用假 Agent 断言离线卸载后清除记录并同名重建，重连时旧任务发送次数为 0。
-- [ ] 在现有任务状态更新路径统一处理生命周期结果，包含直接失败、取消和重连。只允许当前绑定任务的首次有效终态改变节点。成功启动或重启记 running，成功停止记 stopped。失败和取消保留记录并显示任务结果。unknown 保留待核对，未被新操作取代时允许补报。生命周期任务跳过现有按实例名回写 running 的分支。事务失败不得确认完成，允许事件重放。
-- [ ] SSH 的 composeMetaCommand 进入目录失败立即退出。ComposeAction 卸载去掉吞掉 down 错误的分支，成功后才执行原清理步骤，任何一步失败均保留台账。保持现有路径限制和删卷确认。
-- [ ] SSH 同步成功与 Agent 成功卸载复用同一节点移除逻辑。按部署串行更新最新 targets，保留组和其他节点。仅最后一个节点成功移除后复用现有部署清理逻辑，检查写库错误。找不到节点时报告结果未知，保留台账。不得从旧 targets 快照覆盖已完成的移除。审计区分已提交和同步完成，任务 ID 可追溯。
-- [ ] 复跑定向测试和 `go test -race ./internal/store ./internal/task ./internal/api ./internal/sshdeploy`，在一次性 PostgreSQL 16 上设置 OPSX_TEST_POSTGRES 实跑 `TestPostgresRoundTrip`。提交 `fix(lifecycle): 按执行结果更新实例台账`。
+- [x] 写 `TestAgentLifecycleResult`、`TestLifecycleEventReplay`、`TestMixedLifecycleUninstall`。覆盖四种动作、离线重连、重启后补报、失败、离线取消、unknown 后迟到成功、旧任务晚于新任务、同名实例重建、两节点并发卸载和部分成功。验证普通任务、备份、SSH 路径不误触发清理。扩展 `TestPostgresRoundTrip` 验证迁移和并发收尾。
+- [x] 写 `TestSSHComposeLifecycleFailure`，用临时目录和本地替身 docker 运行实际生成的 shell，覆盖目录不存在、切目录失败、down 失败、清理失败和成功。保留卷和删卷两条路径都测。运行 `go test ./internal/store ./internal/task ./internal/api ./internal/sshdeploy -run Lifecycle`，确认失败。
+- [x] 在现有 CreateTask 持锁事务中插入任务并按部署 ID、节点 ID 绑定当前任务，提交后才派发。沿用最后一次已确认的实例状态，接口在节点上附加只读 lifecycle_task_id、lifecycle_action、lifecycle_status，供页面显示任务进度。重部署覆盖节点时清除过时关联。禁止通过解析步骤名称猜动作。
+- [x] 首次派发与重连共用检查。发送 RunTask 前复核任务仍为 pending、原部署的该节点仍绑定该任务。已取消或失效时不下发，确认失效的 pending 任务结束并释放锁。临时读库失败不派发也不判定已失效。用假 Agent 断言离线卸载后清除记录并同名重建，重连时旧任务发送次数为 0。
+- [x] 在现有任务状态更新路径统一处理生命周期结果，包含直接失败、取消和重连。只允许当前绑定任务的首次有效终态改变节点。成功启动或重启记 running，成功停止记 stopped。失败和取消保留记录并显示任务结果。unknown 保留待核对，未被新操作取代时允许补报。生命周期任务跳过现有按实例名回写 running 的分支。事务失败不得确认完成，允许事件重放。
+- [x] SSH 的 composeMetaCommand 进入目录失败立即退出。ComposeAction 卸载去掉吞掉 down 错误的分支，成功后才执行原清理步骤，任何一步失败均保留台账。保持现有路径限制和删卷确认。
+- [x] SSH 同步成功与 Agent 成功卸载复用同一节点移除逻辑。按部署串行更新最新 targets，保留组和其他节点。仅最后一个节点成功移除后复用现有部署清理逻辑，检查写库错误。找不到节点时报告结果未知，保留台账。不得从旧 targets 快照覆盖已完成的移除。审计区分已提交和同步完成，任务 ID 可追溯。
+- [x] 复跑定向测试和 `go test -race ./internal/store ./internal/task ./internal/api ./internal/sshdeploy`，在一次性 PostgreSQL 16 上设置 OPSX_TEST_POSTGRES 实跑 `TestPostgresRoundTrip`。提交 `fix(lifecycle): 按执行结果更新实例台账`。
 
 ### Task 2 · 让审批与页面准确反映操作结果
 
-**文件** 修改 `internal/api/{deployments.go,approval.go,openapi.go,deploy_test.go,rbac_scope_test.go}`、`web/src/api/client.ts`、`web/src/pages/Instances.tsx` 和 `docs/acceptance/e2e-linux-checklist.md`。新增 `web/e2e/instance-lifecycle.spec.ts`。
+**文件** 修改 `internal/api/{deployments.go,approval.go,openapi.go,deploy_test.go,rbac_scope_test.go}`、`web/src/api/client.ts`、`web/src/pages/{Instances.tsx,NodeDetail.tsx}` 和 `docs/acceptance/e2e-linux-checklist.md`。新增 `web/e2e/instance-lifecycle.spec.ts`。
 
 **接口** 保留 deployment.delete、X-Approval-Id 和现有 202 响应。卸载审批载荷用固定字段 JSON `{action:"uninstall",deployment_id,node_ids,remove_volumes}`，node_ids 是实际目标的排序去重集合。旧的 /actions 路径审批须重新申请。单独删除记录的原路径载荷保持兼容。`runDeploymentAction(id, req, approvalId?: string)` 复用 approvalConfig。
 
-- [ ] 写 `TestLifecycleApproval` 与浏览器用例。验证待批、第二账号批准、原申请人再次确认、拒绝、自批、过期、重放、切换目标或删卷、跨范围、单独清除记录。验证 SSH 成功、Agent 待执行、混合结果、断连和异常空结果。
-- [ ] 运行 `go test ./internal/api -run 'Lifecycle|Approval'` 和下方定向浏览器命令，确认基线不能区分待批和成功。
-- [ ] 卸载发起人在现有 deployment.apply 基础上须有 deployment.delete，关闭审批也要检查。测仅有 apply 的 ops 账号在两种策略下均不能卸载，启停权限保持原样。校验申请人及审批人的实际部署、环境和目标节点组范围，再消费批准。缺失目标、目标集合不符或无效卸载在派发前拒绝。保留 SSH 密码、私钥不进入审批、日志和错误提示的约束。更新 OpenAPI。
-- [ ] 列表与详情复用同一操作路径。用 retryWhenApproved 和 approvalPending 处理审批。待批提示等待第二人，不自动轮询执行。原申请人再次确认时才使用匹配的批准。带 task_id 的提交显示「已提交」和对应节点的任务链接，复用 `/tasks?task_id=…` 与现有刷新。未知或失败提示核查任务，混合结果逐节点展示。只有明确同步成功才显示执行成功。
-- [ ] 服务端返回 deployment_deleted 时关闭对应详情。异步卸载后立即刷新或后续轮询返回 404 时，关闭对应的过时详情、刷新列表，提示实例不存在或不可见。不可推断卸载成功或误报提交失败。断网或 5xx 保留详情。卸载后任务可能不再可见，保持现有访问边界。浏览器覆盖立即完成、延迟完成、切换详情后旧响应迟到三种情况。
-- [ ] 复跑接口和浏览器用例。把审批、离线、重连、卸载后保留卷写进现有清单。提交 `fix(web): 区分实例操作待审批、已提交和执行结果`。
+- [x] 写 `TestLifecycleApproval` 与浏览器用例。验证待批、第二账号批准、原申请人再次确认、拒绝、自批、过期、重放、切换目标或删卷、跨范围、单独清除记录。验证 SSH 成功、Agent 待执行、混合结果、断连和异常空结果。
+- [x] 运行 `go test ./internal/api -run 'Lifecycle|Approval'` 和下方定向浏览器命令，确认基线不能区分待批和成功。
+- [x] 卸载发起人在现有 deployment.apply 基础上须有 deployment.delete，关闭审批也要检查。测仅有 apply 的 ops 账号在两种策略下均不能卸载，启停权限保持原样。校验申请人及审批人的实际部署、环境和目标节点组范围，再消费批准。缺失目标、目标集合不符或无效卸载在派发前拒绝。保留 SSH 密码、私钥不进入审批、日志和错误提示的约束。更新 OpenAPI。
+- [x] 实例列表与详情复用同一操作路径。节点详情的「已安装应用」也调用相同接口，沿用相同审批与结果判断。用 retryWhenApproved 和 approvalPending 处理审批。待批提示等待第二人，不自动轮询执行。原申请人再次确认时才使用匹配的批准。带 task_id 的提交显示「已提交」和对应节点的任务链接，复用 `/tasks?task_id=…` 与现有刷新。未知或失败提示核查任务，混合结果逐节点展示。只有明确同步成功才显示执行成功。
+- [x] 服务端返回 deployment_deleted 时关闭对应详情。异步卸载后立即刷新或后续轮询返回 404 时，关闭对应的过时详情、刷新列表，提示实例不存在或不可见。不可推断卸载成功或误报提交失败。断网或 5xx 保留详情。卸载后任务可能不再可见，保持现有访问边界。浏览器覆盖立即完成、延迟完成、切换详情后旧响应迟到三种情况。
+- [x] 复跑接口和浏览器用例。把审批、离线、重连、卸载后保留卷写进现有清单。提交 `fix(web): 区分实例操作待审批、已提交和执行结果`。
 
 ## 验收
 
