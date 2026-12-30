@@ -16,7 +16,9 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"regexp"
 	"slices"
 	"strings"
@@ -24,6 +26,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/instancebackup"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
 	"github.com/suaniao-tech/opsx/internal/sitesecret"
+	"github.com/suaniao-tech/opsx/internal/sshdeploy"
 )
 
 var (
@@ -106,4 +109,56 @@ func (s *Server) redisBackupPassword(ctx context.Context, id string) (string, er
 		return "", errors.New("无法获取有效的 Redis 托管密码")
 	}
 	return password, nil
+}
+
+// Bind the operation to one freshly validated deployment record. Credentials
+// are resolved only after the live source matches the authorized source.
+func (s *Server) dialRedis(ctx context.Context, src instancebackup.Source) (*sshdeploy.Client, sshdeploy.RedisSource, error) {
+	var zero sshdeploy.RedisSource
+	dep, err := s.store.GetDeployment(ctx, src.DeploymentID)
+	if err != nil {
+		return nil, zero, err
+	}
+	if dep.PackageID != builtin.RedisPackageID {
+		return nil, zero, errors.New("Redis 来源已变更")
+	}
+	live, err := s.managedBackupSource(ctx, dep)
+	if err != nil {
+		return nil, zero, err
+	}
+	var values struct{ Image string }
+	if live != src || json.Unmarshal([]byte(dep.Values), &values) != nil {
+		return nil, zero, errors.New("Redis 来源已变更")
+	}
+	password, err := s.redisBackupPassword(ctx, src.DeploymentID)
+	if err != nil {
+		return nil, zero, err
+	}
+	client, err := s.dialBackup(ctx, src, "Redis")
+	if err != nil {
+		return nil, zero, err
+	}
+	return client, sshdeploy.RedisSource{Dir: src.ReleaseDir, DataDir: src.DataDir, Image: values.Image, Password: password}, nil
+}
+
+func (s *Server) dumpRedis(ctx context.Context, src instancebackup.Source, out io.Writer) error {
+	client, live, err := s.dialRedis(ctx, src)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return client.DumpRedis(ctx, live, out)
+}
+
+func (s *Server) checkRedisDump(ctx context.Context, src instancebackup.Source, in io.Reader) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if src.PackageID != builtin.RedisPackageID || src.Database != instancebackup.RedisDatabase {
+		return errors.New("Redis 归档来源无效")
+	}
+	if err := instancebackup.CheckRedisRDB(in); err != nil {
+		return errors.New("Redis RDB 归档校验失败")
+	}
+	return ctx.Err()
 }

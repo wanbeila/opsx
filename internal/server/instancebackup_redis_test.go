@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,4 +158,25 @@ func TestRedisSourceDrift(t *testing.T) {
 			require.Empty(t, got)
 		}
 	}
+}
+
+func TestRedisDumpSource(t *testing.T) {
+	ctx, s := t.Context(), redisBackupTestServer(t)
+	src, err := s.redisBackupSource(ctx, "d3")
+	require.NoError(t, err)
+	wrong := src
+	wrong.Identity = "other"
+	require.ErrorContains(t, s.dumpRedis(ctx, wrong, io.Discard), "来源")
+	require.NoError(t, s.store.PutSecret(ctx, "dep:d3:password", []byte("corrupted")))
+	err = s.dumpRedis(ctx, src, io.Discard)
+	require.ErrorContains(t, err, "托管密码")
+	require.NotContains(t, err.Error(), "corrupted")
+
+	// Local checks don't need access to a live source or managed credentials.
+	const empty = "REDIS0012\xff12345678"
+	require.NoError(t, s.checkRedisDump(ctx, src, strings.NewReader(empty)))
+	require.Error(t, s.checkRedisDump(ctx, src, strings.NewReader(empty+"warning")))
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	require.ErrorIs(t, s.checkRedisDump(cancelled, src, strings.NewReader(empty)), context.Canceled)
 }

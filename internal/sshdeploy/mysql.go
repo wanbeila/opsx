@@ -137,7 +137,7 @@ func (c *Client) runMySQL(ctx context.Context, dir, dataDir, database, id, scrip
 	if in != nil {
 		input = io.MultiReader(input, in)
 	}
-	return c.runPrivStreamChecked(ctx, cmd, input, out, true)
+	return c.runPrivStreamChecked(ctx, cmd, input, out, streamMySQL)
 }
 
 // Use escaped batch fields for identifiers and hex for arbitrary view SQL.

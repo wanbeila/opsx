@@ -427,10 +427,18 @@ func (c *Client) runPrivSplit(ctx context.Context, innerCmd string) (stdout, std
 // exit messages are safe to log (they can include database secrets). Drain
 // stderr without retaining it, even when the remote process is noisy.
 func (c *Client) runPrivStream(ctx context.Context, cmd string, in io.Reader, out io.Writer) error {
-	return c.runPrivStreamChecked(ctx, cmd, in, out, false)
+	return c.runPrivStreamChecked(ctx, cmd, in, out, streamPostgres)
 }
 
-// MySQL treats even a successful command with diagnostic output as an
+type streamEngine int
+
+const (
+	streamPostgres streamEngine = iota
+	streamMySQL
+	streamRedis
+)
+
+// MySQL and Redis treat even a successful command with diagnostic output as an
 // incomplete export. PostgreSQL tools may issue non-fatal warnings.
 type streamDiagnostic bool
 
@@ -441,7 +449,7 @@ func (d *streamDiagnostic) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (c *Client) runPrivStreamChecked(ctx context.Context, cmd string, in io.Reader, out io.Writer, mysql bool) error {
+func (c *Client) runPrivStreamChecked(ctx context.Context, cmd string, in io.Reader, out io.Writer, engine streamEngine) error {
 	if c == nil || c.ssh == nil || out == nil {
 		return errors.New("sshdeploy: invalid stream")
 	}
@@ -523,17 +531,28 @@ func (c *Client) runPrivStreamChecked(ctx context.Context, cmd string, in io.Rea
 	if err != nil {
 		var exit *ssh.ExitError
 		if errors.As(err, &exit) {
-			if mysql {
+			switch engine {
+			case streamRedis:
+				return redisExit(exit.ExitStatus())
+			case streamMySQL:
 				return mysqlExit(exit.ExitStatus())
+			default:
+				return postgresExit(exit.ExitStatus())
 			}
-			return postgresExit(exit.ExitStatus())
 		}
-		if mysql {
+		switch engine {
+		case streamRedis:
+			return errors.New("sshdeploy: Redis 传输中断")
+		case streamMySQL:
 			return errors.New("sshdeploy: MySQL 传输中断")
+		default:
+			return errors.New("sshdeploy: PostgreSQL 传输中断")
 		}
-		return errors.New("sshdeploy: PostgreSQL 传输中断")
 	}
-	if mysql && bool(diagnostic) {
+	if engine == streamRedis && bool(diagnostic) {
+		return errors.New("Redis 客户端或容器报告异常，操作未通过校验")
+	}
+	if engine == streamMySQL && bool(diagnostic) {
 		return errors.New("MySQL 客户端或容器报告异常，操作未通过校验")
 	}
 	return nil
