@@ -121,7 +121,7 @@ func TestRedisDumpFailure(t *testing.T) {
 
 // Execute both host and Alpine-style scripts with local command doubles.
 func TestRedisRuntimeMismatch(t *testing.T) {
-	for _, change := range []string{"", "password", "anonymous", "query", "image", "mount", "duplicate", "replaced", "restart", "version", "replica", "module", "function", "aof", "checksum", "rewrite", "loading", "save", "persistence", "memory", "cgroup", "disk", "client", "checker", "signal"} {
+	for _, change := range []string{"", "password", "anonymous", "query", "image", "mount", "duplicate", "replaced", "restart", "version", "replica", "module", "function", "post_module", "post_function", "transient_function", "transient_module", "reset", "missing_stats", "aof", "checksum", "rewrite", "loading", "save", "persistence", "memory", "cgroup", "disk", "client", "checker", "signal"} {
 		t.Run("change_"+change, func(t *testing.T) {
 			t.Parallel()
 			bin := t.TempDir()
@@ -176,8 +176,9 @@ func TestRedisRuntimeMismatch(t *testing.T) {
 				switch change {
 				case "replaced", "restart":
 					require.Equal(t, redisBody, out.String())
-				case "client", "checker", "signal":
+				case "client", "checker", "signal", "post_module", "post_function", "transient_function", "transient_module", "reset":
 					require.FileExists(t, filepath.Join(dir, "exported"))
+					require.Empty(t, out.Bytes())
 				default:
 					require.NoFileExists(t, filepath.Join(dir, "exported"))
 					require.Empty(t, out.Bytes())
@@ -218,6 +219,17 @@ fi
 shift
 case "$*" in
   *PING) echo PONG; if [ "$CHANGE" = query ]; then exit 1; fi;;
+  *"INFO commandstats")
+    [ "$CHANGE" != missing_stats ] || exit 0
+    printf '%s\r\n' '# Commandstats' 'cmdstat_ping:calls=2,usec=7' 'cmdstat_function|load:calls=1,usec=4'
+    if [ -f exported ]; then
+      case "$CHANGE" in
+        transient_function) echo 'cmdstat_function|restore:calls=1,usec=4'; echo 'cmdstat_function|delete:calls=1,usec=1';;
+        transient_module) echo 'cmdstat_module|loadex:calls=1,usec=4'; echo 'cmdstat_module|unload:calls=1,usec=1';;
+        reset) echo 'cmdstat_config|resetstat:calls=1,usec=4';;
+        *) echo 'cmdstat_function|list:calls=2,usec=8'; echo 'cmdstat_get:calls=2,usec=3';;
+      esac
+    fi;;
   *INFO*)
     run=1
     if [ "$CHANGE" = restart ] && [ -f exported ]; then run=2; fi
@@ -237,8 +249,8 @@ case "$*" in
       sed "$edit"
     ;;
   *ROLE) echo '["master",0,[]]';;
-  *"MODULE LIST") if [ "$CHANGE" = module ]; then echo '[{}]'; else echo '[]'; fi;;
-  *"FUNCTION LIST") if [ "$CHANGE" = function ]; then echo '[{}]'; else echo '[]'; fi;;
+  *"MODULE LIST") if [ "$CHANGE" = module ] || { [ "$CHANGE" = post_module ] && [ -f exported ]; }; then echo '[{}]'; else echo '[]'; fi;;
+  *"FUNCTION LIST") if [ "$CHANGE" = function ] || { [ "$CHANGE" = post_function ] && [ -f exported ]; }; then echo '[{}]'; else echo '[]'; fi;;
   *"CONFIG GET dir") printf 'dir\n/data\n';;
   *"CONFIG GET appendonly") printf 'appendonly\nyes\n';;
   *"CONFIG GET rdbchecksum") printf 'rdbchecksum\n'; if [ "$CHANGE" = checksum ]; then echo no; else echo yes; fi;;

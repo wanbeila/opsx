@@ -134,10 +134,27 @@ for key in rdb_last_bgsave_status aof_last_bgrewrite_status aof_last_write_statu
   [ "$(field "$key")" = ok ] || exit 74
 done
 [ "$(field aof_enabled)" = 1 ] || exit 73
-for command in MODULE FUNCTION; do
-  items=$(cli --json "$command" LIST) || exit 73
-  [ "$items" = '[]' ] || exit 73
-done
+check_extensions() {
+  for command in MODULE FUNCTION; do
+    items=$(cli --json "$command" LIST) || exit 73
+    [ "$items" = '[]' ] || exit 73
+  done
+}
+# A library can be loaded and removed while SYNC is running. Bracket
+# both list checks with mutation counters. PING was issued above and
+# must be present even on a new server. Ignore ordinary reads and writes.
+extension_stats() {
+  stats=$(cli --raw INFO commandstats) || return 1
+  printf '%s\n' "$stats" | awk '
+    /^cmdstat_ping:calls=[1-9]/ { ping = 1 }
+    /^cmdstat_function[|](load|restore|delete|flush):/ ||
+    /^cmdstat_module[|](load|loadex|unload):/ ||
+    /^cmdstat_config[|]resetstat:/ { print }
+    END { if (!ping) exit 1 }
+  '
+}
+baseline=$(extension_stats) || exit 73
+check_extensions
 config() {
   result=$(cli --raw CONFIG GET "$1") || exit 73
   [ "$result" = "$1
@@ -178,6 +195,9 @@ cleanup() { rm -f "$file" && rmdir "$tmp" || exit 76; }
 trap cleanup EXIT
 trap 'exit 76' HUP INT TERM PIPE
 cli --rdb "$file" >/dev/null 2>&1 || exit 76
+check_extensions
+after=$(extension_stats) || exit 77
+[ "$baseline" = "$after" ] || exit 77
 redis-check-rdb "$file" >/dev/null 2>&1 || exit 76
 size=$(wc -c <"$file") || exit 76
 [ "$size" -ge 18 ] || exit 76
