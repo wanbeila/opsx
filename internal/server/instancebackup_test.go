@@ -514,3 +514,10 @@ func TestMySQLBackupSourceDrift(t *testing.T) {
 		})
 	}
 }
+
+func TestPausedBackupScheduler(t *testing.T) {
+	s := backupTestServer(t)
+	require.False(t, s.newInstanceBackupService().SchedulerPaused())
+	s.opts.PauseInstanceBackups = true
+	require.True(t, s.newInstanceBackupService().SchedulerPaused())
+}

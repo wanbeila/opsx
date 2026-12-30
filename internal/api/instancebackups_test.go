@@ -24,6 +24,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -39,6 +40,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
+	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/instancebackup"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/store"
@@ -289,6 +291,7 @@ func testRestoreApproval(t *testing.T, pkg, kind, system, database string) {
 		invalid = append(invalid, database)
 	}
 	svc := instancebackup.New(st, instancebackup.Options{
+		MasterKey:   &seal.Key{1},
 		ArchiveKind: func(string) (string, error) { return kind, nil },
 		ArchiveRoot: filepath.Join(t.TempDir(), "instance-backups"),
 		Resolve: func(context.Context, string) (instancebackup.Source, error) {
@@ -396,8 +399,10 @@ func testRestoreApproval(t *testing.T, pkg, kind, system, database string) {
 	require.Equal(t, instancebackup.RestorePayload(b, "copy1"), rec.Payload)
 	require.Contains(t, rec.Payload, "copy1")
 	const path = "/api/v1/approvals"
+	suffix := fmt.Sprintf(`,"storage_format":"sealed_v1","stored_sha256":"%s","stored_bytes":%d}`, b.StoredSHA256, b.StoredBytes)
+	require.Equal(t, http.StatusForbidden, doAuthedJSON(t, h, actor, http.MethodPost, path, map[string]string{"operation": "instance.restore", "payload": strings.Replace(rec.Payload, suffix, "}", 1)}).Code)
 	if kind == instancebackup.KindAppTar {
-		require.Equal(t, `{"kind":"app_tar","backup_id":"`+b.ID+`","sha256":"`+b.SHA256+`","deployment_id":"d","node_id":"n","source_identity":"pinned","scope":"`+database+`","target_copy":"copy1"}`, rec.Payload)
+		require.Equal(t, `{"kind":"app_tar","backup_id":"`+b.ID+`","sha256":"`+b.SHA256+`","deployment_id":"d","node_id":"n","source_identity":"pinned","scope":"`+database+`","target_copy":"copy1"`+suffix, rec.Payload)
 		for _, forged := range []string{
 			strings.Replace(rec.Payload, "pinned", "changed", 1),
 			strings.Replace(rec.Payload, database, map[string]string{"nginx_bind": "nginx_volume", "nginx_volume": "nginx_bind"}[database], 1),
@@ -408,7 +413,7 @@ func testRestoreApproval(t *testing.T, pkg, kind, system, database string) {
 			require.Equal(t, http.StatusForbidden, doAuthedJSON(t, h, actor, http.MethodPost, path, map[string]string{"operation": "instance.restore", "payload": forged}).Code)
 		}
 	} else if kind == instancebackup.KindRedisRDB {
-		require.Equal(t, `{"kind":"redis_rdb","backup_id":"`+b.ID+`","sha256":"`+b.SHA256+`","deployment_id":"d","node_id":"n","target_instance":"copy1"}`, rec.Payload)
+		require.Equal(t, `{"kind":"redis_rdb","backup_id":"`+b.ID+`","sha256":"`+b.SHA256+`","deployment_id":"d","node_id":"n","target_instance":"copy1"`+suffix, rec.Payload)
 		for _, forged := range []string{
 			strings.Replace(rec.Payload, "redis_rdb", "mysql_sql", 1),
 			strings.Replace(rec.Payload, b.SHA256, "changed", 1),
@@ -417,7 +422,7 @@ func testRestoreApproval(t *testing.T, pkg, kind, system, database string) {
 			require.Equal(t, http.StatusForbidden, doAuthedJSON(t, h, actor, http.MethodPost, path, map[string]string{"operation": "instance.restore", "payload": forged}).Code)
 		}
 	} else {
-		require.Equal(t, `{"backup_id":"`+b.ID+`","sha256":"`+b.SHA256+`","deployment_id":"d","node_id":"n","target_database":"copy1"}`, rec.Payload)
+		require.Equal(t, `{"backup_id":"`+b.ID+`","sha256":"`+b.SHA256+`","deployment_id":"d","node_id":"n","target_database":"copy1"`+suffix, rec.Payload)
 	}
 	require.NoError(t, st.CreateApproval(ctx, "old", "instance.restore", b.ID, "actor", time.Now()))
 	require.Equal(t, http.StatusForbidden, doAuthedJSON(t, h, reviewer, http.MethodPost, path+"/old/approve", nil).Code)

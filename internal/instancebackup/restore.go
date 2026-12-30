@@ -86,6 +86,9 @@ type restoreRequest struct {
 	Copy           string `json:"target_copy,omitempty"`
 	Database       string `json:"target_database,omitempty"`
 	Instance       string `json:"target_instance,omitempty"`
+	StorageFormat  string `json:"storage_format,omitempty"`
+	StoredSHA256   string `json:"stored_sha256,omitempty"`
+	StoredBytes    int64  `json:"stored_bytes,omitempty"`
 }
 
 // RestorePayload is the exact string shown to the reviewer and consumed once.
@@ -98,6 +101,9 @@ func RestorePayload(b Backup, target string) string {
 	} else {
 		// Preserve the exact SQL payload, including field order.
 		req.Database = target
+	}
+	if b.StorageFormat == StorageSealedV1 {
+		req.StorageFormat, req.StoredSHA256, req.StoredBytes = b.StorageFormat, b.StoredSHA256, b.StoredBytes
 	}
 	data, _ := json.Marshal(req)
 	return string(data)
@@ -309,12 +315,12 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 		if err != nil {
 			return archiveReadError(b.Kind, err)
 		}
-		file, err := openArchiveFile(root, name, b.SizeBytes)
+		file, info, err := openArchiveFile(root, name, b)
 		if err != nil {
 			return archiveReadError(b.Kind, err)
 		}
 		defer file.Close()
-		if err := verifyArchiveFile(file, b, s.localChecker(ctx, b)); err != nil {
+		if err := s.consumeArchive(ctx, file, b, s.localChecker(ctx, b)); err != nil {
 			return archiveReadError(b.Kind, err)
 		}
 		protection, err = s.runLocked(ctx, sch, src, time.Now(), b.ID)
@@ -324,10 +330,7 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 
 		// Recheck the bytes after the potentially long dump, then stream from
 		// that same open file, even if its pathname is subsequently replaced.
-		if err := verifyArchiveFile(file, b, s.localChecker(ctx, b)); err != nil {
-			return archiveReadError(b.Kind, err)
-		}
-		if _, err := file.Seek(0, io.SeekStart); err != nil {
+		if err := s.consumeArchive(ctx, file, b, s.localChecker(ctx, b)); err != nil {
 			return archiveReadError(b.Kind, err)
 		}
 		current, err := s.resolveSource(ctx, b.DeploymentID)
@@ -346,6 +349,9 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 		if err := s.checkKindBinding(b); err != nil {
 			return err
 		}
+		if err := checkArchivePath(root, name, info); err != nil {
+			return archiveReadError(b.Kind, err)
+		}
 		if err := s.st.ConsumeApproval(ctx, approvalID, actor, "instance.restore", payload, time.Now()); err != nil {
 			return ErrRestoreApproval
 		}
@@ -353,7 +359,7 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 			return err
 		}
 		if b.Kind == KindRedisRDB || b.Kind == KindAppTar {
-			err = verifyArchiveFile(file, b, func(in io.Reader) error {
+			err = s.consumeArchive(ctx, file, b, func(in io.Reader) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -378,15 +384,10 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 			importVerified = true
 			return ctx.Err()
 		}
-		if b.Kind == KindMySQLSQL {
-			// A complete SQL statement can be followed by a premature EOF
-			// without an import error. Verify the bytes actually consumed.
-			err = verifyArchiveFile(file, b, func(in io.Reader) error {
-				return s.restoreNew(ctx, src, target, in)
-			})
-		} else {
-			err = s.restoreNew(ctx, src, target, file)
-		}
+		// A successful client exit alone cannot prove the whole stream arrived.
+		err = s.consumeArchive(ctx, file, b, func(in io.Reader) error {
+			return s.restoreNew(ctx, src, target, in)
+		})
 		if err != nil {
 			return fmt.Errorf("恢复失败，目标库 %s 可能已存在或残留，请人工核查，%w", target, err)
 		}
@@ -400,7 +401,7 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 	if err != nil {
 		return err
 	}
-	if IsDataKind(b.Kind) && (b.Kind != KindPostgresCustom || s.archiveRoot != "") {
+	if IsDataKind(b.Kind) {
 		root, err := s.openArchiveRoot()
 		if err != nil {
 			return archiveReadError(b.Kind, err)
@@ -410,7 +411,8 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 		if err != nil {
 			return archiveReadError(b.Kind, err)
 		}
-		return archiveReadError(b.Kind, verifyArchive(root, name, b, s.localChecker(ctx, b)))
+		_, err = s.verifyArchive(ctx, root, name, b, s.localChecker(ctx, b))
+		return archiveReadError(b.Kind, err)
 	}
 	data, err := readLocalArchive(b)
 	if err != nil {

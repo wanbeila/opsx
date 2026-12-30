@@ -87,7 +87,7 @@ func TestAppArchiveIsolation(t *testing.T) {
 	first, err := svc.Run(ctx, sch.ID, now)
 	require.NoError(t, err)
 	require.Equal(t, "app_tar", first.Kind)
-	require.Equal(t, filepath.Join(svc.archiveRoot, first.ID+".tar"), first.Path)
+	require.Equal(t, filepath.Join(svc.archiveRoot, first.ID+".opsxbk"), first.Path)
 	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(bind)), first.SHA256)
 	for _, body = range [][]byte{volume, []byte("{}"), []byte("-- SQL"), bind[:len(bind)-1], append(bytes.Clone(bind), "warning"...)} {
 		_, err := svc.Run(ctx, sch.ID, now)
@@ -119,6 +119,7 @@ func TestAppArchiveIsolation(t *testing.T) {
 		_, err = svc.db.Exec("UPDATE instance_backups SET "+change.field+"=? WHERE id=?", change.original, last.ID)
 		require.NoError(t, err)
 	}
+	last = legacyCopy(t, svc, last)
 	bind[3*512] ^= 1
 	require.NoError(t, os.WriteFile(last.Path, bind, 0600))
 	require.Error(t, svc.Verify(ctx, last.ID))
@@ -414,7 +415,12 @@ func TestAppProbeLeadership(t *testing.T) {
 }
 
 func TestAppProtectionSkipsPruning(t *testing.T) {
-	svc, selected := restoreFixtureFor(t, KindAppTar)
+	testProtectionSkipsPruning(t, KindAppTar)
+}
+
+func testProtectionSkipsPruning(t *testing.T, kind string) {
+	t.Helper()
+	svc, selected := restoreFixtureFor(t, kind)
 	ctx := t.Context()
 	sch, err := svc.GetSchedule(ctx, selected.ScheduleID)
 	require.NoError(t, err)

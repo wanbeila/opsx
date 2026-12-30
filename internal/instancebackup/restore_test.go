@@ -176,6 +176,7 @@ func TestMySQLRestoreStreamChanged(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			svc, b := restoreFixtureFor(t, KindMySQLSQL)
+			b = legacyCopy(t, svc, b)
 			approveRestore(t, svc, "ok", RestorePayload(b, "copy1"), time.Now())
 			original, err := os.ReadFile(b.Path)
 			require.NoError(t, err)
@@ -553,6 +554,7 @@ func TestArchiveKindIsolationRestore(t *testing.T) {
 func TestRedisRestoreStreamChanged(t *testing.T) {
 	for _, truncate := range []bool{false, true} {
 		svc, b := restoreFixtureFor(t, KindRedisRDB)
+		b = legacyCopy(t, svc, b)
 		approveRestore(t, svc, "ok", RestorePayload(b, "drill-01"), time.Now())
 		svc.restoreRedis = func(_ context.Context, _ Source, _ Backup, _ string, r io.Reader) error {
 			_, err := io.CopyN(io.Discard, r, 9)
@@ -597,12 +599,11 @@ func testTaskDeadline(t *testing.T, kind string) {
 				entered = true
 				deadline, ok := work.Deadline()
 				require.True(t, ok)
+				require.NoError(t, dump(work, src, w))
 				if mode == "leader" {
 					require.WithinDuration(t, time.Now().Add(time.Hour), deadline, 5*time.Second)
 					demote()
 				}
-				err := dump(work, src, w)
-				require.NoError(t, err)
 				select {
 				case <-work.Done():
 					return nil // even a successful writer cannot publish after cancellation
@@ -778,6 +779,70 @@ func TestAppRestoreTaskAuditBeforeProtection(t *testing.T) {
 			require.Len(t, logs, 1)
 			require.Equal(t, "failed", logs[0].Result)
 			requireRestoreTaskAudit(t, svc, b, logs[0].Params, status)
+		})
+	}
+}
+
+func TestSealedRestore(t *testing.T) {
+	for _, scenario := range []string{"replace", "directory", "demote", "revoke", "short", "success"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			svc, b := restoreFixture(t)
+			require.NoError(t, svc.DeleteSchedule(ctx, b.ScheduleID))
+			approveRestore(t, svc, "ok", RestorePayload(b, "copy1"), time.Now())
+			term, cancel := context.WithCancel(ctx)
+			defer cancel()
+			svc.leaderContext = func() context.Context { return term }
+			dump := svc.dump
+			svc.dump = func(ctx context.Context, src Source, w io.Writer) error {
+				switch scenario {
+				case "replace", "directory":
+					body, err := os.ReadFile(b.Path)
+					require.NoError(t, err)
+					if scenario == "directory" {
+						require.NoError(t, os.Rename(svc.archiveRoot, svc.archiveRoot+".old"))
+						require.NoError(t, os.Mkdir(svc.archiveRoot, 0700))
+					} else {
+						require.NoError(t, os.Rename(b.Path, b.Path+".old"))
+					}
+					require.NoError(t, os.WriteFile(b.Path, body, 0600))
+				case "demote":
+					cancel()
+				case "revoke":
+					require.NoError(t, svc.st.UpdateUserRole(ctx, "reviewer", "readonly", authz.Scope{}))
+				}
+				return dump(ctx, src, w)
+			}
+			if scenario == "success" || scenario == "short" {
+				svc.restoreNew = func(_ context.Context, _ Source, _ string, r io.Reader) error {
+					if scenario == "short" {
+						_, err := io.CopyN(io.Discard, r, b.SizeBytes-1)
+						return err
+					}
+					body, err := io.ReadAll(r)
+					require.Equal(t, testDump, string(body))
+					return err
+				}
+			}
+			err := svc.RestoreTo(ctx, b.ID, "copy1", "ok", "actor")
+			switch scenario {
+			case "success":
+				require.NoError(t, err)
+				kept, err := svc.List(ctx, b.ScheduleID)
+				require.NoError(t, err)
+				require.Len(t, kept, 2)
+				for _, entry := range kept {
+					require.Equal(t, StorageSealedV1, entry.StorageFormat)
+					require.NoError(t, svc.Verify(ctx, entry.ID))
+				}
+			case "short":
+				require.ErrorContains(t, err, "目标库 copy1")
+			default:
+				require.Error(t, err)
+				rec, err := svc.st.GetApproval(ctx, "ok")
+				require.NoError(t, err)
+				require.Equal(t, "approved", rec.Status)
+			}
 		})
 	}
 }

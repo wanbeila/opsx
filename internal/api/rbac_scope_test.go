@@ -16,8 +16,10 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +33,7 @@ import (
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/authz"
+	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/instancebackup"
 	"github.com/suaniao-tech/opsx/internal/server/builtin"
 	"github.com/suaniao-tech/opsx/internal/store"
@@ -134,7 +137,9 @@ func TestBackupScope(t *testing.T) {
 		Scope: authz.Scope{Groups: []string{"stage"}, Deployments: []string{"stage", "prod", "unsupported", "outside-env"}, Envs: []string{"default"}}}))
 	sess, err := auth.CreateSession(ctx, st, "release-stage")
 	require.NoError(t, err)
-	svc := instancebackup.New(st, instancebackup.Options{Resolve: func(ctx context.Context, id string) (instancebackup.Source, error) {
+	root := t.TempDir()
+	require.NoError(t, os.Chmod(root, 0700))
+	svc := instancebackup.New(st, instancebackup.Options{ArchiveRoot: root, Resolve: func(ctx context.Context, id string) (instancebackup.Source, error) {
 		if id != "stage" && id != "unsupported" {
 			t.Fatalf("resolved out-of-scope source %q", id)
 		}
@@ -161,12 +166,14 @@ func TestBackupScope(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.JSONEq(t, `{"backups":[]}`, w.Body.String())
 	// An earlier archive stays accessible after its schedule is repointed.
-	file := filepath.Join(t.TempDir(), "archive")
-	require.NoError(t, os.WriteFile(file, []byte("abc"), 0600))
-	_, err = st.DB().Exec(`INSERT INTO instance_backups(id,schedule_id,path,sha256,created_at,kind,deployment_id,node_id,package_id,database_name,dest_kind)
-        VALUES ('accessible','prod',?,'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',2,'postgres_custom','stage','stage','pkg','app','local')`, file)
+	const id = "00000000-0000-7000-8000-000000000001"
+	file := filepath.Join(root, id+".dump")
+	body := []byte("PGDMP\x01\x0f\x00\x04\x08\x01payload")
+	require.NoError(t, os.WriteFile(file, body, 0600))
+	_, err = st.DB().Exec(`INSERT INTO instance_backups(id,schedule_id,path,sha256,created_at,kind,deployment_id,node_id,package_id,database_name,dest_kind,size_bytes)
+        VALUES (?,'prod',?,?,2,'postgres_custom','stage','stage','pkg','app','local',?)`, id, file, fmt.Sprintf("%x", sha256.Sum256(body)), len(body))
 	require.NoError(t, err)
-	w = doAuthedJSON(t, h, sess, http.MethodPost, base+"/accessible/verify", nil)
+	w = doAuthedJSON(t, h, sess, http.MethodPost, base+"/"+id+"/verify", nil)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	for _, suffix := range []string{"/schedules/prod/run", "/private/verify", "/private/restore", "/legacy/restore"} {
 		w = doAuthedJSON(t, h, sess, http.MethodPost, base+suffix, nil)
@@ -216,6 +223,7 @@ func TestBackupTaskDeploymentScope(t *testing.T) {
 	}
 	const base = "/api/v1/tasks"
 	svc := instancebackup.New(st, instancebackup.Options{
+		MasterKey:      &seal.Key{1},
 		RegisterCancel: tasks.RegisterLocalCancel,
 		ArchiveRoot:    filepath.Join(t.TempDir(), instancebackup.PostgresDestination),
 		Resolve: func(context.Context, string) (instancebackup.Source, error) {

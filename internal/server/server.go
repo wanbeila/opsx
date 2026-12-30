@@ -117,6 +117,9 @@ type Options struct {
 	Standby bool
 	MetaDSN string
 
+	// PauseInstanceBackups disables scheduling and pruning during maintenance.
+	PauseInstanceBackups bool
+
 	// TLSCertFile and TLSKeyFile optionally configure an external PEM
 	// certificate/key pair (with hot reload on file mtime change) for the
 	// Web UI / management API listener. When AgentListen is also set, the
@@ -192,17 +195,17 @@ func (o Options) withDefaults() Options {
 // Server is the assembled control plane. Create it with New, begin serving
 // with Start and tear everything down with Close.
 type Server struct {
-	opts        Options
-	store       *store.Store
-	masterKey   seal.Key
+	opts         Options
+	store        *store.Store
+	masterKey    seal.Key
 	ca           *pki.CA
 	tlsCfg       *tls.Config
 	agentTLSCfg  *tls.Config
 	handler      http.Handler
 	agentHandler http.Handler
 	logger       *slog.Logger
-	sessions    *registry
-	statusMu    sync.Mutex // serializes online/offline writes against the session registry
+	sessions     *registry
+	statusMu     sync.Mutex // serializes online/offline writes against the session registry
 	tasks        *task.Service
 	deployments  *deployment.Service
 	artifacts    *artifact.Service
@@ -210,8 +213,8 @@ type Server struct {
 	portForwards *api.PortForwardManager
 	sshTunnels   *sshtunnel.Manager
 	tsdb         *tsdb.DB
-	limiter     *tsdb.SeriesLimiter
-	initToken   string // pending initialization token, empty once initialized
+	limiter      *tsdb.SeriesLimiter
+	initToken    string // pending initialization token, empty once initialized
 
 	walMu      sync.Mutex // guards walBacklog
 	walBacklog map[string]WALBacklog
@@ -471,8 +474,10 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	agentUpgrade := api.NewAgentUpgrader(time.Now, o.AgentStage)
 	agentUpgrade.SetStoreAndDispatcher(st, s.dispatchAgentUpgrade)
 	instBackups := s.newInstanceBackupService()
-	s.wg.Add(1)
-	go s.runInstanceBackups(instBackups)
+	if !instBackups.SchedulerPaused() {
+		s.wg.Add(1)
+		go s.runInstanceBackups(instBackups)
+	}
 	s.portForwards = api.NewPortForwardManager(taskSessionLookup{srv: s})
 	s.sshTunnels = sshtunnel.NewManager(s.localDialAddr)
 
@@ -502,10 +507,10 @@ func New(ctx context.Context, o Options) (*Server, error) {
 				s.OnSeriesDrop(nodeID, target, dropped)
 			}
 		},
-		AgentUpgrade:    agentUpgrade,
-		InstanceBackups: instBackups,
-		CA:              ca,
-		PortForwards:    s.portForwards,
+		AgentUpgrade:      agentUpgrade,
+		InstanceBackups:   instBackups,
+		CA:                ca,
+		PortForwards:      s.portForwards,
 		SSHTunnels:        s.sshTunnels,
 		TrustedProxies:    o.TrustedProxies,
 		StoreBundleBinDir: o.BinDir,

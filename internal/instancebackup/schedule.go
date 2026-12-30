@@ -129,7 +129,8 @@ func validSHA256(digest string) bool {
 // written. The service hashes the file again and rejects a mismatch.
 // SameDisk reports whether the destination sits on the data disk.
 type Options struct {
-	MasterKey *seal.Key
+	MasterKey            *seal.Key
+	PauseInstanceBackups bool
 	// LeaderContext returns the current leadership term, or nil on a standby.
 	LeaderContext func() context.Context
 	// RegisterCancel connects a local task to the task cancellation API.
@@ -157,7 +158,9 @@ type Options struct {
 
 // Service stores schedules and runs them.
 type Service struct {
-	masterKey      *seal.Key
+	masterKey            *seal.Key
+	pauseInstanceBackups bool
+
 	leaderContext  func() context.Context
 	dueTimeout     time.Duration
 	registerCancel func(string, context.CancelFunc) func()
@@ -183,7 +186,9 @@ type Service struct {
 // New binds the service to the control-plane store.
 func New(st *store.Store, opts Options) *Service {
 	return &Service{
-		masterKey:      opts.MasterKey,
+		masterKey:            opts.MasterKey,
+		pauseInstanceBackups: opts.PauseInstanceBackups,
+
 		leaderContext:  opts.LeaderContext,
 		dueTimeout:     time.Hour,
 		registerCancel: opts.RegisterCancel,
@@ -597,7 +602,7 @@ func (b Backup) sameSource(other Backup) bool {
 
 func (s *Service) pruneMetadata(ctx context.Context, current Backup, keep int) error {
 	// Unpinned legacy paths and remote object keys cannot safely be removed.
-	if current.DestKind != "local" {
+	if s.pauseInstanceBackups || current.DestKind != "local" {
 		return nil
 	}
 	list, err := s.List(ctx, current.ScheduleID)
@@ -632,7 +637,11 @@ func (s *Service) pruneMetadata(ctx context.Context, current Backup, keep int) e
 // An empty directory beside the dump records a local deletion in progress.
 // Only that disk may retry a missing file after a failed database cleanup.
 func (s *Service) pruneLocal(ctx context.Context, root *os.Root, name string, b Backup) error {
-	pending := fmt.Sprintf(".pruning-%x", sha256.Sum256([]byte(b.ID+"\x00"+b.SHA256)))
+	size, digest, err := b.storageStats()
+	if err != nil {
+		return err
+	}
+	pending := fmt.Sprintf(".pruning-%x", sha256.Sum256([]byte(b.ID+"\x00"+digest)))
 	mark, err := root.Lstat(pending)
 	retry := err == nil
 	if retry && !mark.IsDir() {
@@ -643,13 +652,36 @@ func (s *Service) pruneLocal(ctx context.Context, root *os.Root, name string, b 
 	}
 	fi, err := root.Lstat(name)
 	if err == nil {
-		if !fi.Mode().IsRegular() || fi.Size() != b.SizeBytes {
+		if !fi.Mode().IsRegular() || fi.Size() != size {
 			return errors.New("待裁剪归档不是原备份文件")
+		}
+		f, err := root.Open(name)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || !os.SameFile(fi, info) {
+			return errArchiveIntegrity
+		}
+		h := sha256.New()
+		n, err := io.Copy(h, archiveReader{ctx, io.LimitReader(f, size)})
+		if err != nil {
+			return err
+		}
+		if n != size || hex.EncodeToString(h.Sum(nil)) != digest {
+			return errArchiveIntegrity
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if !retry {
 			if err := root.Mkdir(pending, 0700); err != nil {
 				return err
 			}
+		}
+		if err := checkArchivePath(root, name, fi); err != nil {
+			return errors.Join(err, root.Remove(pending))
 		}
 		if err := root.Remove(name); err != nil {
 			return errors.Join(err, root.Remove(pending))

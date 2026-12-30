@@ -15,6 +15,7 @@
 package instancebackup
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -24,12 +25,14 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
@@ -256,6 +259,7 @@ func postgresService(t *testing.T) (*Service, Schedule) {
 	t.Helper()
 	svc, dir := testService(t, pkgWithHook(), nil)
 	svc = New(svc.st, Options{
+		MasterKey:   &seal.Key{1},
 		ArchiveRoot: filepath.Join(dir, PostgresDestination),
 		Resolve: func(context.Context, string) (Source, error) {
 			return Source{DeploymentID: "d", NodeID: "n", PackageID: "pg", Database: "app", Identity: "identity"}, nil
@@ -348,7 +352,8 @@ func TestInterruptedDumpKeepsLastGood(t *testing.T) {
 			require.Len(t, files, 1)
 			data, err := os.ReadFile(b.Path)
 			require.NoError(t, err)
-			require.Equal(t, testDump, string(data))
+			stored := sha256.Sum256(data)
+			require.Equal(t, b.StoredSHA256, hex.EncodeToString(stored[:]))
 		})
 	}
 }
@@ -515,6 +520,7 @@ func TestScheduledAndPruneMatchOriginalSourceAndFormat(t *testing.T) {
 	_, err = svc.db.Exec("UPDATE instance_backups SET source_identity='previous' WHERE id=?", first.ID)
 	require.NoError(t, err)
 	metadata := first
+	metadata.StorageFormat, metadata.StoredBytes, metadata.StoredSHA256, metadata.wrappedKeyset = StoragePlainV0, 0, "", ""
 	metadata.ID, metadata.Kind, metadata.Path = "metadata", KindMetadata, filepath.Join(t.TempDir(), "old.json")
 	require.NoError(t, os.WriteFile(metadata.Path, []byte("{}"), 0600))
 	require.NoError(t, svc.insertBackup(ctx, metadata))
@@ -650,10 +656,11 @@ func TestArchiveKindIsolation(t *testing.T) {
 	pg, err := svc.Run(ctx, sch.ID, now)
 	require.NoError(t, err)
 	metadata := pg
+	metadata.StorageFormat, metadata.StoredBytes, metadata.StoredSHA256, metadata.wrappedKeyset = StoragePlainV0, 0, "", ""
 	metadata.ID, metadata.Kind, metadata.Path = "legacy", KindMetadata, filepath.Join(t.TempDir(), "metadata")
 	require.NoError(t, os.WriteFile(metadata.Path, []byte("{}"), 0600))
 	require.NoError(t, svc.insertBackup(ctx, metadata))
-	previous := pg
+	previous := metadata
 	previous.ID, previous.Kind, previous.Path, previous.SourceIdentity = "previous", KindMySQLSQL, filepath.Join(t.TempDir(), "previous.sql"), "previous"
 	require.NoError(t, os.WriteFile(previous.Path, []byte("previous"), 0600))
 	require.NoError(t, svc.insertBackup(ctx, previous))
@@ -684,7 +691,7 @@ func TestArchiveKindIsolation(t *testing.T) {
 	require.Len(t, list, 4)
 	first := list[3]
 	require.Equal(t, KindMySQLSQL, first.Kind)
-	require.Equal(t, ".sql", filepath.Ext(first.Path))
+	require.Equal(t, ".opsxbk", filepath.Ext(first.Path))
 	require.NoError(t, svc.Verify(ctx, first.ID))
 	require.NoError(t, svc.Verify(ctx, pg.ID))
 	require.NoError(t, svc.RunDue(ctx, now.Add(2*time.Second)))
@@ -701,7 +708,7 @@ func TestArchiveKindIsolation(t *testing.T) {
 
 	// A valid checksum alone cannot establish the format. The checker
 	// must also read every byte, including the trailer.
-	last := list[3]
+	last := legacyCopy(t, svc, list[3])
 	bad := []byte("-- begin\nbody\n-- bad\n")
 	require.NoError(t, os.WriteFile(last.Path, bad, 0600))
 	hash := sha256.Sum256(bad)
@@ -788,7 +795,7 @@ func TestRedisArchiveIsolation(t *testing.T) {
 	first := list[len(other)]
 	require.Equal(t, "redis_rdb", first.Kind)
 	require.Equal(t, "all", first.Database)
-	require.Equal(t, filepath.Join(svc.archiveRoot, first.ID+".rdb"), first.Path)
+	require.Equal(t, filepath.Join(svc.archiveRoot, first.ID+".opsxbk"), first.Path)
 	require.NoError(t, svc.RunDue(ctx, now.Add(2*time.Second)))
 	require.FileExists(t, first.Path)
 
@@ -821,6 +828,7 @@ func TestRedisArchiveIsolation(t *testing.T) {
 	require.Error(t, svc.Verify(ctx, last.ID))
 	_, err = svc.db.Exec("UPDATE instance_backups SET path=? WHERE id=?", last.Path, last.ID)
 	require.NoError(t, err)
+	last = legacyCopy(t, svc, last)
 	changed := []byte(testRDB)
 	changed[9]++
 	require.NoError(t, os.WriteFile(last.Path, changed, 0600))
@@ -832,4 +840,165 @@ func TestRedisArchiveIsolation(t *testing.T) {
 	_, err = svc.db.Exec("UPDATE instance_backups SET sha256=? WHERE id=?", hex.EncodeToString(hash[:]), last.ID)
 	require.NoError(t, err)
 	require.Error(t, svc.Verify(ctx, last.ID))
+}
+
+func TestSealedPublish(t *testing.T) {
+	for _, scenario := range []string{"success", "no-key", "full", "collision", "substitute", "insert"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			svc, sch := postgresService(t)
+			now := time.Now()
+			first, err := svc.Run(ctx, sch.ID, now)
+			require.NoError(t, err)
+			var foreign string
+			switch scenario {
+			case "no-key":
+				svc.masterKey = nil
+				svc.dump = func(context.Context, Source, io.Writer) error { t.Fatal("dump without key"); return nil }
+			case "full":
+				svc.dump = func(context.Context, Source, io.Writer) error { return syscall.ENOSPC }
+			case "insert":
+				_, err = svc.db.Exec("CREATE TRIGGER fail BEFORE INSERT ON instance_backups BEGIN SELECT RAISE(FAIL,'failed'); END")
+				require.NoError(t, err)
+			case "collision", "substitute":
+				check := svc.checkDump
+				svc.checkDump = func(ctx context.Context, src Source, r io.Reader) error {
+					files, err := filepath.Glob(filepath.Join(svc.archiveRoot, "*.part"))
+					require.NoError(t, err)
+					require.Len(t, files, 1)
+					foreign = strings.TrimSuffix(files[0], ".part")
+					if scenario == "substitute" {
+						foreign = files[0]
+						require.NoError(t, os.Remove(foreign))
+					}
+					require.NoError(t, os.WriteFile(foreign, []byte("foreign"), 0600))
+					return check(ctx, src, r)
+				}
+			}
+			next, err := svc.Run(ctx, sch.ID, now.Add(time.Minute))
+			if scenario == "success" {
+				require.NoError(t, err)
+				require.Equal(t, StorageSealedV1, next.StorageFormat)
+				require.Equal(t, next.ID+".opsxbk", filepath.Base(next.Path))
+				body, err := os.ReadFile(next.Path)
+				require.NoError(t, err)
+				require.NotContains(t, string(body), testDump)
+				require.Equal(t, int64(len(body)), next.StoredBytes)
+				sum := sha256.Sum256(body)
+				require.Equal(t, hex.EncodeToString(sum[:]), next.StoredSHA256)
+				require.NoError(t, svc.Verify(ctx, next.ID))
+				return
+			}
+			require.Error(t, err)
+			require.FileExists(t, first.Path)
+			kept, err := svc.List(ctx, sch.ID)
+			require.NoError(t, err)
+			require.Len(t, kept, 1)
+			require.Equal(t, first.ID, kept[0].ID)
+			files, err := os.ReadDir(svc.archiveRoot)
+			require.NoError(t, err)
+			if foreign != "" {
+				require.Len(t, files, 2)
+				body, err := os.ReadFile(foreign)
+				require.NoError(t, err)
+				require.Equal(t, "foreign", string(body))
+			} else {
+				require.Len(t, files, 1)
+			}
+		})
+	}
+}
+
+func TestSealedRetention(t *testing.T) {
+	for _, kind := range []string{KindPostgresCustom, KindMySQLSQL, KindRedisRDB} {
+		t.Run(kind, func(t *testing.T) { testProtectionSkipsPruning(t, kind) })
+	}
+	for _, scenario := range []string{"replaced", "unknown"} {
+		t.Run(scenario, func(t *testing.T) {
+			svc, sch := postgresService(t)
+			ctx := t.Context()
+			now := time.Now()
+			first, err := svc.Run(ctx, sch.ID, now)
+			require.NoError(t, err)
+			if scenario == "replaced" {
+				body, err := os.ReadFile(first.Path)
+				require.NoError(t, err)
+				body[0] ^= 1
+				require.NoError(t, os.WriteFile(first.Path, body, 0600))
+			} else {
+				_, err := svc.db.Exec("UPDATE instance_backups SET storage_format='unknown' WHERE id=?", first.ID)
+				require.NoError(t, err)
+			}
+			next, err := svc.Run(ctx, sch.ID, now.Add(time.Minute))
+			require.Error(t, err)
+			require.NoError(t, svc.Verify(ctx, next.ID))
+			require.FileExists(t, first.Path)
+			kept, err := svc.List(ctx, sch.ID)
+			require.NoError(t, err)
+			require.Len(t, kept, 2)
+		})
+	}
+}
+
+// Recreate a pre-upgrade file and row without a production plaintext writer.
+func legacyCopy(t *testing.T, svc *Service, b Backup) Backup {
+	t.Helper()
+	ctx := t.Context()
+	f, err := os.Open(b.Path)
+	require.NoError(t, err)
+	var data bytes.Buffer
+	require.NoError(t, svc.consumeArchive(ctx, f, b, func(r io.Reader) error {
+		_, err := io.Copy(&data, r)
+		return err
+	}))
+	require.NoError(t, f.Close())
+	require.NoError(t, os.Remove(b.Path))
+	path := filepath.Join(svc.archiveRoot, b.ID+archiveExtension(b.Kind))
+	require.NoError(t, os.WriteFile(path, data.Bytes(), 0600))
+	_, err = svc.db.Exec("UPDATE instance_backups SET path=?,storage_format='plain_v0',stored_sha256='',stored_bytes=0,wrapped_keyset='' WHERE id=?", path, b.ID)
+	require.NoError(t, err)
+	legacy, err := svc.GetBackup(ctx, b.ID)
+	require.NoError(t, err)
+	return legacy
+}
+
+func TestPausedBackupScheduler(t *testing.T) {
+	ctx := t.Context()
+	svc, selected := restoreFixture(t)
+	old := legacyCopy(t, svc, selected)
+	payload := `{"backup_id":"` + old.ID + `","sha256":"` + old.SHA256 + `","deployment_id":"d","node_id":"n","target_database":"copy1"}`
+	approveRestore(t, svc, "old", payload, time.Now())
+	require.NoError(t, svc.RunDue(ctx, old.CreatedAt.Add(59*time.Second)))
+	svc.pauseInstanceBackups = true
+	now := old.CreatedAt.Add(time.Minute)
+	require.NoError(t, svc.RunDue(ctx, now))
+	list, err := svc.List(ctx, old.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, []Backup{old}, list)
+	first, err := svc.Run(ctx, old.ScheduleID, now)
+	require.NoError(t, err)
+	require.Equal(t, StorageSealedV1, first.StorageFormat)
+	require.NoError(t, svc.Verify(ctx, old.ID))
+	require.NoError(t, svc.Verify(ctx, first.ID))
+	svc.restoreNew = func(_ context.Context, _ Source, _ string, r io.Reader) error {
+		data, err := io.ReadAll(r)
+		require.Equal(t, testDump, string(data))
+		return err
+	}
+	require.NoError(t, svc.RestoreTo(ctx, old.ID, "copy1", "old", "actor"))
+	svc.pauseInstanceBackups = false
+	require.NoError(t, svc.RunDue(ctx, now.Add(59*time.Second)))
+	list, err = svc.List(ctx, old.ScheduleID)
+	require.NoError(t, err)
+	require.Len(t, list, 3)
+	require.Equal(t, StorageSealedV1, list[1].StorageFormat)
+	require.NoError(t, svc.RunDue(ctx, now.Add(time.Minute)))
+	kept, err := svc.List(ctx, old.ScheduleID)
+	require.NoError(t, err)
+	require.Len(t, kept, 1)
+	require.Equal(t, StorageSealedV1, kept[0].StorageFormat)
+	require.NoError(t, svc.Verify(ctx, kept[0].ID))
+	for _, b := range list {
+		require.NoFileExists(t, b.Path)
+	}
 }

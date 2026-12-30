@@ -36,6 +36,8 @@ import (
 // The actual location is set by the control plane, independently of the plan.
 const PostgresDestination = "instance-backups"
 
+const sealedExtension = ".opsxbk"
+
 func validateArchiveDestination(sch Schedule) error {
 	if sch.Dest != (Dest{Kind: "local", Path: PostgresDestination}) {
 		return errors.New("数据库归档仅支持控制面本地目录 instance-backups")
@@ -87,6 +89,9 @@ func archiveExtension(kind string) string {
 // Never use a database-provided path directly for reads or retention.
 func (s *Service) archiveName(b Backup) (string, error) {
 	name := b.ID + archiveExtension(b.Kind)
+	if b.StorageFormat == StorageSealedV1 {
+		name = b.ID + sealedExtension
+	}
 	id, err := uuid.Parse(b.ID)
 	if err != nil || id.String() != b.ID || !IsDataKind(b.Kind) || b.DestKind != "local" || b.Path != filepath.Join(s.archiveRoot, name) {
 		return "", errors.New("归档路径无效")
@@ -159,26 +164,29 @@ func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now t
 	if err != nil {
 		return Backup{}, err
 	}
-	name := id.String() + archiveExtension(kind)
+	name := id.String() + sealedExtension
 	tmp := name + ".part"
 	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return Backup{}, err
 	}
-	defer root.Remove(tmp)
-	h := sha256.New()
-	out := io.MultiWriter(f, h)
-	if kind == KindAppTar {
-		bounded := &apparchive.BoundedWriter{Out: out, Remaining: apparchive.MaxArchiveBytes}
-		err = s.dump(ctx, src, bounded)
-		if bounded.Err != nil {
-			err = bounded.Err
-		} else if err != nil {
+	owner, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return Backup{}, err
+	}
+	defer removeOwned(root, tmp, owner)
+	b, err := s.writeSealed(ctx, Backup{
+		ID: id.String(), ScheduleID: sch.ID, Kind: kind, DestKind: "local",
+		DeploymentID: src.DeploymentID, NodeID: src.NodeID, PackageID: src.PackageID, Database: src.Database, SourceIdentity: src.Identity,
+		Path: filepath.Join(s.archiveRoot, name), CreatedAt: now.UTC(),
+	}, f, func(out io.Writer) error {
+		err := s.dump(ctx, src, out)
+		if err != nil && kind == KindAppTar {
 			message = "Nginx 站点导出失败，请检查 SSH 连接、来源挂载、静态文件权限及并发写入"
 		}
-	} else {
-		err = s.dump(ctx, src, out)
-	}
+		return err
+	})
 	if err == nil {
 		err = f.Sync()
 	}
@@ -189,73 +197,98 @@ func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now t
 	if closeErr != nil {
 		return Backup{}, closeErr
 	}
-	b := Backup{
-		ID: id.String(), ScheduleID: sch.ID, Kind: kind, DestKind: "local", StorageFormat: StoragePlainV0,
-		DeploymentID: src.DeploymentID, NodeID: src.NodeID, PackageID: src.PackageID, Database: src.Database, SourceIdentity: src.Identity,
-		Path: filepath.Join(s.archiveRoot, name), SHA256: hex.EncodeToString(h.Sum(nil)), CreatedAt: now.UTC(),
-	}
-	fi, err := root.Lstat(tmp)
-	if err != nil {
-		return Backup{}, err
-	}
-	b.SizeBytes = fi.Size()
 	check := func(in io.Reader) error { return s.checkDump(ctx, src, in) }
 	if kind == KindAppTar {
 		check = s.localChecker(ctx, b)
 	}
-	if err := verifyArchive(root, tmp, b, check); err != nil {
+	verified, err := s.verifyArchive(ctx, root, tmp, b, check)
+	if err != nil {
 		return Backup{}, err
+	}
+	if !os.SameFile(owner, verified) {
+		return Backup{}, errArchiveIntegrity
 	}
 	if err := ctx.Err(); err != nil {
 		return Backup{}, err
 	}
-	if err := root.Rename(tmp, name); err != nil {
+	// Link atomically fails if another file already owns the final name.
+	if err := root.Link(tmp, name); err != nil {
+		return Backup{}, err
+	}
+	if err := checkArchivePath(root, name, verified); err != nil {
+		removeOwned(root, name, owner)
 		return Backup{}, err
 	}
 	if err := s.insertBackup(ctx, b); err != nil {
-		_ = root.Remove(name)
+		removeOwned(root, name, owner)
 		return Backup{}, err
 	}
-	// Protection is additive, regardless of the plan's current retention.
-	if kind == KindAppTar && protectedID != "" {
+	// Protection and maintenance are additive for every engine.
+	if protectedID != "" || s.pauseInstanceBackups {
 		return b, nil
 	}
 	message = "应用归档已保存，旧归档裁剪失败，请检查控制面备份目录权限"
-	return b, s.pruneArchive(ctx, root, sch, b, protectedID)
+	return b, s.pruneArchive(ctx, root, sch, b)
 }
 
-// Reopen the closed file and verify the same bytes supplied to the checker.
-func verifyArchive(root *os.Root, name string, b Backup, check func(io.Reader) error) error {
-	f, err := openArchiveFile(root, name, b.SizeBytes)
+func removeOwned(root *os.Root, name string, owner os.FileInfo) {
+	if info, err := root.Lstat(name); err == nil && os.SameFile(owner, info) {
+		_ = root.Remove(name)
+	}
+}
+
+// Both the file descriptor and os.Root survive renames. Check the directory
+// and file are still reachable by their original names.
+func checkArchivePath(root *os.Root, name string, expected os.FileInfo) error {
+	dir, err := root.Stat(".")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return verifyArchiveFile(f, b, check)
+	if current, err := os.Lstat(root.Name()); err != nil || !os.SameFile(dir, current) {
+		return errArchiveIntegrity
+	}
+	info, err := root.Lstat(name)
+	if err != nil || !os.SameFile(expected, info) || info.Mode() != expected.Mode() ||
+		info.Size() != expected.Size() || !info.ModTime().Equal(expected.ModTime()) {
+		return errArchiveIntegrity
+	}
+	return nil
 }
 
-func openArchiveFile(root *os.Root, name string, size int64) (*os.File, error) {
-	fi, err := root.Lstat(name)
+func (s *Service) verifyArchive(ctx context.Context, root *os.Root, name string, b Backup, check func(io.Reader) error) (os.FileInfo, error) {
+	f, info, err := openArchiveFile(root, name, b)
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
+	if err := s.consumeArchive(ctx, f, b, check); err != nil {
+		return nil, err
+	}
+	return info, checkArchivePath(root, name, info)
+}
+
+func openArchiveFile(root *os.Root, name string, b Backup) (*os.File, os.FileInfo, error) {
+	size, _, err := b.storageStats()
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := root.Lstat(name)
+	if err != nil {
+		return nil, nil, err
+	}
 	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0077 != 0 || fi.Size() != size || size <= 0 {
-		return nil, errors.New("无效的数据库归档文件")
+		return nil, nil, errors.New("无效的数据库归档文件")
 	}
 	f, err := root.Open(name)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	info, err := f.Stat()
 	if err != nil || !os.SameFile(fi, info) {
 		_ = f.Close()
-		return nil, errors.New("数据库归档已更换")
+		return nil, nil, errors.New("数据库归档已更换")
 	}
-	return f, nil
-}
-
-func verifyArchiveFile(f *os.File, b Backup, check func(io.Reader) error) error {
-	return (&Service{}).consumeArchive(context.Background(), f, b, check)
+	return f, fi, nil
 }
 
 var errArchiveIntegrity = errors.New("备份校验失败")
@@ -334,7 +367,7 @@ func consumeNative(ctx context.Context, in io.Reader, b Backup, consume func(io.
 	return nil
 }
 
-func (s *Service) pruneArchive(ctx context.Context, root *os.Root, sch Schedule, current Backup, protectedID string) error {
+func (s *Service) pruneArchive(ctx context.Context, root *os.Root, sch Schedule, current Backup) error {
 	list, err := s.List(ctx, sch.ID)
 	if err != nil {
 		return err
@@ -344,9 +377,6 @@ func (s *Service) pruneArchive(ctx context.Context, root *os.Root, sch Schedule,
 		return b.ID == current.ID || !current.sameSource(b)
 	})
 	for _, b := range list[:max(0, len(list)-(sch.Keep-1))] {
-		if b.ID == protectedID {
-			continue
-		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}

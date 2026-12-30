@@ -529,6 +529,7 @@ func newServerRunCommand() *cobra.Command {
 		seriesLimitPerNode    int
 		allowUnsignedPackages bool
 		standby               bool
+		pauseInstanceBackups  bool
 		tlsCertFile           string
 		tlsKeyFile            string
 		trustedProxies        []string
@@ -577,6 +578,7 @@ func newServerRunCommand() *cobra.Command {
 				SeriesLimitPerTarget:  seriesLimitTarget,
 				SeriesLimitPerNode:    seriesLimitPerNode,
 				AllowUnsignedPackages: allowUnsignedPackages,
+				PauseInstanceBackups:  pauseInstanceBackups,
 				AgentStage: func(ctx context.Context, currentPath, nextPath string, sigOK bool, now time.Time) error {
 					_, err := agent.Stage(ctx, currentPath, nextPath, sigOK, now)
 					return err
@@ -627,6 +629,7 @@ func newServerRunCommand() *cobra.Command {
 	cmd.Flags().IntVar(&seriesLimitTarget, "series-limit-per-target", tsdb.DefaultSeriesLimitPerTarget, "单采集目标活跃序列数上限")
 	cmd.Flags().IntVar(&seriesLimitPerNode, "series-limit-per-node", tsdb.DefaultSeriesLimitPerNode, "单节点活跃序列数上限")
 	cmd.Flags().BoolVar(&allowUnsignedPackages, "allow-unsigned-packages", false, "允许导入未签名安装包（含 scripts/ 的未签名包仍会被拒绝）")
+	cmd.Flags().BoolVar(&pauseInstanceBackups, "pause-instance-backups", false, "暂停实例备份调度和旧副本裁剪，仍可手动备份、校验和审批恢复")
 	cmd.Flags().BoolVar(&standby, "standby", false, "以主备模式启动；元数据必须是外部 PostgreSQL")
 	cmd.Flags().StringVar(&tlsCertFile, "tls-cert", "", "可选：Web 控制台外部 HTTPS 证书 PEM 文件路径（支持热重载；配 --agent-listen 时 Agent 端口仍使用内部 CA 证书）")
 	cmd.Flags().StringVar(&tlsKeyFile, "tls-key", "", "可选：Web 控制台外部 HTTPS 私钥 PEM 文件路径（需与 --tls-cert 同时指定）")

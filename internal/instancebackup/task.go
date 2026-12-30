@@ -115,8 +115,14 @@ func (s *Service) withTrackedInstanceTask(ctx context.Context, src Source, taskI
 	return nil
 }
 
+// SchedulerPaused reports whether maintenance mode has disabled scheduling and pruning.
+func (s *Service) SchedulerPaused() bool { return s.pauseInstanceBackups }
+
 // RunDue skips standbys and reports each attempted schedule independently.
 func (s *Service) RunDue(ctx context.Context, now time.Time) error {
+	if s.pauseInstanceBackups {
+		return nil
+	}
 	if s.leaderContext != nil {
 		term := s.leaderContext()
 		if term == nil {
