@@ -248,6 +248,8 @@ def restore_tree(stream, members, config, site):
                         left -= len(chunk)
                     out.flush()
                     apply_metadata(out.fileno(), m)
+                    # Cached readback alone can hide delayed allocation errors.
+                    os.fsync(out.fileno())
             elif m.kind == "2" and finish:
                 os.symlink(m.link, name, dir_fd=parent)
                 pins[path] = file_identity(os.stat(name, dir_fd=parent, follow_symlinks=False))
@@ -316,6 +318,7 @@ def restore_app(src, req, inp):
         with create_file(root, OWNER) as out:
             out.write(record)
             out.flush()
+            os.fsync(out.fileno())
             owner_info = os.fstat(out.fileno())
             check(owner_info.st_uid == ROOT_UID and stat.S_IMODE(owner_info.st_mode) == 0o600)
         paths = [dest]

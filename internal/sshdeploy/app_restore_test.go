@@ -127,6 +127,20 @@ if case == "chown":
 if case in ("disk","inodes"):
     import types
     os.fstatvfs = lambda fd: types.SimpleNamespace(f_frsize=4096,f_bavail=0 if case=="disk" else 999999,f_favail=0 if case=="inodes" else 999999)
+if case.startswith("sync-"):
+    import errno
+    target = Path(BASE)/req["Target"]
+    site = volume if src["Scope"] == "nginx_volume" else target/"html"
+    full = {"sync-owner": target/".opsx-owner.json", "sync-config": target/"config"/"default.conf",
+            "sync-file": site/"dir"/"binary", "sync-empty": site/"empty"}[case]
+    real_sync = os.fsync
+    def fail_sync(fd):
+        if full.exists() and os.path.samestat(full.stat(), os.fstat(fd)):
+            if case != "sync-owner":
+                assert os.fstat(fd).st_mtime == 1700000000
+            raise OSError(errno.ENOSPC, "delayed allocation failed")
+        real_sync(fd)
+    os.fsync = fail_sync
 if case == "parent":
     Path(BASE).symlink_to(source)
 if case == "switch":
@@ -430,6 +444,37 @@ func TestAppRestoreReadback(t *testing.T) {
 			runRestore(t, root, apparchive.ScopeBind, tc, restoreSample(t, apparchive.ScopeBind), false)
 			require.FileExists(t, filepath.Join(root, "restores", "demo-a", ".opsx-owner.json"))
 		})
+	}
+}
+
+func TestAppRestoreDiskFullDuringWrite(t *testing.T) {
+	for _, scope := range []string{apparchive.ScopeBind, apparchive.ScopeVolume} {
+		for _, tc := range []string{"sync-owner", "sync-config", "sync-file", "sync-empty"} {
+			t.Run(scope+"/"+tc, func(t *testing.T) {
+				root := restoreRoot(t)
+				runRestore(t, root, scope, tc, restoreSample(t, scope), false)
+				target := filepath.Join(root, "restores", "demo-a")
+				require.FileExists(t, filepath.Join(target, ".opsx-owner.json"))
+				site := filepath.Join(target, "html")
+				if scope == apparchive.ScopeVolume {
+					site = filepath.Join(root, "docker", "volumes", "opsx-app-restore-demo-a", "_data")
+				}
+				if tc == "sync-owner" {
+					require.NoDirExists(t, site)
+					return
+				}
+				require.FileExists(t, filepath.Join(target, "config", "default.conf"))
+				require.DirExists(t, site)
+				if tc != "sync-config" {
+					require.FileExists(t, filepath.Join(site, "dir", "binary"))
+				}
+				if tc == "sync-empty" {
+					require.FileExists(t, filepath.Join(site, "empty"))
+				}
+				_, err := os.Lstat(filepath.Join(site, "alias"))
+				require.ErrorIs(t, err, os.ErrNotExist)
+			})
+		}
 	}
 }
 
