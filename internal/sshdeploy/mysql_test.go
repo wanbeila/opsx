@@ -16,6 +16,7 @@ package sshdeploy
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -250,4 +251,183 @@ func TestMySQLTableInventory(t *testing.T) {
 			require.Error(t, err)
 		}
 	}
+}
+
+func TestMySQLViewIsolation(t *testing.T) {
+	meta := func(db string) string {
+		return strings.Replace(inventory, "app", db, 1) + fmt.Sprintf("V\tq\tutf8mb4\tutf8mb4_bin\tLOCAL\t%x\nU\tq\t%s\titems\n", strings.ReplaceAll("select `app`.`items`.`id` AS `id` from `app`.`items`", "app", db), db)
+	}
+	m, _, err := parseMySQLInventory(meta("app"), "app")
+	require.NoError(t, err)
+	var archive bytes.Buffer
+	require.NoError(t, mysqlarchive.Write(m, &archive, func(w io.Writer) error { _, err := io.WriteString(w, tableDump); return err }))
+	target := meta("sales_1")
+	for name, result := range map[string]string{
+		"ok":        target,
+		"collation": strings.Replace(target, "utf8mb4_bin", "utf8mb4_unicode_ci", 1),
+		"security":  target + "X\tview security\n",
+		"index":     strings.Replace(target, "I\titems\tPRIMARY\t1\tid\t0\n", "", 1),
+		"view":      strings.Split(target, "V\t")[0],
+		"table":     strings.Replace(target, "T\titems\tInnoDB\n", "", 1),
+		"source":    strings.Replace(target, "U\tq\tsales_1", "U\tq\tapp", 1),
+		"existing":  "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := startMockSSHServerSplit(t, "root", "test", func(cmd string, in []byte) (string, string, uint32) {
+				if name == "existing" {
+					return "", "private sql", 65
+				}
+				return result, "", 0
+			})
+			c, _, err := Dial(t.Context(), ConnParams{Host: srv.host, Port: srv.port, User: "root", Password: "test", HostKeyFP: srv.hostFP})
+			require.NoError(t, err)
+			defer c.Close()
+			err = c.RestoreMySQL(t.Context(), "/srv/app", "/data/mysql", "app", "sales_1", bytes.NewReader(archive.Bytes()))
+			if name == "ok" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				require.NotContains(t, err.Error(), "private sql")
+			}
+			calls := srv.recordedCalls()
+			require.NotEmpty(t, calls)
+			for _, call := range calls {
+				require.NotContains(t, call.Cmd, "CREATE")
+				require.NotContains(t, call.Cmd, "SELECT")
+				require.NotContains(t, string(call.Stdin), "DROP DATABASE")
+				require.NotContains(t, string(call.Stdin), "IF NOT EXISTS")
+			}
+		})
+	}
+}
+
+// Exercise the container script with real shell redirections and a fake
+// mysql. A TERM sent to the parent emulates the remote cancellation path.
+func TestMySQLGrantScope(t *testing.T) {
+	meta := inventory + fmt.Sprintf("V\tq\tutf8mb4\tutf8mb4_bin\tCASCADED\t%x\nU\tq\tapp\titems\n", "select `app`.`items`.`id` AS `id` from `app`.`items`")
+	m, _, err := parseMySQLInventory(meta, "app")
+	require.NoError(t, err)
+	script, views := mysqlRestoreScript(m, "sales_1", "opsx_i_example", "opsx_v_example")
+	require.NotContains(t, script, "--force")
+	require.NotContains(t, script, "DROP DATABASE")
+	require.NotContains(t, script, "IF NOT EXISTS")
+	require.NotContains(t, script, "CREATE SQL SECURITY")
+	require.Contains(t, views, "CREATE SQL SECURITY INVOKER VIEW `q` AS select `items`.`id` AS `id` from `items` WITH CASCADED CHECK OPTION;")
+	require.NotContains(t, views, "`app`.")
+	bin := t.TempDir()
+	const mysql = `#!/bin/sh
+set -eu
+sql=$(cat)
+cfg=${1#*=}
+[ -f "$cfg" ]
+echo "$cfg" >> configs
+user=$(sed -n 's/^user=//p' "$cfg")
+case "$*" in
+ *password*|*SELECT*|*CREATE*|*INSERT*) exit 10;;
+ *--batch*--local-infile=0*--binary-mode*) ;;
+ *) exit 11;;
+esac
+case "$user" in
+ root)
+  case "$sql" in
+   *'MySQL dump'*|*'CREATE SQL SECURITY'*) exit 12;;
+   *VERSION*) echo 'app|8.0.40|/var/lib/mysql/';;
+   *mandatory_roles*) if [ "$SCENARIO" = roles ]; then echo 0; else echo 1; fi;;
+   'CREATE DATABASE '*) echo "$sql" >> db; [ "$SCENARIO" != existing ] || exit 1;;
+   'CREATE USER '*)
+     echo create >> actions
+     if [ "$SCENARIO" = cancel_create ]; then kill -TERM "$PPID"; fi;;
+   'GRANT '*) echo "$sql" >> grants; [ "$SCENARIO" != grant ] || exit 1;;
+   'DROP USER '*) echo "$sql" >> actions; [ "$SCENARIO" != cleanup ] || exit 1;;
+   *information_schema*) ;;
+   *) exit 13;;
+  esac;;
+ opsx_i_example)
+  echo import >> actions
+  printf '%s\n' "$sql" > imported
+  [ "$SCENARIO" != import ] || exit 1
+  if [ "$SCENARIO" = cancel ]; then kill -TERM "$PPID"; fi;;
+ opsx_v_example)
+  echo verify >> actions
+  printf '%s\n' "$sql" > verified
+  [ "$SCENARIO" != verify ] || exit 1;;
+ *) exit 14;;
+esac
+`
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "mysql"), []byte(mysql), 0700))
+	for _, scenario := range []string{"ok", "roles", "existing", "grant", "import", "cancel_create", "cancel", "cleanup", "verify"} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			shell := exec.CommandContext(t.Context(), "bash", "-c", `IFS= read -r -d "" program || exit 61; source /dev/fd/3 3<<<"$program"`, "bash", "0123456789ab", "app")
+			shell.Dir = dir
+			shell.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "HOSTNAME=0123456789ab", "MYSQL_DATABASE=app", "MYSQL_ROOT_PASSWORD=test", "SCENARIO=" + scenario}
+			shell.Stdin = strings.NewReader(mysqlSetup + script + "\n\x00" + tableDump + views)
+			_, err := shell.Output()
+			if scenario == "ok" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			read := func(name string) string {
+				buf, err := os.ReadFile(filepath.Join(dir, name))
+				require.NoError(t, err)
+				return string(buf)
+			}
+			for _, cfg := range strings.Fields(read("configs")) {
+				require.NoFileExists(t, cfg)
+			}
+			if scenario == "roles" {
+				require.NoFileExists(t, filepath.Join(dir, "db"))
+				return
+			}
+			require.Equal(t, "CREATE DATABASE `sales_1` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;\n", read("db"))
+			if scenario == "existing" {
+				require.NoFileExists(t, filepath.Join(dir, "actions"))
+				return
+			}
+			actions := read("actions")
+			require.Contains(t, actions, "DROP USER 'opsx_i_example'@'localhost';")
+			if scenario == "cancel_create" {
+				return
+			}
+			grants := read("grants")
+			// Database-level wildcard expansion can never include salesX1.
+			require.NotContains(t, grants, ".*")
+			require.NotContains(t, grants, "salesX1")
+			require.Contains(t, grants, "GRANT SELECT, INSERT, CREATE, REFERENCES ON `sales_1`.`items` TO 'opsx_i_example'@'localhost';")
+			if scenario == "grant" {
+				require.NotContains(t, actions, "import")
+				return
+			}
+			require.Equal(t, tableDump+views, read("imported"))
+			if scenario == "ok" || scenario == "verify" {
+				require.Equal(t, "create\nimport\nDROP USER 'opsx_i_example'@'localhost';\ncreate\nverify\nDROP USER 'opsx_v_example'@'localhost';\n", actions)
+				require.Equal(t, "SELECT * FROM `q` LIMIT 0;\n", read("verified"))
+				require.Contains(t, grants, "GRANT SELECT ON `sales_1`.`q` TO 'opsx_v_example'@'localhost';")
+			} else {
+				require.NotContains(t, actions, "verify")
+			}
+		})
+	}
+}
+
+func TestMySQLRestoreDisconnect(t *testing.T) {
+	m, _, err := parseMySQLInventory(inventory, "app")
+	require.NoError(t, err)
+	var archive bytes.Buffer
+	require.NoError(t, mysqlarchive.Write(m, &archive, func(w io.Writer) error { _, err := io.WriteString(w, tableDump); return err }))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv := startMockSSHServerSplit(t, "root", "test", func(_ string, _ []byte) (string, string, uint32) {
+		cancel()
+		return "", "private sql", 1
+	})
+	c, _, err := Dial(ctx, ConnParams{Host: srv.host, Port: srv.port, User: "root", Password: "test", HostKeyFP: srv.hostFP})
+	require.NoError(t, err)
+	defer c.Close()
+	err = c.RestoreMySQL(ctx, "/srv/app", "/data/mysql", "app", "sales_1", &archive)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "opsx_i_")
+	require.NotContains(t, err.Error(), "private sql")
+	require.NotContains(t, err.Error(), tableDump)
 }

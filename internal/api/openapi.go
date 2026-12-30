@@ -4184,7 +4184,7 @@ const openAPISpec = `{
     "/api/v1/instance-backups/sources": {
       "get": {
         "tags": ["instance-backups"],
-        "summary": "列出权限范围内可备份的 PostgreSQL 实例",
+        "summary": "列出权限范围内可备份的 PostgreSQL 和 MySQL 实例",
         "operationId": "listInstanceBackupSources",
         "responses": {
           "200": {
@@ -4295,7 +4295,7 @@ const openAPISpec = `{
     "/api/v1/instance-backups/{id}/restore": {
       "post": {
         "tags": ["instance-backups"],
-        "summary": "双人审批后将 PostgreSQL 归档恢复到同实例新库，恢复前自动保护备份",
+        "summary": "双人审批后将 PostgreSQL 或 MySQL 归档恢复到同实例新库，恢复前自动保护备份",
         "operationId": "restoreInstanceBackup",
         "security": [{ "sessionCookie": [], "csrfToken": [] }],
         "parameters": [
@@ -4304,7 +4304,7 @@ const openAPISpec = `{
         ],
         "requestBody": { "required": true, "content": { "application/json": { "schema": {
           "type": "object", "required": ["target_database"], "additionalProperties": false,
-          "properties": { "target_database": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,62}$", "example": "opsx_check_restore" } }
+          "properties": { "target_database": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "description": "PostgreSQL 最长 63 个字符，MySQL 最长 64 个字符。不得使用源库名或系统库名。", "example": "opsx_check_restore" } }
         } } } },
         "responses": {
           "200": { "description": "已导入新库并检查用户对象", "content": { "application/json": { "example": {
@@ -4845,7 +4845,7 @@ const openAPISpec = `{
         "properties": {
           "id": { "type": "string" },
           "schedule_id": { "type": "string" },
-          "kind": { "type": "string", "enum": ["metadata", "postgres_custom"] },
+          "kind": { "type": "string", "enum": ["metadata", "postgres_custom", "mysql_sql"] },
           "deployment_id": { "type": "string" },
           "node_id": { "type": "string" },
           "package_id": { "type": "string" },

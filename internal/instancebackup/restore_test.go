@@ -29,16 +29,42 @@ import (
 
 	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/authz"
+	"github.com/suaniao-tech/opsx/internal/mysqlarchive"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 func restoreFixture(t *testing.T) (*Service, Backup) {
 	t.Helper()
+	return restoreFixtureFor(t, KindPostgresCustom)
+}
+
+func restoreFixtureFor(t *testing.T, kind string) (*Service, Backup) {
+	t.Helper()
 	ctx := t.Context()
 	svc, sch := postgresService(t)
+	pkg := "pg"
+	if kind == KindMySQLSQL {
+		pkg = "mysql-8.0.40-1"
+		svc.resolve = func(context.Context, string) (Source, error) {
+			return Source{DeploymentID: "d", NodeID: "n", PackageID: pkg, Database: "app", Identity: "identity"}, nil
+		}
+		svc.archiveKind = func(id string) (string, error) { require.Equal(t, pkg, id); return kind, nil }
+		svc.dump = func(_ context.Context, src Source, w io.Writer) error {
+			m := mysqlarchive.Manifest{Database: src.Database, Charset: "utf8mb4", Collation: "utf8mb4_bin", Tables: []string{"items"}}
+			return mysqlarchive.Write(m, w, func(dst io.Writer) error {
+				_, err := io.WriteString(dst, "-- MySQL dump 10.13\nCREATE TABLE `items` (\n `id` int\n) ENGINE=InnoDB;\n-- Dumping data for table `items`\n-- Dump completed\n")
+				return err
+			})
+		}
+		svc.checkDump = func(_ context.Context, src Source, r io.Reader) error {
+			return CheckMySQLDumpFor(r, src.Database)
+		}
+		require.NoError(t, svc.DeleteSchedule(ctx, sch.ID))
+		require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	}
 	svc.sameDisk = func(string) bool { return true }
 	require.NoError(t, svc.st.CreateNode(ctx, store.Node{ID: "n", Hostname: "test", Group: "blue", Status: store.StatusOnline, Role: "agent"}))
-	require.NoError(t, svc.st.CreateDeployment(ctx, store.DeploymentRecord{ID: "d", Name: "db", PackageID: "pg"}))
+	require.NoError(t, svc.st.CreateDeployment(ctx, store.DeploymentRecord{ID: "d", Name: "db", PackageID: pkg}))
 	require.NoError(t, svc.st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: "d", NodeID: "n"}))
 	for _, user := range []string{"actor", "reviewer"} {
 		require.NoError(t, svc.st.CreateUser(ctx, store.User{Username: user, PasswordHash: []byte("test"), Role: "ops"}))
@@ -55,9 +81,14 @@ func approveRestore(t *testing.T, svc *Service, id, payload string, now time.Tim
 	require.NoError(t, svc.st.ApproveApproval(t.Context(), id, "reviewer", now))
 }
 
-func TestRestoreApprovalAndTarget(t *testing.T) {
+func TestRestoreApprovalAndTarget(t *testing.T) { testRestoreApprovalAndTarget(t, KindPostgresCustom) }
+
+func TestMySQLRestoreApprovalAndTarget(t *testing.T) { testRestoreApprovalAndTarget(t, KindMySQLSQL) }
+
+func testRestoreApprovalAndTarget(t *testing.T, kind string) {
+	t.Helper()
 	ctx := t.Context()
-	svc, b := restoreFixture(t)
+	svc, b := restoreFixtureFor(t, kind)
 	payload := RestorePayload(b, "copy1")
 	approveRestore(t, svc, "ok", payload, time.Now())
 	approveRestore(t, svc, "old", b.ID, time.Now())
@@ -92,10 +123,19 @@ func TestRestoreStopsWhenPreBackupFails(t *testing.T) {
 }
 
 func TestRestoreRechecksAfterBackup(t *testing.T) {
+	testRestoreRechecksAfterBackup(t, KindPostgresCustom)
+}
+
+func TestMySQLRestoreRechecksAfterBackup(t *testing.T) {
+	testRestoreRechecksAfterBackup(t, KindMySQLSQL)
+}
+
+func testRestoreRechecksAfterBackup(t *testing.T, kind string) {
+	t.Helper()
 	for _, scenario := range []string{"requester", "approver", "drift", "archive", "expires"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
-			svc, b := restoreFixture(t)
+			svc, b := restoreFixtureFor(t, kind)
 			approveRestore(t, svc, "ok", RestorePayload(b, "copy1"), time.Now())
 			dump := svc.dump
 			svc.dump = func(ctx context.Context, src Source, w io.Writer) error {
@@ -124,10 +164,19 @@ func TestRestoreRechecksAfterBackup(t *testing.T) {
 }
 
 func TestRestoreAccountExpiresDuringProtection(t *testing.T) {
+	testRestoreAccountExpiresDuringProtection(t, KindPostgresCustom)
+}
+
+func TestMySQLRestoreAccountExpiresDuringProtection(t *testing.T) {
+	testRestoreAccountExpiresDuringProtection(t, KindMySQLSQL)
+}
+
+func testRestoreAccountExpiresDuringProtection(t *testing.T, kind string) {
+	t.Helper()
 	for _, username := range []string{"actor", "reviewer"} {
 		t.Run(username, func(t *testing.T) {
 			ctx := t.Context()
-			svc, b := restoreFixture(t)
+			svc, b := restoreFixtureFor(t, kind)
 			setExpiry := func(at time.Time) {
 				_, err := svc.db.ExecContext(ctx, "UPDATE users SET expires_at=? WHERE username=?", at.UnixMilli(), username)
 				require.NoError(t, err)
@@ -152,9 +201,18 @@ func TestRestoreAccountExpiresDuringProtection(t *testing.T) {
 }
 
 func TestRestoreAfterPlanDeletionAndPartialFailure(t *testing.T) {
+	testRestoreAfterPlanDeletionAndPartialFailure(t, KindPostgresCustom)
+}
+
+func TestMySQLKeepOneAfterScheduleDeletion(t *testing.T) {
+	testRestoreAfterPlanDeletionAndPartialFailure(t, KindMySQLSQL)
+}
+
+func testRestoreAfterPlanDeletionAndPartialFailure(t *testing.T, kind string) {
+	t.Helper()
 	for _, partial := range []bool{false, true} {
 		ctx := t.Context()
-		svc, b := restoreFixture(t)
+		svc, b := restoreFixtureFor(t, kind)
 		approveRestore(t, svc, "ok", RestorePayload(b, "copy1"), time.Now())
 		require.NoError(t, svc.DeleteSchedule(ctx, b.ScheduleID))
 		calls := 0
@@ -162,9 +220,13 @@ func TestRestoreAfterPlanDeletionAndPartialFailure(t *testing.T) {
 			calls++
 			require.Equal(t, "copy1", target)
 			require.Equal(t, b.Database, src.Database)
-			data, err := io.ReadAll(r)
-			require.NoError(t, err)
-			require.Equal(t, testDump, string(data))
+			if kind == KindMySQLSQL {
+				require.NoError(t, CheckMySQLDumpFor(r, src.Database))
+			} else {
+				data, err := io.ReadAll(r)
+				require.NoError(t, err)
+				require.Equal(t, testDump, string(data))
+			}
 			rec, err := svc.st.GetApproval(ctx, "ok")
 			require.NoError(t, err)
 			require.Equal(t, "consumed", rec.Status)

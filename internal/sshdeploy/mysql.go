@@ -16,11 +16,14 @@ package sshdeploy
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -39,6 +42,16 @@ func (e mysqlExit) Error() string {
 		return "MySQL 对象清单读取失败"
 	case 64:
 		return "MySQL 导出失败"
+	case 65:
+		return "MySQL 新库创建失败，请确认目标库尚不存在"
+	case 66:
+		return "MySQL 无法配置受限的临时账号"
+	case 67:
+		return "MySQL 新库导入失败"
+	case 68:
+		return "MySQL 临时账号清理失败"
+	case 69:
+		return "MySQL 新库视图独立查询失败"
 	}
 	return "MySQL 远程操作失败"
 }
@@ -246,4 +259,140 @@ func parseMySQLInventory(raw, database string) (mysqlarchive.Manifest, string, e
 		v.Definition = sql
 	}
 	return m, id, m.Validate()
+}
+
+// RestoreMySQL consumes a locally verified archive. The outer service has
+// already checked the digest and trailer on the open file after protection.
+func (c *Client) RestoreMySQL(ctx context.Context, dir, dataDir, source, target string, in io.Reader) error {
+	if !mysqlarchive.ValidTarget(source, target) {
+		return errors.New("MySQL 目标新库无效")
+	}
+	m, body, err := mysqlarchive.Open(in, source)
+	if err != nil {
+		return err
+	}
+
+	var nonce [12]byte
+	rand.Read(nonce[:])
+	suffix := hex.EncodeToString(nonce[:])
+	importer, reader := "opsx_i_"+suffix, "opsx_v_"+suffix
+	script, views := mysqlRestoreScript(m, target, importer, reader)
+	var metadata mysqlMetadata
+	if err := c.runMySQL(ctx, dir, dataDir, source, "", script, io.MultiReader(body, strings.NewReader(views)), &metadata); err != nil {
+		return fmt.Errorf("%w，请核查目标库及临时账号 %s、%s 是否残留", err, importer, reader)
+	}
+	got, _, err := parseMySQLInventory(metadata.String(), target)
+	if err != nil {
+		return err
+	}
+	if got.Charset != m.Charset || got.Collation != m.Collation || !slices.Equal(got.Tables, m.Tables) || !slices.Equal(got.Indexes, m.Indexes) ||
+		!slices.EqualFunc(got.Views, m.Views, func(a, b mysqlarchive.View) bool {
+			return a.Name == b.Name && a.Collation == b.Collation && a.Check == b.Check && a.Definition == b.Definition && slices.Equal(a.Tables, b.Tables)
+		}) {
+		return errors.New("MySQL 新库字符集、排序规则、表、索引或视图与归档不符")
+	}
+	return nil
+}
+
+// Only the restricted mysql invocation inherits the archive on stdin. Every
+// root operation has its own input. The container owns cleanup even if SSH
+// goes away. Reject mandatory roles that could broaden the temporary grants.
+const mysqlRestoreSetup = `safe=$(query <<'SQL'
+SELECT IF(@@GLOBAL.mandatory_roles='',1,0);
+SQL
+) || exit 66
+[[ "$safe" = 1 ]] || exit 66
+active=
+limited_cfg=$(mktemp)
+remove_user() {
+  if [[ -n "$active" ]]; then
+    query <<SQL || return 1
+DROP USER '$active'@'localhost';
+SQL
+    active=
+  fi
+}
+finish_restore() {
+  status=$?
+  trap '' HUP TERM INT
+  remove_user || status=68
+  rm -f -- "$limited_cfg" || status=68
+  cleanup || status=68
+  exit "$status"
+}
+trap finish_restore EXIT
+create_user() {
+  secret=$(openssl rand -hex 32 </dev/null) || exit 66
+  [[ "$secret" =~ ^[0-9a-f]{64}$ ]] || exit 66
+  # Record a signal delivered while mysql creates the user. Bash runs
+  # pending traps before the following assignment to active.
+  interrupted=0
+  trap 'interrupted=1' HUP TERM INT
+  query <<SQL || exit 66
+CREATE USER '$1'@'localhost' IDENTIFIED BY 'Aa1!$secret';
+SQL
+  active=$1
+  trap 'exit 1' HUP TERM INT
+  [[ "$interrupted" = 0 ]] || exit 1
+  printf '[client]\nuser=%s\npassword="Aa1!%s"\n' "$active" "$secret" >"$limited_cfg"
+  unset secret
+}
+limited() {
+  mysql --defaults-file="$limited_cfg" --user="$active" --protocol=SOCKET --socket=/var/run/mysqld/mysqld.sock --default-character-set=utf8mb4 --batch --local-infile=0 --binary-mode --skip-reconnect "$target" >/dev/null
+}
+`
+
+func mysqlRestoreScript(m mysqlarchive.Manifest, target, importer, reader string) (string, string) {
+	var script, views strings.Builder
+	script.WriteString(mysqlRestoreSetup)
+	fmt.Fprintf(&script, "target='%s'\nquery <<'SQL' || exit 65\nCREATE DATABASE `%s` CHARACTER SET %s COLLATE %s;\nSQL\n", target, target, m.Charset, m.Collation)
+
+	// A database qualifier in a table grant is always literal, including
+	// underscores, regardless of partial_revokes. Never grant on db.*.
+	grant := func(account string, verify bool) {
+		fmt.Fprintf(&script, "create_user %s\nquery <<'SQL' || exit 66\n", account)
+		privileges := "SELECT, INSERT, CREATE, REFERENCES"
+		if verify {
+			privileges = "SELECT"
+		}
+		for _, table := range m.Tables {
+			fmt.Fprintf(&script, "GRANT %s ON `%s`.`%s` TO '%s'@'localhost';\n", privileges, target, table, account)
+		}
+		if !verify {
+			privileges = "SELECT, CREATE, CREATE VIEW, SHOW VIEW"
+		}
+		for _, v := range m.Views {
+			fmt.Fprintf(&script, "GRANT %s ON `%s`.`%s` TO '%s'@'localhost';\n", privileges, target, v.Name, account)
+		}
+		script.WriteString("SQL\n")
+	}
+	grant(importer, false)
+	// View SQL remains part of the restricted input stream. It must never
+	// become shell code, even inside a here-document. The dump and view
+	// definitions use UTF-8 on the wire regardless of the source client.
+	for _, v := range m.Views {
+		fmt.Fprintf(&views, "\nSET character_set_client=utf8mb4, collation_connection='%s';\nCREATE SQL SECURITY INVOKER VIEW `%s` AS %s", v.Collation, v.Name, v.Definition)
+		if v.Check != "NONE" {
+			fmt.Fprintf(&views, " WITH %s CHECK OPTION", v.Check)
+		}
+		views.WriteString(";\n")
+	}
+	script.WriteString(`limited || exit 67
+remove_user || exit 68
+MYSQL_DATABASE=$target
+`)
+	script.WriteString(mysqlInventory)
+	script.WriteString(`query "$target" <<'SQL' || exit 63
+SELECT 'X','view security' FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE() AND SECURITY_TYPE<>'INVOKER' LIMIT 1;
+SQL
+`)
+	if len(m.Views) > 0 {
+		grant(reader, true)
+		script.WriteString("limited <<'SQL' || exit 69\n")
+		for _, v := range m.Views {
+			fmt.Fprintf(&script, "SELECT * FROM `%s` LIMIT 0;\n", v.Name)
+		}
+		script.WriteString("SQL\nremove_user || exit 68\n")
+	}
+	return script.String(), views.String()
 }

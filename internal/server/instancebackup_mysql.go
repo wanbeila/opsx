@@ -97,3 +97,19 @@ func (s *Server) checkBackupDump(ctx context.Context, src instancebackup.Source,
 	}
 	return instancebackup.CheckMySQLDumpFor(in, src.Database)
 }
+
+func (s *Server) restoreBackup(ctx context.Context, src instancebackup.Source, target string, in io.Reader) error {
+	kind, err := backupArchiveKind(src.PackageID)
+	if err != nil {
+		return err
+	}
+	if kind == instancebackup.KindPostgresCustom {
+		return s.restorePostgres(ctx, src, target, in)
+	}
+	client, err := s.dialMySQL(ctx, src)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	return client.RestoreMySQL(ctx, src.ReleaseDir, src.DataDir, src.Database, target, in)
+}

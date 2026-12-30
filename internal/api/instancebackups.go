@@ -377,7 +377,7 @@ func restoreInstanceBackupHandler(svc *instancebackup.Service, st *store.Store) 
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		if b.Kind != instancebackup.KindPostgresCustom {
+		if !instancebackup.IsDataKind(b.Kind) {
 			writeJSON(w, http.StatusConflict, map[string]any{
 				"error": instancebackup.ErrMetadataOnly.Error(),
 				"code":  "metadata_only",
