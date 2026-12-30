@@ -217,11 +217,36 @@ def service():
         "ExecStart", "EnvironmentFiles", "Environment", "NeedDaemonReload", "UnitFileState"])
 
 
+def check_dropins(info, guarded=False):
+    # Some distributions and containers set sandbox defaults for all units.
+    # Only accept directives that cannot change the command, environment or
+    # unit conditions, and pin their contents across the stop.
+    paths = info["DropInPaths"].split()
+    require((str(DROP) in paths) == guarded, "启动保护配置不符")
+    allowed = {"ProcSubset", "ProtectProc", "ProtectControlGroups", "ProtectKernelTunables",
+               "NoNewPrivileges", "LoadCredential", "ProtectHome", "ProtectSystem",
+               "PrivateDevices", "PrivateTmp", "ProtectKernelLogs", "ProtectKernelModules",
+               "ReadWritePaths", "ReadOnlyPaths", "MemoryMax", "CPUQuota"}
+    hashes = {}
+    for path in map(Path, paths):
+        if path == DROP:
+            continue
+        trusted(path)
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith(("#", ";")) or line == "[Service]":
+                continue
+            require(line.partition("=")[0].strip() in allowed and not line.endswith(chr(92)),
+                    f"不支持的 systemd 覆盖配置 {path}")
+        hashes[str(path)] = digest(path)
+    return hashes
+
+
 def config(info, guarded=False):
     require(info["LoadState"] == "loaded" and info["FragmentPath"] == str(UNIT)
             and info["NeedDaemonReload"] == "no", "服务未加载、路径异常或配置尚未重载")
-    require(info["DropInPaths"] == (str(DROP) if guarded else "") and not info["Environment"],
-            "存在额外 systemd 覆盖配置或环境，需人工核查")
+    overrides = check_dropins(info, guarded)
+    require(not info["Environment"], "存在额外 systemd 环境，需人工核查")
     require(info["UnitFileState"] in ("enabled", "disabled"), "不支持当前服务启用状态")
     for path in (UNIT, BIN, ENV):
         trusted(path)
@@ -251,7 +276,7 @@ def config(info, guarded=False):
     for key in ("master-key-file", "tls-cert", "tls-key"):
         if key in cfg:
             trusted(Path(cfg[key]))
-    cfg.update(unit=digest(UNIT), env=digest(ENV), enabled=info["UnitFileState"])
+    cfg.update(overrides=overrides, unit=digest(UNIT), env=digest(ENV), enabled=info["UnitFileState"])
     return cfg, argv
 
 
@@ -289,7 +314,8 @@ def space(path, need):
 
 def preview(task, listen, advertise):
     require(platform.system() == "Linux" and platform.machine() in ARCHES, "不支持的 Linux 架构")
-    require(shutil.which("systemd-run", path=CLEAN["PATH"]), "缺少 systemd-run")
+    for tool in ("systemd-run", "busctl", "du"):
+        require(shutil.which(tool, path=CLEAN["PATH"]), f"缺少 {tool}")
     info = service()
     previous = latest()
     repair = task != "-"
@@ -423,8 +449,11 @@ def protect(task):
         atomic(DROP, guard_text(task))
     require(guard_owned(task), "保护标记归属异常")
     run("systemctl", "daemon-reload")
-    require(str(DROP) == service()["DropInPaths"] and
-            str(BLOCK) in properties("opsx.service", ["Conditions"])["Conditions"],
+    check_dropins(service(), True)
+    conditions = run("busctl", "get-property", "org.freedesktop.systemd1",
+                     "/org/freedesktop/systemd1/unit/opsx_2eservice",
+                     "org.freedesktop.systemd1.Unit", "Conditions")
+    require(f'"ConditionPathExists" false true "{BLOCK}"' in conditions,
             "systemd 启动保护未加载")
 
 
@@ -433,7 +462,7 @@ def unprotect(task):
     DROP.unlink()
     sync(DROP.parent)
     run("systemctl", "daemon-reload")
-    require(not service()["DropInPaths"], "systemd 启动保护未解除")
+    check_dropins(service())
     BLOCK.unlink()
     sync(BLOCK.parent)
 
@@ -618,7 +647,8 @@ def status(task):
     print("任务", job["id"], job["phase"], job["version"], job["commit"])
     print("目标", job["sha"], "控制面 PID", service()["MainPID"],
           "启动保护", os.path.lexists(BLOCK))
-    print("执行单元", properties("opsx-deploy-" + job["id"] + ".service", ["ActiveState"])["ActiveState"])
+    state = properties("opsx-deploy-" + job["id"] + ".service", ["ActiveState"])["ActiveState"]
+    print("执行单元", state)
     if BIN.exists():
         print("磁盘", digest(BIN))
     print("维护记录", folder, run("du", "-sh", folder).split()[0])
@@ -638,7 +668,7 @@ def status(task):
             print("初始化后在未占用的路径导出加密托管文件：")
             print(f"sudo env -u OPSX_MASTER_KEY {BIN} key-export --master-key-file {cfg['master-key-file']} "
                   "--output /root/opsx-master-key-custody.enc")
-    elif job["phase"] in ("failed", "replacing", "starting", "verifying", "repairing"):
+    elif state not in ("active", "activating") and job["phase"] in ("failed", "replacing", "starting", "verifying", "repairing"):
         print("请核对现场，禁止直接回退或覆盖数据库。向前修复 --repair", job["id"])
     return job
 

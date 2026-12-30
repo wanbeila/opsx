@@ -79,3 +79,14 @@ func TestYamuxConfigUsesExplicitHeartbeat(t *testing.T) {
 	require.False(t, cfg.EnableKeepAlive)
 	require.Equal(t, 10*time.Second, cfg.ConnectionWriteTimeout)
 }
+
+func TestAgentCompatibility(t *testing.T) {
+	for v, want := range map[string]Compatibility{
+		"v0.2.0": Compatible, "0.2.0": Compatible, "0.1.9": Incompatible,
+		"1.4.0": Incompatible, "0.5.0-beta.1": Compatible, "0.2": Unknown,
+		"": Unknown, "fe3e425": Unknown, "v0.2.no": Unknown,
+	} {
+		require.Equal(t, want, AgentCompatibility("v0.4.0-rc.1", v), v)
+		require.Equal(t, want != Compatible, AgentOutdated("v0.4.0-rc.1", v), v)
+	}
+}
