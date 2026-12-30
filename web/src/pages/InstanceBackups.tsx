@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useReducer, useState } from 'react'
 import {
   Alert,
   Button,
@@ -320,6 +320,7 @@ export default function InstanceBackups() {
   const [backups, setBackups] = useState<InstanceBackupView[]>([])
   const [sources, setSources] = useState<InstanceBackupCandidate[]>([])
   const [scheduleFilter, setScheduleFilter] = useState<string | undefined>()
+  const [backupRevision, refreshBackups] = useReducer((revision: number) => revision + 1, 0)
   const [loadingSchedules, setLoadingSchedules] = useState(false)
   const [loadingBackups, setLoadingBackups] = useState(false)
   const [modalOpen, setModalOpen] = useState(false)
@@ -360,21 +361,6 @@ export default function InstanceBackups() {
     }
   }, [messageApi])
 
-  const loadBackups = useCallback(
-    async (filter?: string) => {
-      setLoadingBackups(true)
-      try {
-        const res = await listInstanceBackups(filter)
-        setBackups(res.data.backups ?? [])
-      } catch (err) {
-        notifyError(messageApi, err, '加载实例备份记录失败')
-      } finally {
-        setLoadingBackups(false)
-      }
-    },
-    [messageApi],
-  )
-
   useEffect(() => {
     void loadSchedules()
     void loadSources()
@@ -383,8 +369,20 @@ export default function InstanceBackups() {
   }, [loadSchedules, loadSources, messageApi])
 
   useEffect(() => {
-    void loadBackups(scheduleFilter)
-  }, [loadBackups, scheduleFilter])
+    let current = true
+    setLoadingBackups(true)
+    listInstanceBackups(scheduleFilter)
+      .then(({ data }) => {
+        if (current) setBackups(data.backups ?? [])
+      })
+      .catch(err => {
+        if (current) notifyError(messageApi, err, '加载实例备份记录失败')
+      })
+      .finally(() => {
+        if (current) setLoadingBackups(false)
+      })
+    return () => { current = false }
+  }, [backupRevision, messageApi, scheduleFilter])
 
   const openSchedule = (sch?: InstanceBackupScheduleView) => {
     setEditing(Boolean(sch))
@@ -460,7 +458,7 @@ export default function InstanceBackups() {
       } else {
         messageApi.error('未知归档类型，请核对备份记录')
       }
-      void loadBackups(scheduleFilter)
+      refreshBackups()
     } catch (err) {
       if (redis) setRunFailure(redisError(err, 'Redis 备份失败'))
       else messageApi.error(backupError(err, '立即备份失败'))
@@ -711,7 +709,7 @@ export default function InstanceBackups() {
             onClick={() => {
               void loadSources()
               void loadSchedules()
-              void loadBackups(scheduleFilter)
+              refreshBackups()
             }}
           >
             刷新
@@ -769,7 +767,10 @@ export default function InstanceBackups() {
                     placeholder="按备份计划筛选"
                     style={{ width: 220 }}
                     value={scheduleFilter}
-                    onChange={setScheduleFilter}
+                    onChange={value => {
+                      setBackups([])
+                      setScheduleFilter(value)
+                    }}
                     options={schedules.map((s) => ({
                       value: s.id,
                       label: `${s.id} (${s.deployment})`,
@@ -879,7 +880,7 @@ export default function InstanceBackups() {
             } else {
               messageApi.success(`恢复成功，已创建新库 ${destination}`)
             }
-            void loadBackups(scheduleFilter)
+            refreshBackups()
           }}
         />
       )}

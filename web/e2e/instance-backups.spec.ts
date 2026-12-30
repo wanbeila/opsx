@@ -261,6 +261,48 @@ test('三种引擎同屏，Redis 计划覆盖全部逻辑库', async ({ page }) 
   for (const hint of ['未加密', '内存', '磁盘']) await expect(dialog).toContainText(hint)
 })
 
+test('Redis 备份完成时刷新当前筛选，忽略迟到的旧记录', async ({ page }) => {
+  let finishRun!: () => void
+  let finishOld!: () => void
+  const running = new Promise<void>(resolve => { finishRun = resolve })
+  const slowList = new Promise<void>(resolve => { finishOld = resolve })
+  const filters: (string | null)[] = []
+  await page.route(redisRunURL, async route => {
+    await running
+    await route.fulfill({ json: { backup: redisBackup } })
+  })
+  await expect(page.getByRole('tab', { name: /备份记录（4）/ })).toBeVisible()
+  await page.route(url => url.pathname === '/api/v1/instance-backups', async route => {
+    const filter = new URL(route.request().url()).searchParams.get('schedule_id')
+    filters.push(filter)
+    if (filter === schedule.id) await slowList
+    await route.fulfill({ json: { backups: [filter === mysqlSchedule.id ? mysqlBackup : backup] } })
+  })
+  try {
+    await page.getByRole('row').filter({ hasText: redisSchedule.id }).getByRole('button', { name: '立即备份' }).click()
+    await page.getByRole('tab', { name: /备份记录/ }).click()
+    for (const option of [schedule, mysqlSchedule]) {
+      await page.getByRole('combobox').press('ArrowDown')
+      await page.locator('.ant-select-item-option').filter({ hasText: option.id }).click()
+      await expect.poll(() => filters).toContain(option.id)
+    }
+    await expect(page.getByRole('tab', { name: /备份记录（1）/ })).toBeVisible()
+    finishRun()
+    await expect.poll(() => filters.length).toBe(3)
+    expect(filters).toEqual([schedule.id, mysqlSchedule.id, mysqlSchedule.id])
+    const oldResponse = page.waitForResponse('**/instance-backups?schedule_id=daily')
+    finishOld()
+    await (await oldResponse).finished()
+    await page.getByRole('tab', { name: /备份计划/ }).click()
+    await page.getByRole('tab', { name: /备份记录/ }).click()
+    await expect(page.getByRole('row').filter({ hasText: mysqlBackup.id })).toBeVisible()
+    await expect(page.getByRole('row').filter({ hasText: backup.id })).toHaveCount(0)
+  } finally {
+    finishRun()
+    finishOld()
+  }
+})
+
 test('Redis 恢复到隔离实例，改名需重新审批，确认后仅提交对应批准', async ({ page }) => {
   const requests: unknown[] = []
   await page.route(redisRestoreURL, async route => {
