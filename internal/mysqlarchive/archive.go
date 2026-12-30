@@ -50,8 +50,8 @@ type Index struct {
 }
 
 type View struct {
-	Name, Charset, Collation, Check, Definition string
-	Tables                                      []string
+	Name, Charset, Collation, Check, Updatable, Definition string
+	Tables                                                 []string
 }
 
 func ValidDatabase(s string) bool {
@@ -91,7 +91,9 @@ func (m Manifest) Validate() error {
 	views := map[string]bool{}
 	for _, v := range m.Views {
 		if !identifier.MatchString(v.Name) || tables[v.Name] || views[v.Name] || !identifier.MatchString(v.Charset) || !identifier.MatchString(v.Collation) ||
-			(v.Check != "NONE" && v.Check != "LOCAL" && v.Check != "CASCADED") || len(v.Tables) == 0 || !strings.HasPrefix(strings.ToLower(v.Definition), "select ") {
+			(v.Check != "NONE" && v.Check != "LOCAL" && v.Check != "CASCADED") ||
+			(v.Updatable != "YES" && v.Updatable != "NO") || (v.Updatable == "NO" && v.Check != "NONE") ||
+			len(v.Tables) == 0 || !strings.HasPrefix(strings.ToLower(v.Definition), "select ") {
 			return errors.New("仅支持依赖同库基表的普通 MySQL 视图")
 		}
 		if _, err := v.LocalSQL(""); err != nil {
@@ -260,6 +262,17 @@ func transfer(m Manifest, r *bufio.Reader, out io.Writer) error {
 // tokens followed by known base tables. Quoted string contents are opaque.
 // An empty database validates an already localized archive definition.
 func (v View) LocalSQL(database string) (string, error) {
+	return v.localSQL(database, "")
+}
+
+// ValidateTarget checks localized column qualifiers before creating a database.
+// A target matching an alias would make the restored inventory ambiguous.
+func (v View) ValidateTarget(target string) error {
+	_, err := v.localSQL("", target)
+	return err
+}
+
+func (v View) localSQL(database, target string) (string, error) {
 	invalid := errors.New("MySQL 视图定义或依赖无法安全转换")
 	sql := v.Definition
 	deps := map[string]bool{}
@@ -331,6 +344,9 @@ func (v View) LocalSQL(database string) (string, error) {
 					return "", invalid
 				}
 				tail := sql[i+len(next)+3:]
+				if name == target {
+					return "", errors.New("MySQL 目标库名与视图中的表名或别名冲突，请更换库名")
+				}
 				if name == database {
 					if !relation && !strings.HasPrefix(tail, ".") {
 						return "", invalid
