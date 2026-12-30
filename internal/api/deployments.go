@@ -1255,7 +1255,7 @@ func writeDeploymentCustomAudit(r *http.Request, st *store.Store, action, target
 
 type deploymentActionRequest struct {
 	Action         string                    `json:"action"` // start | stop | restart | uninstall
-	NodeIDs        []string                  `json:"node_ids,omitempty"`
+	NodeIDs        json.RawMessage           `json:"node_ids,omitempty"`
 	RemoveVolumes  bool                      `json:"remove_volumes,omitempty"`
 	SSHCredentials map[string]sshOneShotCred `json:"ssh_credentials,omitempty"`
 }
@@ -1369,6 +1369,14 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 			return
 		}
 		action := strings.ToLower(strings.TrimSpace(req.Action))
+		// For uninstall, omitted node_ids defaults to all nodes. Explicit null is invalid.
+		var nodeIDs []string
+		if req.NodeIDs != nil {
+			if err := json.Unmarshal(req.NodeIDs, &nodeIDs); err != nil || (action == "uninstall" && nodeIDs == nil) {
+				writeError(w, http.StatusBadRequest, "invalid node_ids")
+				return
+			}
+		}
 		switch action {
 		case "start", "stop", "restart", "uninstall":
 		default:
@@ -1425,7 +1433,7 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 			writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		targets := filterDeploymentNodesByID(allNodes, req.NodeIDs)
+		targets := filterDeploymentNodesByID(allNodes, nodeIDs)
 		if len(targets) == 0 {
 			writeError(w, http.StatusBadRequest, "no matching target nodes in deployment")
 			return
@@ -1441,10 +1449,10 @@ func deploymentActionHandler(svc *deployment.Service, tasks *task.Service, st *s
 		checked := make(map[string]store.Node)
 		if action == "uninstall" {
 			want := make(map[string]bool)
-			for _, id := range req.NodeIDs {
+			for _, id := range nodeIDs {
 				want[strings.TrimSpace(id)] = true
 			}
-			if req.NodeIDs != nil && len(want) != len(targets) {
+			if nodeIDs != nil && len(want) != len(targets) {
 				writeError(w, http.StatusBadRequest, "invalid uninstall targets")
 				return
 			}

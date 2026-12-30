@@ -2000,3 +2000,54 @@ func TestLifecycleApproval(t *testing.T) {
 		require.NotContains(t, entry.Params, "private-")
 	}
 }
+
+func TestLifecycleUninstallNullTargets(t *testing.T) {
+	for _, policy := range []string{"deployment.delete", ""} {
+		t.Run(fmt.Sprintf("approval=%t", policy != ""), func(t *testing.T) {
+			ctx := t.Context()
+			st := openTestStore(t)
+			h := NewRouter(st, RouterOptions{Tasks: task.NewService(st, offlineSessions{}, nil)})
+			owner := newSession(t, st)
+			reviewer := sessionFor(t, st, "reviewer", "release", authz.Scope{})
+			require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{ID: "one", Name: "one", Runtime: "compose"}))
+			for _, node := range []string{"a", "b"} {
+				createTestNode(t, st, testAPINode(node, store.StatusOffline, "prod"))
+				require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{DeploymentID: "one", NodeID: node, ReleaseDir: "/opt/app", Status: "running"}))
+			}
+			const all = `{"action":"uninstall"}`
+			const invalid = `{"action":"uninstall","node_ids":null}`
+			require.NoError(t, st.PutSetting(ctx, store.ApprovalOperationsSetting, policy))
+			w := postLifecycleApproval(t, h, owner, "one", invalid, "")
+			require.Equal(t, 400, w.Code, w.Body.String())
+			rows, err := st.ListApprovals(ctx)
+			require.NoError(t, err)
+			require.Empty(t, rows)
+
+			// A valid all-node approval cannot be consumed by an explicit null.
+			require.NoError(t, st.PutSetting(ctx, store.ApprovalOperationsSetting, "deployment.delete"))
+			w = postLifecycleApproval(t, h, owner, "one", all, "")
+			require.Equal(t, 202, w.Code)
+			id := decodeApproval(t, w).ID
+			require.Equal(t, 200, postWithApproval(t, h, reviewer, "/api/v1/approvals/"+id+"/approve", "").Code)
+			require.NoError(t, st.PutSetting(ctx, store.ApprovalOperationsSetting, policy))
+			w = postLifecycleApproval(t, h, owner, "one", invalid, id)
+			require.Equal(t, 400, w.Code, w.Body.String())
+			rows, err = st.ListApprovals(ctx)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Equal(t, "approved", rows[0].Status)
+			for _, node := range []string{"a", "b"} {
+				active, err := st.ActiveTasksByNode(ctx, node)
+				require.NoError(t, err)
+				require.Empty(t, active)
+			}
+			w = postLifecycleApproval(t, h, owner, "one", all, id)
+			require.Equal(t, 200, w.Code, w.Body.String())
+			for _, node := range []string{"a", "b"} {
+				active, err := st.ActiveTasksByNode(ctx, node)
+				require.NoError(t, err)
+				require.Len(t, active, 1)
+			}
+		})
+	}
+}
