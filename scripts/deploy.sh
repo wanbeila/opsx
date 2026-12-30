@@ -81,7 +81,7 @@ if [[ $kind != install && $current != "$commit" ]]; then
 fi
 [[ $mode != repair || ($history == known && $current != "$commit") ]] || die '修复必须使用包含故障提交的后续提交'
 if [[ $mode == check ]]; then
-  echo "Git 顺序 $history。待构建后核对制品、主密钥、迁移和 Agent 兼容性。"
+  echo "Git 顺序 ${history}。待构建后核对制品、主密钥、迁移和 Agent 兼容性。"
   exit
 fi
 
