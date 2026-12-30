@@ -158,26 +158,9 @@ func (s *Server) managedBackupSource(ctx context.Context, dep store.DeploymentRe
 	if err != nil {
 		return zero, err
 	}
-	if dep.Runtime != "compose" {
-		return zero, errors.New("仅支持内置数据库的 Compose 实例")
-	}
-	nodes, err := s.store.ListDeploymentNodes(ctx, dep.ID)
+	dn, err := s.singleBackupNode(ctx, dep)
 	if err != nil {
 		return zero, err
-	}
-	if len(nodes) != 1 || dep.Replicas > 1 {
-		return zero, errors.New("备份仅支持单节点部署")
-	}
-	dn := nodes[0]
-	if dn.Status != store.DeploymentNodeStatusRunning {
-		return zero, errors.New("请先启动数据库实例")
-	}
-	var targets struct {
-		Nodes []string `json:"nodes"`
-		Group string   `json:"group"`
-	}
-	if json.Unmarshal([]byte(dep.Targets), &targets) != nil || targets.Group != "" || len(targets.Nodes) != 1 || targets.Nodes[0] != dn.NodeID {
-		return zero, errors.New("部署目标与实际运行节点不一致")
 	}
 	rec, err := s.store.GetPackage(ctx, dep.PackageID)
 	if err != nil {
@@ -241,9 +224,39 @@ func (s *Server) managedBackupSource(ctx context.Context, dep store.DeploymentRe
 	}, nil
 }
 
+func (s *Server) singleBackupNode(ctx context.Context, dep store.DeploymentRecord) (store.DeploymentNode, error) {
+	var zero store.DeploymentNode
+	if dep.Runtime != "compose" {
+		return zero, errors.New("仅支持内置包的 Compose 实例")
+	}
+	nodes, err := s.store.ListDeploymentNodes(ctx, dep.ID)
+	if err != nil {
+		return zero, err
+	}
+	if len(nodes) != 1 || dep.Replicas > 1 {
+		return zero, errors.New("备份仅支持单节点部署")
+	}
+	dn := nodes[0]
+	if dn.Status != store.DeploymentNodeStatusRunning {
+		return zero, errors.New("请先启动实例")
+	}
+	var targets struct {
+		Nodes []string `json:"nodes"`
+		Group string   `json:"group"`
+	}
+	if json.Unmarshal([]byte(dep.Targets), &targets) != nil || targets.Group != "" || len(targets.Nodes) != 1 || targets.Nodes[0] != dn.NodeID {
+		return zero, errors.New("部署目标与实际运行节点不一致")
+	}
+	return dn, nil
+}
+
 // Use a fixed-order encoding of nonsecret fields. Credential rotation
 // should not change the identity of the database.
 func backupSourceIdentity(dir, dataDir, hostKey string) string {
-	identity, _ := json.Marshal([]string{dir, dataDir, hostKey})
+	return backupDigest(dir, dataDir, hostKey)
+}
+
+func backupDigest(fields ...string) string {
+	identity, _ := json.Marshal(fields)
 	return fmt.Sprintf("%x", sha256.Sum256(identity))
 }

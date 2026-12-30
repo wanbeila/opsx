@@ -17,7 +17,9 @@ package instancebackup
 import (
 	"context"
 	"errors"
+	"time"
 
+	"github.com/suaniao-tech/opsx/internal/apparchive"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
 
@@ -25,6 +27,7 @@ import (
 // SSH credentials never leave the server's connection setup.
 type Source struct {
 	DeploymentID, NodeID, PackageID, Database, ReleaseDir, DataDir, Identity, Environment string
+	AppFingerprint                                                                        string
 }
 
 var ErrForbidden = errors.New("无权访问该备份来源")
@@ -45,33 +48,61 @@ func inScope(ctx context.Context, deploymentID, nodeID string) bool {
 // Check the live deployment before opening managed credentials or
 // disclosing configuration errors. The persisted identity is checked
 // separately so moving an instance cannot transfer access to its archives.
-func (s *Service) resolveSource(ctx context.Context, id string) (Source, error) {
+func (s *Service) ledgerSource(ctx context.Context, id string) (Source, string, error) {
 	if ctx.Value(scopeKey{}) != nil {
 		nodes, err := s.st.ListDeploymentNodes(ctx, id)
 		if err != nil {
-			return Source{}, err
+			return Source{}, "", err
 		}
 		if len(nodes) == 0 && !inScope(ctx, id, "") {
-			return Source{}, ErrForbidden
+			return Source{}, "", ErrForbidden
 		}
 		for _, n := range nodes {
 			if !inScope(ctx, id, n.NodeID) {
-				return Source{}, ErrForbidden
+				return Source{}, "", ErrForbidden
 			}
 		}
 	}
 	src, err := s.resolve(ctx, id)
 	if err != nil {
-		return Source{}, err
+		return Source{}, "", err
+	}
+	if !inScope(ctx, src.DeploymentID, src.NodeID) {
+		return Source{}, "", ErrForbidden
 	}
 	kind, err := s.dataKind(src.PackageID)
 	if err != nil {
-		return Source{}, err
+		return Source{}, "", err
 	}
 	if kind == KindRedisRDB && src.Database != RedisDatabase {
-		return Source{}, errors.New("Redis 仅支持备份全部逻辑库")
+		return Source{}, "", errors.New("Redis 仅支持备份全部逻辑库")
 	}
-	return src, nil
+	if kind == KindAppTar && (!src.validFor(id) || s.inspectApp == nil ||
+		(src.Database != apparchive.ScopeBind && src.Database != apparchive.ScopeVolume)) {
+		return Source{}, "", errors.New("无法核对应用备份来源")
+	}
+	return src, kind, nil
+}
+
+func (s *Service) resolveSource(ctx context.Context, id string) (Source, error) {
+	src, kind, err := s.ledgerSource(ctx, id)
+	if err != nil || kind != KindAppTar {
+		return src, err
+	}
+	probe, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	live, err := s.inspectApp(probe, src)
+	if err != nil {
+		return Source{}, err
+	}
+	if probe.Err() != nil {
+		return Source{}, probe.Err()
+	}
+	src.AppFingerprint, src.Identity = live.AppFingerprint, live.Identity
+	if live != src || live.AppFingerprint == "" || live.Identity == "" {
+		return Source{}, errors.New("应用备份来源已变更")
+	}
+	return live, nil
 }
 
 func (s *Service) dataKind(packageID string) (string, error) {
@@ -106,11 +137,11 @@ func (s *Service) ListSources(ctx context.Context) ([]Candidate, error) {
 		return nil, err
 	}
 	for _, dep := range deps {
-		src, err := s.resolveSource(ctx, dep.ID)
+		src, _, err := s.ledgerSource(ctx, dep.ID)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if err != nil || !src.validFor(dep.ID) || !inScope(ctx, src.DeploymentID, src.NodeID) {
+		if err != nil || !src.validFor(dep.ID) {
 			continue
 		}
 		out = append(out, Candidate{DeploymentID: dep.ID, Name: dep.Name, NodeID: src.NodeID,

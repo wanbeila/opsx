@@ -57,6 +57,10 @@ func TestAppArchiveIsolation(t *testing.T) {
 	require.NoError(t, svc.DeleteSchedule(ctx, sch.ID))
 	src := Source{DeploymentID: "d", NodeID: "n", PackageID: builtin.NginxPackageID, Identity: "identity", Database: apparchive.ScopeBind}
 	svc.resolve = func(context.Context, string) (Source, error) { return src, nil }
+	svc.inspectApp = func(_ context.Context, src Source) (Source, error) {
+		src.AppFingerprint = "pinned"
+		return src, nil
+	}
 	svc.archiveKind = func(id string) (string, error) {
 		if id == builtin.NginxPackageID {
 			return KindAppTar, nil
@@ -119,4 +123,32 @@ func TestAppArchiveIsolation(t *testing.T) {
 	_, err = svc.db.Exec("UPDATE instance_backups SET sha256=? WHERE id=?", fmt.Sprintf("%x", sha256.Sum256(bind)), last.ID)
 	require.NoError(t, err)
 	require.Error(t, svc.Verify(ctx, last.ID))
+}
+
+func TestAppSourceScope(t *testing.T) {
+	svc, _ := postgresService(t)
+	ctx := t.Context()
+	original, err := svc.resolveSource(ctx, "d")
+	require.NoError(t, err)
+	svc.inspectApp = func(context.Context, Source) (Source, error) { t.Fatal("unexpected probe"); return Source{}, nil }
+	for _, kind := range []string{KindPostgresCustom, KindMySQLSQL, KindRedisRDB} {
+		src := original
+		if kind == KindRedisRDB {
+			src.Database = RedisDatabase
+		}
+		svc.resolve = func(context.Context, string) (Source, error) { return src, nil }
+		svc.archiveKind = func(string) (string, error) { return kind, nil }
+		got, err := svc.resolveSource(ctx, "d")
+		require.NoError(t, err)
+		require.Equal(t, src, got)
+	}
+	src := Source{DeploymentID: "d", NodeID: "n", PackageID: builtin.NginxPackageID, Database: apparchive.ScopeBind, Identity: "ledger"}
+	svc.resolve = func(context.Context, string) (Source, error) { return src, nil }
+	svc.archiveKind = func(string) (string, error) { return KindAppTar, nil }
+	scoped := WithScope(ctx, func(_, node string) bool { return node != "n" })
+	_, err = svc.resolveSource(scoped, "d")
+	require.ErrorIs(t, err, ErrForbidden)
+	svc.inspectApp = nil
+	_, err = svc.resolveSource(ctx, "d")
+	require.Error(t, err)
 }

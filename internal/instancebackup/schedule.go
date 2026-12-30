@@ -109,6 +109,7 @@ type Options struct {
 	Dump            func(context.Context, Source, io.Writer) error
 	ArchiveRoot     string
 	Resolve         func(context.Context, string) (Source, error)
+	InspectApp      func(context.Context, Source) (Source, error)
 	Package         func(deployment string) (*pkgformat.Package, error)
 	Write           func(dest string) (declaredSHA string, err error)
 	WriteDeployment func(ctx context.Context, deployment, dest string) (declaredSHA string, err error)
@@ -129,6 +130,7 @@ type Service struct {
 	dump           func(context.Context, Source, io.Writer) error
 	archiveRoot    string
 	resolve        func(context.Context, string) (Source, error)
+	inspectApp     func(context.Context, Source) (Source, error)
 	st             *store.Store
 	db             *sql.DB
 	pkg            func(string) (*pkgformat.Package, error)
@@ -148,6 +150,7 @@ func New(st *store.Store, opts Options) *Service {
 		dueTimeout:     time.Hour,
 		registerCancel: opts.RegisterCancel,
 		resolve:        opts.Resolve,
+		inspectApp:     opts.InspectApp,
 		archiveKind:    opts.ArchiveKind,
 		checkDump:      opts.CheckDump,
 		dump:           opts.Dump,
