@@ -1,0 +1,122 @@
+// Copyright 2026 The opsx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package instancebackup
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/suaniao-tech/opsx/internal/apparchive"
+	"github.com/suaniao-tech/opsx/internal/server/builtin"
+)
+
+func appTar(t *testing.T, scope string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, entry := range []struct {
+		name, data string
+		kind       byte
+	}{
+		{"opsx.scope", scope, tar.TypeReg}, {"config/default.conf", "fixture", tar.TypeReg}, {"html/", "", tar.TypeDir},
+	} {
+		require.NoError(t, tw.WriteHeader(&tar.Header{Name: entry.name, Size: int64(len(entry.data)), Mode: 0755, Typeflag: entry.kind, Format: tar.FormatUSTAR}))
+		_, err := io.WriteString(tw, entry.data)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+	buf.Write(make([]byte, 10240-buf.Len()))
+	return buf.Bytes()
+}
+
+func TestAppArchiveIsolation(t *testing.T) {
+	ctx := t.Context()
+	svc, sch := postgresService(t)
+	require.NoError(t, svc.DeleteSchedule(ctx, sch.ID))
+	src := Source{DeploymentID: "d", NodeID: "n", PackageID: builtin.NginxPackageID, Identity: "identity", Database: apparchive.ScopeBind}
+	svc.resolve = func(context.Context, string) (Source, error) { return src, nil }
+	svc.archiveKind = func(id string) (string, error) {
+		if id == builtin.NginxPackageID {
+			return KindAppTar, nil
+		}
+		return KindMySQLSQL, nil
+	}
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	_, err := svc.Run(ctx, sch.ID, now) // PG dump and validator must not suffice.
+	require.Error(t, err)
+	bind, volume := appTar(t, apparchive.ScopeBind), appTar(t, apparchive.ScopeVolume)
+	body := bind
+	svc.checkDump = nil
+	svc.dump = func(ctx context.Context, _ Source, w io.Writer) error {
+		_, limited := ctx.Deadline()
+		require.True(t, limited)
+		_, err := w.Write(body)
+		return err
+	}
+	first, err := svc.Run(ctx, sch.ID, now)
+	require.NoError(t, err)
+	require.Equal(t, "app_tar", first.Kind)
+	require.Equal(t, filepath.Join(svc.archiveRoot, first.ID+".tar"), first.Path)
+	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256(bind)), first.SHA256)
+	for _, body = range [][]byte{volume, []byte("{}"), []byte("-- SQL"), bind[:len(bind)-1], append(bytes.Clone(bind), "warning"...)} {
+		_, err := svc.Run(ctx, sch.ID, now)
+		require.Error(t, err)
+		require.NoError(t, svc.Verify(ctx, first.ID))
+	}
+	entries, err := os.ReadDir(svc.archiveRoot)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	body = bind
+	require.NoError(t, svc.RunDue(ctx, now.Add(time.Minute)))
+	require.NoFileExists(t, first.Path)
+	backups, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Len(t, backups, 1)
+	last := backups[0]
+	require.NoError(t, svc.DeleteSchedule(ctx, sch.ID))
+	svc.resolve, svc.dump = nil, nil
+	require.NoError(t, svc.Verify(ctx, last.ID))
+	otherPath := filepath.Join(svc.archiveRoot, last.ID+".sql")
+	require.NoError(t, os.WriteFile(otherPath, bind, 0600))
+	for _, change := range []struct{ field, value, original string }{
+		{"path", otherPath, last.Path}, {"database_name", apparchive.ScopeVolume, last.Database},
+		{"package_id", builtin.MySQLPackageID, last.PackageID},
+	} {
+		_, err = svc.db.Exec("UPDATE instance_backups SET "+change.field+"=? WHERE id=?", change.value, last.ID)
+		require.NoError(t, err)
+		require.Error(t, svc.Verify(ctx, last.ID))
+		_, err = svc.db.Exec("UPDATE instance_backups SET "+change.field+"=? WHERE id=?", change.original, last.ID)
+		require.NoError(t, err)
+	}
+	bind[3*512] ^= 1
+	require.NoError(t, os.WriteFile(last.Path, bind, 0600))
+	require.Error(t, svc.Verify(ctx, last.ID))
+	bind[len(bind)-1] = 1
+	require.NoError(t, os.WriteFile(last.Path, bind, 0600))
+	_, err = svc.db.Exec("UPDATE instance_backups SET sha256=? WHERE id=?", fmt.Sprintf("%x", sha256.Sum256(bind)), last.ID)
+	require.NoError(t, err)
+	require.Error(t, svc.Verify(ctx, last.ID))
+}

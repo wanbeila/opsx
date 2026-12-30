@@ -191,6 +191,9 @@ func (s *Service) RestoreTo(ctx context.Context, backupID, target, approvalID, a
 	if err := s.checkKindBinding(b); err != nil {
 		return err
 	}
+	if b.Kind == KindAppTar {
+		return errors.New("未配置应用隔离恢复")
+	}
 	if b.Kind == KindRedisRDB {
 		ctx = work
 		if s.resolve == nil || s.restoreRedis == nil {
@@ -350,7 +353,7 @@ func (s *Service) Verify(ctx context.Context, backupID string) error {
 	if err != nil {
 		return err
 	}
-	if b.Kind == KindRedisRDB || b.Kind == KindMySQLSQL || (b.Kind == KindPostgresCustom && s.archiveRoot != "") {
+	if IsDataKind(b.Kind) && (b.Kind != KindPostgresCustom || s.archiveRoot != "") {
 		root, err := s.openArchiveRoot()
 		if err != nil {
 			return err

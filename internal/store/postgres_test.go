@@ -82,7 +82,7 @@ func TestPostgresRoundTrip(t *testing.T) {
 	require.Greater(t, versions, 0)
 
 	const ms = int64(1700000000123)
-	for _, kind := range []string{"metadata", "postgres_custom", "mysql_sql", "redis_rdb"} {
+	for _, kind := range []string{"metadata", "postgres_custom", "mysql_sql", "redis_rdb", "app_tar"} {
 		id := uuid.NewString()
 		_, err := s.db.ExecContext(ctx, `INSERT INTO instance_backups (id,schedule_id,path,sha256,created_at,kind,size_bytes)
 			VALUES (?, 'round-trip', 'sample', 'abc', ?, ?, ?)`, id, ms, kind, int64(5000000000))
@@ -101,7 +101,11 @@ func TestPostgresRoundTrip(t *testing.T) {
 		require.Equal(t, kind, saved)
 		require.Equal(t, ms, created)
 		require.Equal(t, int64(5000000000), size)
+		t.Logf("verified backup kind %s", kind)
 	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO instance_backups (id,schedule_id,path,sha256,created_at,kind)
+		VALUES (?, 'round-trip', 'sample', 'abc', ?, 'unknown')`, uuid.NewString(), ms)
+	require.Error(t, err)
 }
 
 func TestRewritePostgresSnippets(t *testing.T) {

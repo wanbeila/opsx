@@ -232,6 +232,10 @@ func TestRedisBackupMigration(t *testing.T) {
 	testBackupMigration(t, "0043")
 }
 
+func TestAppBackupMigration(t *testing.T) {
+	testBackupMigration(t, "0044")
+}
+
 func testBackupMigration(t *testing.T, before string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "opsx.db")
@@ -244,9 +248,13 @@ func testBackupMigration(t *testing.T, before string) {
 		{"pg", "s", "/old/pg.dump", "def", int64(1700000000456), "postgres_custom", "d", "n", "pg16", "app", "local", int64(5000000000), "original"},
 		{"mysql", "s", "/old/mysql.sql", "ghi", int64(1700000000789), "mysql_sql", "d2", "n2", "mysql8", "shop", "local", int64(5000000000), "identity"},
 		{"redis", "s", "/new/redis.rdb", "jkl", int64(1700000000999), "redis_rdb", "d3", "n3", "redis7", "all", "local", int64(5000000000), "redis-identity"},
+		{"app", "s", "/new/site.tar", "mno", int64(1700000001111), "app_tar", "d4", "n4", "nginx-1.27.3-1", "nginx_bind", "local", int64(10240), "site-identity"},
 	}
-	if before == "0042" {
+	switch before {
+	case "0042":
 		records = records[:3]
+	case "0043":
+		records = records[:4]
 	}
 	previous := records[:len(records)-1]
 	for _, row := range previous {

@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/suaniao-tech/opsx/internal/apparchive"
 )
 
 // PostgresDestination is the shared local destination accepted from the API.
@@ -73,6 +75,8 @@ func archiveExtension(kind string) string {
 		return ".sql"
 	case KindRedisRDB:
 		return ".rdb"
+	case KindAppTar:
+		return ".tar"
 	default:
 		return ""
 	}
@@ -101,7 +105,7 @@ func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now t
 	if s.dump == nil {
 		return Backup{}, errors.New("未配置数据库备份写入器")
 	}
-	if s.checkDump == nil {
+	if kind != KindAppTar && s.checkDump == nil {
 		return Backup{}, errors.New("未配置数据库归档校验器")
 	}
 	if err := validateArchiveDestination(sch); err != nil {
@@ -148,6 +152,9 @@ func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now t
 	}
 	b.SizeBytes = fi.Size()
 	check := func(in io.Reader) error { return s.checkDump(ctx, src, in) }
+	if kind == KindAppTar {
+		check = s.localChecker(ctx, b)
+	}
 	if err := verifyArchive(root, tmp, b, check); err != nil {
 		return Backup{}, err
 	}
@@ -217,6 +224,11 @@ func verifyArchiveFile(f *os.File, b Backup, check func(io.Reader) error) error 
 		if err := checkRedisFile(f, b.SizeBytes); err != nil {
 			return err
 		}
+	case KindAppTar:
+		if check == nil || b.SizeBytes > apparchive.MaxArchiveBytes ||
+			(b.Database != apparchive.ScopeBind && b.Database != apparchive.ScopeVolume) {
+			return errors.New("应用归档格式或范围不符")
+		}
 	default:
 		return errors.New("未知归档格式")
 	}
@@ -282,9 +294,9 @@ func (s *Service) checkKindBinding(b Backup) error {
 }
 
 // PostgreSQL needs a remote client for full validation only at publication.
-// MySQL and Redis validate local bytes without contacting the source.
+// MySQL, Redis and Nginx validate local bytes without contacting the source.
 func (s *Service) localChecker(ctx context.Context, b Backup) func(io.Reader) error {
-	if b.Kind != KindRedisRDB && (b.Kind != KindMySQLSQL || s.checkDump == nil) {
+	if b.Kind != KindAppTar && b.Kind != KindRedisRDB && (b.Kind != KindMySQLSQL || s.checkDump == nil) {
 		return nil
 	}
 	return func(in io.Reader) error {
@@ -293,6 +305,9 @@ func (s *Service) localChecker(ctx context.Context, b Backup) func(io.Reader) er
 		}
 		if b.Kind == KindRedisRDB {
 			return CheckRedisRDBContext(ctx, in)
+		}
+		if b.Kind == KindAppTar {
+			return apparchive.Check(ctx, b.Database, in)
 		}
 		src := Source{DeploymentID: b.DeploymentID, NodeID: b.NodeID, PackageID: b.PackageID, Database: b.Database, Identity: b.SourceIdentity}
 		return s.checkDump(ctx, src, in)

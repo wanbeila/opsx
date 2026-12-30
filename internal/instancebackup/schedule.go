@@ -66,11 +66,12 @@ const (
 	KindPostgresCustom = "postgres_custom"
 	KindMySQLSQL       = "mysql_sql"
 	KindRedisRDB       = "redis_rdb"
+	KindAppTar         = "app_tar"
 )
 
-// IsDataKind reports whether the archive format contains database data.
+// IsDataKind reports whether the archive format contains instance data.
 func IsDataKind(kind string) bool {
-	return kind == KindPostgresCustom || kind == KindMySQLSQL || kind == KindRedisRDB
+	return kind == KindPostgresCustom || kind == KindMySQLSQL || kind == KindRedisRDB || kind == KindAppTar
 }
 
 // Backup records the archive and its source at the time of capture.
@@ -274,7 +275,7 @@ func (s *Service) Run(ctx context.Context, scheduleID string, now time.Time) (Ba
 		if err != nil {
 			return Backup{}, err
 		}
-		if kind == KindRedisRDB {
+		if kind == KindRedisRDB || kind == KindAppTar {
 			ctx = work
 		}
 	}
