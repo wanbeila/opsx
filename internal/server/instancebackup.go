@@ -39,6 +39,7 @@ func (s *Server) newInstanceBackupService() *instancebackup.Service {
 func (s *Server) instanceBackupOptions() instancebackup.Options {
 	dataDir := s.opts.DataDir
 	return instancebackup.Options{
+		MasterKey:      &s.masterKey,
 		LeaderContext:  s.backupLeaderContext,
 		RegisterCancel: s.tasks.RegisterLocalCancel,
 		Resolve:        s.resolveBackupSource,

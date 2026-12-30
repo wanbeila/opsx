@@ -14,17 +14,13 @@
 
 package instancebackup
 
-import (
-	"errors"
-	"os"
-)
+import "errors"
 
 const postgresHeader = "PGDMP\x01\x0f\x00\x04\x08\x01"
 
 // PostgreSQL 16 custom archives must contain data after the fixed header.
-func checkPostgresHeader(f *os.File, size int64) error {
-	var prefix [len(postgresHeader)]byte
-	if _, err := f.ReadAt(prefix[:], 0); err != nil || string(prefix[:]) != postgresHeader || size <= int64(len(prefix)) {
+func checkPostgresHeader(prefix string, size int64) error {
+	if prefix != postgresHeader || size <= int64(len(prefix)) {
 		return errors.New("PostgreSQL 归档格式错误")
 	}
 	return nil

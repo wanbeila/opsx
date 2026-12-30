@@ -15,6 +15,7 @@
 package instancebackup
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -254,55 +255,81 @@ func openArchiveFile(root *os.Root, name string, size int64) (*os.File, error) {
 }
 
 func verifyArchiveFile(f *os.File, b Backup, check func(io.Reader) error) error {
+	return (&Service{}).consumeArchive(context.Background(), f, b, check)
+}
+
+var errArchiveIntegrity = errors.New("备份校验失败")
+
+// Expose only Read, so io.Copy cannot bypass cancellation through WriteTo.
+type archiveReader struct {
+	ctx context.Context
+	in  io.Reader
+}
+
+func (r archiveReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.in.Read(p)
+}
+
+// Read only the required prefix, then replay it for the checker or importer.
+// Count only bytes the callback reads, never bytes prefetched by the decoder.
+func consumeNative(ctx context.Context, in io.Reader, b Backup, consume func(io.Reader) error) error {
+	prefix := func(n int) string {
+		p := make([]byte, n)
+		if _, err := io.ReadFull(in, p); err != nil {
+			return ""
+		}
+		in = io.MultiReader(bytes.NewReader(p), in)
+		return string(p)
+	}
+	h := sha256.New()
+	var digest io.Writer = h
+	var tail redisTrailer
 	switch b.Kind {
 	case KindPostgresCustom:
-		if err := checkPostgresHeader(f, b.SizeBytes); err != nil {
+		if err := checkPostgresHeader(prefix(len(postgresHeader)), b.SizeBytes); err != nil {
 			return err
 		}
 	case KindMySQLSQL:
-		// Require the opening SQL comment even if the caller accidentally
-		// wired both the PostgreSQL exporter and its matching checker.
-		var prefix [2]byte
-		if _, err := f.ReadAt(prefix[:], 0); err != nil || (string(prefix[:]) != "--" && string(prefix[:]) != "/*") {
+		if p := prefix(2); p != "--" && p != "/*" {
 			return errors.New("MySQL 归档格式错误")
 		}
-		if check == nil {
+		if consume == nil {
 			return errors.New("未配置 MySQL 归档校验器")
 		}
 	case KindRedisRDB:
-		if check == nil || b.Database != RedisDatabase {
+		if prefix(len(redisHeader)) != redisHeader || consume == nil ||
+			b.Database != RedisDatabase || b.SizeBytes < int64(len(redisHeader)+len(tail)) {
 			return errRedisFormat
 		}
-		if err := checkRedisFile(f, b.SizeBytes); err != nil {
-			return err
-		}
+		digest = io.MultiWriter(h, &tail)
 	case KindAppTar:
-		if check == nil || b.SizeBytes > apparchive.MaxArchiveBytes ||
+		if consume == nil || b.SizeBytes > apparchive.MaxArchiveBytes ||
 			(b.Database != apparchive.ScopeBind && b.Database != apparchive.ScopeVolume) {
 			return errors.New("应用归档格式或范围不符")
 		}
 	default:
 		return errors.New("未知归档格式")
 	}
-	h := sha256.New()
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	// Hash the same bytes supplied to the format checker. A checker that stops
-	// reading early cannot produce the digest of the whole archive.
-	if check != nil {
-		if err := check(io.TeeReader(f, h)); err != nil {
+	limited := &io.LimitedReader{R: archiveReader{ctx, io.TeeReader(in, digest)}, N: b.SizeBytes}
+	if consume != nil {
+		if err := consume(limited); err != nil {
 			return err
 		}
-	} else if _, err := io.Copy(h, f); err != nil {
+	} else if _, err := io.Copy(io.Discard, limited); err != nil {
 		return err
 	}
-	read, err := f.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return err
+	if limited.N != 0 || hex.EncodeToString(h.Sum(nil)) != b.SHA256 {
+		return errArchiveIntegrity
 	}
-	if read != b.SizeBytes || hex.EncodeToString(h.Sum(nil)) != b.SHA256 {
-		return errors.New("备份校验失败")
+	if b.Kind == KindRedisRDB && !tail.valid() {
+		return errRedisFormat
+	}
+	// Force the final authentication tag or gzip checksum and reject overflow.
+	if _, err := io.ReadFull(in, make([]byte, 1)); err != io.EOF {
+		return errArchiveIntegrity
 	}
 	return nil
 }

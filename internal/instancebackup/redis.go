@@ -30,24 +30,11 @@ var errRedisFormat = errors.New("Redis RDB 归档格式错误")
 // CheckRedisRDBContext stops a local scan between reads on cancellation.
 // Keep the context error even if a partial header looks like an invalid RDB.
 func CheckRedisRDBContext(ctx context.Context, in io.Reader) error {
-	err := CheckRedisRDB(redisScanReader{ctx, in})
+	err := CheckRedisRDB(archiveReader{ctx, in})
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	return err
-}
-
-// Expose only Read, so io.Copy cannot bypass cancellation through WriteTo.
-type redisScanReader struct {
-	ctx context.Context
-	in  io.Reader
-}
-
-func (r redisScanReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.in.Read(p)
 }
 
 // CheckRedisRDB checks only the Redis 7.4 envelope. The source runs the
@@ -62,23 +49,6 @@ func CheckRedisRDB(in io.Reader) error {
 		return err
 	}
 	if !tail.valid() {
-		return errRedisFormat
-	}
-	return nil
-}
-
-// Reject mismatched exporter/checker pairs before passing the full stream
-// to the configured checker or restore operation. ReadAt preserves the offset.
-func checkRedisFile(f io.ReaderAt, size int64) error {
-	var header [len(redisHeader)]byte
-	var tail redisTrailer
-	if size < int64(len(header)+len(tail)) {
-		return errRedisFormat
-	}
-	if _, err := f.ReadAt(header[:], 0); err != nil || string(header[:]) != redisHeader {
-		return errRedisFormat
-	}
-	if _, err := f.ReadAt(tail[:], size-int64(len(tail))); err != nil || !tail.valid() {
 		return errRedisFormat
 	}
 	return nil

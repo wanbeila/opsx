@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/suaniao-tech/opsx/internal/crypto/seal"
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/store"
 )
@@ -128,6 +129,7 @@ func validSHA256(digest string) bool {
 // written. The service hashes the file again and rejects a mismatch.
 // SameDisk reports whether the destination sits on the data disk.
 type Options struct {
+	MasterKey *seal.Key
 	// LeaderContext returns the current leadership term, or nil on a standby.
 	LeaderContext func() context.Context
 	// RegisterCancel connects a local task to the task cancellation API.
@@ -155,6 +157,7 @@ type Options struct {
 
 // Service stores schedules and runs them.
 type Service struct {
+	masterKey      *seal.Key
 	leaderContext  func() context.Context
 	dueTimeout     time.Duration
 	registerCancel func(string, context.CancelFunc) func()
@@ -180,6 +183,7 @@ type Service struct {
 // New binds the service to the control-plane store.
 func New(st *store.Store, opts Options) *Service {
 	return &Service{
+		masterKey:      opts.MasterKey,
 		leaderContext:  opts.LeaderContext,
 		dueTimeout:     time.Hour,
 		registerCancel: opts.RegisterCancel,
