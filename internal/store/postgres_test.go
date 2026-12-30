@@ -55,8 +55,8 @@ func TestRejectsNonPostgresDSN(t *testing.T) {
 	require.EqualError(t, err, "元数据存储只接受 PostgreSQL")
 }
 
-// TestPostgresRoundTrip writes and reads a setting on PostgreSQL and checks
-// that migrations created the settings table. It skips when
+// TestPostgresRoundTrip checks settings, package imports and backup records
+// on a migrated PostgreSQL database. It skips when
 // OPSX_TEST_POSTGRES is empty so the default run does not need a server.
 func TestPostgresRoundTrip(t *testing.T) {
 	dsn := os.Getenv("OPSX_TEST_POSTGRES")
@@ -80,6 +80,18 @@ func TestPostgresRoundTrip(t *testing.T) {
 	var versions int
 	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM schema_version`).Scan(&versions))
 	require.Greater(t, versions, 0)
+
+	name := "sample-" + uuid.NewString()
+	pkg := testPackage(name+"-1.0.0-1", name, "1.0.0", 1, nil)
+	require.NoError(t, s.PutPackage(ctx, pkg))
+	t.Cleanup(func() { require.NoError(t, s.DeletePackage(ctx, pkg.ID)) })
+	pkg.Manifest = []byte("updated manifest")
+	pkg.Lock = []byte("artifacts: {}\n")
+	pkg.Templates = []byte(`{"templates/sample":"updated"}`)
+	require.NoError(t, s.PutPackage(ctx, pkg))
+	savedPkg, err := s.GetPackage(ctx, pkg.ID)
+	require.NoError(t, err)
+	require.Equal(t, pkg, savedPkg)
 
 	const ms = int64(1700000000123)
 	for _, kind := range []string{"metadata", "postgres_custom", "mysql_sql", "redis_rdb", "app_tar"} {

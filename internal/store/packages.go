@@ -74,7 +74,11 @@ func (s *Store) PutPackage(ctx context.Context, p PackageRecord) error {
 		templates = []byte("{}")
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT OR REPLACE INTO packages (`+packageColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO packages (`+packageColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+		   name=excluded.name, version=excluded.version, revision=excluded.revision,
+		   manifest=excluded.manifest, lock=excluded.lock, templates=excluded.templates,
+		   trust=excluded.trust, signer_key_id=excluded.signer_key_id, created_at=excluded.created_at`,
 		p.ID, p.Name, p.Version, p.Revision, p.Manifest, p.Lock, templates, p.Trust, p.SignerKeyID, p.CreatedAt.UnixMilli())
 	if err != nil {
 		return fmt.Errorf("store: put package %q: %w", p.ID, err)
