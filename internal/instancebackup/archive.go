@@ -131,7 +131,16 @@ func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now t
 	}
 	defer root.Remove(tmp)
 	h := sha256.New()
-	if err = s.dump(ctx, src, io.MultiWriter(f, h)); err == nil {
+	out := io.MultiWriter(f, h)
+	if kind == KindAppTar {
+		bounded := &apparchive.BoundedWriter{Out: out, Remaining: apparchive.MaxArchiveBytes}
+		if err = s.dump(ctx, src, bounded); err == nil {
+			err = bounded.Err
+		}
+	} else {
+		err = s.dump(ctx, src, out)
+	}
+	if err == nil {
 		err = f.Sync()
 	}
 	closeErr := f.Close()

@@ -25,7 +25,16 @@ import sys
 
 def require_platform():
     if (sys.version_info < (3, 10) or sys.platform != "linux" or
-            os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW")):
+            not {os.open, os.stat, os.readlink} <= os.supports_dir_fd or
+            os.scandir not in os.supports_fd or not hasattr(os, "listxattr") or
+            not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_PATH")):
+        sys.exit(80)
+    try:
+        with open("/proc/self/mountinfo", "rb") as stream:
+            if not stream.readline():
+                sys.exit(80)
+            mount_id(stream.fileno())
+    except (OSError, ValueError):
         sys.exit(80)
 
 
@@ -82,6 +91,33 @@ def check_mounts(*paths):
     return roots
 
 
+def mount_id(fd):
+    with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as stream:
+        for line in stream:
+            if line.startswith("mnt_id:"):
+                return int(line.split()[1])
+    sys.exit(80)
+
+
+def open_member(parent, name, info):
+    # O_PATH identifies even a swapped-in device without opening it for I/O.
+    # Reopen the pinned inode only after checking the type and mount.
+    fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        check(snapshot(os.fstat(fd)) == snapshot(info) and mount_id(fd) == mount_id(parent))
+        if stat.S_ISLNK(info.st_mode):
+            return os.dup(fd)
+        flags = os.O_DIRECTORY if stat.S_ISDIR(info.st_mode) else os.O_NONBLOCK
+        return os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | flags)
+    finally:
+        os.close(fd)
+
+
+def snapshot(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_uid, info.st_gid,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def open_path(path, directory=True, root="/"):
     """Return a caller-owned fd, never following a link below root."""
     check(path.startswith("/") and not path.startswith("//") and path != "/" and
@@ -95,7 +131,10 @@ def open_path(path, directory=True, root="/"):
             if mode != flags:
                 info = os.stat(part, dir_fd=fd, follow_symlinks=False)
                 check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
-            child = os.open(part, mode | os.O_NOFOLLOW, dir_fd=fd)
+            if mode != flags and root == "/" and hasattr(os, "O_PATH"):
+                child = open_member(fd, part, info)
+            else:
+                child = os.open(part, mode | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
         if not directory:
@@ -203,7 +242,7 @@ def check_exclusive(cid, roots):
             check_consumer(peer, roots)
 
 
-def inspect_app(src):
+def inspect_app(src, pins=None):
     release = src["Dir"]
     project = os.path.basename(release)
     expected = f"OPSX_COMPOSE_PROJECT={project}\nOPSX_COMPOSE_FILE=docker-compose.yml\n"
@@ -249,4 +288,6 @@ def inspect_app(src):
               "bind", conf, CONFIG, conf_id, src["ConfigSHA256"]]
     digest = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
     check(not src["Fingerprint"] or src["Fingerprint"] == digest)
+    if pins is not None:
+        pins.update({conf: conf_id, html: site_id})
     return digest, conf, html

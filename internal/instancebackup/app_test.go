@@ -152,3 +152,44 @@ func TestAppSourceScope(t *testing.T) {
 	_, err = svc.resolveSource(ctx, "d")
 	require.Error(t, err)
 }
+
+func TestAppKeepLastGood(t *testing.T) {
+	ctx := t.Context()
+	svc, sch := postgresService(t)
+	require.NoError(t, svc.DeleteSchedule(ctx, sch.ID))
+	svc.resolve = func(context.Context, string) (Source, error) {
+		return Source{DeploymentID: "d", NodeID: "n", PackageID: builtin.NginxPackageID, Database: apparchive.ScopeBind, Identity: "identity"}, nil
+	}
+	svc.inspectApp = func(_ context.Context, src Source) (Source, error) { src.AppFingerprint = "pinned"; return src, nil }
+	svc.archiveKind = func(string) (string, error) { return KindAppTar, nil }
+	sch.Keep = 1
+	require.NoError(t, svc.SaveSchedule(ctx, sch, true))
+	svc.dump = func(_ context.Context, _ Source, w io.Writer) error {
+		_, err := w.Write(appTar(t, apparchive.ScopeBind))
+		return err
+	}
+	now := time.Now()
+	first, err := svc.Run(ctx, sch.ID, now)
+	require.NoError(t, err)
+	svc.dump = func(_ context.Context, _ Source, w io.Writer) error {
+		chunk := make([]byte, 1<<20)
+		for written := 0; written < apparchive.MaxArchiveBytes; written += len(chunk) {
+			_, err := w.Write(chunk)
+			require.NoError(t, err)
+		}
+		n, err := w.Write([]byte("overflow"))
+		require.Error(t, err)
+		require.Zero(t, n)
+		return err
+	}
+	_, err = svc.Run(ctx, sch.ID, now.Add(time.Minute))
+	require.Error(t, err)
+	require.NoError(t, svc.Verify(ctx, first.ID))
+	entries, err := os.ReadDir(svc.archiveRoot)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	list, err := svc.List(ctx, sch.ID)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	require.Equal(t, first.ID, list[0].ID)
+}

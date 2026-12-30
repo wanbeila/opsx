@@ -436,9 +436,10 @@ const (
 	streamPostgres streamEngine = iota
 	streamMySQL
 	streamRedis
+	streamApp
 )
 
-// MySQL and Redis treat even a successful command with diagnostic output as an
+// MySQL, Redis and Nginx treat even a successful command with diagnostic output as an
 // incomplete export. PostgreSQL tools may issue non-fatal warnings.
 type streamDiagnostic bool
 
@@ -519,6 +520,9 @@ func (c *Client) runPrivStreamChecked(ctx context.Context, cmd string, in io.Rea
 			return ctx.Err()
 		}
 		if writeErr != nil {
+			if engine == streamApp {
+				return errors.New("Nginx 探测或归档写入失败，请检查大小限制和可用空间")
+			}
 			return redactError(writeErr, c.password)
 		}
 		if err == nil {
@@ -532,6 +536,8 @@ func (c *Client) runPrivStreamChecked(ctx context.Context, cmd string, in io.Rea
 		var exit *ssh.ExitError
 		if errors.As(err, &exit) {
 			switch engine {
+			case streamApp:
+				return appExit(exit.ExitStatus())
 			case streamRedis:
 				return redisExit(exit.ExitStatus())
 			case streamMySQL:
@@ -541,6 +547,8 @@ func (c *Client) runPrivStreamChecked(ctx context.Context, cmd string, in io.Rea
 			}
 		}
 		switch engine {
+		case streamApp:
+			return errors.New("Nginx 传输中断")
 		case streamRedis:
 			return errors.New("sshdeploy: Redis 传输中断")
 		case streamMySQL:
@@ -548,6 +556,9 @@ func (c *Client) runPrivStreamChecked(ctx context.Context, cmd string, in io.Rea
 		default:
 			return errors.New("sshdeploy: PostgreSQL 传输中断")
 		}
+	}
+	if engine == streamApp && bool(diagnostic) {
+		return errors.New("Nginx 探测或归档操作报告异常")
 	}
 	if engine == streamRedis && bool(diagnostic) {
 		return errors.New("Redis 客户端或容器报告异常，操作未通过校验")

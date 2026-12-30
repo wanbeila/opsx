@@ -15,6 +15,7 @@
 package sshdeploy
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -25,7 +26,6 @@ import (
 	"time"
 
 	"github.com/suaniao-tech/opsx/internal/apparchive"
-	"golang.org/x/crypto/ssh"
 )
 
 // AppSource is derived entirely from the authorized ledger entry. Fingerprint
@@ -74,24 +74,27 @@ func (c *Client) InspectApp(ctx context.Context, src AppSource) (string, error) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
-	defer stop()
-	out, diag, err := c.runPrivSplit(ctx, cmd)
-	if ctx.Err() != nil {
-		return "", ctx.Err()
+	var out bytes.Buffer
+	dst := &apparchive.BoundedWriter{Out: &out, Remaining: 65}
+	if err := c.runPrivStreamChecked(ctx, cmd, nil, dst, streamApp); err != nil {
+		return "", err
 	}
-	var exit *ssh.ExitError
-	if errors.As(err, &exit) {
-		switch exit.ExitStatus() {
-		case 127, 80:
-			return "", errors.New("Nginx 探测需要 Python 3.10+ 和 Linux 挂载检查能力")
-		case 82:
-			return "", errors.New("Nginx 配置已变更，请核对内置模板与配置绑定")
-		}
-	}
-	digest := strings.TrimSuffix(out, "\n")
-	if err != nil || diag != "" || out != digest+"\n" || !isHexSHA256(digest) || (src.Fingerprint != "" && src.Fingerprint != digest) {
-		return "", errors.New("Nginx 来源探测失败，请核对 Docker 容器、镜像及挂载")
+	digest := strings.TrimSuffix(out.String(), "\n")
+	if dst.Remaining != 0 || !isHexSHA256(digest) || (src.Fingerprint != "" && src.Fingerprint != digest) {
+		return "", appExit(81)
 	}
 	return digest, nil
+}
+
+func appExit(code int) error {
+	switch code {
+	case 127, 80:
+		return errors.New("Nginx 探测需要 Python 3.10+ 和 Linux 挂载检查能力")
+	case 82:
+		return errors.New("Nginx 配置已变更，请核对内置模板与配置绑定")
+	case 83:
+		return errors.New("Nginx 站点扫描失败，请检查静态内容、权限、大小限制及并发写入")
+	default:
+		return errors.New("Nginx 来源探测失败，请核对 Docker 容器、镜像及挂载")
+	}
 }

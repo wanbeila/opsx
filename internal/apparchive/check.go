@@ -44,6 +44,31 @@ const (
 	directory = '5'
 )
 
+// BoundedWriter rejects the entire write that would exceed Remaining. Keep
+// the first error so a producer ignoring a failed write cannot publish a
+// valid-looking prefix.
+type BoundedWriter struct {
+	Out       io.Writer
+	Remaining int
+	Err       error
+}
+
+func (w *BoundedWriter) Write(p []byte) (int, error) {
+	if w.Err == nil && len(p) > w.Remaining {
+		w.Err = errors.New("应用数据超过大小限制")
+	}
+	if w.Err != nil {
+		return 0, w.Err
+	}
+	n, err := w.Out.Write(p)
+	w.Remaining -= n
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	w.Err = err
+	return n, err
+}
+
 var errFormat = errors.New("应用归档格式或范围不符")
 
 // Check validates one complete archive, retaining only path and link metadata.
