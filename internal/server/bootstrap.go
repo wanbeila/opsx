@@ -103,8 +103,8 @@ func loadMasterKey(ctx context.Context, st *store.Store, path string) (seal.Key,
 }
 
 // loadOrCreateCA reads the sealed CA key and the stored CA certificate.
-// When neither exists it creates a fresh site CA and persists both. A
-// half-present CA (only key or only certificate) is an error.
+// Only initialize a missing CA if no sealed archives depend on the
+// original master key. A half-present CA is always an error.
 func loadOrCreateCA(ctx context.Context, st *store.Store, key seal.Key) (*pki.CA, error) {
 	keyBlob, keyErr := st.GetSecret(ctx, secretCAKey)
 	certPEM, certErr := st.GetSetting(ctx, settingCACertPEM)
@@ -113,6 +113,13 @@ func loadOrCreateCA(ctx context.Context, st *store.Store, key seal.Key) (*pki.CA
 
 	switch {
 	case keyMissing && certMissing:
+		sealed, err := st.HasSealedArchives(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if sealed {
+			return nil, errors.New("server: 已有加密归档但缺少 CA，请恢复原控制面台账和对应主密钥")
+		}
 		ca, err := pki.NewCA(time.Now())
 		if err != nil {
 			return nil, fmt.Errorf("server: create CA: %w", err)

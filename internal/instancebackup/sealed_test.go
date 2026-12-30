@@ -209,6 +209,20 @@ func TestArchiveConsumption(t *testing.T) {
 		_, err = svc.writeSealed(ctx, meta, io.Discard, func(io.Writer) error { t.Fatal("dump after cancellation"); return nil })
 		require.ErrorIs(t, err, context.Canceled)
 	})
+	t.Run("cancel during write", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result, err := svc.writeSealed(ctx, meta, io.Discard, func(w io.Writer) error {
+			_, err := io.WriteString(w, testDump)
+			require.NoError(t, err)
+			cancel()
+			_, err = io.WriteString(w, "ignored")
+			require.ErrorIs(t, err, context.Canceled)
+			return nil
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, result)
+	})
 	t.Run("close", func(t *testing.T) {
 		dst := &fullArchive{}
 		_, err := svc.writeSealed(t.Context(), meta, dst, func(w io.Writer) error {

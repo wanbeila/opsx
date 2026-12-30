@@ -35,6 +35,12 @@ func (s *Store) HasSealedData(ctx context.Context) (bool, error) {
 	if sealed || version < 45 {
 		return sealed, nil
 	}
+	return s.HasSealedArchives(ctx)
+}
+
+// HasSealedArchives checks the migrated ledger before key or CA creation.
+func (s *Store) HasSealedArchives(ctx context.Context) (bool, error) {
+	var sealed bool
 	// A partial or unfamiliar record must not authorize a replacement key.
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM instance_backups
 		WHERE storage_format <> 'plain_v0' OR wrapped_keyset <> '' OR stored_bytes <> 0 OR stored_sha256 <> '')`).Scan(&sealed); err != nil {

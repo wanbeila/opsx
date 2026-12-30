@@ -231,6 +231,11 @@ func (s *Service) runLocked(ctx context.Context, sch Schedule, src Source, now t
 	if err := s.insertBackup(ctx, b); err != nil {
 		return Backup{}, errors.Join(err, removeOwned(root, name, owner))
 	}
+	// The INSERT may have waited. Forget a changed copy before it can
+	// count toward retention or delay a retry, leaving the path untouched.
+	if err := checkArchivePath(root, name, verified); err != nil {
+		return b, errors.Join(err, s.finishPrune(ctx, b.ID))
+	}
 	// Protection and maintenance are additive for every engine.
 	if protectedID != "" || s.pauseInstanceBackups {
 		return b, nil

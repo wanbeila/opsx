@@ -909,13 +909,26 @@ func TestSealedPublish(t *testing.T) {
 	}
 }
 
-func TestSealedPublishRemovesStageBeforeInsert(t *testing.T) {
+func TestSealedPublishDuringInsert(t *testing.T) {
+	for _, scenario := range []string{"success", "moved", "truncated protection"} {
+		t.Run(scenario, func(t *testing.T) { testSealedPublishDuringInsert(t, scenario) })
+	}
+}
+
+func testSealedPublishDuringInsert(t *testing.T, scenario string) {
 	ctx := t.Context()
 	svc, plan := postgresService(t)
 	sch, err := svc.GetSchedule(ctx, plan.ID)
 	require.NoError(t, err)
 	src, err := svc.resolveSchedule(ctx, sch)
 	require.NoError(t, err)
+	now := time.Now()
+	first, err := svc.Run(ctx, sch.ID, now.Add(-sch.Every))
+	require.NoError(t, err)
+	var protectedID string
+	if scenario == "truncated protection" {
+		protectedID = first.ID
+	}
 	svc.db.SetMaxOpenConns(1)
 	require.NoError(t, svc.withInstanceTask(ctx, src, func(work context.Context) error {
 		// Hold the only connection so the INSERT must wait after publication.
@@ -924,17 +937,44 @@ func TestSealedPublishRemovesStageBeforeInsert(t *testing.T) {
 		defer conn.Close()
 		waits := svc.db.Stats().WaitCount
 		done := make(chan error, 1)
+		var next Backup
 		go func() {
-			_, err := svc.runLocked(work, sch, src, time.Now(), "")
-			done <- err
+			var runErr error
+			next, runErr = svc.runLocked(work, sch, src, now, protectedID)
+			done <- runErr
 		}()
 		require.Eventually(t, func() bool { return svc.db.Stats().WaitCount > waits }, 3*time.Second, time.Millisecond)
 		files, err := os.ReadDir(svc.archiveRoot)
 		require.NoError(t, err)
+		require.Len(t, files, 2, "only the old and new final names should remain")
+		path := filepath.Join(svc.archiveRoot, files[0].Name())
+		if path == first.Path {
+			path = filepath.Join(svc.archiveRoot, files[1].Name())
+		}
+		require.Equal(t, ".opsxbk", filepath.Ext(path))
+		switch scenario {
+		case "moved":
+			require.NoError(t, os.Rename(path, path+".moved"))
+			require.NoError(t, os.WriteFile(path, []byte("foreign"), 0600))
+		case "truncated protection":
+			require.NoError(t, os.Truncate(path, 0))
+		}
 		require.NoError(t, conn.Close())
-		require.NoError(t, <-done)
-		require.Len(t, files, 1)
-		require.Equal(t, ".opsxbk", filepath.Ext(files[0].Name()))
+		err = <-done
+		if scenario == "success" {
+			return err
+		}
+		require.ErrorIs(t, err, errArchiveIntegrity)
+		require.Equal(t, path, next.Path)
+		require.NoError(t, svc.Verify(work, first.ID))
+		due, err := svc.due(work, sch, now)
+		require.NoError(t, err)
+		require.True(t, due)
+		if scenario == "moved" {
+			body, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, "foreign", string(body))
+		}
 		return nil
 	}))
 }

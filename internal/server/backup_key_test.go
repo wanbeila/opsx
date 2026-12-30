@@ -15,7 +15,9 @@
 package server
 
 import (
+	"encoding/base64"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -34,19 +36,46 @@ func TestSealedArchiveNeedsMasterKey(t *testing.T) {
 		format, digest, wrapped string
 		size                    int
 	}{
-		{"sealed_v1", "def", "wrapped", 90},
+		{"sealed_v1", strings.Repeat("b", 64), "wrapped", 90},
 		{"sealed_v1", "", "", 0},
 		{"plain_v0", "", "wrapped", 0},
 		{"unknown", "", "", 0},
 	} {
 		_, err = st.DB().Exec(`INSERT OR REPLACE INTO instance_backups
 			(id,schedule_id,path,sha256,created_at,kind,size_bytes,storage_format,stored_sha256,wrapped_keyset,stored_bytes)
-			VALUES ('b','s','sample','abc',123,'postgres_custom',10,?,?,?,?)`,
-			record.format, record.digest, record.wrapped, record.size)
+			VALUES ('b','s','sample',?,123,'postgres_custom',10,?,?,?,?)`,
+			strings.Repeat("a", 64), record.format, record.digest, record.wrapped, record.size)
 		require.NoError(t, err)
 		_, err = loadMasterKey(ctx, st, o.MasterKeyFile)
 		require.ErrorIs(t, err, ErrMasterKeyMissing)
 		require.ErrorIs(t, err, seal.ErrNoMasterKey)
 		require.NoFileExists(t, o.MasterKeyFile)
 	}
+}
+
+func TestSealedArchiveRefusesNewCA(t *testing.T) {
+	o := testOptions(t)
+	t.Setenv("OPSX_META_DSN", "")
+	ctx := t.Context()
+	st, err := store.Open(ctx, filepath.Join(o.DataDir, "opsx.db"), "")
+	require.NoError(t, err)
+	defer st.Close()
+	wrapped, err := seal.Seal(seal.Key{1}, []byte("keyset"), nil)
+	require.NoError(t, err)
+	_, err = st.DB().Exec(`INSERT INTO instance_backups
+		(id,schedule_id,path,sha256,created_at,kind,size_bytes,storage_format,stored_sha256,wrapped_keyset,stored_bytes)
+		VALUES ('b','s','sample',?,123,'postgres_custom',10,'sealed_v1',?,?,90)`,
+		strings.Repeat("a", 64), strings.Repeat("b", 64), base64.StdEncoding.EncodeToString(wrapped))
+	require.NoError(t, err)
+	wrong := seal.Key{2}
+	t.Setenv("OPSX_MASTER_KEY", base64.StdEncoding.EncodeToString(wrong[:]))
+	srv, err := New(ctx, o)
+	if srv != nil {
+		defer srv.Close()
+	}
+	require.ErrorContains(t, err, "CA")
+	_, err = st.GetSecret(ctx, secretCAKey)
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_, err = st.GetSetting(ctx, settingCACertPEM)
+	require.ErrorIs(t, err, store.ErrNotFound)
 }
