@@ -651,7 +651,9 @@ func recordPushedCandidate(ctx context.Context, st *store.Store, instance string
 		ReleaseDir:   releaseDir,
 		UpdatedAt:    now,
 	}
-	if existing, gerr := st.GetDeploymentNode(ctx, dep.ID, nodeID); gerr == nil {
+	existing, gerr := st.GetDeploymentNode(ctx, dep.ID, nodeID)
+	switch {
+	case gerr == nil:
 		node = existing
 		node.UpdatedAt = now
 		if strings.TrimSpace(node.ReleaseDir) == "" {
@@ -660,12 +662,18 @@ func recordPushedCandidate(ctx context.Context, st *store.Store, instance string
 		if strings.TrimSpace(node.CurrentVersion) == "" {
 			node.Status = store.DeploymentNodeStatusPushed
 		}
-	} else if created {
-		node.Status = store.DeploymentNodeStatusPushed
+	case errors.Is(gerr, store.ErrNotFound):
+		if created {
+			node.Status = store.DeploymentNodeStatusPushed
+		}
+	default:
+		slog.Warn("api: load deployment node for pushed candidate", "deployment_id", dep.ID, "node_id", nodeID, "error", gerr)
 	}
-	if err := st.UpsertDeploymentNode(ctx, node); err != nil {
-		slog.Warn("api: upsert pushed candidate node", "deployment_id", dep.ID, "node_id", nodeID, "error", err)
-		return
+	if gerr == nil || errors.Is(gerr, store.ErrNotFound) {
+		if err := st.UpsertDeploymentNode(ctx, node); err != nil {
+			slog.Warn("api: upsert pushed candidate node", "deployment_id", dep.ID, "node_id", nodeID, "error", err)
+			return
+		}
 	}
 	if err := st.UpsertPendingDelivery(ctx, store.PendingDelivery{
 		DeploymentID:   dep.ID,

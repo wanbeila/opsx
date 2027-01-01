@@ -1796,9 +1796,15 @@ func syncDeploymentStatusHandler(st *store.Store, master seal.Key) http.HandlerF
 			}
 			active, aerr := client.ReadActiveRelease(probeCtx, releaseDir)
 			containers, serr := client.ComposeStatus(probeCtx, releaseDir)
+			pending, perr := st.GetPendingDelivery(r.Context(), id, node.ID)
+			hasPending := perr == nil
+			var pendingPtr *store.PendingDelivery
+			if hasPending {
+				pendingPtr = &pending
+			}
 			liveOK, liveErr := false, error(nil)
 			if aerr == nil && serr == nil {
-				liveOK, liveErr = verifyLiveRelease(probeCtx, st, client, rec, active, containers)
+				liveOK, liveErr = verifyLiveRelease(probeCtx, st, client, rec, active, containers, pendingPtr)
 			}
 			_ = client.Close()
 			cancel()
@@ -1833,8 +1839,6 @@ func syncDeploymentStatusHandler(st *store.Store, master seal.Key) http.HandlerF
 				continue
 			}
 
-			pending, perr := st.GetPendingDelivery(r.Context(), id, node.ID)
-			hasPending := perr == nil
 			next := confirmed
 			next.UpdatedAt = time.Now()
 			promote := hasPending && liveOK && activeMatchesPending(rec.Name, active, pending)
@@ -1853,12 +1857,20 @@ func syncDeploymentStatusHandler(st *store.Store, master seal.Key) http.HandlerF
 				if confirmed.CurrentVersion == "" {
 					next.CurrentVersion = active.Version
 				}
-			} else if !liveOK && len(containers) > 0 && confirmed.CurrentVersion != "" && active.Version == confirmed.CurrentVersion {
-				next.Status = store.DeploymentNodeStatusStopped
 			} else if hasPending {
 				next.Status = confirmed.Status
 				if liveErr != nil {
 					res.Error = liveErr.Error()
+				}
+			} else if !liveOK && confirmed.CurrentVersion != "" {
+				next.Status = confirmed.Status
+				if next.Status == "" {
+					next.Status = store.DeploymentNodeStatusUnknown
+				}
+				if liveErr != nil {
+					res.Error = liveErr.Error()
+				} else {
+					res.Error = "现场核对未完成，保持上次确认状态"
 				}
 			} else {
 				next.Status = store.DeploymentNodeStatusUnknown
@@ -1918,7 +1930,7 @@ func activeMatchesPending(instance string, active sshdeploy.ActiveRelease, pendi
 	return true
 }
 
-func verifyLiveRelease(ctx context.Context, st *store.Store, client sshDeployClient, rec store.DeploymentRecord, active sshdeploy.ActiveRelease, containers []sshdeploy.ContainerStatus) (bool, error) {
+func verifyLiveRelease(ctx context.Context, st *store.Store, client sshDeployClient, rec store.DeploymentRecord, active sshdeploy.ActiveRelease, containers []sshdeploy.ContainerStatus, pending *store.PendingDelivery) (bool, error) {
 	if strings.TrimSpace(active.Instance) != "" && active.Instance != rec.Name {
 		return false, fmt.Errorf("active instance %s does not match %s", active.Instance, rec.Name)
 	}
@@ -1952,16 +1964,28 @@ func verifyLiveRelease(ctx context.Context, st *store.Store, client sshDeployCli
 			return false, fmt.Errorf("service %s image %s, want %s", svc, gotID, wantID)
 		}
 	}
-	if err := probeDeploymentReadiness(ctx, st, client, rec); err != nil {
+	if err := probeDeploymentReadiness(ctx, st, client, rec, pending); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func probeDeploymentReadiness(ctx context.Context, st *store.Store, client sshDeployClient, rec store.DeploymentRecord) error {
+func probeDeploymentReadiness(ctx context.Context, st *store.Store, client sshDeployClient, rec store.DeploymentRecord, pending *store.PendingDelivery) error {
+	valuesJSON := rec.Values
+	packageID := rec.PackageID
+	if pending != nil {
+		if ref := strings.TrimSpace(pending.ParamsRef); ref != "" && ref != "{}" {
+			valuesJSON = ref
+		}
+		if id := strings.TrimSpace(pending.PackageID); id != "" {
+			packageID = id
+		}
+	}
+
 	port := ""
+	httpURL := ""
 	var values map[string]any
-	if json.Unmarshal([]byte(rec.Values), &values) == nil {
+	if json.Unmarshal([]byte(valuesJSON), &values) == nil {
 		if p, ok := values["port"]; ok {
 			port = strings.TrimSpace(fmt.Sprint(p))
 		}
@@ -1969,26 +1993,51 @@ func probeDeploymentReadiness(ctx context.Context, st *store.Store, client sshDe
 			port = strings.TrimSpace(fmt.Sprint(p))
 		}
 	}
-	if port == "" && st != nil && rec.PackageID != "" {
-		if dp, _, err := loadDeployPackage(ctx, st, rec.PackageID); err == nil && dp != nil && dp.pkg != nil {
+	if st != nil && packageID != "" {
+		if dp, _, err := loadDeployPackage(ctx, st, packageID); err == nil && dp != nil && dp.pkg != nil {
 			if node, ok := dp.pkg.Health["readiness"]; ok {
 				var readiness struct {
 					TCP *struct {
 						Addr string `yaml:"addr"`
 					} `yaml:"tcp"`
+					HTTP *struct {
+						URL string `yaml:"url"`
+					} `yaml:"http"`
 				}
-				if node.Decode(&readiness) == nil && readiness.TCP != nil {
-					if _, p, err := splitHostPort(readiness.TCP.Addr); err == nil {
-						port = p
+				if node.Decode(&readiness) == nil {
+					if readiness.HTTP != nil {
+						httpURL = strings.TrimSpace(readiness.HTTP.URL)
+					}
+					if port == "" && readiness.TCP != nil {
+						if _, p, err := splitHostPort(readiness.TCP.Addr); err == nil {
+							port = p
+						}
 					}
 				}
 			}
 		}
 	}
+
+	if httpURL != "" && !strings.Contains(httpURL, "{{") && !strings.ContainsAny(httpURL, "\r\n\x00`$\"'\\") {
+		cmd := fmt.Sprintf("curl -fsS --max-time 3 '%s'", httpURL)
+		if _, err := client.RunPriv(ctx, cmd); err != nil {
+			return fmt.Errorf("readiness probe failed: %w", err)
+		}
+		return nil
+	}
+
 	if port == "" {
 		return nil
 	}
-	cmd := fmt.Sprintf("nc -z -w 3 127.0.0.1 %s", port)
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("readiness probe port %q is invalid", port)
+	}
+	port = strconv.Itoa(n)
+	cmd := fmt.Sprintf(
+		`if command -v timeout >/dev/null 2>&1; then timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ 127.0.0.1 %s; else bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ 127.0.0.1 %s; fi`,
+		port, port,
+	)
 	if _, err := client.RunPriv(ctx, cmd); err != nil {
 		return fmt.Errorf("readiness probe failed: %w", err)
 	}

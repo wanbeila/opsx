@@ -198,6 +198,7 @@ type mockPushSSHFS struct {
 	composePS   string
 	inspectIDs  map[string]string
 	healthOK    bool
+	healthPort  string
 	manifestSHA string
 }
 
@@ -363,6 +364,9 @@ func (m *mockPushSSHFS) handle(cmd string, stdin []byte) (string, uint32) {
 		}
 		return "", 1
 	case strings.Contains(cmd, "curl") || strings.Contains(cmd, "nc ") || strings.Contains(cmd, "/dev/tcp"):
+		if m.healthPort != "" && !strings.Contains(cmd, m.healthPort) {
+			return "not ready", 1
+		}
 		if m.healthOK {
 			return "", 0
 		}
@@ -1131,9 +1135,27 @@ func TestPushBundleDoesNotPromoteRunningV1(t *testing.T) {
 		assertStillV1(t)
 	})
 
+	t.Run("failed readiness keeps running v1 pending", func(t *testing.T) {
+		fs.setLiveState(
+			`{"instance":"demo-prod","package_id":"`+v1ID+`","version":"v1","manifest_sha256":"v1-manifest","images":{"demoapp":"sha256:v1app","sidecar":"sha256:v1side"}}`,
+			[]map[string]string{
+				{"Name": "demo-prod-demoapp-1", "Service": "demoapp", "State": "running", "Status": "Up 2 minutes"},
+				{"Name": "demo-prod-sidecar-1", "Service": "sidecar", "State": "running", "Status": "Up 2 minutes"},
+			},
+			map[string]string{"demoapp": "sha256:v1app", "sidecar": "sha256:v1side"},
+			false,
+		)
+		w := sync()
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		current, pending, status := readNode()
+		require.Equal(t, "v1", current)
+		require.Equal(t, "v2", pending)
+		require.Equal(t, store.DeploymentNodeStatusRunning, status, "failed verification must keep the last confirmed running state")
+	})
+
 	t.Run("image mismatch cannot promote", func(t *testing.T) {
 		fs.setLiveState(
-			`{"instance":"demo-prod","package_id":"`+v2ID+`","version":"v2","manifest_sha256":"v2-manifest","images":{"demoapp":"sha256:v2app","sidecar":"sha256:v2side"}}`,
+			fmt.Sprintf(`{"instance":"demo-prod","package_id":"%s","version":"v2","manifest_sha256":"%s","images":{"demoapp":"sha256:v2app","sidecar":"sha256:v2side"}}`, v2ID, fs.pendingManifest()),
 			[]map[string]string{
 				{"Name": "demo-prod-demoapp-1", "Service": "demoapp", "State": "running", "Status": "Up 2 minutes"},
 				{"Name": "demo-prod-sidecar-1", "Service": "sidecar", "State": "running", "Status": "Up 2 minutes"},
@@ -1148,7 +1170,7 @@ func TestPushBundleDoesNotPromoteRunningV1(t *testing.T) {
 
 	t.Run("single running service cannot promote", func(t *testing.T) {
 		fs.setLiveState(
-			`{"instance":"demo-prod","package_id":"`+v2ID+`","version":"v2","manifest_sha256":"v2-manifest","images":{"demoapp":"sha256:v2app","sidecar":"sha256:v2side"}}`,
+			fmt.Sprintf(`{"instance":"demo-prod","package_id":"%s","version":"v2","manifest_sha256":"%s","images":{"demoapp":"sha256:v2app","sidecar":"sha256:v2side"}}`, v2ID, fs.pendingManifest()),
 			[]map[string]string{
 				{"Name": "demo-prod-demoapp-1", "Service": "demoapp", "State": "running", "Status": "Up 2 minutes"},
 			},
@@ -1176,5 +1198,227 @@ func TestPushBundleDoesNotPromoteRunningV1(t *testing.T) {
 		require.Equal(t, "v2", current)
 		require.Empty(t, pending)
 		require.Equal(t, store.DeploymentNodeStatusRunning, status)
+
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		var probeCmd string
+		for _, cmd := range fs.cmds {
+			if strings.Contains(cmd, "/dev/tcp") || strings.Contains(cmd, "nc ") || strings.Contains(cmd, "curl") {
+				probeCmd = cmd
+			}
+		}
+		require.Contains(t, probeCmd, "/dev/tcp", "sync readiness must use the same /dev/tcp probe as install/upgrade")
+		require.NotContains(t, probeCmd, "nc -z")
 	})
+}
+
+func TestPushBundlePendingPortReadiness(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	mk := testMasterKey(t)
+	v1ID := seedPushLifecyclePackage(t, st, "v1")
+	v2ID := seedPushLifecyclePackage(t, st, "v2")
+
+	const sshPass = "PushPortSSH!2026"
+	fs := newMockPushSSHFS()
+	host, port := startDeliverMockSSH(t, "root", sshPass, fs)
+
+	h := NewRouter(st, RouterOptions{
+		CSRFEnabled: true,
+		Artifacts:   arts,
+		MasterKey:   mk,
+		Deployments: deployment.NewService(st, nil, nil, nil, nil, nil, nil),
+	})
+	sess := newSession(t, st)
+
+	wNode := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/nodes/ssh", map[string]any{
+		"id":              "ssh-push-port",
+		"hostname":        "push-port-host",
+		"group":           "prod",
+		"host":            host,
+		"port":            port,
+		"user":            "root",
+		"auth_type":       "password",
+		"credential_mode": "stored",
+		"password":        sshPass,
+		"deploy_root":     "/opt/deliver",
+	})
+	require.Equal(t, http.StatusCreated, wNode.Code, wNode.Body.String())
+
+	now := time.Now()
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{
+		ID:        "dep-push-port",
+		Name:      "demo-prod",
+		PackageID: v1ID,
+		Runtime:   "compose",
+		Targets:   `{"nodes":["ssh-push-port"]}`,
+		Values:    `{"port":8088}`,
+		Bind:      "{}",
+		Rollout:   "{}",
+		Replicas:  1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}))
+	require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{
+		DeploymentID:   "dep-push-port",
+		NodeID:         "ssh-push-port",
+		CurrentVersion: "v1",
+		Status:         store.DeploymentNodeStatusRunning,
+		ReleaseDir:     "/opt/deliver/demo-prod",
+		UpdatedAt:      now,
+	}))
+
+	remoteDir := "/opt/deliver/demo-prod"
+	wPush := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/packages/push-bundle", map[string]any{
+		"package_id":     v2ID,
+		"node_ids":       []string{"ssh-push-port"},
+		"instance":       "demo-prod",
+		"arch":           "amd64",
+		"include_images": false,
+		"target_dir":     remoteDir,
+		"params":         map[string]any{"port": 9191},
+	})
+	require.Equal(t, http.StatusOK, wPush.Code, wPush.Body.String())
+
+	fs.healthPort = "9191"
+	fs.setLiveState(
+		fmt.Sprintf(`{"instance":"demo-prod","package_id":"%s","version":"v2","manifest_sha256":"%s","images":{"demoapp":"sha256:v2app","sidecar":"sha256:v2side"}}`, v2ID, fs.pendingManifest()),
+		[]map[string]string{
+			{"Name": "demo-prod-demoapp-1", "Service": "demoapp", "State": "running", "Status": "Up 2 minutes (healthy)"},
+			{"Name": "demo-prod-sidecar-1", "Service": "sidecar", "State": "running", "Status": "Up 2 minutes (healthy)"},
+		},
+		map[string]string{"demoapp": "sha256:v2app", "sidecar": "sha256:v2side"},
+		true,
+	)
+	w := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/deployments/dep-push-port/sync-status", map[string]any{})
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	got, err := st.GetDeploymentNode(ctx, "dep-push-port", "ssh-push-port")
+	require.NoError(t, err)
+	require.Equal(t, "v2", got.CurrentVersion, "sync must probe the pending v2 listen port before promotion")
+	require.Empty(t, got.PendingVersion)
+	require.Equal(t, store.DeploymentNodeStatusRunning, got.Status)
+
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	var probeCmd string
+	for _, cmd := range fs.cmds {
+		if strings.Contains(cmd, "/dev/tcp") || strings.Contains(cmd, "nc ") {
+			probeCmd = cmd
+		}
+	}
+	require.Contains(t, probeCmd, "9191")
+	require.NotContains(t, probeCmd, "8088")
+}
+
+func TestProbeDeploymentReadinessRejectsNonNumericPort(t *testing.T) {
+	st := openTestStore(t)
+	client := &recordingPrivSSHClient{}
+	err := probeDeploymentReadiness(context.Background(), st, client, store.DeploymentRecord{
+		Values: `{"port":"8088;id"}`,
+	}, nil)
+	require.Error(t, err)
+	require.Empty(t, client.cmds, "non-numeric ports must not be interpolated into the remote command")
+
+	err = probeDeploymentReadiness(context.Background(), st, client, store.DeploymentRecord{
+		Values: `{"port":8088}`,
+	}, nil)
+	require.NoError(t, err)
+	require.Len(t, client.cmds, 1)
+	require.Contains(t, client.cmds[0], "/dev/tcp")
+	require.Contains(t, client.cmds[0], "8088")
+	require.NotContains(t, client.cmds[0], "nc -z")
+}
+
+func TestRecordPushedCandidateKeepsRunningNodeOnReadError(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	mk := testMasterKey(t)
+	v1ID := seedPushLifecyclePackage(t, st, "v1")
+	v2ID := seedPushLifecyclePackage(t, st, "v2")
+
+	const sshPass = "PushReadSSH!2026"
+	fs := newMockPushSSHFS()
+	host, port := startDeliverMockSSH(t, "root", sshPass, fs)
+
+	h := NewRouter(st, RouterOptions{
+		CSRFEnabled: true,
+		Artifacts:   arts,
+		MasterKey:   mk,
+		Deployments: deployment.NewService(st, nil, nil, nil, nil, nil, nil),
+	})
+	sess := newSession(t, st)
+
+	wNode := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/nodes/ssh", map[string]any{
+		"id":              "ssh-push-read",
+		"hostname":        "push-read-host",
+		"group":           "prod",
+		"host":            host,
+		"port":            port,
+		"user":            "root",
+		"auth_type":       "password",
+		"credential_mode": "stored",
+		"password":        sshPass,
+		"deploy_root":     "/opt/deliver",
+	})
+	require.Equal(t, http.StatusCreated, wNode.Code, wNode.Body.String())
+
+	now := time.Now()
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{
+		ID:        "dep-push-read",
+		Name:      "demo-prod",
+		PackageID: v1ID,
+		Runtime:   "compose",
+		Targets:   `{"nodes":["ssh-push-read"]}`,
+		Values:    `{"port":8088}`,
+		Bind:      "{}",
+		Rollout:   "{}",
+		Replicas:  1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}))
+	require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{
+		DeploymentID:   "dep-push-read",
+		NodeID:         "ssh-push-read",
+		CurrentVersion: "v1",
+		Status:         store.DeploymentNodeStatusRunning,
+		ReleaseDir:     "/opt/deliver/demo-prod",
+		UpdatedAt:      now,
+	}))
+
+	_, err := st.DB().Exec(`ALTER TABLE tasks RENAME TO tasks_read_fail`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = st.DB().Exec(`ALTER TABLE tasks_read_fail RENAME TO tasks`)
+	})
+
+	wPush := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/packages/push-bundle", map[string]any{
+		"package_id":     v2ID,
+		"node_ids":       []string{"ssh-push-read"},
+		"instance":       "demo-prod",
+		"arch":           "amd64",
+		"include_images": false,
+		"target_dir":     "/opt/deliver/demo-prod",
+	})
+	require.Equal(t, http.StatusOK, wPush.Code, wPush.Body.String())
+
+	_, err = st.DB().Exec(`ALTER TABLE tasks_read_fail RENAME TO tasks`)
+	require.NoError(t, err)
+
+	dn, err := st.GetDeploymentNode(ctx, "dep-push-read", "ssh-push-read")
+	require.NoError(t, err)
+	require.Equal(t, "v1", dn.CurrentVersion, "a node read failure during v2 push must not wipe the running v1 ledger")
+	require.Equal(t, store.DeploymentNodeStatusRunning, dn.Status)
+}
+
+type recordingPrivSSHClient struct {
+	fakeSSHDeployClient
+	cmds []string
+}
+
+func (c *recordingPrivSSHClient) RunPriv(_ context.Context, cmd string) (string, error) {
+	c.cmds = append(c.cmds, cmd)
+	return "", nil
 }
