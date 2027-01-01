@@ -24,7 +24,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"os"
@@ -1190,6 +1189,123 @@ func TestSSHDeployComposeRecordsStagedImageIDs(t *testing.T) {
 	require.NotContains(t, updatedIDs, "sha256:aaa111")
 }
 
+func TestSSHDeployComposePullsMissingCandidateImages(t *testing.T) {
+	host := startLocalComposeSSH(t)
+	host.requirePull = true
+	host.imageIDs["nginx:v1"] = "sha256:aaa111"
+	host.imageIDs["nginx:v2"] = "sha256:bbb222"
+	client := host.dial(t)
+	instanceDir := host.instanceDir("web-own")
+
+	var firstSawPull, firstSawUp bool
+	err := client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFiles("v1", "listen 81"),
+		BeforeUp: func(context.Context) error {
+			firstSawPull = host.imageWasPulled("nginx:v1")
+			return nil
+		},
+	})
+	require.NoError(t, err, "first install must pull a missing public image before recording IDs")
+	require.True(t, firstSawPull, "first install must pull the candidate image before compose up")
+	require.True(t, host.pulledBeforeInspect("nginx:v1"), "first install must pull before recording image IDs")
+	require.Contains(t, readFile(t, filepath.Join(instanceDir, ".opsx-images.json")), "sha256:aaa111")
+	for _, call := range host.srv.recordedCalls() {
+		if strings.Contains(call.Cmd, "up -d") {
+			firstSawUp = true
+		}
+	}
+	require.True(t, firstSawUp, "first install must reach compose up after pulling missing images")
+
+	host.presentImages = map[string]bool{}
+	host.inspectAfterPull = nil
+	host.pulledImages = nil
+	var upgradeSawPull, upgradeSawUp, upgradeUsedStagedCompose bool
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFiles("v2", "listen 82"),
+		BeforeUp: func(context.Context) error {
+			upgradeSawPull = host.imageWasPulled("nginx:v2")
+			for _, call := range host.srv.recordedCalls() {
+				if strings.Contains(call.Cmd, "docker compose") && strings.Contains(call.Cmd, "pull") && strings.Contains(call.Cmd, ".opsx-next") {
+					upgradeUsedStagedCompose = true
+				}
+			}
+			return nil
+		},
+	})
+	require.NoError(t, err, "upgrade must pull a missing candidate image before recording IDs")
+	require.True(t, upgradeSawPull, "upgrade must pull the staged candidate image before compose up")
+	require.True(t, host.pulledBeforeInspect("nginx:v2"), "upgrade must pull before recording image IDs")
+	require.True(t, upgradeUsedStagedCompose, "upgrade pull must use the staged Compose file")
+	require.Contains(t, readFile(t, filepath.Join(instanceDir, ".opsx-images.json")), "sha256:bbb222")
+	for _, call := range host.srv.recordedCalls() {
+		if strings.Contains(call.Cmd, "up -d") {
+			upgradeSawUp = true
+		}
+	}
+	require.True(t, upgradeSawUp, "upgrade must reach compose up after pulling missing images")
+}
+
+func TestSSHDeployComposeFailedFirstInstallDoesNotInventPrev(t *testing.T) {
+	host := startLocalComposeSSH(t)
+	client := host.dial(t)
+	instanceDir := host.instanceDir("web-own")
+
+	err := client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFiles("v1", "listen 81"),
+		Health:     &HealthCheck{Type: "exec", Command: []string{"false"}, Period: time.Millisecond, Failures: 1},
+	})
+	require.Error(t, err)
+	require.NoDirExists(t, filepath.Join(instanceDir, ".opsx-prev"), "failed first install must not invent a previous version")
+
+	var prevDuringRetry bool
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFiles("v2", "listen 82"),
+		Health:     &HealthCheck{Type: "exec", Command: []string{"false"}, Period: time.Millisecond, Failures: 1},
+		BeforeUp: func(context.Context) error {
+			_, statErr := os.Stat(filepath.Join(instanceDir, ".opsx-prev"))
+			prevDuringRetry = statErr == nil
+			return nil
+		},
+	})
+	require.Error(t, err)
+	require.False(t, prevDuringRetry, "retry of a failed first install must keep first-install identity")
+	require.NoDirExists(t, filepath.Join(instanceDir, ".opsx-prev"), "failed first-install retry must not snapshot a never-healthy tree")
+}
+
+func TestSSHDeployComposeOldStyleInstallStillSnapshots(t *testing.T) {
+	host := startLocalComposeSSH(t)
+	instanceDir := host.instanceDir("web-own")
+	writeReleaseTree(t, instanceDir, "v1", "listen 81")
+	require.NoError(t, os.MkdirAll(filepath.Join(instanceDir, "conf"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(instanceDir, "conf", "app.conf"), []byte("v1\n"), 0o644))
+
+	client := host.dial(t)
+	var prevCompose, prevConf string
+	err := client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files: append(releaseFiles("v2", "listen 82"), deploy.RenderedFile{
+			Path: "conf/app.conf", Content: "v2\n", Mode: "0644",
+		}),
+		BeforeUp: func(context.Context) error {
+			prevCompose = readFile(t, filepath.Join(instanceDir, ".opsx-prev", "docker-compose.yml"))
+			prevConf = readFile(t, filepath.Join(instanceDir, ".opsx-prev", "conf", "app.conf"))
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	require.Contains(t, prevCompose, "image: nginx:v1", "old-style successful install must still snapshot before overwrite")
+	require.Equal(t, "v1\n", prevConf, "snapshot must include managed config directories")
+}
+
 func TestSSHDeployComposeRefreshFailureFailsDeploy(t *testing.T) {
 	srv := startMockSSHServer(t, "root", "pass123", func(cmd string, in []byte) (string, uint32) {
 		switch {
@@ -1222,6 +1338,10 @@ type localComposeSSH struct {
 	deployRoot       string
 	imageIDs         map[string]string
 	projectImageJSON string
+	requirePull      bool
+	presentImages    map[string]bool
+	inspectAfterPull []string
+	pulledImages     []string
 	srv              *mockSSHServer
 }
 
@@ -1232,6 +1352,7 @@ func startLocalComposeSSH(t *testing.T) *localComposeSSH {
 		deployRoot:       filepath.Join(root, "apps"),
 		imageIDs:         map[string]string{"nginx:v1": "sha256:v1", "nginx:v2": "sha256:v2", "nginx:v3": "sha256:v3"},
 		projectImageJSON: "[]",
+		presentImages:    map[string]bool{},
 	}
 	require.NoError(t, os.MkdirAll(host.deployRoot, 0o755))
 	host.srv = startMockSSHServer(t, "root", "pass123", func(cmd string, stdin []byte) (string, uint32) {
@@ -1266,41 +1387,40 @@ func (h *localComposeSSH) dial(t *testing.T) *Client {
 func (h *localComposeSSH) handleDocker(cmd string) (string, uint32, bool) {
 	switch {
 	case strings.Contains(cmd, "docker load"):
+		h.markComposeImagesPresent(cmd)
 		return "Loaded\n", 0, true
 	case strings.Contains(cmd, "docker compose") && strings.Contains(cmd, "pull"):
+		h.markComposeImagesPresent(cmd)
 		return "Pulled\n", 0, true
 	case strings.Contains(cmd, "docker compose") && strings.Contains(cmd, "up -d"):
 		return "Started\n", 0, true
 	case strings.Contains(cmd, "images --format json"):
 		return h.projectImageJSON + "\n", 0, true
 	case strings.Contains(cmd, "config --images"):
-		composeFile := composeFileFromCmd(cmd)
-		body, err := os.ReadFile(composeFile)
+		images, err := imagesFromComposeFile(composeFileFromCmd(cmd))
 		if err != nil {
 			return err.Error(), 1, true
 		}
-		var images []string
-		for _, line := range strings.Split(string(body), "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "image:") {
-				images = append(images, strings.TrimSpace(strings.TrimPrefix(line, "image:")))
-			}
-		}
 		if strings.Contains(cmd, "image inspect") {
-			parts := make([]string, 0, len(images))
+			parts := make([]string, 0, len(images)*2)
 			for _, img := range images {
-				id, ok := h.imageIDs[img]
+				id, ok := h.lookupImageID(img)
 				if !ok {
 					return "image not found: " + img, 1, true
 				}
-				parts = append(parts, fmt.Sprintf(`{"ID":"%s","Image":"%s"}`, id, img))
+				h.inspectAfterPull = append(h.inspectAfterPull, img)
+				parts = append(parts, id, img)
 			}
-			return "[" + strings.Join(parts, ",") + "]\n", 0, true
+			return strings.Join(parts, "\n") + "\n", 0, true
 		}
 		return strings.Join(images, "\n") + "\n", 0, true
 	case strings.Contains(cmd, "image inspect"):
-		for ref, id := range h.imageIDs {
+		for ref := range h.imageIDs {
 			if strings.Contains(cmd, ref) {
+				id, ok := h.lookupImageID(ref)
+				if !ok {
+					return "image not found: " + ref, 1, true
+				}
 				return id + "\n", 0, true
 			}
 		}
@@ -1308,6 +1428,67 @@ func (h *localComposeSSH) handleDocker(cmd string) (string, uint32, bool) {
 	default:
 		return "", 0, false
 	}
+}
+
+func (h *localComposeSSH) lookupImageID(img string) (string, bool) {
+	id, ok := h.imageIDs[img]
+	if !ok {
+		return "", false
+	}
+	if h.requirePull && !h.presentImages[img] {
+		return "", false
+	}
+	return id, true
+}
+
+func (h *localComposeSSH) markComposeImagesPresent(cmd string) {
+	images, err := imagesFromComposeFile(composeFileFromCmd(cmd))
+	if err != nil {
+		return
+	}
+	if h.presentImages == nil {
+		h.presentImages = map[string]bool{}
+	}
+	for _, img := range images {
+		h.presentImages[img] = true
+		h.pulledImages = append(h.pulledImages, img)
+	}
+}
+
+func (h *localComposeSSH) imageWasPulled(img string) bool {
+	for _, got := range h.pulledImages {
+		if got == img {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *localComposeSSH) pulledBeforeInspect(img string) bool {
+	if !h.imageWasPulled(img) {
+		return false
+	}
+	for _, got := range h.inspectAfterPull {
+		if got == img {
+			return true
+		}
+	}
+	return false
+}
+
+func imagesFromComposeFile(composeFile string) ([]string, error) {
+	body, err := os.ReadFile(composeFile)
+	if err != nil {
+		return nil, err
+	}
+	var images []string
+	for _, line := range strings.Split(string(body), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "image:") {
+			images = append(images, strings.TrimSpace(strings.TrimPrefix(line, "image:")))
+		}
+	}
+	return images, nil
 }
 
 func composeFileFromCmd(cmd string) string {
