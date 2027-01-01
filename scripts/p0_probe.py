@@ -44,8 +44,11 @@ def sample_once(url, expect):
         else:
             matched = True
     except urllib.error.HTTPError as exc:
-        status = int(exc.code or 0)
-        error = f"status {status}"
+        try:
+            status = int(exc.code or 0)
+            error = f"status {status}"
+        finally:
+            exc.close()
     except TimeoutError:
         error = "timeout"
     except urllib.error.URLError as exc:

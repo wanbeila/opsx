@@ -1,4 +1,5 @@
 """Independent HTTP probe: 300 samples, fail on any miss or mismatch."""
+from datetime import datetime
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -114,19 +115,32 @@ class ProbeTest(unittest.TestCase):
         errors = sum(1 for rec in records if (not rec["matched"]) or rec["error"])
         return len(records), errors, exit_code
 
+    def failed_records(self, records):
+        return [rec for rec in records if (not rec["matched"]) or rec["error"]]
+
     def test_probe_requires_all_samples(self):
         server = ProbeServer(ok_handler)
         self.addCleanup(server.close)
         exit_code = self.run_probe(server.url)
         self.assertEqual(self.summarize(exit_code), (300, 0, 0))
         self.assertEqual(server.hits, 300)
+        self.assertEqual(self.clock.now, 1000.0 + 299)
 
         cases = {
-            "503": lambda h, n: write_body(h, 503, EXPECT) if n == 10 else ok_handler(h, n),
-            "wrong_version": lambda h, n: write_body(h, 200, "v2|p0-ok") if n == 10 else ok_handler(h, n),
-            "timeout": lambda h, n: (time.sleep(1.0), ok_handler(h, n)) if n == 10 else ok_handler(h, n),
+            "503": (
+                lambda h, n: write_body(h, 503, EXPECT) if n == 10 else ok_handler(h, n),
+                "status 503",
+            ),
+            "wrong_version": (
+                lambda h, n: write_body(h, 200, "v2|p0-ok") if n == 10 else ok_handler(h, n),
+                "mismatch",
+            ),
+            "timeout": (
+                lambda h, n: (time.sleep(1.0), ok_handler(h, n)) if n == 10 else ok_handler(h, n),
+                "timeout",
+            ),
         }
-        for name, handler in cases.items():
+        for name, (handler, expected_error) in cases.items():
             with self.subTest(name=name):
                 self.clock = FakeClock()
                 self.out = Path(self.tmp.name) / f"{name}.jsonl"
@@ -136,7 +150,9 @@ class ProbeTest(unittest.TestCase):
                 self.assertNotEqual(code, 0)
                 records = self.read_records()
                 self.assertEqual(len(records), 300)
-                self.assertTrue(any((not rec["matched"]) or rec["error"] for rec in records))
+                failed = self.failed_records(records)
+                self.assertEqual(len(failed), 1)
+                self.assertEqual(failed[0]["error"], expected_error)
 
         with self.subTest(name="missed_second"):
             self.clock = FakeClock()
@@ -149,5 +165,47 @@ class ProbeTest(unittest.TestCase):
             self.assertNotEqual(code, 0)
             records = self.read_records()
             self.assertEqual(len(records), 300)
-            self.assertTrue(any((not rec["matched"]) or rec["error"] for rec in records))
+            failed = self.failed_records(records)
+            self.assertTrue(failed)
+            self.assertTrue(all(rec["error"] == "missed" for rec in failed))
             self.assertLess(missed.hits, 300)
+
+        with self.subTest(name="redirect"):
+            self.clock = FakeClock()
+            self.out = Path(self.tmp.name) / "redirect.jsonl"
+
+            def redirect_handler(handler, _hits):
+                try:
+                    handler.send_response(302)
+                    handler.send_header("Location", "/followed")
+                    handler.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            redirected = ProbeServer(redirect_handler)
+            self.addCleanup(redirected.close)
+            code = self.run_probe(redirected.url)
+            self.assertNotEqual(code, 0)
+            records = self.read_records()
+            self.assertEqual(len(records), 300)
+            self.assertEqual(redirected.hits, 300)
+            failed = self.failed_records(records)
+            self.assertEqual(len(failed), 300)
+            self.assertTrue(all(rec["status"] == 302 and rec["error"] == "status 302"
+                                for rec in failed))
+
+    def test_production_clock_spacing(self):
+        server = ProbeServer(ok_handler)
+        self.addCleanup(server.close)
+        argv = ["--url", server.url, "--expect", EXPECT, "--samples", "2",
+                "--out", str(self.out)]
+        exit_code = probe.main(argv)
+        self.assertEqual(exit_code, 0)
+        records = self.read_records()
+        self.assertEqual(len(records), 2)
+        self.assertEqual(server.hits, 2)
+        t1 = datetime.fromisoformat(records[0]["utc"])
+        t2 = datetime.fromisoformat(records[1]["utc"])
+        delta = (t2 - t1).total_seconds()
+        self.assertGreaterEqual(delta, 0.9)
+        self.assertLess(delta, 1.5)
