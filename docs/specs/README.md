@@ -61,6 +61,8 @@ agora 平台需要部署到客户机房。客户环境的典型特征是：内�
 
 ## 文档索引
 
+单机生产 P0 从[部署与监控规格](../superpowers/specs/2027-01-01-opsx-p0-readiness-design.md)开始，按[实施计划](../superpowers/plans/2027-01-01-opsx-p0-readiness.md)分项验证，用[Linux 验收表](../acceptance/opsx-p0-linux.md)记录同一候选包的结果。
+
 | 文件 | 内容 |
 |---|---|
 | [00-decisions.md](00-decisions.md) | 关键决策：结论、理由、被否掉的选项 |

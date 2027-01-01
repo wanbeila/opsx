@@ -582,6 +582,10 @@ func New(ctx context.Context, o Options) (*Server, error) {
 		download.ServeHTTP(w, r)
 	}))
 	s.agentHandler = agentMux
+	if o.Standby {
+		s.handler = ha.Guard(s.leader.Load, s.handler)
+		s.agentHandler = ha.Guard(s.leader.Load, s.agentHandler)
+	}
 
 	return s, nil
 }
@@ -720,6 +724,30 @@ func (s *Server) Start() error {
 	return nil
 }
 
+// Each leadership term has its own cancellation signal. Renewals must not
+// restart work, and a quick re-election must not revive a demoted task.
+func (s *Server) setLeader(leader bool) {
+	s.leaderMu.Lock()
+	defer s.leaderMu.Unlock()
+	if leader && s.leaderCtx == nil {
+		s.leaderCtx, s.endTerm = context.WithCancel(s.ctx)
+	}
+	if !leader && s.leaderCtx != nil {
+		s.endTerm()
+		s.leaderCtx, s.endTerm = nil, nil
+	}
+	s.leader.Store(leader)
+}
+
+func (s *Server) leadershipContext() context.Context {
+	s.leaderMu.Lock()
+	defer s.leaderMu.Unlock()
+	if !s.leader.Load() {
+		return nil
+	}
+	return s.leaderCtx
+}
+
 // acquireLease takes the lease before the process listens. Without
 // --standby the process is the only control plane and stays the leader.
 func (s *Server) acquireLease() error {
@@ -740,7 +768,6 @@ func (s *Server) acquireLease() error {
 	if err := s.refreshLeadership(time.Now()); err != nil {
 		return err
 	}
-	s.handler = ha.Guard(s.leader.Load, s.handler)
 	return nil
 }
 

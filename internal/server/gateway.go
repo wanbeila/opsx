@@ -44,6 +44,13 @@ const existingPingTimeout = 3 * time.Second
 //     (409 "certificate in use from another address" for a live copy).
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	// Capture one term for the whole connection, including the time spent
+	// checking an existing session. A new lease must not revive an old one.
+	term := s.leadershipContext()
+	if term == nil {
+		http.Error(w, "控制面处于备机", http.StatusServiceUnavailable)
+		return
+	}
 
 	// 1. A verified client certificate is mandatory. With
 	// VerifyClientCertIfGiven a presented-but-invalid certificate already
@@ -148,13 +155,13 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// The same lock covers session removal, so a replaced session cannot
 	// write offline over its successor.
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || term.Err() != nil {
 		s.mu.Unlock()
 		sess.close()
 		return
 	}
 	s.statusMu.Lock()
-	if err := s.setNodeStatus(s.ctx, nodeID, store.StatusOnline, time.Now()); err != nil {
+	if err := s.setNodeStatus(term, nodeID, store.StatusOnline, time.Now()); err != nil {
 		s.statusMu.Unlock()
 		s.mu.Unlock()
 		s.logger.Warn("server: mark online", "node", nodeID, "err", err)
@@ -173,21 +180,21 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if old != nil {
 		old.close()
 	}
-	go s.runSession(sess)
+	go s.runSession(term, sess)
 
 	// A (re)connected node may carry tasks from a previous session:
 	// dispatch pending ones and settle running ones without fresh events.
-	go s.tasks.Reconcile(s.ctx, nodeID)
+	go s.tasks.Reconcile(term, nodeID)
 }
 
 // runSession monitors the session until the peer closes it, stops
 // answering pings, or the server shuts down, then records the final node
 // status — but only while this session is still the node's current one.
-func (s *Server) runSession(sess *Session) {
+func (s *Server) runSession(term context.Context, sess *Session) {
 	defer s.wg.Done()
 	monErr := make(chan error, 1)
 	go func() {
-		monErr <- wire.Monitor(s.ctx, sess.yamux, s.opts.Timing)
+		monErr <- wire.Monitor(term, sess.yamux, s.opts.Timing)
 	}()
 	select {
 	case err := <-monErr:
@@ -195,14 +202,14 @@ func (s *Server) runSession(sess *Session) {
 			s.logger.Debug("server: session monitor ended", "node", sess.NodeID, "err", err)
 		}
 	case <-sess.yamux.CloseChan():
-	case <-s.ctx.Done():
+	case <-term.Done():
 	}
-	s.finishSession(sess)
+	s.finishSession(term, sess)
 }
 
 // finishSession closes the session and, when it is still current, records
 // stopped after an orderly shutdown and offline otherwise.
-func (s *Server) finishSession(sess *Session) {
+func (s *Server) finishSession(term context.Context, sess *Session) {
 	sess.close()
 	s.statusMu.Lock()
 	defer s.statusMu.Unlock()
@@ -213,7 +220,16 @@ func (s *Server) finishSession(sess *Session) {
 	if sess.isShuttingDown() {
 		status = store.StatusStopped
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// A former leader must not overwrite the new leader's node status.
+	// Standalone servers still persist final statuses during shutdown.
+	parent := context.Background()
+	if s.opts.Standby {
+		if term.Err() != nil {
+			return
+		}
+		parent = term
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	if err := s.setNodeStatus(ctx, sess.NodeID, status, time.Now()); err != nil {
 		s.logger.Debug("server: final node status", "node", sess.NodeID, "status", status, "err", err)

@@ -1,0 +1,163 @@
+# OPSX 公司侧控制面（Kubernetes 部署参考清单）
+#
+# 使用前请替换以下占位项：
+#   1. <YOUR_IMAGE>           推送到公司镜像仓库后的 OPSX 镜像地址，例如 swr.../opsx:v0.1.0
+#   2. <OPSX_DOMAIN>          供浏览器与 GitLab Runner 访问的域名，例如 opsx.company.internal
+#   3. <TRUSTED_PROXY_CIDR>   Ingress Controller 所在 Pod/节点网段，例如 10.244.0.0/16
+#   4. <STORAGE_CLASS>        集群可用的 StorageClass（留空则删除 storageClassName 使用默认）
+#
+# 首次启动后查看初始化令牌：
+#   kubectl -n opsx logs deploy/opsx | grep "Initialization token"
+# 或进入容器重新获取：
+#   kubectl -n opsx exec deploy/opsx -- opsx init-token --data-dir /var/lib/opsx/server
+# 然后访问 https://<OPSX_DOMAIN>/init 设置管理员密码。
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: opsx
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: opsx-data
+  namespace: opsx
+spec:
+  accessModes:
+    - ReadWriteOnce
+  # storageClassName: <STORAGE_CLASS>
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opsx
+  namespace: opsx
+  labels:
+    app: opsx
+spec:
+  # 此清单仅支持单副本 + Recreate，切换外部 PostgreSQL 后也不要直接扩容。
+  # 主备实例需要各自独立的 ha-instance-id。共用此 PVC 数据目录会复用租约身份。
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: opsx
+  template:
+    metadata:
+      labels:
+        app: opsx
+    spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: opsx
+          image: <YOUR_IMAGE>
+          imagePullPolicy: IfNotPresent
+          args:
+            - server
+            - --listen=:8443
+            - --agent-listen=:9443
+            # 此 Ingress 在 443 终止 TLS，仅用于 Web/API。9443 仅在集群内可达。
+            # 集群外 Agent 直连需另行配置到 9443 的 TCP 透传，保留端到端 mTLS。
+            # 将 Agent 可达的 host:port 放在 --advertise 首位，Web 地址放在逗号后。
+            # opsx token create 使用首个地址，浏览器初始化仍访问下面的 Ingress 域名。
+            - --advertise=<OPSX_DOMAIN>:443
+            - --data-dir=/var/lib/opsx/server
+            # 将主密钥与数据目录放在同一个 PVC 下，防止 Pod 重建后丢失主密钥导致密文无法解密
+            - --master-key-file=/var/lib/opsx/master.key
+            - --trusted-proxies=<TRUSTED_PROXY_CIDR>
+          env:
+            - name: TZ
+              value: Asia/Shanghai
+            # 如需使用外部 PostgreSQL 替代内嵌 SQLite，取消注释并配置 Secret：
+            # - name: OPSX_META_DSN
+            #   valueFrom:
+            #     secretKeyRef:
+            #       name: opsx-db
+            #       key: dsn
+          ports:
+            - name: https-web
+              containerPort: 8443
+            - name: https-agent
+              containerPort: 9443
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/opsx
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: https-web
+              scheme: HTTPS
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: https-web
+              scheme: HTTPS
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: opsx-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opsx
+  namespace: opsx
+spec:
+  type: ClusterIP
+  selector:
+    app: opsx
+  ports:
+    - name: https-web
+      port: 8443
+      targetPort: https-web
+    - name: https-agent
+      port: 9443
+      targetPort: https-agent
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: opsx
+  namespace: opsx
+  annotations:
+    # opsx 控制面原生仅监听 HTTPS，Nginx Ingress 必须开启 HTTPS 回源
+    nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
+    # 支持离线包导入导出及大镜像包传输，避免触发默认 1m 限制或 60s 超时
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+spec:
+  # ingressClassName: nginx
+  tls:
+    - hosts:
+        - <OPSX_DOMAIN>
+      secretName: opsx-tls
+  rules:
+    - host: <OPSX_DOMAIN>
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: opsx
+                port:
+                  number: 8443

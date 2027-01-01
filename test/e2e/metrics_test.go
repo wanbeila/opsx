@@ -33,7 +33,6 @@ import (
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/require"
 
-	"github.com/suaniao-tech/opsx/internal/agent"
 	"github.com/suaniao-tech/opsx/internal/cli"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
 )
@@ -68,8 +67,8 @@ func runQuery(t *testing.T, dataDir string, args ...string) (queryEnvelope, erro
 	return env, nil
 }
 
-// TestEndToEndMetrics walks the full metrics pipeline through the command
-// lines: server start → token create → agent join → agent run with a 1s
+// TestEndToEndMetrics walks the full metrics pipeline:
+// server start → token create → agent join → in-process agent with a 1s
 // collection interval → opsx query (instant and range) returns the
 // reported host metrics.
 func TestEndToEndMetrics(t *testing.T) {
@@ -145,26 +144,8 @@ func TestEndToEndMetrics(t *testing.T) {
 	nodeID := parseNodeID(t, joinOut.String())
 	require.NotEmpty(t, nodeID, "join output must contain the node ID: %q", joinOut.String())
 
-	cfg, err := agent.LoadConfig(configPath)
-	require.NoError(t, err)
-	cfg.PolicyFile = filepath.Join(agentDir, "policy.yaml")
-	cfg.StateDir = agentDir
-	require.NoError(t, agent.SaveConfig(configPath, cfg))
-
 	// 4. Run the agent with a 1s metrics interval and an explicit WAL dir.
-	agentCtx, agentCancel := context.WithCancel(context.Background())
-	defer agentCancel()
-	runCmd := cli.NewAgentCommand()
-	runCmd.SetArgs([]string{"run",
-		"--config", configPath,
-		"--heartbeat-interval", "100ms",
-		"--metrics-interval", "1s",
-		"--wal-dir", filepath.Join(agentDir, "wal"),
-	})
-	runCmd.SetOut(io.Discard)
-	runCmd.SetErr(io.Discard)
-	agentDone := make(chan error, 1)
-	go func() { agentDone <- runCmd.ExecuteContext(agentCtx) }()
+	_, stopAgent := startMonitorAgent(t, configPath, time.Second)
 
 	// 5. The node becomes online.
 	require.Eventually(t, func() bool {
@@ -206,7 +187,7 @@ func TestEndToEndMetrics(t *testing.T) {
 	// truncates to seconds while sample timestamps have millisecond
 	// precision: the freshest sample must not fall past the end.
 	now := time.Now().UTC().Truncate(time.Second)
-	env, err = runQuery(t, serverDir,
+	env, err := runQuery(t, serverDir,
 		"--range", expr,
 		"--start", now.Add(-time.Minute).Format(time.RFC3339),
 		"--end", now.Add(2*time.Second).Format(time.RFC3339),
@@ -223,14 +204,8 @@ func TestEndToEndMetrics(t *testing.T) {
 	}
 	require.Positive(t, points, "range query must contain sample points")
 
-	// 8. Cancel both contexts; both commands must return within 5 seconds.
-	agentCancel()
-	select {
-	case err := <-agentDone:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("agent run did not return within 5s of cancellation")
-	}
+	// 8. Both the agent and server must stop within 5 seconds each.
+	stopAgent()
 	srvCancel()
 	select {
 	case err := <-srvDone:

@@ -9,6 +9,17 @@ on:
 jobs:
   go-test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: opsx_test
+          POSTGRES_PASSWORD: opsx_ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d opsx_test"
+          --health-interval 5s --health-timeout 3s --health-retries 12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -21,7 +32,23 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
+        env:
+          OPSX_TEST_POSTGRES: postgresql://postgres:opsx_ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/opsx_test?sslmode=disable
         run: go test -count=1 ./...
+      - name: Agent and recovery E2E
+        run: >-
+          go test -tags e2e -p 1 -count=1 -timeout 2m
+          -run '^(TestFullAdminWorkflow|TestEndToEnd|TestEndToEndMetrics|TestBackupRestoreCLI|TestRestorePreservesCAAndNodes)$'
+          ./test/e2e/
+
+  image-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start the default image
+        run: |
+          docker build -t opsx:ci .
+          sh deploy/smoke-image.sh opsx:ci
 
   web-build:
     runs-on: ubuntu-latest

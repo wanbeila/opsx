@@ -31,7 +31,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/suaniao-tech/opsx/internal/agent"
 	"github.com/suaniao-tech/opsx/internal/audit"
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/cli"
@@ -227,28 +226,7 @@ func TestFullAdminWorkflow(t *testing.T) {
 	nodeID := parseNodeID(t, joinOut.String())
 	require.NotEmpty(t, nodeID, "join output must contain the node ID: %q", joinOut.String())
 
-	// Point policy_file at a missing file so the agent runs with the
-	// default collect-only policy.
-	cfg, err := agent.LoadConfig(configPath)
-	require.NoError(t, err)
-	cfg.PolicyFile = filepath.Join(agentDir, "policy.yaml")
-	cfg.StateDir = agentDir
-	require.NoError(t, agent.SaveConfig(configPath, cfg))
-
-	agentCtx, agentCancel := context.WithCancel(context.Background())
-	defer agentCancel()
-	var agentLog syncBuffer
-	runCmd := cli.NewAgentCommand()
-	runCmd.SetArgs([]string{"run",
-		"--config", configPath,
-		"--heartbeat-interval", "100ms",
-		"--metrics-interval", "1s",
-		"--wal-dir", filepath.Join(agentDir, "wal"),
-	})
-	runCmd.SetOut(io.Discard)
-	runCmd.SetErr(&agentLog)
-	agentDone := make(chan error, 1)
-	go func() { agentDone <- runCmd.ExecuteContext(agentCtx) }()
+	agentLog, stopAgent := startMonitorAgent(t, configPath, time.Second)
 
 	// 7. GET /api/v1/nodes shows the joined node online in the token's
 	// group.
@@ -377,13 +355,7 @@ func TestFullAdminWorkflow(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, resp.StatusCode, "session must be invalid after logout")
 
 	// Shut the agent and the control plane down cleanly.
-	agentCancel()
-	select {
-	case err := <-agentDone:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("agent run did not return within 5s of cancellation")
-	}
+	stopAgent()
 	require.NoError(t, srv.Close())
 
 	// The persisted audit hash chain is intact, and the logout was

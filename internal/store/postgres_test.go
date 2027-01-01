@@ -16,6 +16,8 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -56,7 +58,7 @@ func TestRejectsNonPostgresDSN(t *testing.T) {
 	require.EqualError(t, err, "元数据存储只接受 PostgreSQL")
 }
 
-// TestPostgresRoundTrip checks settings, package imports and backup records
+// TestPostgresRoundTrip checks agent sessions, artifacts, settings, packages and backups
 // on a migrated PostgreSQL database. It skips when
 // OPSX_TEST_POSTGRES is empty so the default run does not need a server.
 func TestPostgresRoundTrip(t *testing.T) {
@@ -82,6 +84,8 @@ func TestPostgresRoundTrip(t *testing.T) {
 	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM schema_version`).Scan(&versions))
 	require.Greater(t, versions, 0)
 	t.Run("LifecycleConcurrentUninstall", func(t *testing.T) { testLifecycleConcurrentUninstall(t, s) })
+	testPostgresAgent(t, s)
+	testPostgresArtifacts(t, s)
 
 	name := "sample-" + uuid.NewString()
 	pkg := testPackage(name+"-1.0.0-1", name, "1.0.0", 1, nil)
@@ -151,6 +155,114 @@ func TestPostgresRoundTrip(t *testing.T) {
 	_, err = s.db.ExecContext(ctx, `INSERT INTO instance_backups (id,schedule_id,path,sha256,created_at,kind)
 		VALUES (?, 'round-trip', 'sample', 'abc', ?, 'unknown')`, uuid.NewString(), ms)
 	require.Error(t, err)
+}
+
+func testPostgresAgent(t *testing.T, s *Store) {
+	ctx := context.Background()
+	t.Run("AgentJoinToken", func(t *testing.T) {
+		id := uuid.NewString()
+		hash := []byte("sample")
+		now := time.UnixMilli(1_700_000_000_123)
+		require.ErrorIs(t, s.DeleteJoinToken(ctx, id), ErrNotFound)
+		require.NoError(t, s.CreateJoinToken(ctx, JoinToken{
+			ID: id, SecretHash: hash, Group: "default", Role: "agent",
+			CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+		}))
+		t.Cleanup(func() {
+			_, err := s.db.Exec("DELETE FROM join_tokens WHERE id=?", id)
+			require.NoError(t, err)
+		})
+		used, err := s.ConsumeJoinToken(ctx, id, hash, now.Add(time.Minute), "agent-1")
+		require.NoError(t, err)
+		require.Equal(t, now, used.CreatedAt)
+		require.Equal(t, now.Add(time.Hour), used.ExpiresAt)
+		require.NotNil(t, used.UsedAt)
+		require.Equal(t, now.Add(time.Minute), *used.UsedAt)
+		require.Equal(t, "agent-1", used.UsedBy)
+		require.ErrorIs(t, s.DeleteJoinToken(ctx, id), ErrTokenUsed)
+	})
+	t.Run("AgentSession", func(t *testing.T) {
+		id := uuid.NewString()
+		require.NoError(t, s.CreateNode(ctx, testNode(id)))
+		t.Cleanup(func() {
+			_, err := s.db.Exec("DELETE FROM nodes WHERE id=?", id)
+			require.NoError(t, err)
+			_, err = s.db.Exec("DELETE FROM node_denylist WHERE node_id=?", id)
+			require.NoError(t, err)
+		})
+		denied, err := s.IsDenied(ctx, id)
+		require.NoError(t, err)
+		require.False(t, denied)
+		seen := time.UnixMilli(1_700_000_000_123)
+		require.NoError(t, s.UpdateNodeSession(ctx, id, SessionUpdate{Status: StatusOnline, Seen: seen}))
+		require.NoError(t, s.SetClockSkew(ctx, id, -5*time.Second))
+		node, err := s.GetNode(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, StatusOnline, node.Status)
+		require.Equal(t, &seen, node.LastSeen)
+		require.Equal(t, -5*time.Second, node.ClockSkew)
+		require.NoError(t, s.DeleteNode(ctx, id, "removed"))
+		denied, err = s.IsDenied(ctx, id)
+		require.NoError(t, err)
+		require.True(t, denied)
+	})
+	t.Run("AgentFactsHistory", func(t *testing.T) {
+		id := uuid.NewString()
+		t.Cleanup(func() {
+			_, err := s.db.Exec("DELETE FROM node_facts WHERE node_id=?", id)
+			require.NoError(t, err)
+			_, err = s.db.Exec("DELETE FROM node_facts_history WHERE node_id=?", id)
+			require.NoError(t, err)
+		})
+		now := time.UnixMilli(1_700_000_000_123)
+		for _, facts := range []string{"z", "a"} {
+			_, err := s.SaveFacts(ctx, id, []byte(facts), now)
+			require.NoError(t, err)
+		}
+		history, err := s.FactsHistory(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, []FactsRecord{
+			{Facts: []byte("z"), ChangedAt: now},
+			{Facts: []byte("a"), ChangedAt: now},
+		}, history)
+	})
+	t.Run("AgentScrapeTargets", func(t *testing.T) {
+		dep, id := uuid.NewString(), uuid.NewString()
+		targets := []ScrapeTarget{
+			{ID: dep + "/z", DeploymentID: dep, NodeID: id, Job: "z", URL: "http://127.0.0.1:8080/metrics"},
+			{ID: dep + "/a", DeploymentID: dep, NodeID: id, Job: "a", URL: "http://127.0.0.1:8081/metrics"},
+		}
+		require.NoError(t, s.ReplaceScrapeTargets(ctx, dep, id, targets))
+		t.Cleanup(func() { require.NoError(t, s.DeleteScrapeTargetsByDeployment(ctx, dep)) })
+		got, err := s.ListScrapeTargetsByNode(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, targets, got)
+	})
+}
+
+func testPostgresArtifacts(t *testing.T, s *Store) {
+	ctx := context.Background()
+	for _, size := range []int64{123, 5_000_000_000} {
+		t.Run(fmt.Sprintf("Artifact/%d", size), func(t *testing.T) {
+			meta := ArtifactMeta{
+				SHA256:    fmt.Sprintf("%x", sha256.Sum256([]byte(uuid.NewString()))),
+				Size:      size,
+				Name:      "bundle.tar",
+				CreatedAt: time.UnixMilli(1_700_000_000_123),
+			}
+			exists, err := s.HasArtifact(ctx, meta.SHA256)
+			require.NoError(t, err)
+			require.False(t, exists)
+			require.NoError(t, s.PutArtifactMeta(ctx, meta))
+			t.Cleanup(func() { require.NoError(t, s.DeleteArtifactMeta(ctx, meta.SHA256)) })
+			exists, err = s.HasArtifact(ctx, meta.SHA256)
+			require.NoError(t, err)
+			require.True(t, exists)
+			got, err := s.GetArtifactMeta(ctx, meta.SHA256)
+			require.NoError(t, err)
+			require.Equal(t, meta, got)
+		})
+	}
 }
 
 func TestRewritePostgresSnippets(t *testing.T) {

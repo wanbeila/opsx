@@ -265,24 +265,24 @@ func TestBackupRequiresOptions(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestStrictBackupRequiresSnapshotArtifacts(t *testing.T) {
+func TestBackupRequiresSnapshotArtifacts(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("strict=%t", strict), func(t *testing.T) {
+			testSnapshotArtifacts(t, strict)
+		})
+	}
+}
+
+func testSnapshotArtifacts(t *testing.T, strict bool) {
+	t.Helper()
 	data, st := setupDataDir(t)
-	opts := BackupOptions{DataDir: data, OutputDir: t.TempDir(), Strict: true}
+	opts := BackupOptions{DataDir: data, OutputDir: t.TempDir(), Strict: strict}
 	_, err := Create(opts)
 	require.NoError(t, err, "empty artifact store")
+	opts.OutputDir = t.TempDir()
 
 	content := []byte("good")
 	sha := fmt.Sprintf("%x", sha256.Sum256(content))
-	_, err = st.DB().Exec("INSERT INTO artifacts(sha256, size, created_at) VALUES(?,4,0)", sha)
-	require.NoError(t, err)
-	// Model deletion between VACUUM and the walk: a valid archive manifest
-	// and an empty live DB must not override what is in the archived DB.
-	path, err := Create(BackupOptions{DataDir: data, OutputDir: t.TempDir()})
-	require.NoError(t, err)
-	_, err = st.DB().Exec("DELETE FROM artifacts")
-	require.NoError(t, err)
-	require.ErrorIs(t, verifyUpgradeArchive(path), ErrBackupTampered)
-
 	_, err = st.DB().Exec("INSERT INTO artifacts(sha256, size, created_at) VALUES(?,4,0)", sha)
 	require.NoError(t, err)
 	_, err = Create(opts)
@@ -293,11 +293,38 @@ func TestStrictBackupRequiresSnapshotArtifacts(t *testing.T) {
 	_, err = Create(opts)
 	require.ErrorIs(t, err, ErrBackupTampered, "same size but different content")
 	require.NoError(t, os.WriteFile(blob, content, 0600))
-	_, err = Create(opts)
+	_, err = st.DB().Exec("UPDATE artifacts SET size = 5")
 	require.NoError(t, err)
+	_, err = Create(opts)
+	require.ErrorIs(t, err, ErrBackupTampered, "wrong size in snapshot")
+	files, err := os.ReadDir(opts.OutputDir)
+	require.NoError(t, err)
+	require.Empty(t, files, "failed backups must not publish an archive")
 
-	if err := os.Symlink(blob, filepath.Join(data, "artifacts", "link")); err == nil {
+	_, err = st.DB().Exec("UPDATE artifacts SET size = 4")
+	require.NoError(t, err)
+	path, err := Create(opts)
+	require.NoError(t, err)
+	require.Equal(t, content, extractArchive(t, path)["artifacts/"+sha])
+
+	if strict && os.Symlink(blob, filepath.Join(data, "artifacts", "link")) == nil {
 		_, err = Create(opts)
 		require.ErrorContains(t, err, "non-regular")
 	}
+}
+
+func TestBackupArtifactTableRequiredFromMigrationEight(t *testing.T) {
+	data, st := setupDataDir(t)
+	_, err := st.DB().Exec("DROP TABLE artifacts")
+	require.NoError(t, err)
+	opts := BackupOptions{DataDir: data, OutputDir: t.TempDir()}
+	_, err = Create(opts)
+	require.Error(t, err, "a current database with missing metadata cannot be verified")
+
+	// Archives already existed before migration 0008 introduced the artifact store.
+	_, err = st.DB().Exec("DELETE FROM schema_version WHERE version >= 8")
+	require.NoError(t, err)
+	archive, err := Create(opts)
+	require.NoError(t, err)
+	require.NoError(t, Restore(RestoreOptions{BackupFile: archive, DataDir: t.TempDir()}))
 }

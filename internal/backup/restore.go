@@ -50,7 +50,8 @@ type RestoreOptions struct {
 // The archive is extracted into a temporary directory and fully validated
 // before any data is replaced: every file listed in manifest.json must be
 // present with a matching size and SHA-256, and no unlisted file may be
-// present. Any mismatch returns ErrBackupTampered and leaves DataDir
+// present. All artifacts listed in the snapshot must match those files.
+// Any mismatch returns ErrBackupTampered and leaves DataDir
 // untouched. Only after all checks pass are DataDir/opsx.db (including
 // stale -wal/-shm sidecars) and DataDir/tsdb/ replaced. tsdb/ is replaced
 // wholesale, so files absent from the backup are removed; other files in
@@ -258,7 +259,7 @@ func verifyStagedFiles(stageDir string, m Manifest) error {
 			return fmt.Errorf("restore: checksum mismatch for %s: %w", entry.Path, ErrBackupTampered)
 		}
 	}
-	return nil
+	return verifySnapshotArtifacts(stageDir, expected)
 }
 
 // replaceData replaces DataDir/opsx.db, DataDir/tsdb/, and DataDir/artifacts/

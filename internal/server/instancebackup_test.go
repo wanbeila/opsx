@@ -347,13 +347,13 @@ func TestBackupLeaderRenewAndDemote(t *testing.T) {
 	s.leaseDB, s.instanceID = s.store.DB(), "backup-test"
 	now := time.Now()
 	require.NoError(t, s.refreshLeadership(now))
-	term := s.backupLeaderContext()
+	term := s.leadershipContext()
 	require.NotNil(t, term)
 	require.NoError(t, s.refreshLeadership(now))
-	require.Same(t, term, s.backupLeaderContext())
+	require.Same(t, term, s.leadershipContext())
 	require.ErrorIs(t, s.refreshLeadership(now.Add(-time.Minute)), context.DeadlineExceeded)
 	require.ErrorIs(t, term.Err(), context.Canceled)
-	require.Nil(t, s.backupLeaderContext())
+	require.Nil(t, s.leadershipContext())
 }
 
 func mysqlBackupTestServer(t *testing.T) *Server {

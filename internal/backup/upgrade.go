@@ -9,8 +9,6 @@ import (
 )
 
 // verifyUpgradeArchive checks the actual compressed output in isolation.
-// A self-consistent manifest alone cannot detect a blob removed between
-// VACUUM INTO and walking artifacts/. The snapshot defines what must exist.
 func verifyUpgradeArchive(archive string) error {
 	dir, err := os.MkdirTemp(filepath.Dir(archive), ".verify-")
 	if err != nil {
@@ -24,14 +22,12 @@ func verifyUpgradeArchive(archive string) error {
 	if err != nil {
 		return err
 	}
-	if err := verifyStagedFiles(dir, m); err != nil {
-		return err
-	}
-	verified := make(map[string]FileEntry, len(m.Files))
-	for _, f := range m.Files {
-		verified[f.Path] = f
-	}
+	return verifyStagedFiles(dir, m)
+}
 
+// A consistent manifest alone cannot detect a blob removed between VACUUM
+// INTO and walking artifacts/. Always use the staged DB, never the live one.
+func verifySnapshotArtifacts(dir string, verified map[string]FileEntry) error {
 	st, err := store.OpenReadOnly(filepath.Join(dir, "opsx.db"))
 	if err != nil {
 		return err
@@ -39,6 +35,11 @@ func verifyUpgradeArchive(archive string) error {
 	defer st.Close()
 	rows, err := st.DB().Query("SELECT sha256, size FROM artifacts")
 	if err != nil {
+		// Backups predate migration 0008, which created the artifacts table.
+		var version int
+		if st.DB().QueryRow("SELECT MAX(version) FROM schema_version").Scan(&version) == nil && version > 0 && version < 8 {
+			return nil
+		}
 		return fmt.Errorf("backup: snapshot artifacts: %w", err)
 	}
 	defer rows.Close()

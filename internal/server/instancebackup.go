@@ -42,7 +42,7 @@ func (s *Server) instanceBackupOptions() instancebackup.Options {
 		PauseInstanceBackups: s.opts.PauseInstanceBackups,
 
 		MasterKey:      &s.masterKey,
-		LeaderContext:  s.backupLeaderContext,
+		LeaderContext:  s.leadershipContext,
 		RegisterCancel: s.tasks.RegisterLocalCancel,
 		Resolve:        s.resolveBackupSource,
 		InspectApp:     s.inspectAppSource,
@@ -57,30 +57,6 @@ func (s *Server) instanceBackupOptions() instancebackup.Options {
 			return isInsideDir(dataDir, dest)
 		},
 	}
-}
-
-// Each leadership term has its own cancellation signal. Renewals must not
-// restart work, and a quick re-election must not revive a demoted task.
-func (s *Server) setLeader(leader bool) {
-	s.leaderMu.Lock()
-	defer s.leaderMu.Unlock()
-	if leader && s.leaderCtx == nil {
-		s.leaderCtx, s.endTerm = context.WithCancel(s.ctx)
-	}
-	if !leader && s.leaderCtx != nil {
-		s.endTerm()
-		s.leaderCtx, s.endTerm = nil, nil
-	}
-	s.leader.Store(leader)
-}
-
-func (s *Server) backupLeaderContext() context.Context {
-	s.leaderMu.Lock()
-	defer s.leaderMu.Unlock()
-	if !s.leader.Load() {
-		return nil
-	}
-	return s.leaderCtx
 }
 
 func isInsideDir(baseDir, target string) bool {

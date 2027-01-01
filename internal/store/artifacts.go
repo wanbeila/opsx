@@ -96,12 +96,12 @@ func (s *Store) DeleteArtifactMeta(ctx context.Context, sha string) error {
 
 // HasArtifact reports whether metadata for sha exists.
 func (s *Store) HasArtifact(ctx context.Context, sha string) (bool, error) {
-	var exists int
+	var exists bool
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT EXISTS(SELECT 1 FROM artifacts WHERE sha256 = ?)`, sha).Scan(&exists); err != nil {
 		return false, fmt.Errorf("store: has artifact %q: %w", sha, err)
 	}
-	return exists != 0, nil
+	return exists, nil
 }
 
 // scanArtifact decodes one artifacts row. It accepts both *sql.Row and

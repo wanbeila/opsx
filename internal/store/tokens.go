@@ -119,12 +119,12 @@ func (s *Store) DeleteJoinToken(ctx context.Context, id string) error {
 		return nil
 	}
 	// Nothing was deleted: distinguish an unknown id from a used token.
-	var exists int
+	var exists bool
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT EXISTS(SELECT 1 FROM join_tokens WHERE id = ?)`, id).Scan(&exists); err != nil {
 		return fmt.Errorf("store: delete join token %q: %w", id, err)
 	}
-	if exists == 0 {
+	if !exists {
 		return ErrNotFound
 	}
 	return ErrTokenUsed

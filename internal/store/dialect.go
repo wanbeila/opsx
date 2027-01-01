@@ -54,6 +54,18 @@ ALTER TABLE approvals ALTER COLUMN created_at TYPE BIGINT, ALTER COLUMN expires_
 ALTER TABLE backup_schedules ALTER COLUMN every_ms TYPE BIGINT;
 `
 
+// PostgreSQL needs 64 bits for Unix milliseconds, nanosecond clock skew
+// and large artifact sizes. Identity columns supply the insertion order
+// used by FactsHistory and ListScrapeTargetsByNode on SQLite.
+const postgresMigration47 = `
+ALTER TABLE join_tokens ALTER COLUMN created_at TYPE BIGINT, ALTER COLUMN expires_at TYPE BIGINT, ALTER COLUMN used_at TYPE BIGINT;
+ALTER TABLE artifacts ALTER COLUMN created_at TYPE BIGINT, ALTER COLUMN size TYPE BIGINT;
+ALTER TABLE nodes ALTER COLUMN clock_skew TYPE BIGINT;
+ALTER TABLE node_denylist ALTER COLUMN created_at TYPE BIGINT;
+ALTER TABLE node_facts_history ADD COLUMN rowid BIGINT GENERATED ALWAYS AS IDENTITY;
+ALTER TABLE scrape_targets ADD COLUMN rowid BIGINT GENERATED ALWAYS AS IDENTITY;
+`
+
 func init() {
 	sql.Register(pgDialectDriverName, pgDialectDriver{})
 }

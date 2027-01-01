@@ -18,9 +18,12 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -105,6 +108,44 @@ func TestRestoreRoundTrip(t *testing.T) {
 		require.NoError(t, err, "tsdb file %s", rel)
 		assert.Equal(t, want, got, "tsdb file %s", rel)
 	}
+}
+
+func TestRestoreRejectsUnlistedSnapshotArtifact(t *testing.T) {
+	live, st := setupDataDir(t)
+	content := []byte("a release")
+	sum := sha256.Sum256(content)
+	sha := hex.EncodeToString(sum[:])
+	require.NoError(t, st.PutArtifactMeta(t.Context(), store.ArtifactMeta{SHA256: sha, Size: int64(len(content))}))
+	require.NoError(t, os.Mkdir(filepath.Join(live, "artifacts"), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(live, "artifacts", sha), content, 0600))
+	archive, err := Create(BackupOptions{DataDir: live, OutputDir: t.TempDir()})
+	require.NoError(t, err)
+
+	// Reproduce an old backup taken while the blob was removed after VACUUM.
+	// Its own manifest is consistent, and the live DB no longer lists the blob.
+	files := extractArchive(t, archive)
+	m := readManifest(t, files)
+	delete(files, "artifacts/"+sha)
+	m.Files = slices.DeleteFunc(m.Files, func(e FileEntry) bool { return e.Path == "artifacts/"+sha })
+	files["manifest.json"], err = json.Marshal(m)
+	require.NoError(t, err)
+	repackArchive(t, files, archive)
+	require.NoError(t, st.DeleteArtifactMeta(t.Context(), sha))
+	require.ErrorIs(t, verifyUpgradeArchive(archive), ErrBackupTampered)
+
+	dest := t.TempDir()
+	db := filepath.Join(dest, "opsx.db")
+	require.NoError(t, os.WriteFile(db, []byte("original"), 0600))
+	require.ErrorIs(t, Restore(RestoreOptions{BackupFile: archive, DataDir: dest}), ErrBackupTampered)
+	got, err := os.ReadFile(db)
+	require.NoError(t, err)
+	require.Equal(t, "original", string(got))
+
+	drillDir := t.TempDir()
+	err = Drill(t.Context(), DrillOptions{BackupFile: archive, DataDir: drillDir, LiveDataDir: live})
+	require.ErrorIs(t, err, ErrBackupTampered)
+	require.NoFileExists(t, filepath.Join(drillDir, "opsx.db"))
+	require.NoFileExists(t, filepath.Join(drillDir, DrillMarker))
 }
 
 func TestRestoreDetectsTamperedBackup(t *testing.T) {

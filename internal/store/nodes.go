@@ -338,12 +338,12 @@ func (s *Store) DeleteNode(ctx context.Context, id, reason string) error {
 
 // IsDenied reports whether a node id is on the denylist.
 func (s *Store) IsDenied(ctx context.Context, id string) (bool, error) {
-	var exists int
+	var exists bool
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT EXISTS(SELECT 1 FROM node_denylist WHERE node_id = ?)`, id).Scan(&exists); err != nil {
 		return false, fmt.Errorf("store: is denied %q: %w", id, err)
 	}
-	return exists != 0, nil
+	return exists, nil
 }
 
 // DeniedIDs returns the set of all denylisted node ids.

@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -40,6 +41,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/cli"
 	"github.com/suaniao-tech/opsx/internal/server"
 	"github.com/suaniao-tech/opsx/internal/store"
+	"github.com/suaniao-tech/opsx/internal/wire"
 )
 
 // syncBuffer is a concurrency-safe buffer used to capture the output of
@@ -119,7 +121,48 @@ func freePort(t *testing.T) int {
 	return port
 }
 
-// TestEndToEnd walks the full lifecycle through the command lines:
+// startMonitorAgent runs the joined agent with a private execution listener.
+// The run CLI starts os.Args[0] as its exec child, which in a Go test
+// would launch the test suite again.
+func startMonitorAgent(t *testing.T, configPath string, metricsInterval time.Duration) (*syncBuffer, func()) {
+	t.Helper()
+	cfg, err := agent.LoadConfig(configPath)
+	require.NoError(t, err)
+	cfg.StateDir = filepath.Dir(configPath)
+	cfg.PolicyFile = filepath.Join(cfg.StateDir, "policy.yaml")
+	require.NoError(t, agent.SaveConfig(configPath, cfg))
+	policy, err := agent.LoadPolicy(cfg.PolicyFile)
+	require.NoError(t, err)
+	require.Equal(t, agent.ModeMonitor, policy.Mode)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	log := &syncBuffer{}
+	opts := startLocalExec(t, ctx, agent.Options{
+		Config:           cfg,
+		ConfigPath:       configPath,
+		Policy:           policy,
+		Timing:           wire.Timing{Interval: 100 * time.Millisecond},
+		MetricsInterval:  metricsInterval,
+		WALDir:           filepath.Join(cfg.StateDir, "wal"),
+		ArtifactCacheDir: filepath.Join(cfg.StateDir, "cache"),
+		Logger:           slog.New(slog.NewTextHandler(log, nil)),
+	})
+	done := make(chan error, 1)
+	go func() { done <- agent.Run(ctx, opts) }()
+	stop := sync.OnceFunc(func() {
+		cancel()
+		select {
+		case err := <-done:
+			require.NoError(t, err, "agent run: %s", log.String())
+		case <-time.After(5 * time.Second):
+			t.Error("agent run did not return within 5s of cancellation")
+		}
+	})
+	t.Cleanup(stop)
+	return log, stop
+}
+
+// TestEndToEnd walks the full lifecycle with an in-process agent:
 // server start → token create → agent join → agent run → node online →
 // node delete → agent revoked → graceful shutdown.
 func TestEndToEnd(t *testing.T) {
@@ -198,24 +241,8 @@ func TestEndToEnd(t *testing.T) {
 	nodeID := parseNodeID(t, joinOut.String())
 	require.NotEmpty(t, nodeID, "join output must contain the node ID: %q", joinOut.String())
 
-	// Point policy_file at a missing file in the temp dir so the agent
-	// runs with the default collect-only policy.
-	cfg, err := agent.LoadConfig(configPath)
-	require.NoError(t, err)
-	cfg.PolicyFile = filepath.Join(agentDir, "policy.yaml")
-	cfg.StateDir = agentDir
-	require.NoError(t, agent.SaveConfig(configPath, cfg))
-
-	// 4. Run the agent in a goroutine with the same heartbeat interval.
-	agentCtx, agentCancel := context.WithCancel(context.Background())
-	defer agentCancel()
-	var agentLog syncBuffer
-	runCmd := cli.NewAgentCommand()
-	runCmd.SetArgs([]string{"run", "--config", configPath, "--heartbeat-interval", "100ms"})
-	runCmd.SetOut(io.Discard)
-	runCmd.SetErr(&agentLog)
-	agentDone := make(chan error, 1)
-	go func() { agentDone <- runCmd.ExecuteContext(agentCtx) }()
+	// 4. Run the agent with the same heartbeat interval.
+	agentLog, stopAgent := startMonitorAgent(t, configPath, 0)
 
 	// 5. The node becomes online within 5 seconds.
 	require.Eventually(t, func() bool {
@@ -243,14 +270,8 @@ func TestEndToEnd(t *testing.T) {
 		return strings.Contains(agentLog.String(), "已被吊销")
 	}, 5*time.Second, 100*time.Millisecond, "agent never logged revocation")
 
-	// 7. Cancel both contexts; both commands must return within 5 seconds.
-	agentCancel()
-	select {
-	case err := <-agentDone:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("agent run did not return within 5s of cancellation")
-	}
+	// 7. Both the agent and server must stop within 5 seconds each.
+	stopAgent()
 	srvCancel()
 	select {
 	case err := <-srvDone:

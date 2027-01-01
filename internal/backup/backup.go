@@ -58,8 +58,8 @@ type BackupOptions struct {
 // connection, so a running server keeps writing without lock conflicts.
 // TSDB files are copied as-is; the TSDB replays its WAL on open, so it does
 // not need to be stopped. Unreadable TSDB files are logged as warnings and
-// skipped. Master key material is never included: only opsx.db, tsdb/, artifacts/ and
-// manifest.json are archived.
+// skipped. Every artifact referenced by the snapshot must be present with
+// matching content. Master key material is never included.
 func Create(opts BackupOptions) (string, error) {
 	if opts.DataDir == "" {
 		return "", errors.New("backup: DataDir is required")
@@ -109,9 +109,17 @@ func Create(opts BackupOptions) (string, error) {
 	}
 	entries = append(entries, tsdbEntries...)
 
-	// 2b. Artifacts directory (optional).
+	// 2b. Reuse the digests computed while copying. Strict backups also
+	// check the finished archive, including its embedded database.
 	artEntries, err := collectSubdir(opts.DataDir, stageDir, "artifacts", opts.Strict)
 	if err != nil {
+		return "", err
+	}
+	artifacts := make(map[string]FileEntry, len(artEntries))
+	for _, file := range artEntries {
+		artifacts[file.Path] = file
+	}
+	if err := verifySnapshotArtifacts(stageDir, artifacts); err != nil {
 		return "", err
 	}
 	entries = append(entries, artEntries...)
