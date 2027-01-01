@@ -226,6 +226,7 @@ const INSTALLED_APP_STATUS: Record<string, { label: string; color: string }> = {
   pushed: { label: '已推送包', color: 'cyan' },
   failed: { label: '失败', color: 'error' },
   rolled_back: { label: '已回滚', color: 'warning' },
+  unknown: { label: '待核实', color: 'warning' },
   pending: { label: '等待中', color: 'default' },
 }
 

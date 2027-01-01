@@ -1475,3 +1475,89 @@ func TestScrapePushFailureDoesNotFailDeploy(t *testing.T) {
 	defer agent.mu.Unlock()
 	require.Len(t, agent.reloads, 1)
 }
+
+func TestUpgradeResultConsistency(t *testing.T) {
+	t.Run("unknown task keeps last confirmed version", func(t *testing.T) {
+		st := openStore(t)
+		arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+		agent := &fakeAgent{blockOn: 2, entered: make(chan struct{}), hold: make(chan struct{})}
+		svc, tasks, _ := deployTestApp(t, st, arts, agent)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		v2 := putSystemdPackageOpts(t, st, arts, "testapp", "2.0.0", "switch", "true")
+
+		done := make(chan error, 1)
+		go func() { done <- svc.Upgrade(ctx, "dep-1", v2) }()
+		select {
+		case <-agent.entered:
+		case <-ctx.Done():
+			t.Fatal("upgrade task did not start")
+		}
+		list, err := tasks.List(context.Background(), "node-1", "")
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, len(list), 2)
+		require.NoError(t, st.UpdateTaskStatus(context.Background(), list[0].ID, store.TaskStatusUnknown, time.Now()))
+		defer close(agent.hold)
+		select {
+		case err := <-done:
+			require.Error(t, err)
+		case <-ctx.Done():
+			t.Fatal("upgrade must settle when the task result is unknown")
+		}
+		n := nodeState(t, st, "dep-1", "node-1")
+		require.Equal(t, store.DeploymentNodeStatusUnknown, n.Status)
+		require.Equal(t, "1.0.0", n.CurrentVersion, "unknown must not overwrite last confirmed version")
+	})
+
+	t.Run("two node partial upgrade keeps per-node outcomes", func(t *testing.T) {
+		st := openStore(t)
+		arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+		v1 := putSystemdPackage(t, st, arts, "testapp")
+		v2 := putSystemdPackageOpts(t, st, arts, "testapp", "2.0.0", "switch", "false")
+		bad, ok := &fakeAgent{failIf: healthFalseSpec}, &fakeAgent{}
+		svc, _ := newTestService(t, st, fakeSessions{"node-1": bad, "node-2": ok})
+		ctx := context.Background()
+		createNode(t, st, "node-1", "prod")
+		createNode(t, st, "node-2", "prod")
+		saveFacts(t, st, "node-1", "linux", "amd64")
+		saveFacts(t, st, "node-2", "linux", "amd64")
+		require.NoError(t, svc.Create(ctx, store.DeploymentRecord{
+			ID: "dep-1", Name: "myapp", PackageID: v1, Runtime: "systemd",
+			Targets: `{"nodes":["node-1","node-2"]}`,
+			Rollout: `{"batch":2,"max_failures":1}`,
+		}))
+		require.NoError(t, svc.Deploy(ctx, "dep-1"))
+		err := svc.Upgrade(ctx, "dep-1", v2)
+		require.Error(t, err, "partial upgrade must not report overall success")
+		n1 := nodeState(t, st, "dep-1", "node-1")
+		n2 := nodeState(t, st, "dep-1", "node-2")
+		require.Equal(t, store.DeploymentNodeStatusRolledBack, n1.Status)
+		require.Equal(t, "1.0.0", n1.CurrentVersion)
+		require.Equal(t, store.DeploymentNodeStatusRunning, n2.Status)
+		require.Equal(t, "2.0.0", n2.CurrentVersion)
+	})
+
+	t.Run("rollback boundary stops auto rollback", func(t *testing.T) {
+		st := openStore(t)
+		arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+		agent := &fakeAgent{failIf: healthFalseSpec}
+		svc, tasks, v1 := deployTestApp(t, st, arts, agent)
+		ctx := context.Background()
+		v2 := putSystemdPackageOpts(t, st, arts, "testapp", "2.0.0", "switch", "false")
+		rec, err := st.GetPackage(ctx, v2)
+		require.NoError(t, err)
+		rec.Manifest = append(rec.Manifest, []byte("jobs:\n  - name: db-migrate\n    when: [upgrade]\n    rollback_boundary: true\n    run:\n      command: [\"true\"]\n")...)
+		require.NoError(t, st.PutPackage(ctx, rec))
+
+		require.Error(t, svc.Upgrade(ctx, "dep-1", v2))
+		n := nodeState(t, st, "dep-1", "node-1")
+		require.Equal(t, store.DeploymentNodeStatusFailed, n.Status)
+		require.Equal(t, "1.0.0", n.PreviousVersion)
+		list, err := tasks.List(ctx, "node-1", "")
+		require.NoError(t, err)
+		require.Len(t, list, 2, "rollbackCalls == 0 after boundary")
+		got, err := svc.Get(ctx, "dep-1")
+		require.NoError(t, err)
+		require.Equal(t, v1, got.PackageID)
+	})
+}

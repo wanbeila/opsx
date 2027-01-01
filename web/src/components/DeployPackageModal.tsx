@@ -220,6 +220,7 @@ const INSTALLED_STATUS_LABELS: Record<string, string> = {
   pushed: '已推送包',
   failed: '失败',
   rolled_back: '已回滚',
+  unknown: '待核实',
   pending: '等待中',
 }
 

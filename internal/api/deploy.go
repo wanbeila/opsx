@@ -93,6 +93,7 @@ type sshDeployClient interface {
 	ComposeLogs(ctx context.Context, instanceDir string, tail int) (string, error)
 	ComposeAction(ctx context.Context, instanceDir, action string, removeVolumes bool) (string, error)
 	RollbackCompose(ctx context.Context, instanceDir string) (string, error)
+	RollbackAndVerify(ctx context.Context, instanceDir string, health *sshdeploy.HealthCheck) error
 	InstallDockerOnline(ctx context.Context, mirror, dataRoot string, emit func(string)) error
 	InstallDockerOnlineWithOptions(ctx context.Context, opts sshdeploy.DockerInstallOptions, emit func(string)) error
 	InstallDockerOffline(ctx context.Context, art sshdeploy.ArtifactUpload, opts sshdeploy.DockerInstallOptions, emit func(string)) error
@@ -724,6 +725,8 @@ func isInPlaceInstanceRedeploy(ctx context.Context, st *store.Store, nodeID, ins
 		store.DeploymentNodeStatusRolledBack,
 		store.DeploymentNodeStatusPushed:
 		return true
+	case store.DeploymentNodeStatusDeploying:
+		return dn.CurrentVersion != ""
 	default:
 		return false
 	}
@@ -1652,6 +1655,11 @@ type sshDeployJob struct {
 
 	redisDeploymentID string
 	nginx             *nginxDeployment
+
+	inPlace     bool
+	prevNode    store.DeploymentNode
+	snapshotAt  time.Time
+	upgradeFrom string
 }
 
 // deployToSSHNode validates and creates a tracked store.Task for an agentless
@@ -1915,12 +1923,30 @@ func deployToSSHNode(
 	if job.isDockerInstall && job.dockerDataRoot != "" {
 		sshDir = job.dockerDataRoot
 	}
-	// Only record initial deploying row on fresh installs; on in-place upgrades
-	// defer updating deployments.package_id / current_version until deployment
-	// succeeds so a failed SSH connect/preflight/compose-up never corrupts the
-	// version ledger.
+	// Fresh installs record a deploying row immediately. In-place upgrades
+	// keep the last confirmed version until the new release is verified, but
+	// mark the node deploying so a stale result cannot overwrite a newer op.
 	if !isInPlaceInstanceRedeploy(ctx, st, node.ID, instance) {
 		recordInstalledApp(ctx, st, instance, dp, node.ID, rt, sshDir, store.DeploymentNodeStatusDeploying, merged)
+	} else if dep, derr := st.GetDeploymentByName(ctx, instance); derr == nil {
+		if dn, nerr := st.GetDeploymentNode(ctx, dep.ID, node.ID); nerr == nil {
+			job.inPlace = dn.CurrentVersion != ""
+			job.prevNode = dn
+			job.upgradeFrom = dn.CurrentVersion
+			dn.Status = store.DeploymentNodeStatusDeploying
+			dn.UpdatedAt = time.Now()
+			_ = st.UpsertDeploymentNode(ctx, dn)
+			if snapped, serr := st.GetDeploymentNode(ctx, dep.ID, node.ID); serr == nil {
+				job.prevNode = snapped
+				job.snapshotAt = snapped.UpdatedAt
+			}
+		}
+	}
+	if dep, derr := st.GetDeploymentByName(ctx, instance); derr == nil {
+		if dn, nerr := st.GetDeploymentNode(ctx, dep.ID, node.ID); nerr == nil && job.snapshotAt.IsZero() {
+			job.prevNode = dn
+			job.snapshotAt = dn.UpdatedAt
+		}
 	}
 
 	job.taskID = t.ID
@@ -2121,6 +2147,10 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 			if failedStep == "" {
 				failedStep = "compose.up"
 			}
+			if job.inPlace {
+				recoverSSHUpgradeFailure(bgCtx, st, client, job, emitter, failedStep, err)
+				return
+			}
 			failTask(failedStep, err.Error(), "SSH Compose 部署失败: "+err.Error())
 			return
 		}
@@ -2145,9 +2175,158 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 	if err := st.UpdateTaskStatus(bgCtx, job.taskID, store.TaskStatusSucceeded, time.Now()); err != nil {
 		slog.Error("api: mark ssh deploy task succeeded", "task_id", job.taskID, "error", err)
 	}
+	if sshDeployResultStale(bgCtx, st, job) {
+		emitter.emit(bgCtx, "log", "", "忽略过期的 SSH 部署结果，节点已有更新的操作", 0)
+		return
+	}
 	if job.dp != nil {
 		recordInstalledApp(bgCtx, st, job.instance, job.dp, job.node.ID, job.runtime, job.releaseDir, store.DeploymentNodeStatusRunning, job.mergedParams)
+		if dep, err := st.GetDeploymentByName(bgCtx, job.instance); err == nil {
+			if dn, nerr := st.GetDeploymentNode(bgCtx, dep.ID, job.node.ID); nerr != nil || dn.Status != store.DeploymentNodeStatusRunning || dn.CurrentVersion != job.dp.pkg.Metadata.Version {
+				markSSHNodeUnknown(bgCtx, st, job, "部署已完成，台账写入失败，请核对实例状态")
+			}
+		}
 	} else {
 		_ = st.UpdateDeploymentNodeStatusIfDeploying(bgCtx, job.instance, job.node.ID, store.DeploymentNodeStatusRunning, time.Now())
+	}
+}
+
+func packageDeclaresRollbackBoundary(manifest []byte) bool {
+	text := string(manifest)
+	return strings.Contains(text, "rollback_boundary: true") || strings.Contains(text, "rollback_boundary:true")
+}
+
+func sshUpgradeStopsWithoutRollback(dp *deployPackage) bool {
+	if dp == nil || dp.pkg == nil {
+		return false
+	}
+	switch strings.TrimSpace(dp.pkg.Upgrade.Rollback) {
+	case "restore_required", "none":
+		return true
+	}
+	return packageDeclaresRollbackBoundary(dp.rec.Manifest)
+}
+
+func sshDeployResultStale(ctx context.Context, st *store.Store, job sshDeployJob) bool {
+	if st == nil || job.snapshotAt.IsZero() {
+		return false
+	}
+	dep, err := st.GetDeploymentByName(ctx, job.instance)
+	if err != nil {
+		return false
+	}
+	dn, err := st.GetDeploymentNode(ctx, dep.ID, job.node.ID)
+	if err != nil {
+		return true
+	}
+	return dn.UpdatedAt.After(job.snapshotAt)
+}
+
+func markSSHNodeUnknown(ctx context.Context, st *store.Store, job sshDeployJob, reason string) {
+	dep, err := st.GetDeploymentByName(ctx, job.instance)
+	if err != nil {
+		return
+	}
+	dn, err := st.GetDeploymentNode(ctx, dep.ID, job.node.ID)
+	if err != nil {
+		return
+	}
+	dn.Status = store.DeploymentNodeStatusUnknown
+	dn.UpdatedAt = time.Now()
+	if uerr := st.UpsertDeploymentNode(ctx, dn); uerr != nil {
+		slog.Error("api: mark ssh node unknown", "instance", job.instance, "node", job.node.ID, "reason", reason, "error", uerr)
+	}
+}
+
+func recoverSSHUpgradeFailure(ctx context.Context, st *store.Store, client sshDeployClient, job sshDeployJob, emitter *sshTaskEventEmitter, stepID string, cause error) {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
+	if sshDeployResultStale(ctx, st, job) {
+		emitter.emit(ctx, "log", "", "忽略过期的 SSH 升级失败结果", 0)
+		return
+	}
+	emitter.emit(ctx, "step_failed", stepID, cause.Error(), 1)
+	settleFailed := func(status, summary string) {
+		emitter.emit(ctx, task.EventTaskFailed, "", summary, 1)
+		if err := st.UpdateTaskStatus(ctx, job.taskID, store.TaskStatusFailed, time.Now()); err != nil {
+			slog.Error("api: mark ssh upgrade task failed", "task_id", job.taskID, "error", err)
+		}
+		dep, err := st.GetDeploymentByName(ctx, job.instance)
+		if err != nil {
+			return
+		}
+		dn, err := st.GetDeploymentNode(ctx, dep.ID, job.node.ID)
+		if err != nil {
+			return
+		}
+		dn.Status = status
+		if status == store.DeploymentNodeStatusUnknown {
+			dn.CurrentVersion = job.prevNode.CurrentVersion
+			dn.PreviousVersion = job.prevNode.PreviousVersion
+			dn.ReleaseDir = job.prevNode.ReleaseDir
+			dn.PreviousReleaseDir = job.prevNode.PreviousReleaseDir
+		}
+		dn.UpdatedAt = time.Now()
+		if uerr := st.UpsertDeploymentNode(ctx, dn); uerr != nil {
+			dn.Status = store.DeploymentNodeStatusUnknown
+			dn.CurrentVersion = job.prevNode.CurrentVersion
+			dn.PreviousVersion = job.prevNode.PreviousVersion
+			_ = st.UpsertDeploymentNode(ctx, dn)
+		}
+	}
+
+	if sshUpgradeStopsWithoutRollback(job.dp) {
+		dep, err := st.GetDeploymentByName(ctx, job.instance)
+		if err == nil {
+			if dn, nerr := st.GetDeploymentNode(ctx, dep.ID, job.node.ID); nerr == nil {
+				dn.Status = store.DeploymentNodeStatusFailed
+				if job.dp != nil && job.dp.pkg != nil {
+					dn.CurrentVersion = job.dp.pkg.Metadata.Version
+				}
+				dn.PreviousVersion = job.upgradeFrom
+				dn.PreviousReleaseDir = job.prevNode.ReleaseDir
+				dn.UpdatedAt = time.Now()
+				_ = st.UpsertDeploymentNode(ctx, dn)
+			}
+		}
+		settleFailed(store.DeploymentNodeStatusFailed, "SSH Compose 升级失败，按策略停止等待人工处理: "+cause.Error())
+		return
+	}
+
+	emitter.emit(ctx, "step_started", "rollback", "升级失败，按 switch 策略回滚并复验旧版", 0)
+	rbErr := client.RollbackAndVerify(ctx, job.releaseDir, nil)
+	if rbErr != nil {
+		status := store.DeploymentNodeStatusFailed
+		if errors.Is(rbErr, context.Canceled) || errors.Is(rbErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
+			status = store.DeploymentNodeStatusUnknown
+		}
+		settleFailed(status, fmt.Sprintf("upgrade failed (%v); auto rollback failed: %v", cause, rbErr))
+		return
+	}
+	dep, err := st.GetDeploymentByName(ctx, job.instance)
+	if err != nil {
+		settleFailed(store.DeploymentNodeStatusUnknown, fmt.Sprintf("upgrade failed (%v); rollback verified but ledger missing", cause))
+		return
+	}
+	dn, err := st.GetDeploymentNode(ctx, dep.ID, job.node.ID)
+	if err != nil {
+		settleFailed(store.DeploymentNodeStatusUnknown, fmt.Sprintf("upgrade failed (%v); rollback verified but node missing", cause))
+		return
+	}
+	dn.Status = store.DeploymentNodeStatusRolledBack
+	dn.CurrentVersion = job.upgradeFrom
+	dn.PreviousVersion = ""
+	dn.PreviousReleaseDir = ""
+	dn.ReleaseDir = job.prevNode.ReleaseDir
+	dn.UpdatedAt = time.Now()
+	if uerr := st.UpsertDeploymentNode(ctx, dn); uerr != nil {
+		settleFailed(store.DeploymentNodeStatusUnknown, fmt.Sprintf("upgrade failed (%v); rolled back but ledger write failed: %v", cause, uerr))
+		return
+	}
+	emitter.emit(ctx, "step_succeeded", "rollback", "已回滚并复验旧版 "+job.upgradeFrom, 0)
+	emitter.emit(ctx, task.EventTaskFailed, "", "SSH Compose 升级失败，已回滚到 "+job.upgradeFrom+": "+cause.Error(), 1)
+	if err := st.UpdateTaskStatus(ctx, job.taskID, store.TaskStatusFailed, time.Now()); err != nil {
+		slog.Error("api: mark ssh upgrade task failed", "task_id", job.taskID, "error", err)
 	}
 }

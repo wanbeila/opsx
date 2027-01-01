@@ -697,7 +697,11 @@ func (s *Service) deployNode(ctx context.Context, rec store.DeploymentRecord, dp
 		s.recordScrapeTargets(ctx, rec, dp.pkg, nodeID, nb.ctxData)
 		return nil
 	}
-	if err := s.setNode(ctx, rec.ID, nodeID, store.DeploymentNodeStatusFailed, "", nb.layout.Release); err != nil {
+	next := store.DeploymentNodeStatusFailed
+	if final.Status == store.TaskStatusUnknown {
+		next = store.DeploymentNodeStatusUnknown
+	}
+	if err := s.setNode(ctx, rec.ID, nodeID, next, "", nb.layout.Release); err != nil {
 		return err
 	}
 	return fmt.Errorf("task %s ended with status %s", t.ID, final.Status)
@@ -896,10 +900,25 @@ func (s *Service) upgradeNode(ctx context.Context, rec store.DeploymentRecord, n
 			CurrentVersion: newDP.pkg.Metadata.Version, ReleaseDir: nb.layout.Release,
 			PreviousVersion: prevVersion, PreviousReleaseDir: prevRelease,
 		}); err != nil {
+			_ = s.upsertNode(ctx, store.DeploymentNode{
+				DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusUnknown,
+				CurrentVersion: prevVersion, ReleaseDir: prevRelease,
+				PreviousVersion: prev.PreviousVersion, PreviousReleaseDir: prev.PreviousReleaseDir,
+			})
 			return err
 		}
 		s.recordScrapeTargets(ctx, rec, newDP.pkg, nodeID, nb.ctxData)
 		return nil
+	}
+	if final.Status == store.TaskStatusUnknown {
+		if uerr := s.upsertNode(ctx, store.DeploymentNode{
+			DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusUnknown,
+			CurrentVersion: prevVersion, ReleaseDir: prevRelease,
+			PreviousVersion: prev.PreviousVersion, PreviousReleaseDir: prev.PreviousReleaseDir,
+		}); uerr != nil {
+			return uerr
+		}
+		return fmt.Errorf("task %s ended with status %s", t.ID, final.Status)
 	}
 	return s.failUpgrade(ctx, rec, newDP, oldDP, nodeID, values, prevVersion, prevRelease, nb.layout.Release,
 		fmt.Errorf("task %s ended with status %s", t.ID, final.Status))
@@ -911,7 +930,7 @@ func (s *Service) upgradeNode(ctx context.Context, rec store.DeploymentRecord, n
 // The returned error always describes the upgrade failure.
 func (s *Service) failUpgrade(ctx context.Context, rec store.DeploymentRecord, newDP, oldDP *deployPackage, nodeID string, values map[string]any, prevVersion, prevRelease, newRelease string, cause error) error {
 	strategy := newDP.pkg.Upgrade.Rollback
-	if strategy == "restore_required" || strategy == "none" {
+	if strategy == "restore_required" || strategy == "none" || jobsDeclareRollbackBoundary(newDP.pkg.Jobs) {
 		s.log.Warn("deployment: upgrade failed, manual intervention required",
 			"deployment", rec.Name, "node_id", nodeID, "rollback", strategy, "err", cause)
 		if uerr := s.markUpgradeFailed(ctx, rec.ID, nodeID, newDP.pkg.Metadata.Version, newRelease, prevVersion, prevRelease); uerr != nil {
@@ -944,6 +963,10 @@ func (s *Service) failUpgrade(ctx context.Context, rec store.DeploymentRecord, n
 		DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusRolledBack,
 		CurrentVersion: prevVersion, ReleaseDir: prevRelease,
 	}); uerr != nil {
+		_ = s.upsertNode(ctx, store.DeploymentNode{
+			DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusUnknown,
+			CurrentVersion: prevVersion, ReleaseDir: prevRelease,
+		})
 		return uerr
 	}
 	return fmt.Errorf("upgrade failed, rolled back to %s: %w", prevVersion, cause)
@@ -1064,9 +1087,13 @@ func (s *Service) Rollback(ctx context.Context, depID string) error {
 			}
 			failedTotal++
 			s.log.Warn("deployment: node rollback failed", "deployment", rec.Name, "node_id", nodeID, "err", err)
+			status := store.DeploymentNodeStatusFailed
+			if strings.Contains(err.Error(), "status unknown") {
+				status = store.DeploymentNodeStatusUnknown
+			}
 			// Keep current/previous so the rollback can be retried.
 			if uerr := s.upsertNode(ctx, store.DeploymentNode{
-				DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusFailed,
+				DeploymentID: rec.ID, NodeID: nodeID, Status: status,
 				CurrentVersion: n.CurrentVersion, ReleaseDir: n.ReleaseDir,
 				PreviousVersion: n.PreviousVersion, PreviousReleaseDir: n.PreviousReleaseDir,
 			}); uerr != nil {
@@ -1078,6 +1105,11 @@ func (s *Service) Rollback(ctx context.Context, depID string) error {
 			DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusRolledBack,
 			CurrentVersion: n.PreviousVersion, ReleaseDir: n.PreviousReleaseDir,
 		}); err != nil {
+			_ = s.upsertNode(ctx, store.DeploymentNode{
+				DeploymentID: rec.ID, NodeID: nodeID, Status: store.DeploymentNodeStatusUnknown,
+				CurrentVersion: n.CurrentVersion, ReleaseDir: n.ReleaseDir,
+				PreviousVersion: n.PreviousVersion, PreviousReleaseDir: n.PreviousReleaseDir,
+			})
 			return err
 		}
 		s.log.Info("deployment: node rolled back", "deployment", rec.Name, "node_id", nodeID,
@@ -1285,7 +1317,7 @@ func (s *Service) waitForTask(ctx context.Context, taskID string) (store.Task, e
 			return store.Task{}, err
 		}
 		switch t.Status {
-		case store.TaskStatusSucceeded, store.TaskStatusFailed, store.TaskStatusCancelled:
+		case store.TaskStatusSucceeded, store.TaskStatusFailed, store.TaskStatusCancelled, store.TaskStatusUnknown:
 			return t, nil
 		}
 		select {
@@ -1379,6 +1411,18 @@ func (s *Service) loadPackage(ctx context.Context, packageID, runtime string) (*
 		return nil, fmt.Errorf("deployment: invalid preflight of %s: %w", packageID, err)
 	}
 	return &deployPackage{pkg: pkg, lock: lock, templates: templates, preflight: preflight}, nil
+}
+
+func jobsDeclareRollbackBoundary(jobs yaml.Node) bool {
+	if jobs.Kind == 0 {
+		return false
+	}
+	raw, err := yaml.Marshal(&jobs)
+	if err != nil {
+		return false
+	}
+	text := string(raw)
+	return strings.Contains(text, "rollback_boundary: true") || strings.Contains(text, "rollback_boundary:true")
 }
 
 // packageTemplates resolves the template contents of a package record:

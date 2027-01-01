@@ -37,6 +37,7 @@ const (
 	DeploymentNodeStatusFailed     = "failed"
 	DeploymentNodeStatusRolledBack = "rolled_back"
 	DeploymentNodeStatusPushed     = "pushed"
+	DeploymentNodeStatusUnknown    = "unknown"
 )
 
 // NodeInstalledApp is one application instance installed or pushed onto a node.
@@ -77,7 +78,7 @@ type DeploymentRecord struct {
 // CurrentVersion/PreviousVersion track the release the node runs and the
 // one it ran before; ReleaseDir/PreviousReleaseDir hold the matching
 // on-node release directories (the rollback target of the current
-// symlink). Status is pending|deploying|running|failed|rolled_back.
+// symlink). Status is pending|deploying|running|failed|rolled_back|unknown.
 type DeploymentNode struct {
 	DeploymentID       string
 	NodeID             string

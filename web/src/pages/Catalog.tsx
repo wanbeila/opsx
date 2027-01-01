@@ -85,6 +85,7 @@ const INSTALLED_STATUS_LABELS: Record<string, string> = {
   pushed: '已推送包',
   failed: '失败',
   rolled_back: '已回滚',
+  unknown: '待核实',
   pending: '等待中',
 }
 
@@ -815,30 +816,35 @@ opsx store status`
                                 </div>
                               </div>
                               {uniqueInstalledHosts > 0 && (
-                                <Tooltip
-                                  title={
-                                    <div style={{ fontSize: 12 }}>
-                                      {group.installedNodes.map((n) => (
-                                        <div key={`${n.node_id}-${n.instance}`}>
-                                          {n.hostname || n.node_id.slice(0, 8)} · {n.instance} · v{n.version || '-'}（
-                                          {INSTALLED_STATUS_LABELS[n.status] ?? n.status}）
-                                        </div>
-                                      ))}
-                                    </div>
-                                  }
-                                >
-                                  <button
-                                    type="button"
-                                    className="opsx-installed-pill"
-                                    onClick={() => navigate('/instances')}
+                                <Space size={6} wrap>
+                                  <Tooltip
+                                    title={
+                                      <div style={{ fontSize: 12 }}>
+                                        {group.installedNodes.map((n) => (
+                                          <div key={`${n.node_id}-${n.instance}`}>
+                                            {n.hostname || n.node_id.slice(0, 8)} · {n.instance} · v{n.version || '-'}（
+                                            {INSTALLED_STATUS_LABELS[n.status] ?? n.status}）
+                                          </div>
+                                        ))}
+                                      </div>
+                                    }
                                   >
-                                    <span
-                                      className="opsx-status-dot"
-                                      style={{ background: 'var(--accent)' }}
-                                    />
-                                    <span>已装 {uniqueInstalledHosts} 台</span>
-                                  </button>
-                                </Tooltip>
+                                    <button
+                                      type="button"
+                                      className="opsx-installed-pill"
+                                      onClick={() => navigate('/instances')}
+                                    >
+                                      <span
+                                        className="opsx-status-dot"
+                                        style={{ background: 'var(--accent)' }}
+                                      />
+                                      <span>已装 {uniqueInstalledHosts} 台</span>
+                                    </button>
+                                  </Tooltip>
+                                  {group.installedNodes.some((n) => n.status === 'unknown') ? (
+                                    <Tag color="warning">{INSTALLED_STATUS_LABELS.unknown}</Tag>
+                                  ) : null}
+                                </Space>
                               )}
                             </div>
 

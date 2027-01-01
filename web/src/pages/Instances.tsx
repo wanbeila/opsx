@@ -71,6 +71,7 @@ const nodeStatusMeta: Record<string, { label: string; color: string }> = {
   pushed: { label: '已推送包', color: 'cyan' },
   failed: { label: '失败', color: 'error' },
   rolled_back: { label: '已回滚', color: 'warning' },
+  unknown: { label: '待核实', color: 'warning' },
 }
 
 const actionLabel: Record<DeploymentLifecycleAction, string> = {
@@ -91,6 +92,7 @@ const statusFilterOptions = [
   { value: 'deploying', label: '部署中' },
   { value: 'failed', label: '失败' },
   { value: 'rolled_back', label: '已回滚' },
+  { value: 'unknown', label: '待核实' },
   { value: 'pending', label: '等待中' },
   { value: 'none', label: '未部署' },
 ]
@@ -109,12 +111,14 @@ export function aggregateStatus(dep: DeploymentView): { key: string; label: stri
   const count = (s: string) => ns.filter((n) => n.status === s).length
   const deploying = count('deploying')
   const failed = count('failed')
+  const unknown = count('unknown')
   const rolledBack = count('rolled_back')
   const pending = count('pending')
   const pushed = count('pushed')
   const stopped = count('stopped')
   if (deploying > 0) return { key: 'deploying', label: `部署中 ${deploying}/${ns.length}`, color: 'processing' }
   if (failed > 0) return { key: 'failed', label: `失败 ${failed}/${ns.length}`, color: 'error' }
+  if (unknown > 0) return { key: 'unknown', label: unknown === ns.length ? '待核实' : `待核实 ${unknown}/${ns.length}`, color: 'warning' }
   if (rolledBack > 0) return { key: 'rolled_back', label: `已回滚 ${rolledBack}/${ns.length}`, color: 'warning' }
   if (pending > 0) return { key: 'pending', label: `等待中 ${pending}/${ns.length}`, color: 'default' }
   if (count('running') === ns.length) return { key: 'running', label: '运行中', color: 'success' }
@@ -892,9 +896,9 @@ export default function Instances() {
       try {
         const res = await rollbackDeployment(dep.id, changeOverride, creds)
         if (res.data.status === 'rolled_back') {
-          const errs = (res.data.results ?? []).filter((r) => r.error)
+          const errs = (res.data.results ?? []).filter((r) => r.error || (r.status && r.status !== 'rolled_back'))
           if (errs.length > 0) {
-            message.warning(`部分节点回滚失败：${errs.map((e) => e.error).join('；')}`)
+            message.warning(`部分节点回滚失败：${errs.map((e) => e.error || e.status).join('；')}`)
           } else {
             message.success('SSH 实例已回滚到上一版本')
           }
@@ -903,9 +907,18 @@ export default function Instances() {
             const refreshed = await getDeployment(dep.id)
             setDetail(refreshed.data)
           }
-        } else {
+        } else if (res.data.status === 'rolling_back') {
           message.success('回滚任务已提交，节点状态将自动刷新')
           trackAsyncAction()
+        } else {
+          const errs = (res.data.results ?? []).filter((r) => r.error || r.status === 'failed' || r.status === 'unknown')
+          const detailText = errs.map((e) => e.error || (e.status === 'unknown' ? '待核实' : e.status)).filter(Boolean).join('；')
+          message.warning(detailText ? `部分节点回滚失败或待核实：${detailText}` : '部分节点回滚失败或待核实')
+          await refresh()
+          if (detail?.id === dep.id) {
+            const refreshed = await getDeployment(dep.id)
+            setDetail(refreshed.data)
+          }
         }
       } catch (err) {
         notifyError(message, err, '提交回滚失败')
@@ -1429,6 +1442,7 @@ export default function Instances() {
                   </Button>
                   <Popconfirm
                     title="确认回滚到上一版本？"
+                    okText="确认"
                     onConfirm={() => doRollback(d)}
                     disabled={!rollbackable}
                   >
@@ -1453,6 +1467,7 @@ export default function Instances() {
                   </Button>
                   <Popconfirm
                     title="确认回滚到上一版本？"
+                    okText="确认"
                     onConfirm={() => doRollback(d)}
                     disabled={!rollbackable}
                   >
@@ -2064,6 +2079,7 @@ export default function Instances() {
               </Button>
               <Popconfirm
                 title="确认回滚到上一版本？"
+                okText="确认"
                 onConfirm={() => doRollback(detail)}
                 disabled={!canRollback(detail)}
               >

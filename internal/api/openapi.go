@@ -1992,7 +1992,7 @@ const openAPISpec = `{
       "post": {
         "tags": ["deployments"],
         "summary": "回滚部署实例",
-        "description": "异步把每个目标节点切回其 previous release（release.switch + 重启 + 就绪等待），成功后节点 rolled_back，previous 提升为 current 并清空 previous 字段。没有任何节点记住 previous 版本/目录时同步返回 409；未知 ID 返回 404。立即返回 202 {\"status\":\"rolling_back\"}，客户端轮询 nodes 状态。P1 以实例当前包构造回滚步骤（跨包回滚边界留待 P3）。未配置部署服务时返回 501。",
+        "description": "把每个目标节点切回其 previous release。Agent 路径异步执行 release.switch + 重启 + 就绪等待，立即返回 202 {\"status\":\"rolling_back\"}。SSH 路径同步恢复快照并用旧版探针和运行身份复验；逐节点返回 status 与 error，待核实为 unknown，且不覆写最后确认版本。只有全部节点验证并持久化成功才返回整体 rolled_back。没有任何节点记住 previous 版本/目录时同步返回 409；未知 ID 返回 404。P1 以实例当前包构造回滚步骤（跨包回滚边界留待 P3）。未配置部署服务时返回 501。",
         "operationId": "rollbackDeployment",
         "security": [
           { "sessionCookie": [], "csrfToken": [] }
@@ -5580,7 +5580,7 @@ const openAPISpec = `{
           "previous_version": { "type": "string", "description": "上一版本（回滚目标）；无则为空" },
           "status": {
             "type": "string",
-            "enum": ["pending", "deploying", "running", "stopped", "pushed", "failed", "rolled_back"]
+            "enum": ["pending", "deploying", "running", "stopped", "pushed", "failed", "rolled_back", "unknown"]
           },
           "lifecycle_task_id": { "type": "string", "description": "关联的 Agent 生命周期任务 ID" },
           "lifecycle_action": { "type": "string", "enum": ["start", "stop", "restart", "uninstall"] },

@@ -163,6 +163,59 @@ test('切换详情后忽略上一个实例的迟到 404', async ({ page }) => {
   await expect(notices(page)).not.toContainText('实例不存在或不可见')
 })
 
+test('升级回滚 unknown 在商店、节点详情和实例页显示待核实', async ({ page }) => {
+  const unknownNode = { node_id: 'agent', status: 'unknown', current_version: '1.0.0', previous_version: '0.9.0' }
+  await page.route('**/api/v1/deployments', route => route.fulfill({ json: {
+    deployments: [{ ...deployment, nodes: [unknownNode] }],
+  } }))
+  await page.route(detailURL, route => route.fulfill({ json: { ...deployment, nodes: [unknownNode] } }))
+  await page.route('**/api/v1/nodes/agent/installed-apps', route => route.fulfill({ json: {
+    apps: [{ deployment_id: 'one', instance: deployment.name, status: 'unknown', current_version: '1.0.0' }],
+  } }))
+  await page.route('**/api/v1/catalog**', route => route.fulfill({ json: {
+    catalog: [{
+      package_id: 'app', name: 'demo-one', version: '1.0.0', runtimes: ['compose'], recommended: 'compose',
+      installed_nodes: [{ node_id: 'agent', hostname: 'edge', instance: deployment.name, package_id: 'app', version: '1.0.0', status: 'unknown', updated_at: new Date().toISOString() }],
+    }],
+  } }))
+
+  await page.goto(`${server.baseURL}/instances`)
+  await expect(page.getByText('待核实').first()).toBeVisible()
+  await expect(page.getByText('结果未知')).toHaveCount(0)
+
+  await page.goto(`${server.baseURL}/nodes/agent`)
+  await expect(page.getByText('待核实').first()).toBeVisible()
+
+  await page.goto(`${server.baseURL}/catalog`)
+  await page.getByText('demo-one').first().hover()
+  await expect(page.getByText('待核实').first()).toBeVisible()
+})
+
+test('部分节点回滚失败不显示全部成功', async ({ page }) => {
+  await page.route('**/api/v1/deployments', route => route.fulfill({ json: {
+    deployments: [{
+      ...deployment,
+      nodes: [
+        { node_id: 'n1', status: 'running', current_version: '2.0.0', previous_version: '1.0.0' },
+        { node_id: 'n2', status: 'running', current_version: '2.0.0', previous_version: '1.0.0' },
+      ],
+    }],
+  } }))
+  await page.route('**/deployments/one/rollback', route => route.fulfill({ json: {
+    status: 'partial',
+    results: [
+      { node_id: 'n1', status: 'rolled_back', version: '1.0.0' },
+      { node_id: 'n2', status: 'failed', error: 'probe failed' },
+    ],
+  } }))
+  await page.goto(`${server.baseURL}/instances`)
+  await page.getByRole('row').filter({ hasText: deployment.name }).getByRole('button', { name: /回\s*滚/ }).click()
+  await page.getByRole('button', { name: /确\s*认/ }).click()
+  await expect(notices(page)).not.toContainText('SSH 实例已回滚到上一版本')
+  await expect(notices(page)).not.toContainText('全部成功')
+  await expect(notices(page)).toContainText(/失败|待核实|部分/)
+})
+
 for (const pendingApproval of [true, false]) {
   test(`节点详情单节点卸载${pendingApproval ? '待审批' : '已提交'}不报成功`, async ({ page }) => {
     await page.goto(`${server.baseURL}/nodes/agent`)

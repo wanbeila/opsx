@@ -914,6 +914,120 @@ func (c *Client) RollbackCompose(ctx context.Context, instanceDir string) (strin
 	return redactText(out, c.password), nil
 }
 
+// RollbackAndVerify restores the last healthy compose snapshot, brings the
+// previous release up, then re-checks the old readiness probe and runtime
+// identity. A missing probe falls back to Compose runtime state and any
+// declared container health. Success marks the restored release healthy.
+func (c *Client) RollbackAndVerify(ctx context.Context, instanceDir string, health *HealthCheck) error {
+	if c == nil || c.ssh == nil {
+		return errors.New("sshdeploy: client is not connected")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, err := c.RollbackCompose(ctx, instanceDir); err != nil {
+		return err
+	}
+	if health == nil {
+		loaded, err := c.readRestoredHealth(ctx, instanceDir)
+		if err != nil {
+			return err
+		}
+		health = loaded
+	}
+	if health != nil {
+		if err := c.waitHealth(ctx, health, func(string, string) {}); err != nil {
+			return fmt.Errorf("sshdeploy: rollback health: %w", err)
+		}
+	} else if err := c.verifyRollbackRuntime(ctx, instanceDir); err != nil {
+		return err
+	}
+	if err := c.verifyRollbackIdentity(ctx, instanceDir); err != nil {
+		return err
+	}
+	if health != nil {
+		if err := c.verifyRollbackRuntime(ctx, instanceDir); err != nil {
+			return err
+		}
+	}
+	return c.markHealthyRelease(ctx, instanceDir)
+}
+
+func (c *Client) readRestoredHealth(ctx context.Context, instanceDir string) (*HealthCheck, error) {
+	cmd := fmt.Sprintf(`if [ -f %s ]; then cat %s; fi`,
+		shellQuote(path.Join(instanceDir, ".opsx-health.json")),
+		shellQuote(path.Join(instanceDir, ".opsx-health.json")),
+	)
+	out, err := c.RunPriv(ctx, cmd)
+	if err != nil {
+		return nil, fmt.Errorf("sshdeploy: read restored health probe: %w (%s)", err, strings.TrimSpace(out))
+	}
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var hc HealthCheck
+	if err := json.Unmarshal([]byte(trimmed), &hc); err != nil {
+		return nil, fmt.Errorf("sshdeploy: parse restored health probe: %w", err)
+	}
+	if strings.TrimSpace(hc.Type) == "" {
+		return nil, nil
+	}
+	return &hc, nil
+}
+
+func (c *Client) verifyRollbackRuntime(ctx context.Context, instanceDir string) error {
+	statuses, err := c.ComposeStatus(ctx, instanceDir)
+	if err != nil {
+		return fmt.Errorf("sshdeploy: rollback runtime: %w", err)
+	}
+	if len(statuses) == 0 {
+		return errors.New("sshdeploy: rollback runtime: no compose containers")
+	}
+	for _, st := range statuses {
+		if !strings.EqualFold(strings.TrimSpace(st.State), "running") {
+			return fmt.Errorf("sshdeploy: rollback runtime: container %s state %s", st.Name, st.State)
+		}
+		if strings.Contains(strings.ToLower(st.Status), "unhealthy") {
+			return fmt.Errorf("sshdeploy: rollback runtime: container %s is unhealthy", st.Name)
+		}
+	}
+	return nil
+}
+
+func (c *Client) verifyRollbackIdentity(ctx context.Context, instanceDir string) error {
+	cmd := fmt.Sprintf(
+		`set -e; DIR=%s; if [ ! -f "$DIR/.opsx-images.json" ]; then exit 0; fi; cat "$DIR/.opsx-images.json"`,
+		shellQuote(instanceDir),
+	)
+	out, err := c.RunPriv(ctx, cmd)
+	if err != nil {
+		return fmt.Errorf("sshdeploy: rollback identity: %w (%s)", err, strings.TrimSpace(out))
+	}
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return nil
+	}
+	var records []composeImageRecord
+	if err := json.Unmarshal([]byte(trimmed), &records); err != nil {
+		return fmt.Errorf("sshdeploy: rollback identity: parse image ids: %w", err)
+	}
+	for _, rec := range records {
+		if strings.TrimSpace(rec.ID) == "" || strings.TrimSpace(rec.Image) == "" {
+			continue
+		}
+		inspect := fmt.Sprintf("docker image inspect --format '{{.Id}}' %s", shellQuote(rec.Image))
+		got, ierr := c.RunPriv(ctx, inspect)
+		if ierr != nil {
+			return fmt.Errorf("sshdeploy: rollback identity: inspect %s: %w (%s)", rec.Image, ierr, strings.TrimSpace(got))
+		}
+		if strings.TrimSpace(got) != rec.ID {
+			return fmt.Errorf("sshdeploy: rollback identity: image %s id %s, want %s", rec.Image, strings.TrimSpace(got), rec.ID)
+		}
+	}
+	return nil
+}
+
 // DockerInstallOptions configures online or offline Docker Engine installation
 // over SSH.
 type DockerInstallOptions struct {

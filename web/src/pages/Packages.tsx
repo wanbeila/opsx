@@ -1370,6 +1370,7 @@ export default function Packages() {
               <span>签名者 {detail.package.signer_key_id || '—'}</span>
               <span>创建于 {formatTime(detail.package.created_at)}</span>
             </Space>
+            <Typography.Text type="secondary">升级或回滚结果不明确时，节点状态显示为待核实。</Typography.Text>
             <div>
               <Typography.Text strong>引用</Typography.Text>
               <div style={{ marginTop: 8 }}>

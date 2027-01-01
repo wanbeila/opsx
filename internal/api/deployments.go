@@ -898,6 +898,15 @@ func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store, master 
 			}
 			results := make([]sshRollbackResult, 0, len(sshRollbackTargets))
 			failed := 0
+			unknowns := 0
+			persistUnknown := func(dn store.DeploymentNode, reason string) {
+				keep := dn
+				keep.Status = store.DeploymentNodeStatusUnknown
+				keep.UpdatedAt = time.Now()
+				if uerr := st.UpsertDeploymentNode(ctx, keep); uerr != nil {
+					slog.Error("api: mark ssh rollback unknown", "deployment_id", id, "node_id", dn.NodeID, "reason", reason, "error", uerr)
+				}
+			}
 			for _, tgt := range sshRollbackTargets {
 				res := sshRollbackResult{NodeID: tgt.node.ID}
 				conn, secrets, credStatus, cerr := resolveSSHConnParams(tgt.node, master, req.SSHCredentials[tgt.node.ID])
@@ -907,6 +916,7 @@ func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store, master 
 						return
 					}
 					res.Error = cerr.Error()
+					res.Status = store.DeploymentNodeStatusFailed
 					failed++
 					results = append(results, res)
 					continue
@@ -915,32 +925,78 @@ func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store, master 
 				if releaseDir == "" {
 					releaseDir = path.Join(sshNodeDeployRoot(tgt.node), rec.Name)
 				}
+				snapshotAt := tgt.dn.UpdatedAt
+				confirmed := tgt.dn
+				deploying := tgt.dn
+				deploying.Status = store.DeploymentNodeStatusDeploying
+				deploying.UpdatedAt = time.Now()
+				_ = st.UpsertDeploymentNode(ctx, deploying)
+				if snapped, serr := st.GetDeploymentNode(ctx, id, tgt.node.ID); serr == nil {
+					snapshotAt = snapped.UpdatedAt
+					confirmed.CurrentVersion = snapped.CurrentVersion
+					confirmed.PreviousVersion = snapped.PreviousVersion
+					confirmed.ReleaseDir = snapped.ReleaseDir
+					confirmed.PreviousReleaseDir = snapped.PreviousReleaseDir
+				}
 				dialCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 				client, _, derr := sshDeployDialFn(dialCtx, conn)
 				if derr != nil {
 					cancel()
 					res.Error = scrubSecretsFromMessage(derr.Error(), secrets...)
+					res.Status = store.DeploymentNodeStatusUnknown
+					persistUnknown(confirmed, res.Error)
+					failed++
+					unknowns++
+					results = append(results, res)
+					continue
+				}
+				rerr := client.RollbackAndVerify(dialCtx, releaseDir, nil)
+				_ = client.Close()
+				cancel()
+				if cur, gerr := st.GetDeploymentNode(ctx, id, tgt.node.ID); gerr == nil && cur.UpdatedAt.After(snapshotAt) {
+					res.Error = "忽略过期的回滚结果，节点已有更新的操作"
+					res.Status = cur.Status
 					failed++
 					results = append(results, res)
 					continue
 				}
-				_, rerr := client.RollbackCompose(dialCtx, releaseDir)
-				_ = client.Close()
-				cancel()
 				if rerr != nil {
 					res.Error = scrubSecretsFromMessage(rerr.Error(), secrets...)
+					status := store.DeploymentNodeStatusFailed
+					if errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
+						status = store.DeploymentNodeStatusUnknown
+					}
+					keep := confirmed
+					keep.Status = status
+					keep.UpdatedAt = time.Now()
+					if uerr := st.UpsertDeploymentNode(ctx, keep); uerr != nil {
+						status = store.DeploymentNodeStatusUnknown
+						persistUnknown(confirmed, uerr.Error())
+						unknowns++
+					} else if status == store.DeploymentNodeStatusUnknown {
+						unknowns++
+					}
+					res.Status = status
 					failed++
 					results = append(results, res)
 					continue
 				}
 				now := time.Now()
-				updated := tgt.dn
-				updated.CurrentVersion = tgt.dn.PreviousVersion
+				updated := confirmed
+				updated.CurrentVersion = confirmed.PreviousVersion
 				updated.PreviousVersion = ""
 				updated.PreviousReleaseDir = ""
 				updated.Status = store.DeploymentNodeStatusRolledBack
 				updated.UpdatedAt = now
-				_ = st.UpsertDeploymentNode(ctx, updated)
+				if uerr := st.UpsertDeploymentNode(ctx, updated); uerr != nil {
+					persistUnknown(confirmed, uerr.Error())
+					res.Status = store.DeploymentNodeStatusUnknown
+					res.Error = "回滚已复验，台账写入失败: " + uerr.Error()
+					failed++
+					unknowns++
+					results = append(results, res)
+					continue
+				}
 				res.Version = updated.CurrentVersion
 				res.Status = updated.Status
 				results = append(results, res)
@@ -970,8 +1026,17 @@ func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store, master 
 				}
 			}
 			outcome := "success"
-			if failed > 0 && failed == len(results) {
+			overall := "rolled_back"
+			if failed > 0 {
 				outcome = "failure"
+				if failed < len(results) {
+					outcome = "partial"
+					overall = "partial"
+				} else if unknowns > 0 {
+					overall = "unknown"
+				} else {
+					overall = "failed"
+				}
 			}
 			writeDeploymentCustomAudit(r, st, "deployment.rollback", id, outcome, map[string]any{
 				"deployment_id": id,
@@ -980,7 +1045,7 @@ func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store, master 
 				"total":         len(results),
 				"failed":        failed,
 			})
-			writeJSON(w, http.StatusOK, map[string]any{"status": "rolled_back", "results": results})
+			writeJSON(w, http.StatusOK, map[string]any{"status": overall, "results": results})
 			return
 		}
 
