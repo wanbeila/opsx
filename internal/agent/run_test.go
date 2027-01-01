@@ -19,8 +19,11 @@ import (
 	"io"
 	"log/slog"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +31,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/agent/metrics"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
 	"github.com/suaniao-tech/opsx/internal/enroll"
 	"github.com/suaniao-tech/opsx/internal/identity"
@@ -322,4 +326,64 @@ func TestGracefulStopMarksStopped(t *testing.T) {
 	cancel()
 	requireRunStops(t, done)
 	requireNodeStatus(t, fx.store, fx.nodeID, store.StatusStopped, 3*time.Second)
+}
+
+// countWALSamples reads the agent WAL and counts host versus scrape-target
+// samples. Host batches use target "agent" or an empty target.
+func countWALSamples(t *testing.T, dir string) (hostCount, targetCount int) {
+	t.Helper()
+	r, err := metrics.NewWALReader(dir)
+	require.NoError(t, err)
+	batches, err := r.ReadAll(context.Background(), time.Now(), 2*time.Hour)
+	require.NoError(t, err)
+	for _, b := range batches {
+		if b.Target == "" || b.Target == "agent" {
+			hostCount += len(b.Samples)
+			continue
+		}
+		targetCount += len(b.Samples)
+	}
+	return hostCount, targetCount
+}
+
+// TestRunCollectsWhileDisconnected checks that host collection and scrape
+// keep running after the control plane disappears, buffering both kinds of
+// samples in the WAL until the process itself stops.
+func TestRunCollectsWhileDisconnected(t *testing.T) {
+	fx := newRunFixture(t, nil)
+
+	var hits atomic.Int32
+	metricsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("# TYPE up gauge\nup 1\n"))
+	}))
+	t.Cleanup(metricsSrv.Close)
+
+	require.NoError(t, fx.store.ReplaceScrapeTargets(context.Background(), "dep-1", fx.nodeID, []store.ScrapeTarget{{
+		ID: "dep-1/" + fx.nodeID + "/0", DeploymentID: "dep-1", NodeID: fx.nodeID,
+		Job: "app", Instance: "web", Version: "1.0.0", URL: metricsSrv.URL, IntervalSeconds: 5,
+	}}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := startRun(ctx, fx.runOptions())
+
+	requireNodeStatus(t, fx.store, fx.nodeID, store.StatusOnline, 3*time.Second)
+	require.Eventually(t, func() bool { return hits.Load() > 0 }, 8*time.Second, 50*time.Millisecond,
+		"scrape target was never pulled before the disconnect")
+
+	require.NoError(t, fx.srv.Close())
+
+	walDir := filepath.Join(fx.agentDir, "wal")
+	require.Eventually(t, func() bool {
+		hostCount, targetCount := countWALSamples(t, walDir)
+		return hostCount > 0 && targetCount > 0
+	}, 12*time.Second, 100*time.Millisecond, "disconnected agent stopped collecting host or target samples")
+
+	hostCount, targetCount := countWALSamples(t, walDir)
+	require.Greater(t, hostCount, 0)
+	require.Greater(t, targetCount, 0)
+
+	cancel()
+	requireRunStops(t, done)
 }

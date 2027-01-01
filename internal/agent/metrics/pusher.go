@@ -16,6 +16,7 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -38,7 +39,15 @@ const (
 	// backfillDownsampleAfter is the age beyond which buffered samples
 	// are reduced to one point per minute before replay (D-17).
 	backfillDownsampleAfter = 2 * time.Hour
+
+	// pushTimeout bounds one live or backfill PushMetrics RPC so a
+	// stalled session cannot block the process-level collect loop.
+	pushTimeout = 10 * time.Second
 )
+
+// errNoSession is returned when a batch is collected while no control
+// plane session is attached. The caller writes the batch to the WAL.
+var errNoSession = errors.New("metrics: no control-plane session")
 
 // Pusher collects host metrics every interval and pushes them to the
 // control plane over a PushMetrics stream. A batch whose push fails is
@@ -63,6 +72,8 @@ type Pusher struct {
 
 	mu          sync.Mutex
 	backfilling bool
+	sendCtx     context.Context
+	attachID    uint64
 }
 
 // NewPusher creates a Pusher. interval <= 0 falls back to
@@ -81,6 +92,38 @@ func NewPusher(client agentv1.ControlServiceClient, collector Collector, wal *WA
 		interval:  interval,
 		log:       logger,
 	}
+}
+
+// Attach binds a session sender. The returned detach only clears this
+// attachment: a later Attach keeps the newer session even if an older
+// detach runs afterwards. Live pushes use ctx for cancellation and
+// pushTimeout for each RPC.
+func (p *Pusher) Attach(ctx context.Context, client agentv1.ControlServiceClient) (detach func()) {
+	p.mu.Lock()
+	p.attachID++
+	id := p.attachID
+	p.client = client
+	p.sendCtx = ctx
+	p.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if p.attachID == id {
+				p.client = nil
+				p.sendCtx = nil
+			}
+		})
+	}
+}
+
+// session returns the currently attached client and its send context.
+func (p *Pusher) session() (agentv1.ControlServiceClient, context.Context) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.client, p.sendCtx
 }
 
 // Run collects and pushes one batch every interval until ctx is
@@ -157,7 +200,16 @@ func (p *Pusher) PushTarget(ctx context.Context, b Batch, target string) error {
 // push opens a fresh PushMetrics stream, sends one batch and waits for
 // the server's Ack, which implies the batch was fully processed.
 func (p *Pusher) push(ctx context.Context, b Batch, target string) error {
-	stream, err := p.client.PushMetrics(ctx)
+	client, sendCtx := p.session()
+	if client == nil {
+		return errNoSession
+	}
+	if sendCtx != nil {
+		ctx = sendCtx
+	}
+	ctx, cancel := context.WithTimeout(ctx, pushTimeout)
+	defer cancel()
+	stream, err := client.PushMetrics(ctx)
 	if err != nil {
 		return fmt.Errorf("open stream: %w", err)
 	}
@@ -176,6 +228,9 @@ func (p *Pusher) push(ctx context.Context, b Batch, target string) error {
 // startBackfill launches Backfill in the background. Backfill itself
 // ignores the call while another backfill is already running.
 func (p *Pusher) startBackfill(ctx context.Context) {
+	if _, sendCtx := p.session(); sendCtx != nil {
+		ctx = sendCtx
+	}
 	go func() {
 		if err := p.Backfill(ctx); err != nil && ctx.Err() == nil {
 			p.log.Warn("metrics: backfill failed", "err", err)
@@ -238,8 +293,15 @@ func (p *Pusher) Backfill(ctx context.Context) error {
 // carries the current backlog description for the control plane's
 // backfill scheduling.
 func (p *Pusher) replay(ctx context.Context, batches []Batch) error {
+	client, sendCtx := p.session()
+	if client == nil {
+		return errNoSession
+	}
+	if sendCtx != nil {
+		ctx = sendCtx
+	}
 	ctx = metadata.AppendToOutgoingContext(ctx, backfillMetadataKey, "1")
-	stream, err := p.client.PushMetrics(ctx)
+	stream, err := client.PushMetrics(ctx)
 	if err != nil {
 		return fmt.Errorf("open backfill stream: %w", err)
 	}

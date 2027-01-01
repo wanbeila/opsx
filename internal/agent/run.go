@@ -236,19 +236,44 @@ func Run(ctx context.Context, o Options) error {
 	// process. Module.Execute is not called in this process.
 	r.exec.SetStepRunner(r.dispatchStep)
 
-	// 4. Metrics pipeline: the host collector and the offline WAL are
-	// shared across reconnects. The node ID is the certificate's
-	// common name, assigned by the control plane at join time.
+	// 4. Metrics pipeline: one process-level collector, scraper and WAL
+	// live until Run returns. Sessions only attach a sender. The node ID
+	// is the certificate's common name, assigned by the control plane
+	// at join time.
 	hostname, err := os.Hostname()
 	if err != nil {
 		r.log.Warn("agent: hostname lookup failed", "err", err)
 	}
-	r.collector = metrics.NewHostCollector(r.cert.Leaf.Subject.CommonName, hostname)
+	nodeID := r.cert.Leaf.Subject.CommonName
+	r.collector = metrics.NewHostCollector(nodeID, hostname)
 	r.wal, err = metrics.OpenWAL(o.WALDir, o.WALMaxBytes, o.WALMaxDuration)
 	if err != nil {
 		return fmt.Errorf("agent: open metrics WAL: %w", err)
 	}
 	defer r.wal.Close()
+
+	// One process-level collect, scrape and WAL pipeline lives until
+	// Run returns. Sessions only attach a sender after Hello.
+	r.pusher = metrics.NewPusher(nil, r.collector, r.wal, o.MetricsInterval, r.log)
+	if r.fwd != nil {
+		r.pusher.Forward = func() (string, int64) { return string(pki.RoleRelay), r.fwd.ForwardBytes() }
+	}
+	r.scraper = metrics.NewScraper(nodeID, r.pusher, r.log)
+	collectCtx, collectCancel := context.WithCancel(ctx)
+	var collectWG sync.WaitGroup
+	collectWG.Add(2)
+	go func() {
+		defer collectWG.Done()
+		_ = r.pusher.Run(collectCtx)
+	}()
+	go func() {
+		defer collectWG.Done()
+		_ = r.scraper.Run(collectCtx)
+	}()
+	defer func() {
+		collectCancel()
+		waitGroupTimeout(&collectWG, time.Second)
+	}()
 
 	// 5. Connection loop: try every server in order, back off when all
 	// fail, and reset the attempt counter after each successful connect.
@@ -315,6 +340,8 @@ type runner struct {
 
 	collector metrics.Collector
 	wal       *metrics.WAL
+	pusher    *metrics.Pusher
+	scraper   *metrics.Scraper
 	exec      *task.Executor
 }
 
@@ -634,17 +661,8 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 		grpc.MaxRecvMsgSize(wire.MaxMessageBytes),
 		grpc.MaxSendMsgSize(wire.MaxMessageBytes),
 	)
-	pusher := metrics.NewPusher(control, r.collector, r.wal, r.opts.MetricsInterval, r.log)
-	if r.fwd != nil {
-		pusher.Forward = func() (string, int64) { return string(pki.RoleRelay), r.fwd.ForwardBytes() }
-	}
-	nodeID := ""
-	if r.cert != nil && r.cert.Leaf != nil {
-		nodeID = r.cert.Leaf.Subject.CommonName
-	}
-	scraper := metrics.NewScraper(nodeID, pusher, r.log)
 	agentv1.RegisterAgentServiceServer(agentSrv, &agentService{
-		Service: taskSvc, collector: r.opts.Facts, scraper: scraper,
+		Service: taskSvc, collector: r.opts.Facts, scraper: r.scraper,
 		configPath:  r.opts.ConfigPath,
 		applyRelays: r.setRelays,
 		policy:      r.opts.Policy,
@@ -659,6 +677,29 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 		}
 		return err
 	}
+
+	// Attach a session sender after Hello. Live pushes use this
+	// cancellable context; collection and scrape keep running. A
+	// failed or offline send lands in the process WAL. Replay starts
+	// in the background after the live stream is attached, and only
+	// one backfill runs at a time.
+	pushCtx, pushCancel := context.WithCancel(ctx)
+	detach := r.pusher.Attach(pushCtx, control)
+	var pushWG sync.WaitGroup
+	if r.wal.TotalBytes() > 0 {
+		pushWG.Add(1)
+		go func() {
+			defer pushWG.Done()
+			if err := r.pusher.Backfill(pushCtx); err != nil && pushCtx.Err() == nil {
+				r.log.Warn("agent: metrics backfill failed", "err", err)
+			}
+		}()
+	}
+	defer func() {
+		pushCancel()
+		detach()
+		waitGroupTimeout(&pushWG, time.Second)
+	}()
 
 	// Re-report task events persisted while disconnected (and fail any
 	// running tasks left over from a previous process). The scan is
@@ -684,35 +725,6 @@ func (r *runner) serve(ctx context.Context, sess *yamux.Session) error {
 		}
 		return err
 	}
-
-	// Metrics: push live batches every MetricsInterval and replay any
-	// WAL backlog left by an outage (or a previous run) over a separate
-	// rate-limited stream. The scraper uses the same pusher, so a failed
-	// scrape push lands in the same WAL. Both stop when this session ends.
-	pushCtx, pushCancel := context.WithCancel(ctx)
-	var pushWG sync.WaitGroup
-	pushWG.Add(2)
-	go func() {
-		defer pushWG.Done()
-		_ = pusher.Run(pushCtx)
-	}()
-	go func() {
-		defer pushWG.Done()
-		_ = scraper.Run(pushCtx)
-	}()
-	if r.wal.TotalBytes() > 0 {
-		pushWG.Add(1)
-		go func() {
-			defer pushWG.Done()
-			if err := pusher.Backfill(pushCtx); err != nil && pushCtx.Err() == nil {
-				r.log.Warn("agent: metrics backfill failed", "err", err)
-			}
-		}()
-	}
-	defer func() {
-		pushCancel()
-		waitGroupTimeout(&pushWG, time.Second)
-	}()
 
 	monCtx, monCancel := context.WithCancel(ctx)
 	defer monCancel()

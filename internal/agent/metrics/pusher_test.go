@@ -335,3 +335,41 @@ func TestPusherWALKeepsTarget(t *testing.T) {
 	require.NotEmpty(t, batches)
 	require.Equal(t, "mysql", batches[0].Target)
 }
+
+// TestPusherStaleDetach attaches two sessions in turn and checks that
+// tearing down the first session cannot detach the second. After the
+// live session is detached, collection continues into the WAL.
+func TestPusherStaleDetach(t *testing.T) {
+	now := time.Now().Truncate(time.Millisecond)
+	client1 := &mockControlClient{}
+	client2 := &mockControlClient{}
+	p, wal, _ := newTestPusher(t, client1, fixedCollector{batch: pusherTestBatch(now)})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := runPusher(ctx, p)
+
+	detach1 := p.Attach(ctx, client1)
+	require.Eventually(t, func() bool {
+		return len(client1.received()) >= 1
+	}, 3*time.Second, 5*time.Millisecond, "first session did not receive live samples")
+
+	detach2 := p.Attach(ctx, client2)
+	require.Eventually(t, func() bool {
+		return len(client2.received()) >= 1
+	}, 3*time.Second, 5*time.Millisecond, "second session did not receive live samples")
+
+	beforeStale := len(client2.received())
+	detach1()
+	require.Eventually(t, func() bool {
+		return len(client2.received()) > beforeStale
+	}, 3*time.Second, 5*time.Millisecond, "stale detach removed the live session")
+
+	afterLive := len(client2.received())
+	detach2()
+	require.Eventually(t, func() bool {
+		return wal.TotalBytes() > 0
+	}, 3*time.Second, 5*time.Millisecond, "offline pusher did not buffer samples in the WAL")
+	require.Equal(t, afterLive, len(client2.received()), "detached session kept receiving samples")
+
+	stopPusher(t, cancel, done)
+}

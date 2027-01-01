@@ -105,14 +105,23 @@ func (s *Scraper) ScrapeCurrent(ctx context.Context) error {
 			s.log.Warn("metrics: scrape failed", "target", t.GetId(), "url", t.GetUrl(), "err", err)
 			continue
 		}
-		if s.pusher == nil || len(batch.Samples) == 0 {
-			continue
-		}
-		if err := s.pusher.PushTarget(ctx, batch, t.GetId()); err != nil && ctx.Err() == nil {
-			s.log.Warn("metrics: scrape push failed", "target", t.GetId(), "err", err)
-		}
+		s.pushBatch(ctx, batch, t.GetId())
 	}
 	return nil
+}
+
+// pushBatch sends one scrape result through the shared pusher. Session
+// disconnects no longer cancel this loop; a failed or offline send is
+// written to the WAL by PushTarget.
+func (s *Scraper) pushBatch(ctx context.Context, batch Batch, target string) {
+	if s.pusher == nil || len(batch.Samples) == 0 {
+		return
+	}
+	pushCtx, cancel := context.WithTimeout(ctx, scrapeTimeout)
+	defer cancel()
+	if err := s.pusher.PushTarget(pushCtx, batch, target); err != nil && ctx.Err() == nil {
+		s.log.Warn("metrics: scrape push failed", "target", target, "err", err)
+	}
 }
 
 // Run scrapes each target on its own interval until ctx is cancelled.
@@ -141,12 +150,7 @@ func (s *Scraper) Run(ctx context.Context) error {
 					}
 					continue
 				}
-				if s.pusher == nil || len(batch.Samples) == 0 {
-					continue
-				}
-				if err := s.pusher.PushTarget(ctx, batch, t.GetId()); err != nil && ctx.Err() == nil {
-					s.log.Warn("metrics: scrape push failed", "target", t.GetId(), "err", err)
-				}
+				s.pushBatch(ctx, batch, t.GetId())
 			}
 			for id := range next {
 				if !seen[id] {

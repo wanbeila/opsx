@@ -23,18 +23,28 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/require"
 
+	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/agent"
+	"github.com/suaniao-tech/opsx/internal/agent/metrics"
 	"github.com/suaniao-tech/opsx/internal/cli"
+	"github.com/suaniao-tech/opsx/internal/enroll"
+	"github.com/suaniao-tech/opsx/internal/server"
+	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/tsdb"
+	"github.com/suaniao-tech/opsx/internal/wire"
 )
 
 // queryEnvelope mirrors the Prometheus-compatible JSON printed by
@@ -291,4 +301,242 @@ func TestQueryCommandOffline(t *testing.T) {
 	err = runServerCLI(t, io.Discard, "server",
 		"--data-dir", t.TempDir(), "--advertise", "127.0.0.1", "--tsdb-retention", "bogus")
 	require.ErrorContains(t, err, "--tsdb-retention")
+}
+
+func countWALSamples(t *testing.T, dir string) (hostCount, targetCount int) {
+	t.Helper()
+	r, err := metrics.NewWALReader(dir)
+	require.NoError(t, err)
+	batches, err := r.ReadAll(context.Background(), time.Now(), 2*time.Hour)
+	require.NoError(t, err)
+	for _, b := range batches {
+		if b.Target == "" || b.Target == "agent" {
+			hostCount += len(b.Samples)
+			continue
+		}
+		targetCount += len(b.Samples)
+	}
+	return hostCount, targetCount
+}
+
+func rangeSampleTimes(t *testing.T, dataDir, expr string, start, end time.Time) []time.Time {
+	t.Helper()
+	env, err := runQuery(t, dataDir,
+		"--range", expr,
+		"--start", start.UTC().Format(time.RFC3339),
+		"--end", end.UTC().Format(time.RFC3339),
+		"--step", "1s",
+	)
+	if err != nil || env.Status != "success" {
+		return nil
+	}
+	var out []time.Time
+	for _, s := range env.Data.Result {
+		for _, p := range s.Values {
+			sec, ok := p[0].(float64)
+			if !ok {
+				continue
+			}
+			out = append(out, time.Unix(int64(sec), 0).UTC())
+		}
+	}
+	return out
+}
+
+func countTimesInWindow(times []time.Time, start, end time.Time) int {
+	n := 0
+	for _, ts := range times {
+		if !ts.Before(start) && !ts.After(end) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestMetricsReconnectTimeline disconnects the agent three times, checks
+// that host and target samples continue in the WAL, that original
+// timestamps cover the outage after replay, that the node identity stays
+// unique, and that an explicit empty target set stops scrape while host
+// collection continues.
+func TestMetricsReconnectTimeline(t *testing.T) {
+	t.Setenv("OPSX_MASTER_KEY", "")
+	ctx := context.Background()
+
+	dataDir := t.TempDir()
+	agentDir := t.TempDir()
+	srv, err := server.New(ctx, server.Options{
+		DataDir:       dataDir,
+		Listen:        "127.0.0.1:0",
+		Advertise:     []string{"127.0.0.1"},
+		MasterKeyFile: filepath.Join(dataDir, "master.key"),
+		Timing:        wire.Timing{Interval: 100 * time.Millisecond},
+		DenySweep:     200 * time.Millisecond,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	require.NoError(t, err)
+	require.NoError(t, srv.Start())
+	t.Cleanup(func() { _ = srv.Close() })
+
+	st, err := store.Open(ctx, filepath.Join(dataDir, "opsx.db"), "")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+
+	token, err := (&enroll.Service{Store: st}).CreateToken(ctx, "default", 0)
+	require.NoError(t, err)
+
+	configPath := filepath.Join(agentDir, "agent.yaml")
+	var joinOut bytes.Buffer
+	joinCmd := cli.NewAgentCommand()
+	joinCmd.SetArgs([]string{"join",
+		"--server", "https://" + srv.Addr(),
+		"--token", token,
+		"--ca-pin", srv.CAFingerprint(),
+		"--config", configPath,
+		"--pki-dir", filepath.Join(agentDir, "pki"),
+	})
+	joinCmd.SetOut(&joinOut)
+	joinCmd.SetErr(io.Discard)
+	require.NoError(t, joinCmd.Execute())
+	nodeID := parseNodeID(t, joinOut.String())
+	require.NotEmpty(t, nodeID)
+
+	var hits atomic.Int32
+	metricsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("# TYPE reconnect_up gauge\nreconnect_up 1\n"))
+	}))
+	t.Cleanup(metricsSrv.Close)
+
+	targetID := "dep-reconnect/" + nodeID + "/0"
+	require.NoError(t, st.ReplaceScrapeTargets(ctx, "dep-reconnect", nodeID, []store.ScrapeTarget{{
+		ID: targetID, DeploymentID: "dep-reconnect", NodeID: nodeID,
+		Job: "app", Instance: "web", Version: "1.0.0", URL: metricsSrv.URL, IntervalSeconds: 5,
+	}}))
+
+	proxy := newTaskCutProxy(t, srv.Addr())
+	cfg, err := agent.LoadConfig(configPath)
+	require.NoError(t, err)
+	cfg.Servers = []string{"https://" + proxy.addr()}
+	cfg.StateDir = agentDir
+	cfg.PolicyFile = filepath.Join(agentDir, "policy.yaml")
+	require.NoError(t, agent.SaveConfig(configPath, cfg))
+	policy, err := agent.LoadPolicy(cfg.PolicyFile)
+	require.NoError(t, err)
+	require.Equal(t, agent.ModeMonitor, policy.Mode)
+
+	agentCtx, agentCancel := context.WithCancel(context.Background())
+	agentLog := &syncBuffer{}
+	agentDone := make(chan error, 1)
+	opts := startLocalExec(t, agentCtx, agent.Options{
+		Config:          cfg,
+		ConfigPath:      configPath,
+		Policy:          policy,
+		Timing:          wire.Timing{Interval: 100 * time.Millisecond},
+		MetricsInterval: time.Second,
+		WALDir:          filepath.Join(agentDir, "wal"),
+		Logger:          slog.New(slog.NewTextHandler(agentLog, nil)),
+	})
+	go func() { agentDone <- agent.Run(agentCtx, opts) }()
+	t.Cleanup(func() {
+		agentCancel()
+		select {
+		case err := <-agentDone:
+			require.NoError(t, err, "agent run: %s", agentLog.String())
+		case <-time.After(5 * time.Second):
+			t.Error("agent run did not return within 5s of cancellation")
+		}
+	})
+
+	require.Eventually(t, func() bool {
+		n, err := st.GetNode(ctx, nodeID)
+		return err == nil && n.Status == store.StatusOnline
+	}, 5*time.Second, 100*time.Millisecond, "node never became online")
+	require.Eventually(t, func() bool { return hits.Load() > 0 }, 10*time.Second, 50*time.Millisecond,
+		"scrape target was never pulled")
+
+	hostExpr := fmt.Sprintf(`cpu_usage_idle{node_id=%q}`, nodeID)
+	targetExpr := fmt.Sprintf(`reconnect_up{node_id=%q,target=%q}`, nodeID, targetID)
+	require.Eventually(t, func() bool {
+		env, err := runQuery(t, dataDir, "--instant", hostExpr)
+		return err == nil && env.Status == "success" && len(env.Data.Result) > 0
+	}, 15*time.Second, 200*time.Millisecond, "host samples never arrived")
+	require.Eventually(t, func() bool {
+		env, err := runQuery(t, dataDir, "--instant", targetExpr)
+		return err == nil && env.Status == "success" && len(env.Data.Result) > 0
+	}, 15*time.Second, 200*time.Millisecond, "target samples never arrived")
+
+	walDir := filepath.Join(agentDir, "wal")
+	for i := 0; i < 3; i++ {
+		proxy.cut()
+		require.Eventually(t, func() bool {
+			n, err := st.GetNode(ctx, nodeID)
+			return err == nil && n.Status == store.StatusOffline
+		}, 5*time.Second, 100*time.Millisecond, "node never went offline after cut %d", i+1)
+
+		gapStart := time.Now().UTC().Add(-time.Second)
+		require.Eventually(t, func() bool {
+			hostCount, targetCount := countWALSamples(t, walDir)
+			return hostCount > 0 && targetCount > 0
+		}, 12*time.Second, 100*time.Millisecond, "disconnect %d produced no host or target WAL samples", i+1)
+		hostCount, targetCount := countWALSamples(t, walDir)
+		require.Greater(t, hostCount, 0)
+		require.Greater(t, targetCount, 0)
+		gapEnd := time.Now().UTC().Add(time.Second)
+
+		proxy.resume()
+		require.Eventually(t, func() bool {
+			n, err := st.GetNode(ctx, nodeID)
+			return err == nil && n.Status == store.StatusOnline
+		}, 8*time.Second, 100*time.Millisecond, "node never came back online after cut %d", i+1)
+
+		require.Eventually(t, func() bool {
+			hostTimes := rangeSampleTimes(t, dataDir, hostExpr, gapStart.Add(-2*time.Second), time.Now().UTC().Add(2*time.Second))
+			targetTimes := rangeSampleTimes(t, dataDir, targetExpr, gapStart.Add(-2*time.Second), time.Now().UTC().Add(2*time.Second))
+			return countTimesInWindow(hostTimes, gapStart, gapEnd) > 0 && countTimesInWindow(targetTimes, gapStart, gapEnd) > 0
+		}, 20*time.Second, 300*time.Millisecond, "replayed samples did not cover disconnect window %d", i+1)
+	}
+
+	nodes, err := listNodes(t, dataDir)
+	require.NoError(t, err)
+	nodeCount := 0
+	for _, n := range nodes {
+		if n.ID == nodeID {
+			nodeCount++
+		}
+	}
+	require.Equal(t, 1, nodeCount)
+
+	var sessAgent agentv1.AgentServiceClient
+	require.Eventually(t, func() bool {
+		sess, ok := srv.Session(nodeID)
+		if !ok {
+			return false
+		}
+		sessAgent = sess.AgentClient()
+		return sessAgent != nil
+	}, 3*time.Second, 50*time.Millisecond)
+	rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_, err = sessAgent.ReloadScrapeTargets(rpcCtx, &agentv1.ScrapeTargets{})
+	rpcCancel()
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		before := hits.Load()
+		time.Sleep(200 * time.Millisecond)
+		return hits.Load() == before
+	}, 6*time.Second, 200*time.Millisecond, "in-flight scrape did not settle after empty target set")
+	hitsAfterClear := hits.Load()
+	hostBefore, err := runQuery(t, dataDir, "--instant", hostExpr)
+	require.NoError(t, err)
+	require.NotEmpty(t, hostBefore.Data.Result)
+	clearedAt := time.Now()
+	require.Eventually(t, func() bool {
+		if time.Since(clearedAt) < 6*time.Second {
+			return false
+		}
+		hostAfter, err := runQuery(t, dataDir, "--instant", hostExpr)
+		return err == nil && len(hostAfter.Data.Result) > 0 &&
+			hostAfter.Data.Result[0].Value[0] != hostBefore.Data.Result[0].Value[0]
+	}, 10*time.Second, 200*time.Millisecond, "host collection must continue after the empty target set")
+	require.Equal(t, hitsAfterClear, hits.Load(), "empty target set must stop scrape")
 }
