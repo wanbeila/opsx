@@ -234,6 +234,16 @@ func firingAlert(t *testing.T, st *store.Store, ruleID string) store.Alert {
 	return rows[0]
 }
 
+func maxDeliveryAttempt(t *testing.T, st *store.Store, fingerprint, kind, channelID string) int {
+	t.Helper()
+	var n int
+	err := st.DB().QueryRowContext(context.Background(),
+		`SELECT COALESCE(MAX(attempts), 0) FROM alert_deliveries WHERE fingerprint = ? AND kind = ? AND channel_id = ?`,
+		fingerprint, kind, channelID).Scan(&n)
+	require.NoError(t, err)
+	return n
+}
+
 func deliveryAttempts(t *testing.T, st *store.Store, fingerprint, kind string) []int {
 	t.Helper()
 	rows, err := st.DB().QueryContext(context.Background(),
@@ -263,6 +273,78 @@ func assertDeliveriesOmitSecrets(t *testing.T, st *store.Store) {
 		require.NotContains(t, last, "http://")
 	}
 	require.NoError(t, rows.Err())
+}
+
+func TestFourHourReminderUnfinishedRound(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2027, 1, 1, 8, 0, 0, 0, time.UTC)
+
+	var okHits, stuckHits atomic.Int32
+	var okFail, stuckFail atomic.Bool
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		okHits.Add(1)
+		if okFail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(okSrv.Close)
+	stuckSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stuckHits.Add(1)
+		if stuckFail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(stuckSrv.Close)
+	stuckFail.Store(true)
+
+	st := openAlertStore(t)
+	putNode(t, st, "n1", store.StatusOffline)
+	require.NoError(t, st.CreateAlertChannel(ctx, store.AlertChannel{
+		ID: "ok", Kind: "webhook", Name: "ok",
+		Config: `{"url":"` + okSrv.URL + `"}`,
+	}))
+	require.NoError(t, st.CreateAlertChannel(ctx, store.AlertChannel{
+		ID: "stuck", Kind: "webhook", Name: "stuck",
+		Config: `{"url":"` + stuckSrv.URL + `"}`,
+	}))
+
+	ev := NewEvaluator(st, nil, NewNotifier(st), nil)
+	require.NoError(t, ev.RunOnce(ctx, t0))
+	alert := firingAlert(t, st, "agent_offline")
+	require.False(t, alert.NotifiedAt.IsZero())
+	require.Equal(t, t0.UnixMilli(), alert.NotifiedAt.UnixMilli())
+	require.Equal(t, int32(1), okHits.Load())
+	require.Equal(t, int32(1), stuckHits.Load())
+	require.ElementsMatch(t, []int{1, 1}, deliveryAttempts(t, st, alert.Fingerprint, "firing"))
+
+	require.NoError(t, ev.RunOnce(ctx, t0.Add(time.Hour)))
+	require.Equal(t, int32(1), okHits.Load(), "successful channel must wait for the 4-hour reminder")
+	require.Equal(t, t0.UnixMilli(), firingAlert(t, st, "agent_offline").NotifiedAt.UnixMilli())
+	stuckBeforeReminder := stuckHits.Load()
+	require.Less(t, maxDeliveryAttempt(t, st, alert.Fingerprint, "firing", "stuck"), 3,
+		"stuck channel must still be unfinished before the reminder")
+
+	okFail.Store(true)
+	stuckFail.Store(true)
+	reminderAt := t0.Add(4 * time.Hour)
+	require.NoError(t, ev.RunOnce(ctx, reminderAt))
+	require.Equal(t, int32(2), okHits.Load(), "unfinished previous round must not skip the 4-hour reminder")
+	require.Equal(t, stuckBeforeReminder+1, stuckHits.Load(), "reminder round must send unfinished channels again")
+	require.Equal(t, t0.UnixMilli(), firingAlert(t, st, "agent_offline").NotifiedAt.UnixMilli(),
+		"NotifiedAt must stay put when the reminder round did not succeed")
+
+	okFail.Store(false)
+	stuckFail.Store(false)
+	retryAt := reminderAt.Add(30 * time.Second)
+	require.NoError(t, ev.RunOnce(ctx, retryAt))
+	require.GreaterOrEqual(t, okHits.Load(), int32(3), "failed reminder must retry and actually send")
+	got := firingAlert(t, st, "agent_offline")
+	require.Equal(t, retryAt.UnixMilli(), got.NotifiedAt.UnixMilli(),
+		"NotifiedAt moves only after the reminder round actually sends")
 }
 
 func TestEmailRespectsContext(t *testing.T) {

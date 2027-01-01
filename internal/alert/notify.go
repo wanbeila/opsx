@@ -115,28 +115,46 @@ func (n *Dispatcher) deliver(ctx context.Context, alert store.Alert, now time.Ti
 	if len(channels) == 0 {
 		return ErrNoChannel
 	}
-	round, err := n.eventRound(ctx, alert, kind, now)
+	round, opened, err := n.eventRound(ctx, alert, kind, now)
 	if err != nil {
 		return err
 	}
+	if opened {
+		if err := n.store.CancelPendingAlertDeliveries(ctx, alert.Fingerprint, kind, alert.StartsAt); err != nil {
+			return err
+		}
+	}
 	eventID := deliveryEventID(alert, kind, round)
-	var succeeded bool
+	var sent, delivered bool
 	var first error
 	for _, ch := range channels {
-		ok, sendErr := n.deliverChannel(ctx, ch, alert, eventID, kind, round, now, retryOnly)
+		ok, didSend, sendErr := n.deliverChannel(ctx, ch, alert, eventID, kind, round, now, retryOnly)
 		if ok {
-			succeeded = true
+			delivered = true
+		}
+		if didSend {
+			sent = true
 		}
 		if sendErr != nil && first == nil {
 			first = sendErr
 		}
 	}
-	if succeeded {
-		if kind == deliveryFiring && alert.Fingerprint != "" {
+	mustSend := kind == deliveryFiring && (opened || firingReminderDue(alert, now))
+	if sent {
+		if kind == deliveryFiring && alert.Fingerprint != "" && (alert.NotifiedAt.IsZero() || mustSend) {
 			if err := n.store.MarkAlertNotified(ctx, alert.Fingerprint, now); err != nil {
 				return err
 			}
 		}
+		return nil
+	}
+	if mustSend {
+		if first != nil {
+			return first
+		}
+		return ErrUndelivered
+	}
+	if delivered {
 		return nil
 	}
 	if first != nil {
@@ -187,14 +205,13 @@ func (n *Dispatcher) firedChannels(ctx context.Context, alert store.Alert) (map[
 	return out, nil
 }
 
-func (n *Dispatcher) eventRound(ctx context.Context, alert store.Alert, kind string, now time.Time) (int, error) {
+func (n *Dispatcher) eventRound(ctx context.Context, alert store.Alert, kind string, now time.Time) (int, bool, error) {
 	rows, err := n.store.ListAlertDeliveries(ctx, alert.Fingerprint, kind)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	round := 0
 	var roundStart time.Time
-	complete := true
 	seen := false
 	for _, rec := range rows {
 		if !rec.StartsAt.Equal(alert.StartsAt) {
@@ -203,7 +220,6 @@ func (n *Dispatcher) eventRound(ctx context.Context, alert store.Alert, kind str
 		if rec.Round > round {
 			round = rec.Round
 			roundStart = time.Time{}
-			complete = true
 			seen = false
 		}
 		if rec.Round != round {
@@ -213,45 +229,54 @@ func (n *Dispatcher) eventRound(ctx context.Context, alert store.Alert, kind str
 		if roundStart.IsZero() || rec.UpdatedAt.Before(roundStart) {
 			roundStart = rec.UpdatedAt
 		}
-		if rec.SucceededAt.IsZero() && rec.Attempts < notifyMaxAttempts {
-			complete = false
-		}
 	}
 	if !seen {
-		return 0, nil
+		return 0, false, nil
 	}
-	if complete && kind == deliveryFiring && !roundStart.IsZero() && !now.Before(roundStart.Add(notifyRepeat)) {
-		return round + 1, nil
+	if kind == deliveryFiring && firingRoundDue(alert, roundStart, now) {
+		return round + 1, true, nil
 	}
-	if complete && kind == deliveryFiring && !alert.NotifiedAt.IsZero() && !now.Before(alert.NotifiedAt.Add(notifyRepeat)) {
-		return round + 1, nil
-	}
-	return round, nil
+	return round, false, nil
 }
 
-func (n *Dispatcher) deliverChannel(ctx context.Context, ch store.AlertChannel, alert store.Alert, eventID, kind string, round int, now time.Time, retryOnly bool) (bool, error) {
+func firingReminderDue(alert store.Alert, now time.Time) bool {
+	return !alert.NotifiedAt.IsZero() && !now.Before(alert.NotifiedAt.Add(notifyRepeat))
+}
+
+func firingRoundDue(alert store.Alert, roundStart, now time.Time) bool {
+	if !roundStart.IsZero() && !now.Before(roundStart.Add(notifyRepeat)) {
+		return true
+	}
+	if !firingReminderDue(alert, now) {
+		return false
+	}
+	// Stay on a round that already started for this reminder window.
+	return roundStart.IsZero() || roundStart.Before(alert.NotifiedAt.Add(notifyRepeat))
+}
+
+func (n *Dispatcher) deliverChannel(ctx context.Context, ch store.AlertChannel, alert store.Alert, eventID, kind string, round int, now time.Time, retryOnly bool) (bool, bool, error) {
 	rec, err := n.store.GetAlertDelivery(ctx, eventID, ch.ID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return false, err
+		return false, false, err
 	}
 	if err == nil {
 		if !rec.SucceededAt.IsZero() {
-			return true, nil
+			return true, false, nil
 		}
 		if rec.Attempts >= notifyMaxAttempts {
-			return false, nil
+			return false, false, nil
 		}
 		if rec.Attempts > 0 && !retryOnly {
-			return false, nil
+			return false, false, nil
 		}
 		if rec.Attempts > 0 && now.Before(rec.NextAt) {
-			return false, nil
+			return false, false, nil
 		}
 		if retryOnly && rec.Attempts == 0 {
-			return false, nil
+			return false, false, nil
 		}
 	} else if retryOnly {
-		return false, nil
+		return false, false, nil
 	}
 	sendErr := n.sendOne(ctx, ch, alert, eventID)
 	attempts := rec.Attempts + 1
@@ -263,16 +288,16 @@ func (n *Dispatcher) deliverChannel(ctx context.Context, ch store.AlertChannel, 
 		next.LastError = redactNotifyError(sendErr)
 		next.NextAt = nextRetryAt(attempts, now)
 		if err := n.store.UpsertAlertDelivery(ctx, next); err != nil {
-			return false, err
+			return false, false, err
 		}
-		return false, sendErr
+		return false, false, sendErr
 	}
 	next.SucceededAt = now
 	next.LastError = ""
 	if err := n.store.UpsertAlertDelivery(ctx, next); err != nil {
-		return false, err
+		return false, false, err
 	}
-	return true, nil
+	return true, true, nil
 }
 
 func (n *Dispatcher) retryOne(ctx context.Context, rec store.AlertDelivery, now time.Time) error {
@@ -305,8 +330,8 @@ func (n *Dispatcher) retryOne(ctx context.Context, rec store.AlertDelivery, now 
 	if err != nil {
 		return err
 	}
-	ok, _ := n.deliverChannel(ctx, ch, alert, rec.EventID, rec.Kind, rec.Round, now, true)
-	if ok && rec.Kind == deliveryFiring && alert.NotifiedAt.IsZero() {
+	_, sent, _ := n.deliverChannel(ctx, ch, alert, rec.EventID, rec.Kind, rec.Round, now, true)
+	if sent && rec.Kind == deliveryFiring && (alert.NotifiedAt.IsZero() || firingReminderDue(alert, now)) {
 		return n.store.MarkAlertNotified(ctx, alert.Fingerprint, now)
 	}
 	return nil

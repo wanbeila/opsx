@@ -562,7 +562,21 @@ func (e *Evaluator) fire(ctx context.Context, ruleID, fp string, lbls, ann map[s
 		if err := e.notifier.Notify(ctx, alert); err != nil {
 			return
 		}
-		alert.NotifiedAt = now
+		stored, err := e.store.GetAlertByFingerprint(ctx, fp)
+		if err != nil {
+			e.log.Warn("alert: load notified", "rule", ruleID, "err", err)
+			return
+		}
+		switch {
+		case stored.NotifiedAt.IsZero():
+			// Generic notifiers report success without writing NotifiedAt.
+			alert.NotifiedAt = now
+		case alert.NotifiedAt.IsZero() || stored.NotifiedAt.After(alert.NotifiedAt):
+			alert.NotifiedAt = stored.NotifiedAt
+		default:
+			// Notify returned nil without a new send; keep the previous window.
+			return
+		}
 		if err := e.store.PutAlert(ctx, alert); err != nil {
 			e.log.Warn("alert: store notified", "rule", ruleID, "err", err)
 		}
