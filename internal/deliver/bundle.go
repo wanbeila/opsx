@@ -922,12 +922,12 @@ source_release_env() {
 
 activate_release() {
   local rel="$1"
-  source_release_env "${rel}"
-  copy_managed_shared "${rel}"
-  write_runtime_compose "${rel}"
-  load_images "${rel}"
+  source_release_env "${rel}" || return 1
+  copy_managed_shared "${rel}" || return 1
+  write_runtime_compose "${rel}" || return 1
+  load_images "${rel}" || return 1
   echo "==> Starting containers / 启动容器服务..."
-  compose_up
+  compose_up || return 1
 }
 
 write_active_json() {
@@ -1111,7 +1111,30 @@ fi
 stage_release "${SCRIPT_DIR}" "${RELEASE_DIR}"
 verify_checksums "${RELEASE_DIR}"
 verify_listed_images "${RELEASE_DIR}"
-activate_release "${RELEASE_DIR}"
+
+fail_upgrade() {
+  local reason="$1"
+  echo "ERROR: ${reason}" >&2
+  if [ "${ROLLBACK_BOUNDARY}" = "1" ] || [ "${ROLLBACK_POLICY}" = "restore_required" ]; then
+    echo "ERROR: rollback policy requires manual restore; previous release ${PREVIOUS_ID} was kept and active.json was not updated." >&2
+    exit 1
+  fi
+  if [ "${ROLLBACK_POLICY}" = "none" ]; then
+    echo "ERROR: rollback policy is none; fix the candidate and continue. Previous release ${PREVIOUS_ID} was kept." >&2
+    exit 1
+  fi
+  echo "==> switch policy: restoring previous healthy release ${PREVIOUS_ID}"
+  if ! restore_previous_release "${PREVIOUS_ID}"; then
+    echo "ERROR: automatic rollback failed; previous recovery material was kept." >&2
+    exit 1
+  fi
+  echo "ERROR: upgrade failed and previous release ${PREVIOUS_ID} was restored." >&2
+  exit 1
+}
+
+if ! activate_release "${RELEASE_DIR}"; then
+  fail_upgrade "upgrade activation failed for ${PACKAGE_ID}."
+fi
 if check_health; then
   write_active_json "${RELEASE_DIR}" "${PACKAGE_VERSION}" "${PACKAGE_ID}"
   printf '%%s\n' "${RELEASE_ID}" > "${INSTANCE_DIR}/.opsx/current"
@@ -1120,23 +1143,7 @@ if check_health; then
   echo "    Rollback if needed: ./rollback.sh"
   exit 0
 fi
-
-echo "ERROR: upgrade health verification failed for ${PACKAGE_ID}." >&2
-if [ "${ROLLBACK_BOUNDARY}" = "1" ] || [ "${ROLLBACK_POLICY}" = "restore_required" ]; then
-  echo "ERROR: rollback policy requires manual restore; previous release ${PREVIOUS_ID} was kept and active.json was not updated." >&2
-  exit 1
-fi
-if [ "${ROLLBACK_POLICY}" = "none" ]; then
-  echo "ERROR: rollback policy is none; fix the candidate and continue. Previous release ${PREVIOUS_ID} was kept." >&2
-  exit 1
-fi
-echo "==> switch policy: restoring previous healthy release ${PREVIOUS_ID}"
-if ! restore_previous_release "${PREVIOUS_ID}"; then
-  echo "ERROR: automatic rollback failed; previous recovery material was kept." >&2
-  exit 1
-fi
-echo "ERROR: upgrade failed and previous release ${PREVIOUS_ID} was restored." >&2
-exit 1
+fail_upgrade "upgrade health verification failed for ${PACKAGE_ID}."
 `, shellQuote(opts.Instance), shellQuote(opts.PackageID), shellQuote(opts.Version), shellQuote(opts.ReleaseID), shellQuote(opts.Arch), shellQuote(opts.ComposeFile), shellQuote(opts.Rollback), renderBashArray("IMAGE_TARS", opts.ImageTars), renderBashArray("SERVICE_IMAGES", flattenServiceImages(opts.ServiceImages)), commonScriptHelpers, renderHealthCheckFunc(opts.Probe))
 }
 

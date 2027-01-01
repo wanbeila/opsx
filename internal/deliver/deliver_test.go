@@ -1059,6 +1059,14 @@ case "${cmd}" in
       echo "fake docker: load failed" >&2
       exit 1
     fi
+    if [ "${FAKE_DOCKER_FAIL_LOAD_ONCE:-0}" = "1" ]; then
+      once="${log}.loadfail"
+      if [ ! -f "${once}" ]; then
+        : > "${once}"
+        echo "fake docker: load failed" >&2
+        exit 1
+      fi
+    fi
     exit 0
     ;;
   image)
@@ -1110,6 +1118,14 @@ case "${cmd}" in
           echo "fake docker: up failed" >&2
           exit 1
         fi
+        if [ "${FAKE_DOCKER_FAIL_UP_ONCE:-0}" = "1" ]; then
+          once="${log}.upfail"
+          if [ ! -f "${once}" ]; then
+            : > "${once}"
+            echo "fake docker: up failed" >&2
+            exit 1
+          fi
+        fi
         exit 0
         ;;
       ps) exit 0 ;;
@@ -1128,6 +1144,8 @@ exit 1
 func resetFakeDockerLog(t *testing.T, logPath string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(logPath, nil, 0o644))
+	_ = os.Remove(logPath + ".loadfail")
+	_ = os.Remove(logPath + ".upfail")
 }
 
 func readFakeDockerLog(t *testing.T, logPath string) fakeDockerLog {
@@ -1489,6 +1507,95 @@ func TestGeneratedScriptsDeclaredRollbackBoundaryStillRestores(t *testing.T) {
 	gotConf, err := os.ReadFile(filepath.Join(instanceDir, "shared", "redis.conf"))
 	require.NoError(t, err)
 	require.Equal(t, v1Conf, gotConf, "switch upgrade must restore v1 config when the declared boundary job never ran")
+}
+
+func TestGeneratedScriptsUpgradeActivationFailureRestores(t *testing.T) {
+	env := startOfflineScriptEnv(t)
+
+	assertSwitchRestored := func(t *testing.T, instanceDir, v1Conf, out string) {
+		t.Helper()
+		require.Contains(t, out, "restoring previous healthy release")
+		require.Contains(t, out, "Readiness check passed")
+		active := readActiveRelease(t, filepath.Join(instanceDir, ".opsx", "active.json"))
+		require.Equal(t, "1.0.0", active.Version, "failed activation must leave active.version at v1")
+		gotConf, err := os.ReadFile(filepath.Join(instanceDir, "shared", "redis.conf"))
+		require.NoError(t, err)
+		require.Equal(t, []byte(v1Conf), gotConf, "switch activation failure must restore v1 managed config")
+		_, err = os.Stat(filepath.Join(instanceDir, "releases", "1.0.0-1", "SHA256SUMS"))
+		require.NoError(t, err, "previous healthy release must remain after activation failure")
+	}
+
+	installV1 := func(t *testing.T, instanceDir string) string {
+		t.Helper()
+		buildOfflineBundle(t, instanceDir, "1.0.0", "switch", env.healthPort, env.instance, env.arch)
+		out, err := env.run(t, instanceDir, "install.sh", instanceDir)
+		require.NoError(t, err, "v1 install failed: %s", out)
+		v1Conf, err := os.ReadFile(filepath.Join(instanceDir, "shared", "redis.conf"))
+		require.NoError(t, err)
+		return string(v1Conf)
+	}
+
+	t.Run("docker load failure restores switch", func(t *testing.T) {
+		instanceDir := t.TempDir()
+		v1Conf := installV1(t, instanceDir)
+		v2Dir := t.TempDir()
+		buildOfflineBundle(t, v2Dir, "2.0.0", "switch", env.healthPort, env.instance, env.arch)
+		resetFakeDockerLog(t, env.logPath)
+		out, err := env.run(t, v2Dir, "upgrade.sh", instanceDir, "FAKE_DOCKER_FAIL_LOAD_ONCE=1")
+		require.Error(t, err, "candidate docker load failure must fail the upgrade: %s", out)
+		require.NotContains(t, out, "Upgrade complete")
+		assertSwitchRestored(t, instanceDir, v1Conf, out)
+		got := readFakeDockerLog(t, env.logPath)
+		require.Greater(t, got.LoadCalls, 1, "restore must load previous images after candidate load failure: %s", out)
+		require.Greater(t, got.UpCalls, 0, "restore must start the previous compose after candidate load failure: %s", out)
+	})
+
+	t.Run("compose start failure restores switch", func(t *testing.T) {
+		instanceDir := t.TempDir()
+		v1Conf := installV1(t, instanceDir)
+		v2Dir := t.TempDir()
+		buildOfflineBundle(t, v2Dir, "2.0.0", "switch", env.healthPort, env.instance, env.arch)
+		resetFakeDockerLog(t, env.logPath)
+		out, err := env.run(t, v2Dir, "upgrade.sh", instanceDir, "FAKE_DOCKER_FAIL_UP_ONCE=1")
+		require.Error(t, err, "candidate compose start failure must fail the upgrade: %s", out)
+		require.NotContains(t, out, "Upgrade complete")
+		assertSwitchRestored(t, instanceDir, v1Conf, out)
+		got := readFakeDockerLog(t, env.logPath)
+		require.Greater(t, got.UpCalls, 1, "restore must start previous compose after candidate up failure: %s", out)
+	})
+
+	t.Run("restore_required load failure stops without restore", func(t *testing.T) {
+		instanceDir := t.TempDir()
+		_ = installV1(t, instanceDir)
+		v2Dir := t.TempDir()
+		buildOfflineBundle(t, v2Dir, "2.0.0", "restore_required", env.healthPort, env.instance, env.arch)
+		resetFakeDockerLog(t, env.logPath)
+		out, err := env.run(t, v2Dir, "upgrade.sh", instanceDir, "FAKE_DOCKER_FAIL_LOAD_ONCE=1")
+		require.Error(t, err, "restore_required activation failure must fail the upgrade: %s", out)
+		require.NotContains(t, out, "restoring previous healthy release")
+		require.Contains(t, out, "manual restore")
+		active := readActiveRelease(t, filepath.Join(instanceDir, ".opsx", "active.json"))
+		require.Equal(t, "1.0.0", active.Version)
+		got := readFakeDockerLog(t, env.logPath)
+		require.Equal(t, 1, got.LoadCalls, "restore_required must not reload previous images: %s", out)
+		require.Equal(t, 0, got.UpCalls, "restore_required must not start compose after load failure: %s", out)
+	})
+
+	t.Run("none up failure stops without restore", func(t *testing.T) {
+		instanceDir := t.TempDir()
+		_ = installV1(t, instanceDir)
+		v2Dir := t.TempDir()
+		buildOfflineBundle(t, v2Dir, "2.0.0", "none", env.healthPort, env.instance, env.arch)
+		resetFakeDockerLog(t, env.logPath)
+		out, err := env.run(t, v2Dir, "upgrade.sh", instanceDir, "FAKE_DOCKER_FAIL_UP_ONCE=1")
+		require.Error(t, err, "none activation failure must fail the upgrade: %s", out)
+		require.NotContains(t, out, "restoring previous healthy release")
+		require.Contains(t, out, "rollback policy is none")
+		active := readActiveRelease(t, filepath.Join(instanceDir, ".opsx", "active.json"))
+		require.Equal(t, "1.0.0", active.Version)
+		got := readFakeDockerLog(t, env.logPath)
+		require.Equal(t, 1, got.UpCalls, "none must not restart previous compose after up failure: %s", out)
+	})
 }
 
 func buildOfflineBundleWithJobs(t *testing.T, dir, version, rollback string, healthPort int, instance, arch string) {
