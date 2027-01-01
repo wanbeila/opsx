@@ -382,3 +382,100 @@ func TestBackfillAckLossReleasesSealForRetention(t *testing.T) {
 	require.NoError(t, p.Backfill(context.Background()))
 	require.NotEmpty(t, client.received(), "retry must still replay samples that retention kept")
 }
+
+// TestBackfillKeepsConcurrentWritesAfterRotation seals a near-cap WAL, then
+// writes and rotates a concurrent segment while replay is in flight. Size
+// eviction must not drop that unsealed segment; the WAL may overshoot until
+// the replay unseals.
+func TestBackfillKeepsConcurrentWritesAfterRotation(t *testing.T) {
+	const maxBytes int64 = 1200
+	dir := t.TempDir()
+	wal, err := OpenWAL(dir, maxBytes, time.Hour)
+	require.NoError(t, err)
+	t.Cleanup(func() { wal.Close() })
+
+	client := &mockControlClient{failAck: true}
+	p := NewPusher(client, fixedCollector{}, wal, pusherTestInterval, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p.BackfillRate = 100_000
+
+	now := time.Now().Truncate(time.Millisecond)
+	pad := strings.Repeat("x", 400)
+	for i := 0; i < 3; i++ {
+		require.NoError(t, wal.Write(Batch{
+			NodeID: "n1", Target: "agent",
+			Samples: []Sample{{
+				Name: "cpu", Labels: map[string]string{"pad": pad},
+				Timestamp: now.Add(time.Duration(i) * time.Second), Value: float64(i + 1),
+			}},
+		}))
+		require.NoError(t, wal.rotate())
+	}
+	sealed := walJSONLNames(t, dir)
+	require.GreaterOrEqual(t, len(sealed), 2)
+	require.Greater(t, wal.TotalBytes(), maxBytes/2, "WAL must be near the byte cap before replay")
+
+	var concurrent string
+	var writeErr error
+	client.onSend = func() {
+		if concurrent != "" || writeErr != nil {
+			return
+		}
+		writeErr = wal.Write(Batch{
+			NodeID: "n1", Target: "agent",
+			Samples: []Sample{{
+				Name: "cpu", Labels: map[string]string{"pad": pad, "phase": "live"},
+				Timestamp: now.Add(10 * time.Second), Value: 99,
+			}},
+		})
+		if writeErr != nil {
+			return
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			writeErr = err
+			return
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if len(name) <= 6 || name[len(name)-6:] != ".jsonl" {
+				continue
+			}
+			found := false
+			for _, sealedName := range sealed {
+				if name == sealedName {
+					found = true
+					break
+				}
+			}
+			if !found {
+				concurrent = name
+				break
+			}
+		}
+		if concurrent == "" {
+			writeErr = os.ErrNotExist
+			return
+		}
+		if err := wal.rotate(); err != nil {
+			writeErr = err
+			return
+		}
+		writeErr = wal.Write(Batch{
+			NodeID: "n1", Target: "agent",
+			Samples: []Sample{{
+				Name: "cpu", Labels: map[string]string{"pad": pad, "phase": "rotated"},
+				Timestamp: now.Add(11 * time.Second), Value: 100,
+			}},
+		})
+	}
+
+	require.Error(t, p.Backfill(context.Background()))
+	require.NoError(t, writeErr)
+	require.NotEmpty(t, concurrent, "replay must write a concurrent segment")
+
+	remaining := walJSONLNames(t, dir)
+	require.Contains(t, remaining, concurrent, "concurrent segment written during replay must remain after rotation")
+	for _, name := range sealed {
+		require.Contains(t, remaining, name, "sealed backlog must remain after a lost ACK")
+	}
+}

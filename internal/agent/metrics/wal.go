@@ -69,7 +69,8 @@ type walSegment struct {
 // oldest-first when the total size exceeds maxBytes or a segment's age
 // exceeds maxDuration. The active segment is never evicted by the size
 // limit, so the total may overshoot maxBytes by at most one segment.
-// A WAL is safe for concurrent use.
+// While a replay pin is held, eviction is paused and the WAL may overshoot
+// further until unseal. A WAL is safe for concurrent use.
 type WAL struct {
 	mu          sync.Mutex
 	dir         string
@@ -78,7 +79,7 @@ type WAL struct {
 	segments    []walSegment // sorted by epoch ascending
 	cur         *os.File     // open handle of the last segment, nil when none
 	closed      bool
-	sealed      map[string]struct{} // segments pinned until backfill ACK
+	sealed      map[string]struct{} // segments pinned for the in-flight replay
 }
 
 var errWALClosed = errors.New("metrics: WAL is closed")
@@ -229,9 +230,10 @@ func (w *WAL) rotateLocked() error {
 	return nil
 }
 
-// seal closes the active segment and pins every current segment until
-// backfill receives an ACK. New writes open a separate segment that
-// eviction and Drain will not mix with the sealed backlog.
+// seal closes the active segment and pins every current segment for the
+// in-flight replay. New writes open a separate segment that Drain will
+// not mix with the sealed backlog. While the pin is held, eviction is
+// paused so concurrent writes survive rotation and a near-cap WAL.
 func (w *WAL) seal() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -332,17 +334,16 @@ func (w *WAL) openSegmentLocked(now time.Time) error {
 
 // evictLocked removes expired segments (age > maxDuration, including the
 // active one) and then oldest segments while the total exceeds maxBytes.
-// The size limit always keeps at least the newest segment. Segments
-// pinned by seal are skipped so a replay cannot lose unacked samples,
-// while later unsealed segments can still be retained to the limits.
+// The size limit always keeps at least the newest segment. While a replay
+// holds a pin, age and size eviction are skipped so concurrent writes
+// cannot be dropped; the WAL may overshoot until unseal.
 func (w *WAL) evictLocked() error {
+	if len(w.sealed) > 0 {
+		return nil
+	}
 	now := time.Now()
 	for i := 0; i < len(w.segments); {
 		seg := w.segments[i]
-		if w.pinnedLocked(seg.name) {
-			i++
-			continue
-		}
 		if w.maxDuration > 0 && now.Sub(seg.modTime) > w.maxDuration {
 			if err := w.removeSegmentAtLocked(i, "age"); err != nil {
 				return err
@@ -352,36 +353,11 @@ func (w *WAL) evictLocked() error {
 		i++
 	}
 	for w.maxBytes > 0 && len(w.segments) > 1 && w.totalLocked() > w.maxBytes {
-		idx := w.oldestUnpinnedLocked(true)
-		if idx < 0 {
-			return nil
-		}
-		if err := w.removeSegmentAtLocked(idx, "size"); err != nil {
+		if err := w.removeSegmentAtLocked(0, "size"); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func (w *WAL) pinnedLocked(name string) bool {
-	_, pinned := w.sealed[name]
-	return pinned
-}
-
-// oldestUnpinnedLocked returns the index of the oldest unpinned segment.
-// When keepNewest is true the newest segment is never selected, matching
-// the size-limit rule that the active file stays.
-func (w *WAL) oldestUnpinnedLocked(keepNewest bool) int {
-	limit := len(w.segments)
-	if keepNewest && limit > 0 {
-		limit--
-	}
-	for i := 0; i < limit; i++ {
-		if !w.pinnedLocked(w.segments[i].name) {
-			return i
-		}
-	}
-	return -1
 }
 
 // removeSegmentAtLocked deletes the segment at idx, closing it first if
