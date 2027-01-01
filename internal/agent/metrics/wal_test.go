@@ -15,6 +15,7 @@
 package metrics
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -194,4 +195,101 @@ func TestWALEvictsByAge(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	require.NoError(t, w2.Write(b))
 	require.Equal(t, 1, walTestLines(t, dir))
+}
+
+// TestWALRetentionBoundary covers the 24h age edge, a reduced byte cap,
+// and readability of WAL lines written without a target field.
+func TestWALRetentionBoundary(t *testing.T) {
+	require.Equal(t, int64(512<<20), DefaultWALMaxBytes)
+	require.Equal(t, 1000, DefaultBackfillRate)
+
+	dir := t.TempDir()
+	now := time.Now()
+	keepEpoch := now.Add(-DefaultWALMaxDuration + time.Second).Unix()
+	dropEpoch := now.Add(-DefaultWALMaxDuration - time.Second).Unix()
+
+	writeSeg := func(epoch int64, value float64, mod time.Time) string {
+		t.Helper()
+		rec := walRecord{
+			TS: epoch, NodeID: "n1",
+			Samples: []walSample{{Name: "cpu", Timestamp: epoch * 1000, Value: value}},
+		}
+		data, err := json.Marshal(rec)
+		require.NoError(t, err)
+		name := fmt.Sprintf("%d.jsonl", epoch)
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, append(data, '\n'), 0o644))
+		require.NoError(t, os.Chtimes(path, mod, mod))
+		return name
+	}
+
+	keepName := writeSeg(keepEpoch, 1, now.Add(-DefaultWALMaxDuration+time.Second))
+	dropName := writeSeg(dropEpoch, 2, now.Add(-DefaultWALMaxDuration-time.Second))
+
+	w, err := OpenWAL(dir, DefaultWALMaxBytes, DefaultWALMaxDuration)
+	require.NoError(t, err)
+	require.FileExists(t, filepath.Join(dir, keepName), "segment younger than 24h must stay")
+	require.NoFileExists(t, filepath.Join(dir, dropName), "segment older than 24h must be evicted")
+	require.NoError(t, w.Close())
+
+	// Reduced byte cap: oldest segments are dropped first.
+	byteDir := t.TempDir()
+	const maxBytes int64 = 800
+	seedNow := time.Now().Unix()
+	var oldest string
+	for i := 3; i >= 1; i-- {
+		rec := walRecord{
+			TS: seedNow - int64(i), NodeID: "n1",
+			Samples: []walSample{{
+				Name: "cpu", Labels: map[string]string{"pad": strings.Repeat("x", 400)},
+				Timestamp: (seedNow - int64(i)) * 1000, Value: float64(i),
+			}},
+		}
+		data, err := json.Marshal(rec)
+		require.NoError(t, err)
+		name := fmt.Sprintf("%d.jsonl", seedNow-int64(i))
+		require.NoError(t, os.WriteFile(filepath.Join(byteDir, name), append(data, '\n'), 0o644))
+		if i == 3 {
+			oldest = name
+		}
+	}
+	bw, err := OpenWAL(byteDir, maxBytes, time.Hour)
+	require.NoError(t, err)
+	require.LessOrEqual(t, bw.TotalBytes(), maxBytes)
+	require.NoFileExists(t, filepath.Join(byteDir, oldest))
+	require.NoError(t, bw.Close())
+
+	// Old format: no target field, still readable.
+	legacyDir := t.TempDir()
+	legacy := []byte(`{"ts":1700000000,"node_id":"n1","samples":[{"name":"cpu","ts_ms":1700000000000,"value":3}]}` + "\n")
+	require.NoError(t, os.WriteFile(filepath.Join(legacyDir, "1700000000.jsonl"), legacy, 0o644))
+	lw, err := OpenWAL(legacyDir, DefaultWALMaxBytes, DefaultWALMaxDuration)
+	require.NoError(t, err)
+	require.Greater(t, lw.TotalBytes(), int64(0))
+	require.NoError(t, lw.Close())
+
+	r, err := NewWALReader(legacyDir)
+	require.NoError(t, err)
+	batches, err := r.ReadAll(context.Background(), time.Unix(1700000000, 0), 2*time.Hour)
+	require.NoError(t, err)
+	require.Len(t, batches, 1)
+	require.Equal(t, 3.0, batches[0].Samples[0].Value)
+
+	// Out-of-window samples must be dropped so a later batch can still replay.
+	oooDir := t.TempDir()
+	replayNow := time.Now().Truncate(time.Millisecond)
+	walReaderSeedSegment(t, oooDir, replayNow.Unix(), walRecord{
+		TS: replayNow.Unix(), NodeID: "n1", Target: "agent",
+		Samples: []walSample{
+			{Name: "cpu", Timestamp: replayNow.Add(-25 * time.Hour).UnixMilli(), Value: 1},
+			{Name: "cpu", Timestamp: replayNow.Add(-time.Minute).UnixMilli(), Value: 2},
+		},
+	})
+	or, err := NewWALReader(oooDir)
+	require.NoError(t, err)
+	kept, err := or.ReadAll(context.Background(), replayNow, 2*time.Hour)
+	require.NoError(t, err)
+	require.Len(t, kept, 1)
+	require.Len(t, kept[0].Samples, 1)
+	require.Equal(t, 2.0, kept[0].Samples[0].Value)
 }

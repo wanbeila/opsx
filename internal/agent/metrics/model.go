@@ -53,6 +53,7 @@ type Sample struct {
 // Batch is a group of samples reported by one node.
 type Batch struct {
 	NodeID  string
+	Target  string
 	Samples []Sample
 }
 
@@ -125,7 +126,7 @@ func FromTimeSeries(ts []*prompb.TimeSeries) Batch {
 // (last in input order). Fresher samples are kept unchanged, in their
 // original order. The input batch is not modified.
 func Downsample(b Batch, minAge time.Duration, now time.Time) Batch {
-	out := Batch{NodeID: b.NodeID}
+	out := Batch{NodeID: b.NodeID, Target: b.Target}
 	if len(b.Samples) == 0 {
 		return out
 	}

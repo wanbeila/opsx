@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 )
 
 // backfillBatch 构造 n 条新鲜样本（时间戳为 now，不触发两小时降采样），
@@ -140,4 +142,142 @@ func TestBackfillRateConfigurable(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Empty(t, entries)
+}
+
+func walJSONLNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var names []string
+	for _, e := range entries {
+		name := e.Name()
+		if len(name) > 6 && name[len(name)-6:] == ".jsonl" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func backfillSampleValues(msgs []*agentv1.MetricsBatch, target, name string) []float64 {
+	var values []float64
+	for _, msg := range msgs {
+		if msg.GetTarget() != target {
+			continue
+		}
+		for _, ts := range msg.GetTimeseries() {
+			if labelValue(ts, "__name__") != name {
+				continue
+			}
+			for _, s := range ts.GetSamples() {
+				values = append(values, s.GetValue())
+			}
+		}
+	}
+	return values
+}
+
+// TestBackfillKeepsTargetAcrossSegments writes the same series 3 hours ago
+// in one UTC minute across two WAL segments (values 11 then 12) and a
+// second target with an independent value. Replay must keep target
+// identity, emit only the last value of the minute, and mark the stream
+// as backfill.
+func TestBackfillKeepsTargetAcrossSegments(t *testing.T) {
+	client := &mockControlClient{}
+	p, wal, dir := newTestPusher(t, client, fixedCollector{})
+	p.BackfillRate = 100_000
+
+	now := time.Now().Truncate(time.Millisecond)
+	minute := now.Add(-3 * time.Hour).Truncate(time.Minute)
+	require.NoError(t, wal.Write(Batch{
+		NodeID: "n1", Target: "mysql",
+		Samples: []Sample{{
+			Name: "up", Labels: map[string]string{"job": "db"},
+			Timestamp: minute.Add(10 * time.Second), Value: 11,
+		}},
+	}))
+	require.NoError(t, wal.rotate())
+	require.NoError(t, wal.Write(Batch{
+		NodeID: "n1", Target: "mysql",
+		Samples: []Sample{{
+			Name: "up", Labels: map[string]string{"job": "db"},
+			Timestamp: minute.Add(40 * time.Second), Value: 12,
+		}},
+	}))
+	require.NoError(t, wal.Write(Batch{
+		NodeID: "n1", Target: "redis",
+		Samples: []Sample{{
+			Name: "up", Labels: map[string]string{"job": "cache"},
+			Timestamp: minute.Add(20 * time.Second), Value: 7,
+		}},
+	}))
+	require.GreaterOrEqual(t, len(walJSONLNames(t, dir)), 2)
+
+	require.NoError(t, p.Backfill(context.Background()))
+
+	msgs := client.received()
+	require.NotEmpty(t, msgs)
+	require.Equal(t, []float64{12}, backfillSampleValues(msgs, "mysql", "up"))
+	require.Equal(t, []float64{7}, backfillSampleValues(msgs, "redis", "up"))
+
+	foundBackfill := false
+	for _, md := range client.recordedMetadata() {
+		if vals := md.Get("opsx-backfill"); len(vals) > 0 && vals[0] == "1" {
+			foundBackfill = true
+			break
+		}
+	}
+	require.True(t, foundBackfill, "backfill stream must carry opsx-backfill=1")
+}
+
+// TestBackfillAckLoss keeps sealed segments when the ACK is lost, retries
+// without leaving two values at the same timestamp, and does not delete a
+// segment written while replay was in flight.
+func TestBackfillAckLoss(t *testing.T) {
+	client := &mockControlClient{failAck: true}
+	p, wal, dir := newTestPusher(t, client, fixedCollector{})
+	p.BackfillRate = 100_000
+
+	now := time.Now().Truncate(time.Millisecond)
+	require.NoError(t, wal.Write(Batch{
+		NodeID: "n1", Target: "agent",
+		Samples: []Sample{{Name: "cpu", Timestamp: now, Value: 1}},
+	}))
+	before := walJSONLNames(t, dir)
+	require.NotEmpty(t, before)
+
+	var wroteNew bool
+	client.onSend = func() {
+		if wroteNew {
+			return
+		}
+		wroteNew = true
+		_ = wal.Write(Batch{
+			NodeID: "n1", Target: "agent",
+			Samples: []Sample{{Name: "cpu", Timestamp: now.Add(time.Second), Value: 2}},
+		})
+	}
+
+	err := p.Backfill(context.Background())
+	require.Error(t, err)
+	afterLoss := walJSONLNames(t, dir)
+	require.NotEmpty(t, afterLoss, "ACK loss must keep sealed segments")
+	for _, name := range before {
+		require.Contains(t, afterLoss, name)
+	}
+	require.Greater(t, len(afterLoss), len(before), "segment written during replay must remain")
+
+	client.mu.Lock()
+	client.failAck = false
+	client.onSend = nil
+	client.batches = nil
+	client.mu.Unlock()
+
+	require.NoError(t, p.Backfill(context.Background()))
+	values := backfillSampleValues(client.received(), "agent", "cpu")
+	seen := map[float64]int{}
+	for _, v := range values {
+		seen[v]++
+	}
+	require.Equal(t, 1, seen[1], "retry must not emit two copies of the original timestamp in one successful replay")
+	require.Equal(t, 1, seen[2], "the concurrently written sample must still be replayed")
 }

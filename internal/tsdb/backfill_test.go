@@ -99,3 +99,32 @@ func TestTSDBConcurrentWrites(t *testing.T) {
 		}
 	}
 }
+
+// TestTSDBBackfillRetry writes the same sample twice, as a backfill retry
+// after a lost ACK would. The second write must succeed and the timestamp
+// must still hold a single value.
+func TestTSDBBackfillRetry(t *testing.T) {
+	db := openTestDB(t, t.TempDir())
+	ctx := context.Background()
+	ts := time.Now().Truncate(time.Second)
+	series := []*prompb.TimeSeries{testSeries("opsx_backfill_retry", "node-1", ts, 42)}
+
+	require.NoError(t, db.Write(series))
+	require.NoError(t, db.Write(series), "identical retry after ACK loss must be accepted")
+
+	val, err := db.InstantQuery(ctx, `opsx_backfill_retry`, ts)
+	require.NoError(t, err)
+	vec, ok := val.(promql.Vector)
+	require.True(t, ok, "expected Vector, got %T", val)
+	require.Len(t, vec, 1)
+	require.Equal(t, 42.0, vec[0].F)
+	require.Equal(t, ts.UnixMilli(), vec[0].T)
+
+	rangeVal, err := db.RangeQuery(ctx, `opsx_backfill_retry`, ts, ts, time.Second)
+	require.NoError(t, err)
+	matrix, ok := rangeVal.(promql.Matrix)
+	require.True(t, ok, "expected Matrix, got %T", rangeVal)
+	require.Len(t, matrix, 1)
+	require.Len(t, matrix[0].Floats, 1)
+	require.Equal(t, 42.0, matrix[0].Floats[0].F)
+}

@@ -22,9 +22,12 @@ import (
 	"time"
 
 	"github.com/prometheus/prometheus/prompb"
+	"google.golang.org/grpc/metadata"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 )
+
+const backfillMetadataKey = "opsx-backfill"
 
 const (
 	// DefaultBackfillRate is the maximum number of samples per second
@@ -138,8 +141,10 @@ func AppendForwardSample(b *Batch, role string, n int64) {
 // backfill. Host collection uses the target "agent".
 func (p *Pusher) PushTarget(ctx context.Context, b Batch, target string) error {
 	if err := p.push(ctx, b, target); err != nil {
+		b.Target = target
 		if werr := p.wal.Write(b); werr != nil {
-			p.log.Error("metrics: WAL write failed, batch dropped", "err", werr)
+			p.log.Error("metrics: WAL write failed, batch dropped",
+				"time", time.Now().UTC(), "reason", werr, "count", len(b.Samples), "target", target)
 		}
 		return err
 	}
@@ -198,16 +203,16 @@ func (p *Pusher) Backfill(ctx context.Context) error {
 		p.mu.Unlock()
 	}()
 
+	// Seal the backlog before scanning: batches buffered after the
+	// seal land in a fresh segment that Drain will not delete, and
+	// the sealed files can be removed even while the WAL stays open
+	// for writing (Windows forbids deleting open files).
+	if err := p.wal.seal(); err != nil {
+		return fmt.Errorf("seal WAL: %w", err)
+	}
 	reader, err := NewWALReader(p.wal.dir)
 	if err != nil {
 		return fmt.Errorf("scan WAL: %w", err)
-	}
-	// Seal the backlog before reading: batches buffered after the
-	// rotate land in a fresh segment that Drain will not delete, and
-	// the sealed files can be removed even while the WAL stays open
-	// for writing (Windows forbids deleting open files).
-	if err := p.wal.rotate(); err != nil {
-		return fmt.Errorf("rotate WAL: %w", err)
 	}
 	batches, err := reader.ReadAll(ctx, time.Now(), backfillDownsampleAfter)
 	if err != nil {
@@ -221,6 +226,7 @@ func (p *Pusher) Backfill(ctx context.Context) error {
 	if err := reader.Drain(ctx); err != nil {
 		return fmt.Errorf("drain WAL: %w", err)
 	}
+	p.wal.unseal()
 	p.wal.syncAfterDrain()
 	return nil
 }
@@ -230,6 +236,7 @@ func (p *Pusher) Backfill(ctx context.Context) error {
 // carries the current backlog description for the control plane's
 // backfill scheduling.
 func (p *Pusher) replay(ctx context.Context, batches []Batch) error {
+	ctx = metadata.AppendToOutgoingContext(ctx, backfillMetadataKey, "1")
 	stream, err := p.client.PushMetrics(ctx)
 	if err != nil {
 		return fmt.Errorf("open backfill stream: %w", err)
@@ -249,7 +256,7 @@ func (p *Pusher) replay(ctx context.Context, batches []Batch) error {
 				_ = stream.CloseSend()
 				return err
 			}
-			msg := &agentv1.MetricsBatch{Timeseries: series[:n]}
+			msg := &agentv1.MetricsBatch{Timeseries: series[:n], Target: b.Target}
 			p.attachBacklog(msg)
 			if err := stream.Send(msg); err != nil {
 				_ = stream.CloseSend()

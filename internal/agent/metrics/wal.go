@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -41,6 +42,7 @@ const maxSegmentBytes int64 = 64 << 20 // 64 MB
 type walRecord struct {
 	TS      int64       `json:"ts"`
 	NodeID  string      `json:"node_id"`
+	Target  string      `json:"target,omitempty"`
 	Samples []walSample `json:"samples"`
 }
 
@@ -76,6 +78,7 @@ type WAL struct {
 	segments    []walSegment // sorted by epoch ascending
 	cur         *os.File     // open handle of the last segment, nil when none
 	closed      bool
+	sealed      map[string]struct{} // segments pinned until backfill ACK
 }
 
 var errWALClosed = errors.New("metrics: WAL is closed")
@@ -138,6 +141,7 @@ func (w *WAL) Write(b Batch) error {
 	rec := walRecord{
 		TS:      time.Now().Unix(),
 		NodeID:  b.NodeID,
+		Target:  b.Target,
 		Samples: make([]walSample, 0, len(b.Samples)),
 	}
 	for _, s := range b.Samples {
@@ -150,6 +154,8 @@ func (w *WAL) Write(b Batch) error {
 	}
 	data, err := json.Marshal(rec)
 	if err != nil {
+		slog.Error("metrics: WAL write failed",
+			"time", time.Now().UTC(), "reason", err.Error(), "count", len(b.Samples))
 		return err
 	}
 	data = append(data, '\n')
@@ -172,6 +178,8 @@ func (w *WAL) Write(b Batch) error {
 		}
 	}
 	if _, err := w.cur.Write(data); err != nil {
+		slog.Error("metrics: WAL write failed",
+			"time", time.Now().UTC(), "reason", err.Error(), "count", len(b.Samples))
 		return err
 	}
 	seg := &w.segments[len(w.segments)-1]
@@ -206,6 +214,10 @@ func (w *WAL) Close() error {
 func (w *WAL) rotate() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.rotateLocked()
+}
+
+func (w *WAL) rotateLocked() error {
 	if w.closed {
 		return errWALClosed
 	}
@@ -215,6 +227,31 @@ func (w *WAL) rotate() error {
 		return err
 	}
 	return nil
+}
+
+// seal closes the active segment and pins every current segment until
+// backfill receives an ACK. New writes open a separate segment that
+// eviction and Drain will not mix with the sealed backlog.
+func (w *WAL) seal() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.rotateLocked(); err != nil {
+		return err
+	}
+	if w.sealed == nil {
+		w.sealed = make(map[string]struct{}, len(w.segments))
+	}
+	for _, seg := range w.segments {
+		w.sealed[seg.name] = struct{}{}
+	}
+	return nil
+}
+
+// unseal releases the pin placed by seal after a successful drain.
+func (w *WAL) unseal() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.sealed = nil
 }
 
 // syncAfterDrain drops bookkeeping for segment files deleted externally
@@ -299,12 +336,19 @@ func (w *WAL) evictLocked() error {
 	now := time.Now()
 	for len(w.segments) > 0 {
 		oldest := w.segments[0]
+		if _, pinned := w.sealed[oldest.name]; pinned {
+			return nil
+		}
 		expired := w.maxDuration > 0 && now.Sub(oldest.modTime) > w.maxDuration
 		overSize := w.maxBytes > 0 && len(w.segments) > 1 && w.totalLocked() > w.maxBytes
 		if !expired && !overSize {
 			return nil
 		}
-		if err := w.removeOldestLocked(); err != nil {
+		reason := "size"
+		if expired {
+			reason = "age"
+		}
+		if err := w.removeOldestLocked(reason); err != nil {
 			return err
 		}
 	}
@@ -313,7 +357,7 @@ func (w *WAL) evictLocked() error {
 
 // removeOldestLocked deletes the oldest segment file, closing it first if
 // it is the active one (only possible when it is the sole segment).
-func (w *WAL) removeOldestLocked() error {
+func (w *WAL) removeOldestLocked(reason string) error {
 	seg := w.segments[0]
 	if w.cur != nil && len(w.segments) == 1 {
 		if err := w.cur.Close(); err != nil {
@@ -321,11 +365,37 @@ func (w *WAL) removeOldestLocked() error {
 		}
 		w.cur = nil
 	}
-	if err := os.Remove(filepath.Join(w.dir, seg.name)); err != nil && !os.IsNotExist(err) {
+	path := filepath.Join(w.dir, seg.name)
+	count := countSegmentSamples(path)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	w.segments = w.segments[1:]
+	slog.Info("metrics: WAL eviction",
+		"time", time.Now().UTC(), "reason", reason, "count", count, "segment", seg.name)
 	return nil
+}
+
+func countSegmentSamples(path string) int {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	n := 0
+	br := bufio.NewReader(f)
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			var rec walRecord
+			if json.Unmarshal(line, &rec) == nil {
+				n += len(rec.Samples)
+			}
+		}
+		if err != nil {
+			return n
+		}
+	}
 }
 
 func (w *WAL) totalLocked() int64 {

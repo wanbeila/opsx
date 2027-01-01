@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,6 +28,10 @@ import (
 	"sync"
 	"time"
 )
+
+// backfillMaxAge is the TSDB out-of-order window. Samples older than this
+// cannot be written and must be dropped so they cannot block newer batches.
+const backfillMaxAge = 24 * time.Hour
 
 // WALReader is the read side of the offline WAL: after an outage it
 // decodes the buffered segments back into Batches, downsamples stale
@@ -111,7 +116,7 @@ func (r *WALReader) ReadAll(ctx context.Context, now time.Time, downsampleAfter 
 			}
 			return nil, err
 		}
-		segBatches, readErr := readSegment(ctx, f, now, downsampleAfter)
+		segBatches, readErr := readSegment(ctx, f)
 		closeErr := f.Close()
 		if readErr != nil {
 			return nil, readErr
@@ -125,6 +130,18 @@ func (r *WALReader) ReadAll(ctx context.Context, now time.Time, downsampleAfter 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	missingTarget := 0
+	for _, b := range batches {
+		if b.Target == "" {
+			missingTarget++
+		}
+	}
+	if missingTarget > 0 {
+		slog.Info("metrics: WAL rows missing target identity",
+			"time", now.UTC(), "reason", "legacy row without target",
+			"count", missingTarget)
+	}
+	batches = mergeReplayBatches(batches, now, downsampleAfter)
 
 	// 按批内最早样本时间稳定排序（段按写入时间排序，样本时间未必一致）。
 	keys := make([]time.Time, len(batches))
@@ -176,7 +193,7 @@ func (r *WALReader) Drain(ctx context.Context) error {
 // readSegment decodes one segment file line by line. The WAL writer
 // always terminates records with '\n'; a trailing partial line (crash
 // truncation) fails to unmarshal and is skipped like any corrupt line.
-func readSegment(ctx context.Context, f *os.File, now time.Time, downsampleAfter time.Duration) ([]Batch, error) {
+func readSegment(ctx context.Context, f *os.File) ([]Batch, error) {
 	var batches []Batch
 	br := bufio.NewReader(f)
 	for {
@@ -187,7 +204,7 @@ func readSegment(ctx context.Context, f *os.File, now time.Time, downsampleAfter
 		if len(line) > 0 {
 			var rec walRecord
 			if json.Unmarshal(line, &rec) == nil {
-				b := Downsample(batchFromRecord(rec), downsampleAfter, now)
+				b := batchFromRecord(rec)
 				if len(b.Samples) > 0 {
 					batches = append(batches, b)
 				}
@@ -204,8 +221,14 @@ func readSegment(ctx context.Context, f *os.File, now time.Time, downsampleAfter
 
 // batchFromRecord converts one JSONL record to the internal Batch
 // representation; sample timestamps are Unix milliseconds on the wire.
+// Legacy rows without a target field recover identity from a consistent
+// sample "target" label; otherwise the previous empty classification is kept.
 func batchFromRecord(rec walRecord) Batch {
-	b := Batch{NodeID: rec.NodeID, Samples: make([]Sample, 0, len(rec.Samples))}
+	target := rec.Target
+	if target == "" {
+		target = recoverTargetFromLabels(rec)
+	}
+	b := Batch{NodeID: rec.NodeID, Target: target, Samples: make([]Sample, 0, len(rec.Samples))}
 	for _, s := range rec.Samples {
 		b.Samples = append(b.Samples, Sample{
 			Name:      s.Name,
@@ -215,6 +238,103 @@ func batchFromRecord(rec walRecord) Batch {
 		})
 	}
 	return b
+}
+
+func recoverTargetFromLabels(rec walRecord) string {
+	var target string
+	for _, s := range rec.Samples {
+		t := s.Labels["target"]
+		if t == "" {
+			continue
+		}
+		if target == "" {
+			target = t
+			continue
+		}
+		if t != target {
+			slog.Info("metrics: WAL row missing target identity",
+				"time", time.Now().UTC(), "reason", "inconsistent target labels",
+				"count", len(rec.Samples), "node_id", rec.NodeID)
+			return ""
+		}
+	}
+	return target
+}
+
+type replayMergeKey struct {
+	node   string
+	target string
+	series string
+	minute int64
+}
+
+type replayWinner struct {
+	ts    time.Time
+	order int
+	batch int
+	index int
+}
+
+// mergeReplayBatches drops samples outside the 24h TSDB window, then
+// keeps the last original-time value per node, target, series and UTC
+// minute for samples older than downsampleAfter. Fresh samples stay
+// in their original batches.
+func mergeReplayBatches(batches []Batch, now time.Time, downsampleAfter time.Duration) []Batch {
+	winners := make(map[replayMergeKey]replayWinner)
+	filtered := make([]Batch, len(batches))
+	dropped := 0
+	order := 0
+	for i, b := range batches {
+		nb := Batch{NodeID: b.NodeID, Target: b.Target}
+		for _, s := range b.Samples {
+			if now.Sub(s.Timestamp) > backfillMaxAge {
+				dropped++
+				continue
+			}
+			nb.Samples = append(nb.Samples, s)
+			if now.Sub(s.Timestamp) > downsampleAfter {
+				k := replayMergeKey{
+					node: b.NodeID, target: b.Target, series: seriesKey(s),
+					minute: s.Timestamp.UTC().Truncate(time.Minute).Unix(),
+				}
+				prev, ok := winners[k]
+				if !ok || s.Timestamp.After(prev.ts) || (s.Timestamp.Equal(prev.ts) && order >= prev.order) {
+					winners[k] = replayWinner{ts: s.Timestamp, order: order, batch: i, index: len(nb.Samples) - 1}
+				}
+			}
+			order++
+		}
+		filtered[i] = nb
+	}
+	if dropped > 0 {
+		slog.Info("metrics: WAL samples outside replay window",
+			"time", now.UTC(), "reason", "older than 24h", "count", dropped)
+	}
+
+	out := make([]Batch, 0, len(filtered))
+	for i, b := range filtered {
+		nb := Batch{NodeID: b.NodeID, Target: b.Target}
+		for j, s := range b.Samples {
+			if now.Sub(s.Timestamp) <= downsampleAfter {
+				nb.Samples = append(nb.Samples, s)
+				continue
+			}
+			k := replayMergeKey{
+				node: b.NodeID, target: b.Target, series: seriesKey(s),
+				minute: s.Timestamp.UTC().Truncate(time.Minute).Unix(),
+			}
+			w := winners[k]
+			if w.batch != i || w.index != j {
+				continue
+			}
+			s.Timestamp = s.Timestamp.UTC().Truncate(time.Minute)
+			nb.Samples = append(nb.Samples, s)
+		}
+		if len(nb.Samples) > 0 {
+			out = append(out, nb)
+		}
+	}
+	return out
 }
 
 // earliestSample returns the minimum sample timestamp of a non-empty

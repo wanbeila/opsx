@@ -26,6 +26,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
 )
@@ -39,7 +40,10 @@ type mockControlClient struct {
 	agentv1.ControlServiceClient
 	mu      sync.Mutex
 	fail    bool
+	failAck bool
+	onSend  func()
 	batches []*agentv1.MetricsBatch
+	metas   []metadata.MD
 }
 
 func (m *mockControlClient) setFail(fail bool) {
@@ -54,9 +58,20 @@ func (m *mockControlClient) received() []*agentv1.MetricsBatch {
 	return append([]*agentv1.MetricsBatch(nil), m.batches...)
 }
 
-func (m *mockControlClient) PushMetrics(context.Context, ...grpc.CallOption) (grpc.ClientStreamingClient[agentv1.MetricsBatch, agentv1.Ack], error) {
+func (m *mockControlClient) recordedMetadata() []metadata.MD {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return append([]metadata.MD(nil), m.metas...)
+}
+
+func (m *mockControlClient) PushMetrics(ctx context.Context, _ ...grpc.CallOption) (grpc.ClientStreamingClient[agentv1.MetricsBatch, agentv1.Ack], error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if md, ok := metadata.FromOutgoingContext(ctx); ok {
+		m.metas = append(m.metas, md.Copy())
+	} else {
+		m.metas = append(m.metas, metadata.MD{})
+	}
 	if m.fail {
 		return nil, errors.New("mock: connection lost")
 	}
@@ -71,8 +86,15 @@ type mockPushStream struct {
 
 func (s *mockPushStream) Send(msg *agentv1.MetricsBatch) error {
 	s.client.mu.Lock()
+	hook := s.client.onSend
+	fail := s.client.fail
+	s.client.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	s.client.mu.Lock()
 	defer s.client.mu.Unlock()
-	if s.client.fail {
+	if fail || s.client.fail {
 		return errors.New("mock: connection lost")
 	}
 	s.client.batches = append(s.client.batches, msg)
@@ -82,8 +104,8 @@ func (s *mockPushStream) Send(msg *agentv1.MetricsBatch) error {
 func (s *mockPushStream) CloseAndRecv() (*agentv1.Ack, error) {
 	s.client.mu.Lock()
 	defer s.client.mu.Unlock()
-	if s.client.fail {
-		return nil, errors.New("mock: connection lost")
+	if s.client.fail || s.client.failAck {
+		return nil, errors.New("mock: ack lost")
 	}
 	return &agentv1.Ack{}, nil
 }
@@ -288,4 +310,28 @@ func TestPusherRunBackfillsOnRecovery(t *testing.T) {
 	stopPusher(t, cancel, done)
 
 	require.NotEmpty(t, client.received())
+}
+
+// TestPusherWALKeepsTarget writes a failed scrape batch and asserts the
+// WAL round-trip preserves the scrape target for later replay.
+func TestPusherWALKeepsTarget(t *testing.T) {
+	now := time.Now().Truncate(time.Millisecond)
+	client := &mockControlClient{fail: true}
+	p, wal, dir := newTestPusher(t, client, fixedCollector{})
+
+	require.Error(t, p.PushTarget(context.Background(), Batch{
+		NodeID: "n1",
+		Samples: []Sample{{
+			Name: "up", Labels: map[string]string{"job": "db", "target": "mysql"},
+			Timestamp: now, Value: 1,
+		}},
+	}, "mysql"))
+	require.Positive(t, wal.TotalBytes())
+
+	r, err := NewWALReader(dir)
+	require.NoError(t, err)
+	batches, err := r.ReadAll(context.Background(), time.Now(), 2*time.Hour)
+	require.NoError(t, err)
+	require.NotEmpty(t, batches)
+	require.Equal(t, "mysql", batches[0].Target)
 }

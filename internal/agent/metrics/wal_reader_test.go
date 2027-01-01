@@ -282,3 +282,49 @@ func TestWALReaderEmptyAndMissingDir(t *testing.T) {
 	require.Empty(t, batches)
 	require.NoError(t, r.Drain(context.Background()))
 }
+
+// TestWALReaderKeepsLastAcrossSegments merges the same series across two
+// segments in one UTC minute older than two hours and keeps the last
+// original-time value. A second target stays independent. Legacy rows
+// recover target from a consistent sample label.
+func TestWALReaderKeepsLastAcrossSegments(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(1_700_000_000, 0)
+	minute := now.Add(-3 * time.Hour).Truncate(time.Minute)
+
+	walReaderSeedSegment(t, dir, 1000, walRecord{
+		TS: 1000, NodeID: "n1", Target: "mysql",
+		Samples: []walSample{{
+			Name: "up", Labels: map[string]string{"job": "db"},
+			Timestamp: minute.Add(10 * time.Second).UnixMilli(), Value: 11,
+		}},
+	})
+	walReaderSeedSegment(t, dir, 1001, walRecord{
+		TS: 1001, NodeID: "n1", Target: "mysql",
+		Samples: []walSample{{
+			Name: "up", Labels: map[string]string{"job": "db"},
+			Timestamp: minute.Add(40 * time.Second).UnixMilli(), Value: 12,
+		}},
+	}, walRecord{
+		TS: 1001, NodeID: "n1",
+		Samples: []walSample{{
+			Name: "up", Labels: map[string]string{"job": "cache", "target": "redis"},
+			Timestamp: minute.Add(20 * time.Second).UnixMilli(), Value: 7,
+		}},
+	})
+
+	r, err := NewWALReader(dir)
+	require.NoError(t, err)
+	batches, err := r.ReadAll(context.Background(), now, 2*time.Hour)
+	require.NoError(t, err)
+
+	got := map[string][]float64{}
+	for _, b := range batches {
+		for _, s := range b.Samples {
+			got[b.Target] = append(got[b.Target], s.Value)
+			require.True(t, s.Timestamp.Equal(minute), "stale samples must align to the UTC minute")
+		}
+	}
+	require.Equal(t, []float64{12}, got["mysql"])
+	require.Equal(t, []float64{7}, got["redis"])
+}
