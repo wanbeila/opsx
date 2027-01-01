@@ -2637,6 +2637,30 @@ func TestSSHUpgradeRecoveryPolicy(t *testing.T) {
 		require.Equal(t, prev.ReleaseDir, dn.PreviousReleaseDir)
 	})
 
+	t.Run("switch auto rollback failure before live switch keeps last confirmed version", func(t *testing.T) {
+		env := setupSSHUpgradeEnv(t)
+		env.installV1(t, "web-rb-pre-switch")
+		env.fake.failDeployIf = func(in sshdeploy.DeployInput) error {
+			if deployInputHasImage(in, "nginx:v2") {
+				return fmt.Errorf("snapshot prepare failed")
+			}
+			return nil
+		}
+		env.fake.rollbackErr = fmt.Errorf("missing .opsx-prev")
+		v2 := putSSHUpgradePackage(t, env.st, "demo-web", "2.0.0", "switch", "nginx:v2", "")
+		res := env.deploy(t, v2, "web-rb-pre-switch")
+		require.Empty(t, res.Error)
+		env.waitTask(t, res.TaskID, store.TaskStatusFailed)
+		require.Greater(t, env.fake.rollbackCount(), 0)
+		dep, err := env.st.GetDeploymentByName(context.Background(), "web-rb-pre-switch")
+		require.NoError(t, err)
+		dn, err := env.st.GetDeploymentNode(context.Background(), dep.ID, env.nodeID)
+		require.NoError(t, err)
+		require.Equal(t, store.DeploymentNodeStatusFailed, dn.Status)
+		require.Equal(t, "1.0.0", dn.CurrentVersion, "pre-switch rollback failure must keep last confirmed version")
+		require.Equal(t, "1.0.0", dn.PreviousVersion, "manual rollback still needs the last healthy version")
+	})
+
 	t.Run("failed upgrade remains in-place for next recovery", func(t *testing.T) {
 		env := setupSSHUpgradeEnv(t)
 		env.installV1(t, "web-failed-inplace")
@@ -2776,6 +2800,31 @@ func TestUpgradeResultConsistency(t *testing.T) {
 		require.Equal(t, "2.0.0", got.CurrentVersion, "write failure must not overwrite last confirmed version")
 	})
 
+	t.Run("rollback disconnect records unknown without overwriting confirmed version", func(t *testing.T) {
+		env := setupSSHUpgradeEnv(t)
+		dn := env.installV1(t, "web-rb-disconnect")
+		v2 := putSSHUpgradePackage(t, env.st, "demo-web", "2.0.0", "switch", "nginx:v2", "")
+		res := env.deploy(t, v2, "web-rb-disconnect")
+		env.waitTask(t, res.TaskID, store.TaskStatusSucceeded)
+		env.fake.rollbackErr = fmt.Errorf("ssh: disconnect, reason 11: connection lost")
+		w := postTask(t, env.h, env.sess, "/api/v1/deployments/"+dn.DeploymentID+"/rollback", map[string]any{})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var body struct {
+			Status  string `json:"status"`
+			Results []struct {
+				Status string `json:"status"`
+				Error  string `json:"error"`
+			} `json:"results"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		require.NotEqual(t, "rolled_back", body.Status)
+		require.Equal(t, "unknown", body.Results[0].Status)
+		got, err := env.st.GetDeploymentNode(context.Background(), dn.DeploymentID, env.nodeID)
+		require.NoError(t, err)
+		require.Equal(t, store.DeploymentNodeStatusUnknown, got.Status)
+		require.Equal(t, "2.0.0", got.CurrentVersion, "disconnect must keep last confirmed version")
+	})
+
 	t.Run("late result cannot overwrite a newer operation", func(t *testing.T) {
 		env := setupSSHUpgradeEnv(t)
 		dn := env.installV1(t, "web-late")
@@ -2861,6 +2910,38 @@ func TestUpgradeResultConsistency(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, store.DeploymentNodeStatusUnknown, got.Status)
 		require.Equal(t, "1.0.0", got.CurrentVersion, "disconnect must keep last confirmed version")
+	})
+
+	t.Run("ssh disconnect during in-place connect records unknown without rollback", func(t *testing.T) {
+		env := setupSSHUpgradeEnv(t)
+		dn := env.installV1(t, "web-connect-disconnect")
+		sshDeployDialFn = func(_ context.Context, _ sshdeploy.ConnParams) (sshDeployClient, string, error) {
+			return nil, "", fmt.Errorf("ssh: disconnect, reason 11: connection lost")
+		}
+		v2 := putSSHUpgradePackage(t, env.st, "demo-web", "2.0.0", "switch", "nginx:v2", "")
+		res := env.deploy(t, v2, "web-connect-disconnect")
+		require.Empty(t, res.Error)
+		env.waitTask(t, res.TaskID, store.TaskStatusUnknown)
+		require.Equal(t, 0, env.fake.rollbackCount(), "unconfirmed connect must not auto-rollback")
+		got, err := env.st.GetDeploymentNode(context.Background(), dn.DeploymentID, env.nodeID)
+		require.NoError(t, err)
+		require.Equal(t, store.DeploymentNodeStatusUnknown, got.Status)
+		require.Equal(t, "1.0.0", got.CurrentVersion, "connect disconnect must keep last confirmed version")
+	})
+
+	t.Run("ssh disconnect during in-place preflight records unknown without rollback", func(t *testing.T) {
+		env := setupSSHUpgradeEnv(t)
+		dn := env.installV1(t, "web-preflight-disconnect")
+		env.fake.probeErr = fmt.Errorf("ssh: disconnect, reason 11: connection lost")
+		v2 := putSSHUpgradePackage(t, env.st, "demo-web", "2.0.0", "switch", "nginx:v2", "")
+		res := env.deploy(t, v2, "web-preflight-disconnect")
+		require.Empty(t, res.Error)
+		env.waitTask(t, res.TaskID, store.TaskStatusUnknown)
+		require.Equal(t, 0, env.fake.rollbackCount(), "unconfirmed preflight must not auto-rollback")
+		got, err := env.st.GetDeploymentNode(context.Background(), dn.DeploymentID, env.nodeID)
+		require.NoError(t, err)
+		require.Equal(t, store.DeploymentNodeStatusUnknown, got.Status)
+		require.Equal(t, "1.0.0", got.CurrentVersion, "preflight disconnect must keep last confirmed version")
 	})
 
 	t.Run("two node partial success is not overall rolled_back", func(t *testing.T) {

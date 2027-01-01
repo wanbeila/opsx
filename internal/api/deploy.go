@@ -2050,6 +2050,17 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 		}
 		_ = st.UpdateDeploymentNodeStatusIfDeploying(bgCtx, job.instance, job.node.ID, store.DeploymentNodeStatusFailed, time.Now())
 	}
+	failOrUnverified := func(stepID string, err error, summary string) {
+		if job.inPlace && sshResultUnverified(bgCtx, err) {
+			settleSSHUnverified(bgCtx, st, job, emitter, "SSH 升级中断，结果待核实")
+			return
+		}
+		stepErr := ""
+		if err != nil {
+			stepErr = err.Error()
+		}
+		failTask(stepID, stepErr, summary)
+	}
 
 	emitter.emit(bgCtx, task.EventTaskStarted, "", fmt.Sprintf("开始通过 SSH 在节点 %s 上部署 %s", job.node.Hostname, job.instance), 0)
 	if err := st.UpdateTaskStatus(bgCtx, job.taskID, store.TaskStatusRunning, time.Now()); err != nil {
@@ -2068,7 +2079,7 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 	emitter.emit(bgCtx, "step_started", "ssh.connect", fmt.Sprintf("连接 SSH 主机 %s:%d (%s)", job.conn.Host, job.conn.Port, job.conn.User), 0)
 	client, observedFP, err := sshDeployDialFn(bgCtx, job.conn)
 	if err != nil {
-		failTask("ssh.connect", err.Error(), "SSH 连接失败: "+err.Error())
+		failOrUnverified("ssh.connect", err, "SSH 连接失败: "+err.Error())
 		return
 	}
 	defer client.Close()
@@ -2091,7 +2102,7 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 		emitter.emit(bgCtx, "step_started", "preflight", fmt.Sprintf("执行 %d 项远端预检", len(job.preflight)), 0)
 		pfRes, pfErr := client.Probe(bgCtx, job.preflight)
 		if pfErr != nil {
-			failTask("preflight", pfErr.Error(), "远端预检执行失败: "+pfErr.Error())
+			failOrUnverified("preflight", pfErr, "远端预检执行失败: "+pfErr.Error())
 			return
 		}
 		var failures []string
@@ -2117,7 +2128,7 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 			if err := client.InstallDockerOffline(bgCtx, job.dockerOfflineArt, job.dockerInstallOpts, func(line string) {
 				emitter.emit(bgCtx, "log", "docker.install", line, 0)
 			}); err != nil {
-				failTask("docker.install", err.Error(), "Docker 离线安装失败: "+err.Error())
+				failOrUnverified("docker.install", err, "Docker 离线安装失败: "+err.Error())
 				return
 			}
 			emitter.emit(bgCtx, "step_succeeded", "docker.install", "Docker 引擎离线安装完成", 0)
@@ -2126,7 +2137,7 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 			if err := client.InstallDockerOnlineWithOptions(bgCtx, job.dockerInstallOpts, func(line string) {
 				emitter.emit(bgCtx, "log", "docker.install", line, 0)
 			}); err != nil {
-				failTask("docker.install", err.Error(), "Docker 在线安装失败: "+err.Error())
+				failOrUnverified("docker.install", err, "Docker 在线安装失败: "+err.Error())
 				return
 			}
 			emitter.emit(bgCtx, "step_succeeded", "docker.install", "Docker 引擎与 Compose v2 安装完成", 0)
@@ -2451,7 +2462,7 @@ func recoverSSHUpgradeFailure(ctx context.Context, st *store.Store, client sshDe
 			settleSSHUnverified(ctx, st, job, emitter, "SSH 自动回滚中断，结果待核实")
 			return
 		}
-		persistSSHUpgradeFailure(ctx, st, job, true)
+		persistSSHUpgradeFailure(ctx, st, job, liveSwitch)
 		settleFailed(store.DeploymentNodeStatusFailed, fmt.Sprintf("upgrade failed (%v); auto rollback failed: %v", cause, rbErr))
 		return
 	}

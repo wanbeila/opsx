@@ -963,7 +963,7 @@ func rollbackDeploymentHandler(svc *deployment.Service, st *store.Store, master 
 				if rerr != nil {
 					res.Error = scrubSecretsFromMessage(rerr.Error(), secrets...)
 					status := store.DeploymentNodeStatusFailed
-					if errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
+					if sshResultUnverified(dialCtx, rerr) {
 						status = store.DeploymentNodeStatusUnknown
 					}
 					keep := confirmed
