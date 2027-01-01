@@ -361,11 +361,12 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 		return wrapErr(err)
 	}
 	if update {
-		emit("prepare", "候选配置已就绪，切换到实例目录")
+		emit("compose.activate", "候选配置已就绪，切换到实例目录")
 		if err := c.activateStagedRelease(ctx, instanceDir, writeRoot); err != nil {
 			if restoreErr := c.restorePrevRelease(ctx, instanceDir); restoreErr != nil {
 				return wrapErr(fmt.Errorf("sshdeploy: activate staged release %s: %v; restore previous release: %w", instanceDir, err, restoreErr))
 			}
+			emit("prepare", "激活失败，已恢复上一健康版本")
 			return wrapErr(err)
 		}
 	}

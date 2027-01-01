@@ -910,6 +910,7 @@ type fakeSSHDeployClient struct {
 	deployInputs            []sshdeploy.DeployInput
 	deployErr               error
 	failDeployIf            func(sshdeploy.DeployInput) error
+	failAfterSwitch         bool
 	deployHold              chan struct{}
 	deployEntered           chan struct{}
 	actionErr               error
@@ -1002,8 +1003,11 @@ func (f *fakeSSHDeployClient) DeployCompose(_ context.Context, in sshdeploy.Depl
 	}
 	if in.Emit != nil {
 		in.Emit("prepare", "准备实例目录 "+in.DeployRoot+"/"+in.Instance)
-		in.Emit("compose.up", "启动 Compose 实例 "+in.Instance)
-		in.Emit("compose.up", "Container "+in.Instance+" Started")
+		if err == nil || f.failAfterSwitch {
+			in.Emit("compose.activate", "候选配置已就绪，切换到实例目录")
+			in.Emit("compose.up", "启动 Compose 实例 "+in.Instance)
+			in.Emit("compose.up", "Container "+in.Instance+" Started")
+		}
 	}
 	return err
 }
@@ -2582,6 +2586,57 @@ func TestSSHUpgradeRecoveryPolicy(t *testing.T) {
 		})
 	}
 
+	t.Run("restore_required after live switch records attempted version", func(t *testing.T) {
+		env := setupSSHUpgradeEnv(t)
+		prev := env.installV1(t, "web-switched")
+		env.fake.failAfterSwitch = true
+		env.fake.failDeployIf = func(in sshdeploy.DeployInput) error {
+			if deployInputHasImage(in, "nginx:v2") {
+				return fmt.Errorf("compose up failed after activation")
+			}
+			return nil
+		}
+		v2 := putSSHUpgradePackage(t, env.st, "demo-web", "2.0.0", "restore_required", "nginx:v2", "")
+		res := env.deploy(t, v2, "web-switched")
+		require.Empty(t, res.Error)
+		env.waitTask(t, res.TaskID, store.TaskStatusFailed)
+		require.Equal(t, 0, env.fake.rollbackCount(), "rollbackCalls == 0")
+		dep, err := env.st.GetDeploymentByName(context.Background(), "web-switched")
+		require.NoError(t, err)
+		dn, err := env.st.GetDeploymentNode(context.Background(), dep.ID, env.nodeID)
+		require.NoError(t, err)
+		require.Equal(t, store.DeploymentNodeStatusFailed, dn.Status)
+		require.Equal(t, "2.0.0", dn.CurrentVersion, "live switch already replaced host files")
+		require.Equal(t, "1.0.0", dn.PreviousVersion)
+		require.Equal(t, prev.ReleaseDir, dn.PreviousReleaseDir)
+	})
+
+	t.Run("switch auto rollback failure keeps previous for manual retry", func(t *testing.T) {
+		env := setupSSHUpgradeEnv(t)
+		prev := env.installV1(t, "web-rb-fail")
+		env.fake.failAfterSwitch = true
+		env.fake.failDeployIf = func(in sshdeploy.DeployInput) error {
+			if deployInputHasImage(in, "nginx:v2") {
+				return fmt.Errorf("upgrade health failed")
+			}
+			return nil
+		}
+		env.fake.rollbackErr = fmt.Errorf("auto rollback restore failed")
+		v2 := putSSHUpgradePackage(t, env.st, "demo-web", "2.0.0", "switch", "nginx:v2", "")
+		res := env.deploy(t, v2, "web-rb-fail")
+		require.Empty(t, res.Error)
+		env.waitTask(t, res.TaskID, store.TaskStatusFailed)
+		require.Greater(t, env.fake.rollbackCount(), 0)
+		dep, err := env.st.GetDeploymentByName(context.Background(), "web-rb-fail")
+		require.NoError(t, err)
+		dn, err := env.st.GetDeploymentNode(context.Background(), dep.ID, env.nodeID)
+		require.NoError(t, err)
+		require.Equal(t, store.DeploymentNodeStatusFailed, dn.Status)
+		require.Equal(t, "2.0.0", dn.CurrentVersion, "failed rollback leaves the attempted release")
+		require.Equal(t, "1.0.0", dn.PreviousVersion, "manual rollback needs the last healthy version")
+		require.Equal(t, prev.ReleaseDir, dn.PreviousReleaseDir)
+	})
+
 	t.Run("failed upgrade remains in-place for next recovery", func(t *testing.T) {
 		env := setupSSHUpgradeEnv(t)
 		env.installV1(t, "web-failed-inplace")
@@ -2746,6 +2801,66 @@ func TestUpgradeResultConsistency(t *testing.T) {
 		got, err := env.st.GetDeploymentNode(context.Background(), dn.DeploymentID, env.nodeID)
 		require.NoError(t, err)
 		require.Equal(t, "9.9.9", got.CurrentVersion, "late upgrade result must not overwrite a newer operation")
+	})
+
+	t.Run("late upgrade failure settles the stale task without writing the node", func(t *testing.T) {
+		env := setupSSHUpgradeEnv(t)
+		dn := env.installV1(t, "web-late-fail")
+		hold := make(chan struct{})
+		entered := make(chan struct{})
+		env.fake.deployHold = hold
+		env.fake.deployEntered = entered
+		env.fake.failAfterSwitch = true
+		env.fake.failDeployIf = func(in sshdeploy.DeployInput) error {
+			if deployInputHasImage(in, "nginx:v2") {
+				return fmt.Errorf("late upgrade health failed")
+			}
+			return nil
+		}
+		v2 := putSSHUpgradePackage(t, env.st, "demo-web", "2.0.0", "switch", "nginx:v2", "")
+		res := env.deploy(t, v2, "web-late-fail")
+		require.Empty(t, res.Error)
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("upgrade deploy did not start")
+		}
+		newer := dn
+		newer.CurrentVersion = "9.9.9"
+		newer.Status = store.DeploymentNodeStatusRunning
+		newer.UpdatedAt = time.Now()
+		require.NoError(t, env.st.UpsertDeploymentNode(context.Background(), newer))
+		close(hold)
+		require.Eventually(t, func() bool {
+			taskRec, err := env.st.GetTask(context.Background(), res.TaskID)
+			return err == nil && (taskRec.Status == store.TaskStatusFailed || taskRec.Status == store.TaskStatusUnknown)
+		}, 3*time.Second, 20*time.Millisecond, "stale upgrade task must not stay running")
+		got, err := env.st.GetDeploymentNode(context.Background(), dn.DeploymentID, env.nodeID)
+		require.NoError(t, err)
+		require.Equal(t, "9.9.9", got.CurrentVersion, "late upgrade failure must not overwrite a newer operation")
+		require.Equal(t, store.DeploymentNodeStatusRunning, got.Status)
+		require.Equal(t, 0, env.fake.rollbackCount(), "stale failure must not roll back a newer operation")
+	})
+
+	t.Run("ssh disconnect during in-place upgrade records unknown without rollback", func(t *testing.T) {
+		env := setupSSHUpgradeEnv(t)
+		dn := env.installV1(t, "web-disconnect")
+		env.fake.failAfterSwitch = true
+		env.fake.failDeployIf = func(in sshdeploy.DeployInput) error {
+			if deployInputHasImage(in, "nginx:v2") {
+				return fmt.Errorf("ssh: disconnect, reason 11: connection lost")
+			}
+			return nil
+		}
+		v2 := putSSHUpgradePackage(t, env.st, "demo-web", "2.0.0", "switch", "nginx:v2", "")
+		res := env.deploy(t, v2, "web-disconnect")
+		require.Empty(t, res.Error)
+		env.waitTask(t, res.TaskID, store.TaskStatusUnknown)
+		require.Equal(t, 0, env.fake.rollbackCount(), "unconfirmed live state must not auto-rollback")
+		got, err := env.st.GetDeploymentNode(context.Background(), dn.DeploymentID, env.nodeID)
+		require.NoError(t, err)
+		require.Equal(t, store.DeploymentNodeStatusUnknown, got.Status)
+		require.Equal(t, "1.0.0", got.CurrentVersion, "disconnect must keep last confirmed version")
 	})
 
 	t.Run("two node partial success is not overall rolled_back", func(t *testing.T) {

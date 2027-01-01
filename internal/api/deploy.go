@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"path"
 	"regexp"
@@ -2134,6 +2135,7 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 		var (
 			stepMu      sync.Mutex
 			currentStep string
+			liveSwitch  bool
 		)
 		in := job.composeInput
 		if job.nginx != nil {
@@ -2152,6 +2154,12 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 			if changed {
 				currentStep = stepID
 			}
+			if sshUpgradeLiveSwitchHappened(stepID) {
+				liveSwitch = true
+			}
+			if stepID == "prepare" && strings.Contains(msg, "已恢复上一健康版本") {
+				liveSwitch = false
+			}
 			stepMu.Unlock()
 			if changed {
 				if prev != "" {
@@ -2165,12 +2173,17 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 		if err := client.DeployCompose(bgCtx, in); err != nil {
 			stepMu.Lock()
 			failedStep := currentStep
+			switched := liveSwitch
 			stepMu.Unlock()
 			if failedStep == "" {
 				failedStep = "compose.up"
 			}
 			if job.inPlace {
-				recoverSSHUpgradeFailure(bgCtx, st, client, job, emitter, failedStep, err)
+				recoverSSHUpgradeFailure(bgCtx, st, client, job, emitter, failedStep, switched, err)
+				return
+			}
+			if sshResultUnverified(bgCtx, err) {
+				settleSSHUnverified(bgCtx, st, job, emitter, "SSH 部署中断，结果待核实")
 				return
 			}
 			failTask(failedStep, err.Error(), "SSH Compose 部署失败: "+err.Error())
@@ -2220,7 +2233,7 @@ func packageDeclaresRollbackBoundary(manifest []byte) bool {
 }
 
 func sshUpgradeLiveSwitchHappened(stepID string) bool {
-	return strings.HasPrefix(stepID, "health")
+	return stepID == "compose.activate" || stepID == "compose.up" || strings.HasPrefix(stepID, "health")
 }
 
 func sshUpgradeStopsWithoutRollback(dp *deployPackage) bool {
@@ -2269,12 +2282,64 @@ func sshContextUnverified(ctx context.Context) bool {
 	return errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 }
 
+func sshTransportUnverified(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var op *net.OpError
+	if errors.As(err, &op) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"ssh: disconnect",
+		"ssh: unexpected packet",
+		"ssh: handshake failed",
+		"connection lost",
+		"connection reset",
+		"broken pipe",
+		"use of closed network connection",
+		"client is not connected",
+		"i/o timeout",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func sshResultUnverified(ctx context.Context, err error) bool {
+	return sshContextUnverified(ctx) || sshTransportUnverified(err)
+}
+
+func settleSSHStaleTask(ctx context.Context, st *store.Store, job sshDeployJob, emitter *sshTaskEventEmitter, status, reason string) {
+	writeCtx := context.WithoutCancel(ctx)
+	if emitter != nil {
+		emitter.emit(writeCtx, "log", "", reason, 0)
+	}
+	if st == nil {
+		return
+	}
+	taskRec, err := st.GetTask(writeCtx, job.taskID)
+	if err != nil {
+		return
+	}
+	if taskRec.Status != store.TaskStatusPending && taskRec.Status != store.TaskStatusRunning {
+		return
+	}
+	if uerr := st.UpdateTaskStatus(writeCtx, job.taskID, status, time.Now()); uerr != nil {
+		slog.Error("api: settle stale ssh task", "task_id", job.taskID, "status", status, "error", uerr)
+	}
+}
+
 func settleSSHUnverified(ctx context.Context, st *store.Store, job sshDeployJob, emitter *sshTaskEventEmitter, reason string) {
 	writeCtx := context.WithoutCancel(ctx)
 	if sshDeployResultStale(writeCtx, st, job) {
-		if emitter != nil {
-			emitter.emit(writeCtx, "log", "", "忽略过期的 SSH 部署结果，节点已有更新的操作", 0)
-		}
+		settleSSHStaleTask(writeCtx, st, job, emitter, store.TaskStatusUnknown, "忽略过期的 SSH 部署结果，节点已有更新的操作")
 		return
 	}
 	if emitter != nil {
@@ -2308,13 +2373,38 @@ func settleSSHUnverified(ctx context.Context, st *store.Store, job sshDeployJob,
 	}
 }
 
-func recoverSSHUpgradeFailure(ctx context.Context, st *store.Store, client sshDeployClient, job sshDeployJob, emitter *sshTaskEventEmitter, stepID string, cause error) {
-	if sshContextUnverified(ctx) {
+func persistSSHUpgradeFailure(ctx context.Context, st *store.Store, job sshDeployJob, liveSwitch bool) {
+	dep, err := st.GetDeploymentByName(ctx, job.instance)
+	if err != nil {
+		return
+	}
+	dn, err := st.GetDeploymentNode(ctx, dep.ID, job.node.ID)
+	if err != nil {
+		return
+	}
+	dn.Status = store.DeploymentNodeStatusFailed
+	if liveSwitch && job.dp != nil && job.dp.pkg != nil {
+		dn.CurrentVersion = job.dp.pkg.Metadata.Version
+		if job.releaseDir != "" {
+			dn.ReleaseDir = job.releaseDir
+		}
+	} else {
+		dn.CurrentVersion = job.prevNode.CurrentVersion
+		dn.ReleaseDir = job.prevNode.ReleaseDir
+	}
+	dn.PreviousVersion = job.upgradeFrom
+	dn.PreviousReleaseDir = job.prevNode.ReleaseDir
+	dn.UpdatedAt = time.Now()
+	_ = st.UpsertDeploymentNode(ctx, dn)
+}
+
+func recoverSSHUpgradeFailure(ctx context.Context, st *store.Store, client sshDeployClient, job sshDeployJob, emitter *sshTaskEventEmitter, stepID string, liveSwitch bool, cause error) {
+	if sshResultUnverified(ctx, cause) {
 		settleSSHUnverified(ctx, st, job, emitter, "SSH 升级中断，结果待核实")
 		return
 	}
 	if sshDeployResultStale(ctx, st, job) {
-		emitter.emit(ctx, "log", "", "忽略过期的 SSH 升级失败结果", 0)
+		settleSSHStaleTask(ctx, st, job, emitter, store.TaskStatusFailed, "忽略过期的 SSH 升级失败结果")
 		return
 	}
 	emitter.emit(ctx, "step_failed", stepID, cause.Error(), 1)
@@ -2349,22 +2439,7 @@ func recoverSSHUpgradeFailure(ctx context.Context, st *store.Store, client sshDe
 	}
 
 	if sshUpgradeStopsWithoutRollback(job.dp) {
-		dep, err := st.GetDeploymentByName(ctx, job.instance)
-		if err == nil {
-			if dn, nerr := st.GetDeploymentNode(ctx, dep.ID, job.node.ID); nerr == nil {
-				dn.Status = store.DeploymentNodeStatusFailed
-				if sshUpgradeLiveSwitchHappened(stepID) && job.dp != nil && job.dp.pkg != nil {
-					dn.CurrentVersion = job.dp.pkg.Metadata.Version
-				} else {
-					dn.CurrentVersion = job.prevNode.CurrentVersion
-					dn.ReleaseDir = job.prevNode.ReleaseDir
-				}
-				dn.PreviousVersion = job.upgradeFrom
-				dn.PreviousReleaseDir = job.prevNode.ReleaseDir
-				dn.UpdatedAt = time.Now()
-				_ = st.UpsertDeploymentNode(ctx, dn)
-			}
-		}
+		persistSSHUpgradeFailure(ctx, st, job, liveSwitch)
 		settleFailed(store.DeploymentNodeStatusFailed, "SSH Compose 升级失败，按策略停止等待人工处理: "+cause.Error())
 		return
 	}
@@ -2372,11 +2447,12 @@ func recoverSSHUpgradeFailure(ctx context.Context, st *store.Store, client sshDe
 	emitter.emit(ctx, "step_started", "rollback", "升级失败，按 switch 策略回滚并复验旧版", 0)
 	rbErr := client.RollbackAndVerify(ctx, job.releaseDir, nil)
 	if rbErr != nil {
-		status := store.DeploymentNodeStatusFailed
-		if errors.Is(rbErr, context.Canceled) || errors.Is(rbErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
-			status = store.DeploymentNodeStatusUnknown
+		if sshResultUnverified(ctx, rbErr) {
+			settleSSHUnverified(ctx, st, job, emitter, "SSH 自动回滚中断，结果待核实")
+			return
 		}
-		settleFailed(status, fmt.Sprintf("upgrade failed (%v); auto rollback failed: %v", cause, rbErr))
+		persistSSHUpgradeFailure(ctx, st, job, true)
+		settleFailed(store.DeploymentNodeStatusFailed, fmt.Sprintf("upgrade failed (%v); auto rollback failed: %v", cause, rbErr))
 		return
 	}
 	dep, err := st.GetDeploymentByName(ctx, job.instance)
