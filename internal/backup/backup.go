@@ -138,8 +138,11 @@ func Create(opts BackupOptions) (string, error) {
 		return "", fmt.Errorf("backup: write manifest: %w", err)
 	}
 
-	// 4. tar.gz archive: keep canonical YYYYMMDD-HHmmss name, appending a
-	// short random suffix only if a same-second archive already exists.
+	// 4. tar.gz archive: write a unique temp file in the output directory,
+	// verify the closed archive, then publish without overwriting an
+	// existing same-name file. Keep canonical YYYYMMDD-HHmmss name,
+	// appending a short random suffix only if a same-second archive
+	// already exists.
 	if err := os.MkdirAll(opts.OutputDir, 0o755); err != nil {
 		return "", fmt.Errorf("backup: create output dir: %w", err)
 	}
@@ -150,17 +153,20 @@ func Create(opts BackupOptions) (string, error) {
 		_, _ = rand.Read(rnd[:])
 		outPath = filepath.Join(opts.OutputDir, fmt.Sprintf("opsx-backup-%s-%s.tar.gz", ts, hex.EncodeToString(rnd[:])))
 	}
-	if err := writeArchive(stageDir, outPath); err != nil {
-		if !os.IsExist(err) {
-			os.Remove(outPath)
-		}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", fmt.Errorf("backup: temp archive name: %w", err)
+	}
+	tmpPath := filepath.Join(opts.OutputDir, ".opsx-backup-"+hex.EncodeToString(rnd[:])+".partial")
+	defer os.Remove(tmpPath)
+	if err := writeArchive(stageDir, tmpPath); err != nil {
 		return "", err
 	}
-	if opts.Strict {
-		if err := verifyUpgradeArchive(outPath); err != nil {
-			os.Remove(outPath)
-			return "", err
-		}
+	if err := verifyUpgradeArchive(tmpPath); err != nil {
+		return "", err
+	}
+	if err := publishArchive(tmpPath, outPath); err != nil {
+		return "", err
 	}
 	return outPath, nil
 }
@@ -248,7 +254,9 @@ func writeArchive(stageDir, outPath string) error {
 	if err != nil {
 		return fmt.Errorf("backup: create archive: %w", err)
 	}
-	defer f.Close()
+	if archiveWriteHook != nil {
+		archiveWriteHook()
+	}
 	gw := gzip.NewWriter(f)
 	tw := tar.NewWriter(gw)
 	walkErr := filepath.WalkDir(stageDir, func(path string, d fs.DirEntry, err error) error {
@@ -287,16 +295,45 @@ func writeArchive(stageDir, outPath string) error {
 		return err
 	})
 	if walkErr != nil {
+		_ = tw.Close()
+		_ = gw.Close()
+		_ = closeArchiveFile(f)
 		return fmt.Errorf("backup: write archive: %w", walkErr)
 	}
 	if err := tw.Close(); err != nil {
+		_ = gw.Close()
+		_ = closeArchiveFile(f)
 		return fmt.Errorf("backup: close tar: %w", err)
 	}
 	if err := gw.Close(); err != nil {
+		_ = closeArchiveFile(f)
 		return fmt.Errorf("backup: close gzip: %w", err)
 	}
-	if err := f.Close(); err != nil {
+	if err := closeArchiveFile(f); err != nil {
 		return fmt.Errorf("backup: close archive: %w", err)
+	}
+	return nil
+}
+
+// closeArchiveFile closes the archive file. Tests replace it to simulate
+// a close failure after the archive bytes have been written.
+var closeArchiveFile = func(f *os.File) error { return f.Close() }
+
+// archiveWriteHook is invoked after the temp archive is created and before
+// packing starts. Tests use it to observe the output directory mid-write.
+var archiveWriteHook func()
+
+// publishArchive moves a fully written archive to its final name. It
+// refuses to overwrite an existing same-name archive.
+func publishArchive(tempPath, finalPath string) error {
+	if err := os.Link(tempPath, finalPath); err != nil {
+		if os.IsExist(err) {
+			return fmt.Errorf("backup: archive %s already exists: %w", filepath.Base(finalPath), err)
+		}
+		return fmt.Errorf("backup: publish archive: %w", err)
+	}
+	if err := os.Remove(tempPath); err != nil {
+		return fmt.Errorf("backup: remove temp archive: %w", err)
 	}
 	return nil
 }

@@ -86,7 +86,8 @@ func listBackupsHandler(dataDir string) http.HandlerFunc {
 		}
 		backups := make([]backupView, 0, len(entries))
 		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".tar.gz") {
+			name := e.Name()
+			if e.IsDir() || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".tar.gz") {
 				continue
 			}
 			info, err := e.Info()
@@ -110,7 +111,7 @@ func downloadBackupHandler(dataDir string) http.HandlerFunc {
 			return
 		}
 		name := chi.URLParam(r, "name")
-		if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, `/\`) || !strings.HasSuffix(name, ".tar.gz") {
+		if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".tar.gz") {
 			writeError(w, http.StatusBadRequest, "invalid backup name")
 			return
 		}

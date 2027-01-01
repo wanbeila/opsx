@@ -22,6 +22,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -327,4 +328,148 @@ func TestBackupArtifactTableRequiredFromMigrationEight(t *testing.T) {
 	archive, err := Create(opts)
 	require.NoError(t, err)
 	require.NoError(t, Restore(RestoreOptions{BackupFile: archive, DataDir: t.TempDir()}))
+}
+
+func fileDigest(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func visibleArchiveNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	require.NoError(t, err)
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".tar.gz") {
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func newVisibleArchives(before, after []string) int {
+	seen := make(map[string]struct{}, len(before))
+	for _, name := range before {
+		seen[name] = struct{}{}
+	}
+	n := 0
+	for _, name := range after {
+		if _, ok := seen[name]; !ok {
+			n++
+		}
+	}
+	return n
+}
+
+func TestBackupPublishesOnlyCompleteArchives(t *testing.T) {
+	dataDir, st := setupDataDir(t)
+	writeTSDBFiles(t, dataDir)
+	outDir := t.TempDir()
+	opts := BackupOptions{DataDir: dataDir, OutputDir: outDir}
+
+	prior, err := Create(opts)
+	require.NoError(t, err)
+	before := fileDigest(t, prior)
+	priorNames := visibleArchiveNames(t, outDir)
+	require.Len(t, priorNames, 1)
+
+	assertPriorIntact := func(t *testing.T) {
+		t.Helper()
+		visibleNewArchives := newVisibleArchives(priorNames, visibleArchiveNames(t, outDir))
+		priorDigest := fileDigest(t, prior)
+		require.Equal(t, 0, visibleNewArchives)
+		require.Equal(t, before, priorDigest)
+	}
+
+	t.Run("missing artifacts", func(t *testing.T) {
+		content := []byte("missing-blob")
+		sha := fmt.Sprintf("%x", sha256.Sum256(content))
+		_, err := st.DB().Exec("INSERT INTO artifacts(sha256, size, created_at) VALUES(?,?,0)", sha, len(content))
+		require.NoError(t, err)
+		_, err = Create(opts)
+		require.ErrorIs(t, err, ErrBackupTampered)
+		assertPriorIntact(t)
+		_, err = st.DB().Exec("DELETE FROM artifacts WHERE sha256 = ?", sha)
+		require.NoError(t, err)
+	})
+
+	t.Run("during write", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		archiveWriteHook = func() {
+			close(started)
+			<-release
+		}
+		t.Cleanup(func() { archiveWriteHook = nil })
+
+		done := make(chan struct{})
+		var path string
+		var err error
+		go func() {
+			path, err = Create(opts)
+			close(done)
+		}()
+		select {
+		case <-started:
+		case <-done:
+			t.Fatal("backup finished before archive write started")
+		}
+		visibleNewArchives := newVisibleArchives(priorNames, visibleArchiveNames(t, outDir))
+		priorDigest := fileDigest(t, prior)
+		require.Equal(t, 0, visibleNewArchives)
+		require.Equal(t, before, priorDigest)
+		close(release)
+		<-done
+		require.NoError(t, err)
+		visibleNewArchives = newVisibleArchives(priorNames, visibleArchiveNames(t, outDir))
+		priorDigest = fileDigest(t, prior)
+		require.Equal(t, 1, visibleNewArchives)
+		require.Equal(t, before, priorDigest)
+		require.NoError(t, verifyUpgradeArchive(path))
+		priorNames = visibleArchiveNames(t, outDir)
+		prior = path
+		before = fileDigest(t, prior)
+	})
+
+	t.Run("close failure", func(t *testing.T) {
+		orig := closeArchiveFile
+		closeArchiveFile = func(f *os.File) error {
+			_ = f.Close()
+			return errors.New("close failed")
+		}
+		t.Cleanup(func() { closeArchiveFile = orig })
+		_, err := Create(opts)
+		require.Error(t, err)
+		assertPriorIntact(t)
+	})
+
+	t.Run("same name", func(t *testing.T) {
+		tmp := filepath.Join(outDir, ".opsx-backup-conflict.partial")
+		require.NoError(t, os.WriteFile(tmp, []byte("replacement-bytes"), 0o600))
+		err := publishArchive(tmp, prior)
+		require.Error(t, err)
+		assertPriorIntact(t)
+		got, err := os.ReadFile(prior)
+		require.NoError(t, err)
+		require.NotEqual(t, []byte("replacement-bytes"), got)
+	})
+
+	path, err := Create(opts)
+	require.NoError(t, err)
+	visibleNewArchives := newVisibleArchives(priorNames, visibleArchiveNames(t, outDir))
+	priorDigest := fileDigest(t, prior)
+	require.Equal(t, 1, visibleNewArchives)
+	require.Equal(t, before, priorDigest)
+	require.NoError(t, verifyUpgradeArchive(path))
+	files := extractArchive(t, path)
+	require.Contains(t, files, "opsx.db")
+	require.Contains(t, files, "manifest.json")
 }
