@@ -343,7 +343,9 @@ func (n *Dispatcher) eventValid(alert store.Alert, rec store.AlertDelivery) bool
 	}
 	switch rec.Kind {
 	case deliveryFiring:
-		return alert.State == store.AlertFiring
+		// Silence and maintenance store the alert as suppressed. The firing
+		// receipt stays valid so RetryDue can skip the send and resume later.
+		return alert.State == store.AlertFiring || alert.State == store.AlertSuppressed
 	case deliveryResolved:
 		return alert.State == store.AlertResolved
 	default:

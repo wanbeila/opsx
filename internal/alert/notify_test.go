@@ -347,6 +347,68 @@ func TestFourHourReminderUnfinishedRound(t *testing.T) {
 		"NotifiedAt moves only after the reminder round actually sends")
 }
 
+func TestMaintenanceDuringRetry(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2027, 1, 1, 9, 0, 0, 0, time.UTC)
+
+	var okHits, flakyHits atomic.Int32
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		okHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(okSrv.Close)
+	flakySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := flakyHits.Add(1)
+		if n == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(flakySrv.Close)
+
+	st := openAlertStore(t)
+	putNode(t, st, "n1", store.StatusOffline)
+	require.NoError(t, st.CreateAlertChannel(ctx, store.AlertChannel{
+		ID: "ok", Kind: "webhook", Name: "ok",
+		Config: `{"url":"` + okSrv.URL + `"}`,
+	}))
+	require.NoError(t, st.CreateAlertChannel(ctx, store.AlertChannel{
+		ID: "flaky", Kind: "webhook", Name: "flaky",
+		Config: `{"url":"` + flakySrv.URL + `"}`,
+	}))
+
+	ev := NewEvaluator(st, nil, NewNotifier(st), nil)
+	require.NoError(t, ev.RunOnce(ctx, t0))
+	alert := firingAlert(t, st, "agent_offline")
+	require.False(t, alert.NotifiedAt.IsZero())
+	require.Equal(t, int32(1), okHits.Load())
+	require.Equal(t, int32(1), flakyHits.Load())
+	require.ElementsMatch(t, []int{1, 1}, deliveryAttempts(t, st, alert.Fingerprint, "firing"))
+
+	require.NoError(t, st.UpsertMaintenance(ctx, store.Maintenance{
+		TargetType: "node", TargetID: "n1", Until: t0.Add(time.Hour), Reason: "work",
+	}))
+	require.NoError(t, ev.RunOnce(ctx, t0.Add(10*time.Second)))
+	suppressed, err := st.ListAlertsByRule(ctx, "agent_offline", store.AlertSuppressed)
+	require.NoError(t, err)
+	require.NotEmpty(t, suppressed)
+	require.Equal(t, int32(1), flakyHits.Load(), "maintenance before retry is due must not send")
+	require.ElementsMatch(t, []int{1, 1}, deliveryAttempts(t, st, alert.Fingerprint, "firing"))
+
+	require.NoError(t, ev.RunOnce(ctx, t0.Add(30*time.Second)))
+	require.Equal(t, int32(1), okHits.Load(), "successful channel must not be resent during maintenance")
+	require.Equal(t, int32(1), flakyHits.Load(), "due retry must wait out the maintenance window")
+	require.Equal(t, 1, maxDeliveryAttempt(t, st, alert.Fingerprint, "firing", "flaky"),
+		"maintenance must leave the unfinished receipt pending")
+
+	require.NoError(t, st.ClearMaintenance(ctx, "node", "n1"))
+	require.NoError(t, ev.RunOnce(ctx, t0.Add(40*time.Second)))
+	require.Equal(t, int32(1), okHits.Load(), "successful channel must not be resent after maintenance")
+	require.Equal(t, int32(2), flakyHits.Load(), "unfinished channel must retry after maintenance")
+	require.ElementsMatch(t, []int{1, 2}, deliveryAttempts(t, st, alert.Fingerprint, "firing"))
+}
+
 func TestEmailRespectsContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
