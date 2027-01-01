@@ -1004,3 +1004,65 @@ func TestSSHDeployComposeRechecksBeforeUp(t *testing.T) {
 		require.NotContains(t, call.Cmd, "up -d")
 	}
 }
+
+func TestSSHDeployComposeSnapshotFailure(t *testing.T) {
+	const instanceDir = "/opt/apps/web-own"
+	var writesToActive, upCalls int
+	srv := startMockSSHServer(t, "root", "pass123", func(cmd string, in []byte) (string, uint32) {
+		switch {
+		case strings.Contains(cmd, "OPSX_EXISTING") || (strings.Contains(cmd, "docker-compose.yml") && strings.Contains(cmd, "test -f")):
+			return "OPSX_EXISTING\n", 0
+		case strings.Contains(cmd, ".opsx-prev"):
+			return "snapshot copy failed", 1
+		case strings.Contains(cmd, "cat >"):
+			h := sha256.Sum256(in)
+			if isActiveInstanceWrite(cmd, instanceDir) {
+				writesToActive++
+			}
+			return hex.EncodeToString(h[:]) + "  /tmp/part\n", 0
+		case strings.Contains(cmd, "mv -f") || strings.Contains(cmd, "mv "):
+			if isActiveInstanceWrite(cmd, instanceDir) {
+				writesToActive++
+			}
+			return "", 0
+		case strings.Contains(cmd, "up -d"):
+			upCalls++
+			return "Container web-own-1 Started\n", 0
+		default:
+			return "", 0
+		}
+	})
+
+	client, _, err := Dial(t.Context(), ConnParams{
+		Host: srv.host, Port: srv.port, User: "root", AuthType: "password", Password: "pass123",
+	})
+	require.NoError(t, err)
+	defer client.Close()
+
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: "/opt/apps",
+		Files: []deploy.RenderedFile{
+			{Path: "docker-compose.yml", Content: "services:\n  web:\n    image: nginx:1.27\n", Mode: "0600"},
+			{Path: "shared/default.conf", Content: "server { listen 80; }\n", Mode: "0644"},
+		},
+	})
+	require.Error(t, err, "in-place update must stop when the healthy snapshot cannot be saved")
+	require.Equal(t, 0, writesToActive, "snapshot failure must not overwrite the active release")
+	require.Equal(t, 0, upCalls, "snapshot failure must not run compose up")
+	require.True(t, writesToActive == 0 && upCalls == 0)
+}
+
+func isActiveInstanceWrite(cmd, instanceDir string) bool {
+	if !strings.Contains(cmd, instanceDir) {
+		return false
+	}
+	if strings.Contains(cmd, instanceDir+"/.opsx-prev") || strings.Contains(cmd, instanceDir+"/.opsx-next") {
+		return false
+	}
+	return strings.Contains(cmd, "docker-compose.yml") ||
+		strings.Contains(cmd, "compose.yml") ||
+		strings.Contains(cmd, ".env") ||
+		strings.Contains(cmd, "shared/") ||
+		strings.Contains(cmd, ".opsx-compose.env")
+}

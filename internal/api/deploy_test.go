@@ -918,9 +918,11 @@ type fakeSSHDeployClient struct {
 	}
 	dockerErr error
 
-	statusDir string
-	statusRes []sshdeploy.ContainerStatus
-	statusErr error
+	statusDir    string
+	statusRes    []sshdeploy.ContainerStatus
+	statusByDir  map[string][]sshdeploy.ContainerStatus
+	statusErr    error
+	occupiedPort map[int]string
 
 	logsDir  string
 	logsTail int
@@ -946,11 +948,25 @@ func (f *fakeSSHDeployClient) Probe(_ context.Context, items []pkgformat.Preflig
 	}
 	res := make([]sshdeploy.PreflightResult, 0, len(items))
 	for i, it := range items {
+		ok, msg := true, "ok"
+		if it.Type == "port_free" && len(f.occupiedPort) > 0 {
+			var args struct {
+				Port int `json:"port"`
+			}
+			_ = json.Unmarshal(it.Args, &args)
+			if owner, taken := f.occupiedPort[args.Port]; taken {
+				ok = false
+				msg = fmt.Sprintf("port %d is in use", args.Port)
+				if owner != "" {
+					msg += " by " + owner
+				}
+			}
+		}
 		res = append(res, sshdeploy.PreflightResult{
 			ID:      fmt.Sprintf("%s-%d", it.Type, i),
 			Type:    it.Type,
-			OK:      true,
-			Message: "ok",
+			OK:      ok,
+			Message: msg,
 		})
 	}
 	return res, nil
@@ -973,6 +989,11 @@ func (f *fakeSSHDeployClient) ComposeStatus(_ context.Context, instanceDir strin
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.statusDir = instanceDir
+	if f.statusByDir != nil {
+		if res, ok := f.statusByDir[instanceDir]; ok {
+			return res, f.statusErr
+		}
+	}
 	return f.statusRes, f.statusErr
 }
 
@@ -2080,4 +2101,152 @@ func TestLifecycleUninstallNullTargets(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSSHUpgradePortOwnership(t *testing.T) {
+	st := openTestStore(t)
+	mk := testMasterKey(t)
+	ctx := context.Background()
+	now := time.Now()
+	manifest := `apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata: { name: demo-web, version: "1.0.0", revision: 1 }
+platforms: [linux/amd64, linux/arm64]
+scope: instance
+provides: [demo-web]
+params:
+  type: object
+  properties:
+    http_port: { type: integer, default: 8080 }
+    image: { type: string, default: "nginx:1.27" }
+runtimes:
+  compose:
+    images:
+      - ref: "{{ .Params.image }}"
+    files:
+      - template: templates/docker-compose.yml.tmpl
+        dest: docker-compose.yml
+preflight:
+  - port_free: "{{ .Params.http_port }}"
+`
+	tmpls, err := json.Marshal(map[string]string{
+		"templates/docker-compose.yml.tmpl": "services:\n  web:\n    image: {{ .Params.image }}\n    ports:\n      - \"{{ .Params.http_port }}:80\"\n",
+	})
+	require.NoError(t, err)
+	require.NoError(t, st.PutPackage(ctx, store.PackageRecord{
+		ID:        "demo-web@1.0.0-1",
+		Name:      "demo-web",
+		Version:   "1.0.0",
+		Revision:  1,
+		Manifest:  []byte(manifest),
+		Lock:      []byte("artifacts: {}\n"),
+		Templates: tmpls,
+		Trust:     "signed",
+		CreatedAt: now,
+	}))
+	svc := task.NewService(st, offlineSessions{}, nil)
+	h := NewRouter(st, RouterOptions{CSRFEnabled: true, Tasks: svc, MasterKey: mk})
+	sess := newSession(t, st)
+	wNode := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/nodes/ssh", map[string]any{
+		"id":              "ssh-port-1",
+		"hostname":        "edge-port-01",
+		"group":           "prod",
+		"host":            "10.40.0.8",
+		"port":            22,
+		"user":            "ops",
+		"auth_type":       "password",
+		"credential_mode": "stored",
+		"password":        "SSH-Port-Pass!2026",
+		"deploy_root":     "/opt/apps",
+	})
+	require.Equal(t, http.StatusCreated, wNode.Code, wNode.Body.String())
+
+	fake := &fakeSSHDeployClient{
+		occupiedPort: map[int]string{},
+		statusByDir:  map[string][]sshdeploy.ContainerStatus{},
+	}
+	origDial := sshDeployDialFn
+	sshDeployDialFn = func(_ context.Context, _ sshdeploy.ConnParams) (sshDeployClient, string, error) {
+		return fake, "SHA256:portfp", nil
+	}
+	t.Cleanup(func() { sshDeployDialFn = origDial })
+
+	deployInstance := func(instance string, port int) deployNodeResult {
+		t.Helper()
+		w := postTask(t, h, sess, "/api/v1/packages/deploy", map[string]any{
+			"package_id": "demo-web@1.0.0-1",
+			"node_ids":   []string{"ssh-port-1"},
+			"instance":   instance,
+			"runtime":    "compose",
+			"params":     map[string]any{"http_port": port},
+		})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		results := decodeDeployResults(t, w)
+		require.Len(t, results, 1)
+		return results[0]
+	}
+	waitTask := func(taskID, want string) {
+		t.Helper()
+		require.NotEmpty(t, taskID)
+		require.Eventually(t, func() bool {
+			got, err := st.GetTask(ctx, taskID)
+			return err == nil && got.Status == want
+		}, 3*time.Second, 20*time.Millisecond)
+	}
+
+	first := deployInstance("web-own", 8088)
+	require.Empty(t, first.Error)
+	waitTask(first.TaskID, store.TaskStatusSucceeded)
+
+	fake.mu.Lock()
+	fake.occupiedPort[8088] = "web-own"
+	fake.statusByDir["/opt/apps/web-own"] = []sshdeploy.ContainerStatus{
+		{Name: "web-own-web-1", Service: "web", State: "running", Status: "Up 1 minute", Ports: "0.0.0.0:8088->80/tcp"},
+	}
+	fake.mu.Unlock()
+
+	reuse := deployInstance("web-own", 8088)
+	require.Empty(t, reuse.Error)
+	waitTask(reuse.TaskID, store.TaskStatusSucceeded)
+
+	other := deployInstance("web-other", 8089)
+	require.Empty(t, other.Error)
+	waitTask(other.TaskID, store.TaskStatusSucceeded)
+
+	fake.mu.Lock()
+	fake.occupiedPort[8089] = "web-other"
+	fake.statusByDir["/opt/apps/web-other"] = []sshdeploy.ContainerStatus{
+		{Name: "web-other-web-1", Service: "web", State: "running", Status: "Up 1 minute", Ports: "0.0.0.0:8089->80/tcp"},
+	}
+	beforeConflict := len(fake.deployInputs)
+	fake.mu.Unlock()
+
+	conflict := deployInstance("web-own", 8089)
+	require.Empty(t, conflict.Error)
+	waitTask(conflict.TaskID, store.TaskStatusFailed)
+	got, _, err := svc.Get(ctx, conflict.TaskID)
+	require.NoError(t, err)
+	require.Equal(t, store.TaskStatusFailed, got.Status)
+
+	fake.mu.Lock()
+	require.Equal(t, beforeConflict, len(fake.deployInputs), "port owned by another instance must be rejected before compose overwrite")
+	fake.mu.Unlock()
+
+	dup := deployInstance("web-own", 8088)
+	require.Empty(t, dup.Error)
+	waitTask(dup.TaskID, store.TaskStatusSucceeded)
+
+	deps, err := st.ListDeployments(ctx)
+	require.NoError(t, err)
+	var ownCount, otherCount int
+	for _, dep := range deps {
+		switch dep.Name {
+		case "web-own":
+			ownCount++
+		case "web-other":
+			otherCount++
+		}
+	}
+	require.Equal(t, 1, ownCount, "duplicate submit must not create a second web-own instance")
+	require.Equal(t, 1, otherCount)
 }

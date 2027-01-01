@@ -23,7 +23,9 @@ import (
 	"log/slog"
 	"net/http"
 	"path"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -392,13 +394,11 @@ func deployPreviewHandler(svc *task.Service, st *store.Store, key seal.Key) http
 			return
 		}
 		inPlaceRedeploy := isInPlaceInstanceRedeploy(r.Context(), st, req.NodeID, instance)
-		preflightItems := effectivePreflightItems(dp.preflight, rt, steps, false)
+		ownedPorts := ownedPortsForInstance(r.Context(), st, instance)
+		preflightItems := filterInPlacePreflight(effectivePreflightItems(dp.preflight, rt, steps, false), inPlaceRedeploy, ownedPorts, ctxData)
 		preflight := make([]deployPreflightView, 0, len(preflightItems))
 		renderedPreflight := make([]pkgformat.PreflightItem, 0, len(preflightItems))
 		for _, item := range preflightItems {
-			if inPlaceRedeploy && item.Type == "port_free" {
-				continue
-			}
 			args, err := renderDeployPreflightArgs(item.Type, item.Args, ctxData)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
@@ -457,7 +457,7 @@ func deployPreviewHandler(svc *task.Service, st *store.Store, key seal.Key) http
 				body["preflight_ok"] = false
 				body["preflight_error"] = "task service not configured"
 			} else {
-				checkItems := filterInPlacePreflight(effectivePreflightItems(dp.preflight, rt, steps, true), inPlaceRedeploy)
+				checkItems := filterInPlacePreflight(effectivePreflightItems(dp.preflight, rt, steps, true), inPlaceRedeploy, ownedPortsForInstance(r.Context(), st, instance), ctxData)
 				outcomes, perr := svc.EvaluatePreflight(r.Context(), req.NodeID, checkItems, ctxData)
 				if perr != nil {
 					body["preflight_ok"] = false
@@ -831,21 +831,130 @@ func effectivePreflightItems(declared []pkgformat.PreflightItem, runtime string,
 	return out
 }
 
-// filterInPlacePreflight drops port_free checks when re-deploying or upgrading
-// an already-installed instance on the same node, so the instance's own
-// listening socket does not block its own upgrade.
-func filterInPlacePreflight(items []pkgformat.PreflightItem, inPlaceRedeploy bool) []pkgformat.PreflightItem {
+// filterInPlacePreflight keeps port_free checks on in-place upgrades except
+// for ports confirmed to belong to this instance, so a reused listener does
+// not block its own upgrade while a port owned by another instance still fails.
+func filterInPlacePreflight(items []pkgformat.PreflightItem, inPlaceRedeploy bool, ownedPorts map[int]struct{}, ctxData any) []pkgformat.PreflightItem {
 	if !inPlaceRedeploy {
 		return items
 	}
 	out := make([]pkgformat.PreflightItem, 0, len(items))
 	for _, it := range items {
 		if it.Type == "port_free" {
-			continue
+			args := it.Args
+			if ctxData != nil {
+				if rendered, err := renderDeployPreflightArgs(it.Type, it.Args, ctxData); err == nil {
+					args = rendered
+				}
+			}
+			if port, ok := preflightPort(args); ok {
+				if _, owned := ownedPorts[port]; owned {
+					continue
+				}
+			}
 		}
 		out = append(out, it)
 	}
 	return out
+}
+
+func ownedPortsForInstance(ctx context.Context, st *store.Store, instance string) map[int]struct{} {
+	owned := make(map[int]struct{})
+	if st == nil || strings.TrimSpace(instance) == "" {
+		return owned
+	}
+	dep, err := st.GetDeploymentByName(ctx, instance)
+	if err != nil {
+		return owned
+	}
+	var values map[string]any
+	if err := json.Unmarshal([]byte(dep.Values), &values); err != nil {
+		return owned
+	}
+	for key, raw := range values {
+		if !isPortParamKey(key) {
+			continue
+		}
+		if port, ok := anyToPort(raw); ok {
+			owned[port] = struct{}{}
+		}
+	}
+	return owned
+}
+
+func addOwnedPortsFromStatus(owned map[int]struct{}, statuses []sshdeploy.ContainerStatus) {
+	if owned == nil {
+		return
+	}
+	for _, st := range statuses {
+		for _, port := range publishedHostPorts(st.Ports) {
+			owned[port] = struct{}{}
+		}
+	}
+}
+
+var publishedPortRe = regexp.MustCompile(`:(\d+)->`)
+
+func publishedHostPorts(ports string) []int {
+	matches := publishedPortRe.FindAllStringSubmatch(ports, -1)
+	out := make([]int, 0, len(matches))
+	seen := make(map[int]struct{}, len(matches))
+	for _, m := range matches {
+		n, err := strconv.Atoi(m[1])
+		if err != nil || n < 1 || n > 65535 {
+			continue
+		}
+		if _, ok := seen[n]; ok {
+			continue
+		}
+		seen[n] = struct{}{}
+		out = append(out, n)
+	}
+	return out
+}
+
+func isPortParamKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	return k == "port" || strings.HasSuffix(k, "_port") || strings.HasSuffix(k, "port")
+}
+
+func preflightPort(args json.RawMessage) (int, bool) {
+	var parsed struct {
+		Port any `json:"port"`
+	}
+	if err := json.Unmarshal(args, &parsed); err != nil {
+		return 0, false
+	}
+	return anyToPort(parsed.Port)
+}
+
+func anyToPort(v any) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		if n < 1 || n > 65535 || n != float64(int(n)) {
+			return 0, false
+		}
+		return int(n), true
+	case int:
+		if n < 1 || n > 65535 {
+			return 0, false
+		}
+		return n, true
+	case json.Number:
+		p, err := n.Int64()
+		if err != nil || p < 1 || p > 65535 {
+			return 0, false
+		}
+		return int(p), true
+	case string:
+		p, err := strconv.Atoi(strings.TrimSpace(n))
+		if err != nil || p < 1 || p > 65535 {
+			return 0, false
+		}
+		return p, true
+	default:
+		return 0, false
+	}
 }
 
 // deployToNode builds and creates the deployment task of one node. Every
@@ -899,7 +1008,7 @@ func deployToNode(
 	}
 	inPlaceRedeploy := isInPlaceInstanceRedeploy(ctx, st, node.ID, instance)
 	ctxData := deployRenderContext(dp.pkg, arch, merged, instance)
-	items := filterInPlacePreflight(effectivePreflightItems(dp.preflight, rt, steps, false), inPlaceRedeploy)
+	items := filterInPlacePreflight(effectivePreflightItems(dp.preflight, rt, steps, false), inPlaceRedeploy, ownedPortsForInstance(ctx, st, instance), ctxData)
 	if ignoreSoftPreflight {
 		filtered := make([]pkgformat.PreflightItem, 0, len(items))
 		for _, it := range items {
@@ -1727,12 +1836,9 @@ func deployToSSHNode(
 	}
 
 	inPlaceRedeploy := isInPlaceInstanceRedeploy(ctx, st, node.ID, instance)
-	items := effectivePreflightItems(dp.preflight, rt, steps, false)
+	items := filterInPlacePreflight(effectivePreflightItems(dp.preflight, rt, steps, false), inPlaceRedeploy, ownedPortsForInstance(ctx, st, instance), ctxData)
 	renderedPreflight := make([]pkgformat.PreflightItem, 0, len(items))
 	for _, it := range items {
-		if inPlaceRedeploy && it.Type == "port_free" {
-			continue
-		}
 		if ignoreSoftPreflight && isSoftPreflightType(it.Type) {
 			continue
 		}
@@ -1910,6 +2016,14 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 		_ = st.UpdateNodeSSH(bgCtx, job.node.ID, cfg)
 	}
 	emitter.emit(bgCtx, "step_succeeded", "ssh.connect", "SSH 连接成功", 0)
+
+	if isInPlaceInstanceRedeploy(bgCtx, st, job.node.ID, job.instance) {
+		owned := ownedPortsForInstance(bgCtx, st, job.instance)
+		if statuses, err := client.ComposeStatus(bgCtx, job.releaseDir); err == nil {
+			addOwnedPortsFromStatus(owned, statuses)
+		}
+		job.preflight = filterInPlacePreflight(job.preflight, true, owned, nil)
+	}
 
 	if len(job.preflight) > 0 {
 		emitter.emit(bgCtx, "step_started", "preflight", fmt.Sprintf("执行 %d 项远端预检", len(job.preflight)), 0)

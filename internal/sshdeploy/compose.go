@@ -16,7 +16,9 @@ package sshdeploy
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -152,22 +154,35 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 		return redactError(err, secrets...)
 	}
 
-	// 1. Prepare instance directory & snapshot previous compose config for rollback.
+	if err := validateOfflineArtifacts(in.OfflineArtifacts); err != nil {
+		return wrapErr(err)
+	}
+
+	// 1. Prepare instance directory. Updates snapshot the last healthy
+	// release before any overwrite; first installs skip that restore point.
 	emit("prepare", fmt.Sprintf("准备实例目录 %s", instanceDir))
 	if out, err := c.RunPriv(ctx, "mkdir -p "+shellQuote(instanceDir)); err != nil {
 		return wrapErr(fmt.Errorf("sshdeploy: prepare %s: %w (%s)", instanceDir, err, strings.TrimSpace(out)))
 	}
-	snapshotCmd := fmt.Sprintf(
-		`DIR=%s; if [ -f "$DIR/docker-compose.yml" ] || [ -f "$DIR/docker-compose.yaml" ] || [ -f "$DIR/compose.yml" ] || [ -f "$DIR/compose.yaml" ]; then rm -rf "$DIR/.opsx-prev" && mkdir -p "$DIR/.opsx-prev" && for f in "$DIR"/*; do b=$(basename "$f"); case "$b" in images|shared|.opsx-prev) continue;; esac; [ -f "$f" ] && cp -p "$f" "$DIR/.opsx-prev/$b"; done; [ -f "$DIR/.env" ] && cp -p "$DIR/.env" "$DIR/.opsx-prev/.env"; [ -d "$DIR/shared" ] && cp -a "$DIR/shared" "$DIR/.opsx-prev/shared"; fi`,
-		shellQuote(instanceDir),
-	)
-	if _, err := c.RunPriv(ctx, snapshotCmd); err != nil {
-		// Best-effort snapshot: do not fail fresh deploy if snapshot fails.
-		emit("prepare", fmt.Sprintf("跳过旧版本配置快照（%v）", err))
+	update, err := c.composeReleasePresent(ctx, instanceDir)
+	if err != nil {
+		return wrapErr(err)
+	}
+	writeRoot := instanceDir
+	if update {
+		emit("prepare", "保存最近健康版本恢复点")
+		if err := c.SnapshotHealthy(ctx, instanceDir); err != nil {
+			return wrapErr(fmt.Errorf("sshdeploy: snapshot healthy release %s: %w", instanceDir, err))
+		}
+		writeRoot = path.Join(instanceDir, ".opsx-next")
+		if out, err := c.RunPriv(ctx, "rm -rf "+shellQuote(writeRoot)+" && mkdir -p "+shellQuote(writeRoot)); err != nil {
+			return wrapErr(fmt.Errorf("sshdeploy: stage %s: %w (%s)", writeRoot, err, strings.TrimSpace(out)))
+		}
 	}
 
-	// 2. Upload rendered files.
+	// 2. Upload rendered files. Updates land in the staging directory first.
 	composeFile := ""
+	stagedCompose := ""
 	for _, f := range in.Files {
 		relOrAbs := strings.TrimSpace(f.Path)
 		if err := validateRemotePath(relOrAbs); err != nil {
@@ -175,7 +190,11 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 		}
 		targetPath := relOrAbs
 		if !strings.HasPrefix(targetPath, "/") {
-			targetPath = path.Join(instanceDir, targetPath)
+			targetPath = path.Join(writeRoot, targetPath)
+		} else if update {
+			if rest, ok := strings.CutPrefix(targetPath, instanceDir+"/"); ok {
+				targetPath = path.Join(writeRoot, rest)
+			}
 		}
 		if err := validateRemotePath(targetPath); err != nil {
 			return wrapErr(fmt.Errorf("sshdeploy: target %q: %w", targetPath, err))
@@ -190,11 +209,19 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 			return wrapErr(fmt.Errorf("sshdeploy: write %s: %w", targetPath, err))
 		}
 		if composeFile == "" && composeFileNames[path.Base(targetPath)] {
+			stagedCompose = targetPath
 			composeFile = targetPath
+			if update {
+				composeFile = path.Join(instanceDir, path.Base(targetPath))
+			}
 		}
 	}
 	if composeFile == "" {
 		composeFile = path.Join(instanceDir, "docker-compose.yml")
+		stagedCompose = composeFile
+		if update {
+			stagedCompose = path.Join(writeRoot, "docker-compose.yml")
+		}
 	}
 
 	// Record compose project & file metadata so status/logs/lifecycle/rollback
@@ -204,8 +231,18 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 		relCompose = "docker-compose.yml"
 	}
 	metaContent := fmt.Sprintf("OPSX_COMPOSE_PROJECT=%s\nOPSX_COMPOSE_FILE=%s\n", instance, relCompose)
-	if _, err := c.UploadFile(ctx, path.Join(instanceDir, ".opsx-compose.env"), strings.NewReader(metaContent), "", 0o600); err != nil {
+	metaPath := path.Join(writeRoot, ".opsx-compose.env")
+	if _, err := c.UploadFile(ctx, metaPath, strings.NewReader(metaContent), "", 0o600); err != nil {
 		return wrapErr(fmt.Errorf("sshdeploy: write compose metadata: %w", err))
+	}
+	if in.Health != nil {
+		probeBytes, merr := json.Marshal(in.Health)
+		if merr != nil {
+			return wrapErr(fmt.Errorf("sshdeploy: marshal health probe: %w", merr))
+		}
+		if _, err := c.UploadFile(ctx, path.Join(writeRoot, ".opsx-health.json"), strings.NewReader(string(probeBytes)+"\n"), "", 0o600); err != nil {
+			return wrapErr(fmt.Errorf("sshdeploy: write health probe: %w", err))
+		}
 	}
 
 	// 3. Upload offline artifacts & load Docker image tarballs.
@@ -274,9 +311,13 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 		}
 
 		emit("docker.pull", fmt.Sprintf("使用临时 DOCKER_CONFIG 拉取镜像 (registries: %s)", strings.Join(servers, ", ")))
+		pullFile := composeFile
+		if update {
+			pullFile = stagedCompose
+		}
 		pullScript := fmt.Sprintf(
 			`set -e; D=$(mktemp -d); trap 'rm -rf "$D"' EXIT INT TERM; chmod 700 "$D"; cat > "$D/config.json"; chmod 600 "$D/config.json"; DOCKER_CONFIG="$D" docker compose -p %s -f %s pull`,
-			shellQuote(instance), shellQuote(composeFile),
+			shellQuote(instance), shellQuote(pullFile),
 		)
 		out, err := c.runPrivWithStdin(ctx, pullScript, cfgBytes, secrets...)
 		if err != nil {
@@ -291,6 +332,15 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 	if in.BeforeUp != nil {
 		if err := in.BeforeUp(ctx); err != nil {
 			return err
+		}
+	}
+	if update {
+		if err := c.recordComposeImageIDs(ctx, instance, stagedCompose, writeRoot); err != nil {
+			return wrapErr(err)
+		}
+		emit("prepare", "候选配置已就绪，切换到实例目录")
+		if err := c.activateStagedRelease(ctx, instanceDir, writeRoot); err != nil {
+			return wrapErr(err)
 		}
 	}
 	emit("compose.up", fmt.Sprintf("启动 Compose 实例 %s", instance))
@@ -308,6 +358,120 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 		if err := c.waitHealth(ctx, in.Health, emit); err != nil {
 			return wrapErr(err)
 		}
+	}
+	if err := c.refreshHealthySnapshot(ctx, instanceDir); err != nil {
+		emit("prepare", fmt.Sprintf("健康版本恢复点刷新失败（%v）", err))
+	}
+	return nil
+}
+
+func validateOfflineArtifacts(arts []ArtifactUpload) error {
+	for _, art := range arts {
+		name := strings.TrimSpace(art.Name)
+		if err := validateRemotePath(name); err != nil {
+			return fmt.Errorf("sshdeploy: artifact %q: %w", art.Name, err)
+		}
+		baseName := path.Base(name)
+		if baseName == "." || baseName == "/" || baseName == "" {
+			return fmt.Errorf("sshdeploy: invalid artifact name %q", art.Name)
+		}
+		if art.Open == nil {
+			return fmt.Errorf("sshdeploy: artifact %q has nil Open callback", art.Name)
+		}
+		want := strings.ToLower(strings.TrimSpace(art.SHA256))
+		if want == "" {
+			continue
+		}
+		rc, err := art.Open()
+		if err != nil {
+			return fmt.Errorf("sshdeploy: open artifact %s: %w", baseName, err)
+		}
+		sum := sha256.New()
+		_, copyErr := io.Copy(sum, rc)
+		_ = rc.Close()
+		if copyErr != nil {
+			return fmt.Errorf("sshdeploy: read artifact %s: %w", baseName, copyErr)
+		}
+		got := hex.EncodeToString(sum.Sum(nil))
+		if !strings.EqualFold(got, want) {
+			return fmt.Errorf("sshdeploy: artifact %s sha256 mismatch: expected %s, got %s", baseName, want, got)
+		}
+	}
+	return nil
+}
+
+func (c *Client) composeReleasePresent(ctx context.Context, instanceDir string) (bool, error) {
+	cmd := fmt.Sprintf(
+		`DIR=%s; if [ -f "$DIR/docker-compose.yml" ] || [ -f "$DIR/docker-compose.yaml" ] || [ -f "$DIR/compose.yml" ] || [ -f "$DIR/compose.yaml" ]; then echo OPSX_EXISTING; fi`,
+		shellQuote(instanceDir),
+	)
+	out, err := c.RunPriv(ctx, cmd)
+	if err != nil {
+		return false, fmt.Errorf("sshdeploy: inspect %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
+	}
+	return strings.Contains(out, "OPSX_EXISTING"), nil
+}
+
+// SnapshotHealthy copies the current healthy compose release into
+// <instanceDir>/.opsx-prev. An existing restore point is kept so a failed
+// candidate cannot overwrite the last healthy snapshot. The copy is staged
+// beside the restore point and swapped in only after it is complete.
+func (c *Client) SnapshotHealthy(ctx context.Context, instanceDir string) error {
+	if c == nil || c.ssh == nil {
+		return errors.New("sshdeploy: client is not connected")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := validateRemotePath(instanceDir); err != nil {
+		return err
+	}
+	cmd := fmt.Sprintf(
+		`set -e; DIR=%s; prev_ready=0; if [ -d "$DIR/.opsx-prev" ]; then if [ -f "$DIR/.opsx-prev/docker-compose.yml" ] || [ -f "$DIR/.opsx-prev/docker-compose.yaml" ] || [ -f "$DIR/.opsx-prev/compose.yml" ] || [ -f "$DIR/.opsx-prev/compose.yaml" ]; then prev_ready=1; fi; fi; if [ "$prev_ready" = 1 ]; then exit 0; fi; if [ -f "$DIR/docker-compose.yml" ] || [ -f "$DIR/docker-compose.yaml" ] || [ -f "$DIR/compose.yml" ] || [ -f "$DIR/compose.yaml" ]; then rm -rf "$DIR/.opsx-prev.tmp" && mkdir -p "$DIR/.opsx-prev.tmp" && for f in "$DIR"/* "$DIR"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); case "$b" in images|shared|.opsx-prev|.opsx-prev.tmp|.opsx-next) continue;; esac; [ -f "$f" ] && cp -p "$f" "$DIR/.opsx-prev.tmp/$b"; done; [ -f "$DIR/.env" ] && cp -p "$DIR/.env" "$DIR/.opsx-prev.tmp/.env"; [ -d "$DIR/shared" ] && cp -a "$DIR/shared" "$DIR/.opsx-prev.tmp/shared"; rm -rf "$DIR/.opsx-prev" && mv "$DIR/.opsx-prev.tmp" "$DIR/.opsx-prev"; fi`,
+		shellQuote(instanceDir),
+	)
+	if out, err := c.RunPriv(ctx, cmd); err != nil {
+		return fmt.Errorf("sshdeploy: snapshot healthy %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func (c *Client) refreshHealthySnapshot(ctx context.Context, instanceDir string) error {
+	cmd := fmt.Sprintf(
+		`set -e; DIR=%s; if [ -f "$DIR/docker-compose.yml" ] || [ -f "$DIR/docker-compose.yaml" ] || [ -f "$DIR/compose.yml" ] || [ -f "$DIR/compose.yaml" ]; then rm -rf "$DIR/.opsx-prev.tmp" && mkdir -p "$DIR/.opsx-prev.tmp" && for f in "$DIR"/* "$DIR"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); case "$b" in images|shared|.opsx-prev|.opsx-prev.tmp|.opsx-next) continue;; esac; [ -f "$f" ] && cp -p "$f" "$DIR/.opsx-prev.tmp/$b"; done; [ -f "$DIR/.env" ] && cp -p "$DIR/.env" "$DIR/.opsx-prev.tmp/.env"; [ -d "$DIR/shared" ] && cp -a "$DIR/shared" "$DIR/.opsx-prev.tmp/shared"; rm -rf "$DIR/.opsx-prev" && mv "$DIR/.opsx-prev.tmp" "$DIR/.opsx-prev"; fi`,
+		shellQuote(instanceDir),
+	)
+	if out, err := c.RunPriv(ctx, cmd); err != nil {
+		return fmt.Errorf("sshdeploy: refresh healthy snapshot %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func (c *Client) activateStagedRelease(ctx context.Context, instanceDir, stageDir string) error {
+	cmd := fmt.Sprintf(
+		`set -e; DIR=%s; STAGE=%s; [ -d "$STAGE" ] || exit 1; for f in "$STAGE"/* "$STAGE"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); case "$b" in images|shared) continue;; esac; if [ -f "$f" ]; then cp -p "$f" "$DIR/$b"; elif [ -d "$f" ]; then mkdir -p "$DIR/$b" && cp -a "$f"/. "$DIR/$b"/; fi; done; if [ -d "$STAGE/shared" ]; then mkdir -p "$DIR/shared" && cp -a "$STAGE/shared"/. "$DIR/shared"/; fi; rm -rf "$STAGE"`,
+		shellQuote(instanceDir), shellQuote(stageDir),
+	)
+	if out, err := c.RunPriv(ctx, cmd); err != nil {
+		return fmt.Errorf("sshdeploy: activate staged release %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func (c *Client) recordComposeImageIDs(ctx context.Context, instance, composeFile, destDir string) error {
+	cmd := fmt.Sprintf(
+		`docker compose -p %s -f %s images --format json`,
+		shellQuote(instance), shellQuote(composeFile),
+	)
+	out, err := c.RunPriv(ctx, cmd)
+	if err != nil {
+		return fmt.Errorf("sshdeploy: record image ids: %w (%s)", err, strings.TrimSpace(out))
+	}
+	if strings.TrimSpace(out) == "" {
+		out = "[]\n"
+	}
+	if _, err := c.UploadFile(ctx, path.Join(destDir, ".opsx-images.json"), strings.NewReader(out), "", 0o600); err != nil {
+		return fmt.Errorf("sshdeploy: write image ids: %w", err)
 	}
 	return nil
 }
