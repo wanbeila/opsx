@@ -44,6 +44,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/api"
 	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/audit"
+	"github.com/suaniao-tech/opsx/internal/backup"
 	"github.com/suaniao-tech/opsx/internal/change"
 	"github.com/suaniao-tech/opsx/internal/config"
 	"github.com/suaniao-tech/opsx/internal/crypto/pki"
@@ -260,6 +261,11 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	o = o.withDefaults()
 	if o.DataDir == "" {
 		return nil, errors.New("server: DataDir is required")
+	}
+	if _, err := os.Stat(filepath.Join(o.DataDir, backup.DrillMarker)); err == nil {
+		return nil, errors.New("这是恢复演练目录，不会监听，也不会连接 agent")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	if err := os.MkdirAll(o.DataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("server: create data dir: %w", err)

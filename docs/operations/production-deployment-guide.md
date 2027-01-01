@@ -144,20 +144,47 @@ sudo /opt/opsx/bin/opsx backup --data-dir /var/lib/opsx/server --output-dir /var
 
 ### 5.2 常规备份演练与恢复
 
-下例仅用于普通 SQLite 备份。替换示例文件名和审批 ID。先核对归档来源、完整摘要、站点、匹配的主密钥和维护窗口，演练使用独立空目录。正式恢复会覆盖数据，先留存现场副本，按策略取得 `backup.restore` 审批。失败时停止操作并核对现场。
+下例仅用于普通 SQLite 备份。替换示例文件名和审批 ID。先核对归档来源、完整摘要、站点、匹配的主密钥和维护窗口。三个目录必须互相独立：正在使用的数据目录、演练空目录、正常恢复空目录。本轮采用保留旧目录、验证新目录、再决定切换的方式。旧控制面与恢复实例不能同时管理同一节点。失败时停止操作并核对现场。
+
+先做离线演练。`restore --drill` 只写入独立空目录并在原库记录审计，禁止删除 `drill-mode` 标记后从演练目录启动。演练成功后，原库审计链应仍可校验。
 
 ```bash
 archive=/var/lib/opsx/server/backups/opsx-backup-YYYYMMDD-HHmmss.tar.gz
 sudo /opt/opsx/bin/opsx restore --drill --backup-file "$archive" \
   --data-dir /var/lib/opsx/isolated-drill --live-data-dir /var/lib/opsx/server
+```
 
-# 经审批后单独执行正式恢复
+确认演练目录不能启动后，停止原控制面，把同一归档恢复到第二个空目录。文件密钥站点清除 `OPSX_MASTER_KEY`，用独立托管副本把主密钥导入新路径，启动时用 `--master-key-file` 指向该路径。错误托管口令、错误密钥或缺失密钥必须立即停止，禁止生成替代身份。坏包恢复必须失败且不改目标目录。
+
+```bash
+sudo systemctl stop opsx
+sudo /opt/opsx/bin/opsx restore --backup-file "$archive" \
+  --data-dir /var/lib/opsx/isolated-restore
+sudo env -u OPSX_MASTER_KEY /opt/opsx/bin/opsx key-import \
+  --input /root/opsx-master-key-custody.enc \
+  --master-key-file /etc/opsx/isolated-restore/master.key
+```
+
+隔离核实后再用原管理地址启动恢复实例，例如：
+
+```bash
+sudo env -u OPSX_MASTER_KEY /opt/opsx/bin/opsx server \
+  --data-dir /var/lib/opsx/isolated-restore \
+  --master-key-file /etc/opsx/isolated-restore/master.key \
+  --listen 0.0.0.0:8443 --advertise 10.0.0.10:8443
+```
+
+使用原站点 CA 校验 `/readyz`，确认原节点证书回连、制品下载 SHA-256 与备份前一致、审计非空且 `POST /api/v1/audit/verify` 返回 `valid=true`，并抽查部署台账与恢复后的新指标。快照之后写入的标记应消失。恢复到较早时间点时，先核对该时间点之后已执行的任务和现场状态，禁止盲目重发。
+
+原地覆盖沿用 `backup.restore` 审批和现场整组留存流程，不承诺多目录替换失败时自动回退：
+
+```bash
 sudo systemctl stop opsx
 sudo /opt/opsx/bin/opsx restore --backup-file "$archive" --data-dir /var/lib/opsx/server \
   --approval APPROVAL_ID && sudo systemctl start opsx
 ```
 
-演练和正式恢复都会在替换数据前按归档内的数据库快照核验制品。即使旧包的文件清单校验通过，快照中登记的制品缺失也会中止恢复。此时保留现场并换用完整副本。制品库引入前的历史快照仍可按原格式校验。启动后使用受信证书校验 `/readyz`、站点 CA 和审计链，并抽查已恢复制品能否下载。通用恢复仅按备份文件名匹配批准，不具备升级任务和摘要绑定能力，不能用它自动回退升级。
+演练和正式恢复都会在替换数据前按归档内的数据库快照核验制品。即使旧包的文件清单校验通过，快照中登记的制品缺失也会中止恢复。此时保留现场并换用完整副本。制品库引入前的历史快照仍可按原格式校验。通用恢复仅按备份文件名匹配批准，不具备升级任务和摘要绑定能力，不能用它自动回退升级。
 
 ### 5.3 PostgreSQL 16 实例备份与新库恢复（仅限合成数据演练）
 
