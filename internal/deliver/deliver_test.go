@@ -1055,6 +1055,10 @@ case "${cmd}" in
   pull) record "pull $*"; exit 0 ;;
   load)
     record "load $*"
+    if [ "${FAKE_DOCKER_FAIL_LOAD:-0}" = "1" ]; then
+      echo "fake docker: load failed" >&2
+      exit 1
+    fi
     exit 0
     ;;
   image)
@@ -1100,7 +1104,14 @@ case "${cmd}" in
     done
     case "${sub}" in
       pull) record "pull compose $*"; exit 0 ;;
-      up) record "up $*"; exit 0 ;;
+      up)
+        record "up $*"
+        if [ "${FAKE_DOCKER_FAIL_UP:-0}" = "1" ]; then
+          echo "fake docker: up failed" >&2
+          exit 1
+        fi
+        exit 0
+        ;;
       ps) exit 0 ;;
       images) exit 0 ;;
       logs) exit 0 ;;
@@ -1194,4 +1205,331 @@ func copyStringMap(in map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+type offlineScriptEnv struct {
+	bashPath   string
+	stubDir    string
+	logPath    string
+	healthPort int
+	instance   string
+	arch       string
+}
+
+func startOfflineScriptEnv(t *testing.T) offlineScriptEnv {
+	t.Helper()
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not found in PATH")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	healthPort := ln.Addr().(*net.TCPAddr).Port
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	stubDir := t.TempDir()
+	writeFakeDocker(t, stubDir)
+	return offlineScriptEnv{
+		bashPath:   bashPath,
+		stubDir:    stubDir,
+		logPath:    filepath.Join(stubDir, "docker.log"),
+		healthPort: healthPort,
+		instance:   "cache-offline",
+		arch:       "arm64",
+	}
+}
+
+func (e offlineScriptEnv) run(t *testing.T, dir, script, instanceDir string, extraEnv ...string) (string, error) {
+	t.Helper()
+	cmd := exec.Command(e.bashPath, filepath.Join(dir, script))
+	cmd.Dir = dir
+	env := append(os.Environ(),
+		"PATH="+e.stubDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"FAKE_DOCKER_LOG="+e.logPath,
+	)
+	if instanceDir != "" {
+		env = append(env, "OPSX_INSTANCE_DIR="+instanceDir)
+	}
+	env = append(env, extraEnv...)
+	cmd.Env = env
+	out, runErr := cmd.CombinedOutput()
+	return string(out), runErr
+}
+
+func overlayBundleFiles(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, relErr := filepath.Rel(src, path)
+		if relErr != nil {
+			return relErr
+		}
+		if rel == "." {
+			return nil
+		}
+		switch rel {
+		case ".opsx", "releases":
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+		}
+		if strings.HasPrefix(rel, ".opsx"+string(os.PathSeparator)) ||
+			strings.HasPrefix(rel, "releases"+string(os.PathSeparator)) ||
+			rel == filepath.Join("shared", "data") ||
+			strings.HasPrefix(rel, filepath.Join("shared", "data")+string(os.PathSeparator)) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		return os.WriteFile(target, data, info.Mode())
+	})
+	require.NoError(t, err)
+}
+
+func installAndUpgradeV2(t *testing.T, env offlineScriptEnv, instanceDir string) {
+	t.Helper()
+	buildOfflineBundle(t, instanceDir, "1.0.0", "switch", env.healthPort, env.instance, env.arch)
+	out, err := env.run(t, instanceDir, "install.sh", instanceDir)
+	require.NoError(t, err, "v1 install failed: %s", out)
+
+	v2Dir := t.TempDir()
+	buildOfflineBundle(t, v2Dir, "2.0.0", "switch", env.healthPort, env.instance, env.arch)
+	out, err = env.run(t, v2Dir, "upgrade.sh", instanceDir)
+	require.NoError(t, err, "v2 upgrade failed: %s", out)
+}
+
+func TestGeneratedScriptsRestoreFailClosed(t *testing.T) {
+	env := startOfflineScriptEnv(t)
+
+	t.Run("checksum failure", func(t *testing.T) {
+		instanceDir := t.TempDir()
+		installAndUpgradeV2(t, env, instanceDir)
+		activePath := filepath.Join(instanceDir, ".opsx", "active.json")
+		before := readActiveRelease(t, activePath)
+		require.Equal(t, "2.0.0", before.Version)
+
+		require.NoError(t, os.WriteFile(filepath.Join(instanceDir, "releases", "1.0.0-1", "docker-compose.yml"), []byte("tampered: true\n"), 0o600))
+		resetFakeDockerLog(t, env.logPath)
+		out, err := env.run(t, instanceDir, "rollback.sh", instanceDir)
+		require.Error(t, err, "corrupt previous manifest must fail restore: %s", out)
+		require.NotContains(t, out, "Rollback complete")
+		after := readActiveRelease(t, activePath)
+		require.Equal(t, "2.0.0", after.Version, "failed restore must not rewrite active.json")
+		require.Equal(t, before.ManifestSHA256, after.ManifestSHA256)
+		require.Equal(t, 0, readFakeDockerLog(t, env.logPath).LoadCalls, "checksum failure must not load previous images: %s", out)
+	})
+
+	t.Run("docker load failure", func(t *testing.T) {
+		instanceDir := t.TempDir()
+		installAndUpgradeV2(t, env, instanceDir)
+		activePath := filepath.Join(instanceDir, ".opsx", "active.json")
+		before := readActiveRelease(t, activePath)
+
+		resetFakeDockerLog(t, env.logPath)
+		out, err := env.run(t, instanceDir, "rollback.sh", instanceDir, "FAKE_DOCKER_FAIL_LOAD=1")
+		require.Error(t, err, "docker load failure must fail restore: %s", out)
+		require.NotContains(t, out, "Rollback complete")
+		after := readActiveRelease(t, activePath)
+		require.Equal(t, "2.0.0", after.Version, "failed docker load must not rewrite active.json")
+		require.Equal(t, before.ManifestSHA256, after.ManifestSHA256)
+		require.Greater(t, readFakeDockerLog(t, env.logPath).LoadCalls, 0)
+		require.Equal(t, 0, readFakeDockerLog(t, env.logPath).UpCalls, "failed docker load must not start compose: %s", out)
+	})
+
+	t.Run("compose start failure", func(t *testing.T) {
+		instanceDir := t.TempDir()
+		installAndUpgradeV2(t, env, instanceDir)
+		activePath := filepath.Join(instanceDir, ".opsx", "active.json")
+		before := readActiveRelease(t, activePath)
+
+		resetFakeDockerLog(t, env.logPath)
+		out, err := env.run(t, instanceDir, "rollback.sh", instanceDir, "FAKE_DOCKER_FAIL_UP=1")
+		require.Error(t, err, "compose start failure must fail restore: %s", out)
+		require.NotContains(t, out, "Rollback complete")
+		after := readActiveRelease(t, activePath)
+		require.Equal(t, "2.0.0", after.Version, "failed compose start must not rewrite active.json")
+		require.Equal(t, before.ManifestSHA256, after.ManifestSHA256)
+		require.Greater(t, readFakeDockerLog(t, env.logPath).UpCalls, 0)
+	})
+}
+
+func TestGeneratedScriptsUpgradeInPlaceAndCleanCandidate(t *testing.T) {
+	env := startOfflineScriptEnv(t)
+
+	t.Run("in-place overlay upgrade", func(t *testing.T) {
+		instanceDir := t.TempDir()
+		buildOfflineBundle(t, instanceDir, "1.0.0", "switch", env.healthPort, env.instance, env.arch)
+		out, err := env.run(t, instanceDir, "install.sh", "")
+		require.NoError(t, err, "v1 install failed: %s", out)
+
+		v1Tar := filepath.Join(instanceDir, "images", "redis-1.0.0-arm64.tar")
+		_, err = os.Stat(v1Tar)
+		require.NoError(t, err, "v1 leftover tar must exist before overlay")
+
+		v2Dir := t.TempDir()
+		buildOfflineBundle(t, v2Dir, "2.0.0", "switch", env.healthPort, env.instance, env.arch)
+		overlayBundleFiles(t, v2Dir, instanceDir)
+		_, err = os.Stat(v1Tar)
+		require.NoError(t, err, "overlay must leave the previous image tar in place")
+		_, err = os.Stat(filepath.Join(instanceDir, "images", "redis-2.0.0-arm64.tar"))
+		require.NoError(t, err)
+
+		resetFakeDockerLog(t, env.logPath)
+		out, err = env.run(t, instanceDir, "upgrade.sh", "")
+		require.NoError(t, err, "in-place overlay upgrade must succeed without leftover-tar false positive: %s", out)
+		require.Equal(t, 0, readFakeDockerLog(t, env.logPath).PullCalls)
+		active := readActiveRelease(t, filepath.Join(instanceDir, ".opsx", "active.json"))
+		require.Equal(t, "2.0.0", active.Version)
+		_, err = os.Stat(filepath.Join(instanceDir, "releases", "1.0.0-1", "SHA256SUMS"))
+		require.NoError(t, err, "previous healthy release must remain after in-place upgrade")
+
+		v3Dir := t.TempDir()
+		buildOfflineBundle(t, v3Dir, "3.0.0", "switch", env.healthPort, env.instance, env.arch)
+		overlayBundleFiles(t, v3Dir, instanceDir)
+		resetFakeDockerLog(t, env.logPath)
+		out, err = env.run(t, instanceDir, "upgrade.sh", "")
+		require.NoError(t, err, "second in-place overlay upgrade must ignore older leftover tars: %s", out)
+		require.Equal(t, 0, readFakeDockerLog(t, env.logPath).PullCalls)
+		active = readActiveRelease(t, filepath.Join(instanceDir, ".opsx", "active.json"))
+		require.Equal(t, "3.0.0", active.Version)
+	})
+
+	t.Run("clean candidate upgrade", func(t *testing.T) {
+		instanceDir := t.TempDir()
+		buildOfflineBundle(t, instanceDir, "1.0.0", "switch", env.healthPort, env.instance, env.arch)
+		out, err := env.run(t, instanceDir, "install.sh", instanceDir)
+		require.NoError(t, err, "v1 install failed: %s", out)
+
+		v2Dir := t.TempDir()
+		buildOfflineBundle(t, v2Dir, "2.0.0", "switch", env.healthPort, env.instance, env.arch)
+		readme, err := os.ReadFile(filepath.Join(v2Dir, "README.txt"))
+		require.NoError(t, err)
+		require.Contains(t, string(readme), "OPSX_INSTANCE_DIR")
+		require.Contains(t, strings.ToLower(string(readme)), "instance")
+
+		resetFakeDockerLog(t, env.logPath)
+		out, err = env.run(t, v2Dir, "upgrade.sh", instanceDir)
+		require.NoError(t, err, "clean-candidate upgrade must succeed: %s", out)
+		require.Equal(t, 0, readFakeDockerLog(t, env.logPath).PullCalls)
+		active := readActiveRelease(t, filepath.Join(instanceDir, ".opsx", "active.json"))
+		require.Equal(t, "2.0.0", active.Version)
+	})
+}
+
+func TestGeneratedScriptsSameReleaseUpgradeKeepsHealthy(t *testing.T) {
+	env := startOfflineScriptEnv(t)
+	instanceDir := t.TempDir()
+	buildOfflineBundle(t, instanceDir, "1.0.0", "switch", env.healthPort, env.instance, env.arch)
+	out, err := env.run(t, instanceDir, "install.sh", instanceDir)
+	require.NoError(t, err, "v1 install failed: %s", out)
+
+	releaseDir := filepath.Join(instanceDir, "releases", "1.0.0-1")
+	marker := filepath.Join(releaseDir, "healthy-marker")
+	require.NoError(t, os.WriteFile(marker, []byte("keep-healthy"), 0o644))
+	beforeSums, err := os.ReadFile(filepath.Join(releaseDir, "SHA256SUMS"))
+	require.NoError(t, err)
+	beforeActive := readActiveRelease(t, filepath.Join(instanceDir, ".opsx", "active.json"))
+
+	out, err = env.run(t, instanceDir, "upgrade.sh", instanceDir)
+	require.Error(t, err, "re-running upgrade for the active release id must not replace the healthy release: %s", out)
+	gotMarker, markerErr := os.ReadFile(marker)
+	require.NoError(t, markerErr, "healthy release directory must not be deleted before readiness: %s", out)
+	require.Equal(t, []byte("keep-healthy"), gotMarker)
+	gotSums, err := os.ReadFile(filepath.Join(releaseDir, "SHA256SUMS"))
+	require.NoError(t, err)
+	require.Equal(t, beforeSums, gotSums)
+	afterActive := readActiveRelease(t, filepath.Join(instanceDir, ".opsx", "active.json"))
+	require.Equal(t, beforeActive.Version, afterActive.Version)
+	require.Equal(t, beforeActive.ManifestSHA256, afterActive.ManifestSHA256)
+}
+
+func TestGeneratedScriptsDeclaredRollbackBoundaryStillRestores(t *testing.T) {
+	env := startOfflineScriptEnv(t)
+	instanceDir := t.TempDir()
+	buildOfflineBundle(t, instanceDir, "1.0.0", "switch", env.healthPort, env.instance, env.arch)
+	out, err := env.run(t, instanceDir, "install.sh", instanceDir)
+	require.NoError(t, err, "v1 install failed: %s", out)
+	v1Conf, err := os.ReadFile(filepath.Join(instanceDir, "shared", "redis.conf"))
+	require.NoError(t, err)
+
+	failPort := env.healthPort + 1
+	failDir := t.TempDir()
+	buildOfflineBundleWithJobs(t, failDir, "2.0.0", "switch", failPort, env.instance, env.arch)
+	upgradeText, err := os.ReadFile(filepath.Join(failDir, "upgrade.sh"))
+	require.NoError(t, err)
+	require.Contains(t, string(upgradeText), "ROLLBACK_BOUNDARY=0", "declaring rollback_boundary must not bake the boundary in before the job runs")
+
+	out, err = env.run(t, failDir, "upgrade.sh", instanceDir)
+	require.Error(t, err, "failed health check must fail the upgrade: %s", out)
+	require.Contains(t, out, "restoring previous healthy release")
+	active := readActiveRelease(t, filepath.Join(instanceDir, ".opsx", "active.json"))
+	require.Equal(t, "1.0.0", active.Version)
+	gotConf, err := os.ReadFile(filepath.Join(instanceDir, "shared", "redis.conf"))
+	require.NoError(t, err)
+	require.Equal(t, v1Conf, gotConf, "switch upgrade must restore v1 config when the declared boundary job never ran")
+}
+
+func buildOfflineBundleWithJobs(t *testing.T, dir, version, rollback string, healthPort int, instance, arch string) {
+	t.Helper()
+	manifest := fmtOfflineManifest(version, rollback, healthPort) + `
+jobs:
+  - name: db-migrate
+    when: [upgrade]
+    rollback_boundary: true
+    run:
+      command: ["true"]
+`
+	pkg := parseTestPkg(t, manifest)
+	templates := map[string]string{
+		"templates/docker-compose.yml.tmpl": `services:
+  redis:
+    image: registry.example.com/team/redis:{{ .Version }}
+    volumes:
+      - {{ .Instance.Shared }}/redis.conf:/etc/redis/redis.conf:ro
+      - {{ .Instance.Shared }}/data:/data
+    ports:
+      - "{{ .Params.port }}:6379"
+  exporter:
+    image: registry.example.com/team/exporter:0.58.0
+`,
+		"templates/redis.conf.tmpl": "port {{ .Params.port }}\nlabel {{ .Params.label }}\nversion " + version + "\n",
+	}
+	puller := &fakePuller{
+		payload: map[string][]byte{
+			"registry.example.com/team/redis:" + version: []byte("offline-redis-" + version),
+			"registry.example.com/team/exporter:0.58.0":  []byte("offline-exporter"),
+		},
+	}
+	_, err := BuildDeliveryDir(context.Background(), BundleOptions{
+		Package:       pkg,
+		Templates:     templates,
+		Instance:      instance,
+		Arch:          arch,
+		Params:        map[string]any{"port": 6380, "label": "offline"},
+		IncludeImages: true,
+		Puller:        puller,
+	}, dir)
+	require.NoError(t, err)
 }

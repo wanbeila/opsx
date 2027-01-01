@@ -46,7 +46,6 @@ import (
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
 	"github.com/suaniao-tech/opsx/internal/storebundle"
-	"go.yaml.in/yaml/v3"
 )
 
 // ImagePuller fetches an OCI/Docker image for a target Linux architecture and
@@ -411,17 +410,16 @@ func BuildDeliveryDir(ctx context.Context, opts BundleOptions, dir string) (Bund
 		rollback = "switch"
 	}
 	renderOpts := scriptRenderOpts{
-		Instance:         layout.Instance,
-		PackageID:        opts.Package.ID(),
-		Version:          opts.Package.Metadata.Version,
-		ReleaseID:        releaseID,
-		Arch:             arch,
-		ComposeFile:      composeFile,
-		Rollback:         rollback,
-		RollbackBoundary: packageRollbackBoundary(opts.Package),
-		ImageTars:        imageTars,
-		ServiceImages:    serviceImages,
-		Probe:            probe,
+		Instance:      layout.Instance,
+		PackageID:     opts.Package.ID(),
+		Version:       opts.Package.Metadata.Version,
+		ReleaseID:     releaseID,
+		Arch:          arch,
+		ComposeFile:   composeFile,
+		Rollback:      rollback,
+		ImageTars:     imageTars,
+		ServiceImages: serviceImages,
+		Probe:         probe,
 	}
 
 	metaContent := renderComposeEnv(renderOpts)
@@ -786,22 +784,23 @@ verify_checksums() {
   local root="${1:-$SCRIPT_DIR}"
   if [ ! -f "${root}/SHA256SUMS" ]; then
     echo "ERROR: SHA256SUMS not found in ${root}." >&2
-    exit 1
+    return 1
   fi
   echo "==> Verifying SHA256SUMS / 校验文件完整性..."
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "${root}" && sha256sum -c SHA256SUMS)
+    (cd "${root}" && sha256sum -c SHA256SUMS) || return 1
   elif command -v shasum >/dev/null 2>&1; then
-    (cd "${root}" && shasum -a 256 -c SHA256SUMS)
+    (cd "${root}" && shasum -a 256 -c SHA256SUMS) || return 1
   else
     echo "ERROR: neither sha256sum nor shasum is installed." >&2
-    exit 1
+    return 1
   fi
 }
 
 verify_listed_images() {
   local root="${1:-$SCRIPT_DIR}"
-  local listed tarfile base found
+  local leftover_root="${2:-}"
+  local listed tarfile base found leftover preserved
   if [ -d "${root}/images" ]; then
     shopt -s nullglob
     for tarfile in "${root}/images"/*.tar; do
@@ -816,8 +815,20 @@ verify_listed_images() {
         done
       fi
       if [ "${found}" -eq 0 ]; then
+        leftover=0
+        if [ -n "${leftover_root}" ] && [ -d "${leftover_root}/releases" ]; then
+          for preserved in "${leftover_root}/releases/"*; do
+            if [ -f "${preserved}/images/${base}" ]; then
+              leftover=1
+              break
+            fi
+          done
+        fi
+        if [ "${leftover}" -eq 1 ]; then
+          continue
+        fi
         echo "ERROR: extra image tarball ${base} is not listed in the bundle manifest." >&2
-        exit 1
+        return 1
       fi
     done
     shopt -u nullglob
@@ -826,7 +837,7 @@ verify_listed_images() {
     for listed in "${IMAGE_TARS[@]}"; do
       if [ ! -f "${root}/${listed}" ]; then
         echo "ERROR: listed image tarball ${listed} is missing." >&2
-        exit 1
+        return 1
       fi
     done
   fi
@@ -839,7 +850,7 @@ load_images() {
   if [ "${#IMAGE_TARS[@]}" -gt 0 ]; then
     for listed in "${IMAGE_TARS[@]}"; do
       echo "==> Loading offline image / 导入离线镜像: $(basename "${listed}")"
-      docker load -i "${root}/${listed}"
+      docker load -i "${root}/${listed}" || return 1
       loaded=$((loaded + 1))
     done
   fi
@@ -898,7 +909,7 @@ write_runtime_compose() {
 
 compose_up() {
   local compose_file="${RUNTIME_COMPOSE}"
-  "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${compose_file}" up -d --remove-orphans --pull never
+  "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${compose_file}" up -d --remove-orphans --pull never || return 1
 }
 
 source_release_env() {
@@ -966,8 +977,8 @@ restore_previous_release() {
     return 1
   fi
   echo "==> Restoring previous healthy release ${prev_id}"
-  verify_checksums "${prev_dir}"
-  source_release_env "${prev_dir}"
+  verify_checksums "${prev_dir}" || return 1
+  source_release_env "${prev_dir}" || return 1
   IMAGE_TARS=()
   if [ -n "${OPSX_IMAGE_TARS:-}" ]; then
     set -f
@@ -983,17 +994,17 @@ restore_previous_release() {
     set +f
   fi
   COMPOSE_FILE="${OPSX_COMPOSE_FILE:-${COMPOSE_FILE}}"
-  verify_listed_images "${prev_dir}"
-  copy_managed_shared "${prev_dir}"
-  write_runtime_compose "${prev_dir}"
-  load_images "${prev_dir}"
-  compose_up
+  verify_listed_images "${prev_dir}" || return 1
+  copy_managed_shared "${prev_dir}" || return 1
+  write_runtime_compose "${prev_dir}" || return 1
+  load_images "${prev_dir}" || return 1
+  compose_up || return 1
   if ! check_health; then
     echo "ERROR: previous release ${prev_id} failed readiness after restore." >&2
     return 1
   fi
-  write_active_json "${prev_dir}" "${OPSX_PACKAGE_VERSION}" "${OPSX_PACKAGE_ID}"
-  printf '%s\n' "${prev_id}" > "${INSTANCE_DIR}/.opsx/current"
+  write_active_json "${prev_dir}" "${OPSX_PACKAGE_VERSION}" "${OPSX_PACKAGE_ID}" || return 1
+  printf '%s\n' "${prev_id}" > "${INSTANCE_DIR}/.opsx/current" || return 1
 }
 `
 
@@ -1040,10 +1051,6 @@ echo "    Check status: ./status.sh"
 }
 
 func renderUpgradeScript(opts scriptRenderOpts) string {
-	boundary := "0"
-	if opts.RollbackBoundary {
-		boundary = "1"
-	}
 	return fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 
@@ -1055,7 +1062,7 @@ RELEASE_ID=%s
 TARGET_ARCH=%s
 COMPOSE_FILE=%s
 ROLLBACK_POLICY=%s
-ROLLBACK_BOUNDARY=%s
+ROLLBACK_BOUNDARY=0
 %s
 %s
 
@@ -1065,13 +1072,13 @@ echo "==> Upgrading ${PACKAGE_ID} (instance: ${INSTANCE_NAME}, arch: ${TARGET_AR
 require_docker
 detect_compose
 verify_arch
-verify_checksums "${SCRIPT_DIR}"
-verify_listed_images "${SCRIPT_DIR}"
 resolve_instance_dir
 
 CURRENT_ID="$(read_state_file "${INSTANCE_DIR}/.opsx/current")"
 if [ -z "${CURRENT_ID}" ] || [ ! -d "${INSTANCE_DIR}/releases/${CURRENT_ID}" ]; then
   echo "ERROR: no healthy release is available to upgrade from; refusing to write candidate files." >&2
+  echo "       In-place: copy the new bundle files into the instance directory, then run ./upgrade.sh." >&2
+  echo "       Clean candidate: extract the new bundle elsewhere and set OPSX_INSTANCE_DIR to the instance directory." >&2
   exit 1
 fi
 if [ ! -f "${INSTANCE_DIR}/.opsx/active.json" ]; then
@@ -1082,10 +1089,25 @@ if [ "${ROLLBACK_POLICY}" != "switch" ] && [ "${ROLLBACK_POLICY}" != "restore_re
   echo "ERROR: unsupported rollback policy ${ROLLBACK_POLICY}." >&2
   exit 1
 fi
+if [ "${RELEASE_ID}" = "${CURRENT_ID}" ]; then
+  echo "ERROR: candidate release ${RELEASE_ID} is already the healthy current release; refusing to replace it before readiness." >&2
+  exit 1
+fi
+
+verify_checksums "${SCRIPT_DIR}"
+if [ "${SCRIPT_DIR}" = "${INSTANCE_DIR}" ]; then
+  verify_listed_images "${SCRIPT_DIR}" "${INSTANCE_DIR}"
+else
+  verify_listed_images "${SCRIPT_DIR}"
+fi
 
 PREVIOUS_ID="${CURRENT_ID}"
 printf '%%s\n' "${PREVIOUS_ID}" > "${INSTANCE_DIR}/.opsx/previous"
 RELEASE_DIR="${INSTANCE_DIR}/releases/${RELEASE_ID}"
+if [ "${RELEASE_DIR}" = "${INSTANCE_DIR}/releases/${CURRENT_ID}" ]; then
+  echo "ERROR: refusing to stage over the healthy release ${CURRENT_ID}." >&2
+  exit 1
+fi
 stage_release "${SCRIPT_DIR}" "${RELEASE_DIR}"
 verify_checksums "${RELEASE_DIR}"
 verify_listed_images "${RELEASE_DIR}"
@@ -1115,7 +1137,7 @@ if ! restore_previous_release "${PREVIOUS_ID}"; then
 fi
 echo "ERROR: upgrade failed and previous release ${PREVIOUS_ID} was restored." >&2
 exit 1
-`, shellQuote(opts.Instance), shellQuote(opts.PackageID), shellQuote(opts.Version), shellQuote(opts.ReleaseID), shellQuote(opts.Arch), shellQuote(opts.ComposeFile), shellQuote(opts.Rollback), boundary, renderBashArray("IMAGE_TARS", opts.ImageTars), renderBashArray("SERVICE_IMAGES", flattenServiceImages(opts.ServiceImages)), commonScriptHelpers, renderHealthCheckFunc(opts.Probe))
+`, shellQuote(opts.Instance), shellQuote(opts.PackageID), shellQuote(opts.Version), shellQuote(opts.ReleaseID), shellQuote(opts.Arch), shellQuote(opts.ComposeFile), shellQuote(opts.Rollback), renderBashArray("IMAGE_TARS", opts.ImageTars), renderBashArray("SERVICE_IMAGES", flattenServiceImages(opts.ServiceImages)), commonScriptHelpers, renderHealthCheckFunc(opts.Probe))
 }
 
 func renderRollbackScript(opts scriptRenderOpts) string {
@@ -1226,7 +1248,10 @@ func renderDeliveryReadme(pkg *pkgformat.Package, instance, arch, composeFile st
 	b.WriteString("  1. Install / 安装启动:\n")
 	b.WriteString("       sudo ./install.sh\n")
 	b.WriteString("  2. Upgrade / 备份并升级:\n")
+	b.WriteString("       In-place: copy the new bundle files into the instance directory used for install, then:\n")
 	b.WriteString("       sudo ./upgrade.sh\n")
+	b.WriteString("       Clean candidate: extract the new bundle to a new directory, then:\n")
+	b.WriteString("       sudo OPSX_INSTANCE_DIR=/path/to/instance ./upgrade.sh\n")
 	b.WriteString("  3. Rollback / 回滚上一版本:\n")
 	b.WriteString("       sudo ./rollback.sh\n")
 	b.WriteString("  4. Status & Logs / 查看状态与日志:\n")
@@ -1268,17 +1293,16 @@ func shellQuote(s string) string {
 }
 
 type scriptRenderOpts struct {
-	Instance         string
-	PackageID        string
-	Version          string
-	ReleaseID        string
-	Arch             string
-	ComposeFile      string
-	Rollback         string
-	RollbackBoundary bool
-	ImageTars        []string
-	ServiceImages    [][2]string
-	Probe            *readinessProbe
+	Instance      string
+	PackageID     string
+	Version       string
+	ReleaseID     string
+	Arch          string
+	ComposeFile   string
+	Rollback      string
+	ImageTars     []string
+	ServiceImages [][2]string
+	Probe         *readinessProbe
 }
 
 func listedImageTars(files map[string]BundleFile) []string {
@@ -1385,18 +1409,6 @@ func renderComposeEnv(opts scriptRenderOpts) string {
 	fmt.Fprintf(&b, "OPSX_HEALTH_FAILURES=%s\n", shellQuote(strconv.Itoa(failures)))
 	fmt.Fprintf(&b, "OPSX_ROLLBACK=%s\n", shellQuote(opts.Rollback))
 	return b.String()
-}
-
-func packageRollbackBoundary(pkg *pkgformat.Package) bool {
-	if pkg == nil || pkg.Jobs.Kind == 0 {
-		return false
-	}
-	raw, err := yaml.Marshal(&pkg.Jobs)
-	if err != nil {
-		return false
-	}
-	text := string(raw)
-	return strings.Contains(text, "rollback_boundary: true") || strings.Contains(text, "rollback_boundary:true")
 }
 
 func redactRegistryError(err error, creds []deploy.RegistryCredential) error {
