@@ -24,9 +24,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -272,12 +276,14 @@ func TestBuildDeliveryBundleContainsScriptsComposeAndChecksums(t *testing.T) {
 
 	upgradeText := string(entries["upgrade.sh"].data)
 	require.Contains(t, upgradeText, "SHA256SUMS")
-	require.Contains(t, upgradeText, ".opsx-backup")
+	require.Contains(t, upgradeText, "releases")
+	require.Contains(t, upgradeText, ".opsx/active.json")
 	require.Contains(t, upgradeText, "docker load")
 	require.Contains(t, upgradeText, "up -d")
 
 	rollbackText := string(entries["rollback.sh"].data)
-	require.Contains(t, rollbackText, ".opsx-backup")
+	require.Contains(t, rollbackText, "releases")
+	require.Contains(t, rollbackText, "SHA256SUMS")
 	require.Contains(t, rollbackText, "up -d")
 
 	statusText := string(entries["status.sh"].data)
@@ -775,3 +781,417 @@ func TestGeneratedScriptsPassBashSyntaxCheck(t *testing.T) {
 	}
 }
 
+const offlineLifecycleManifest = `apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata: { name: redis-app, version: %s, revision: 1 }
+platforms: [linux/amd64, linux/arm64]
+scope: instance
+params:
+  type: object
+  properties:
+    port:  { type: integer, default: 6379 }
+    label: { type: string, default: cache }
+runtimes:
+  compose:
+    images:
+      - ref: registry.example.com/team/redis:%s
+        artifact: images/redis-%s-{{ .Arch }}.tar
+      - ref: registry.example.com/team/exporter:0.58.0
+    files:
+      - template: templates/docker-compose.yml.tmpl
+        dest: docker-compose.yml
+      - template: templates/redis.conf.tmpl
+        dest: shared/redis.conf
+health:
+  readiness: { http: { url: "http://127.0.0.1:%d/health" }, period: 1s, failures: 1 }
+upgrade:
+  rollback: %s
+`
+
+type activeReleaseRecord struct {
+	Instance       string            `json:"instance"`
+	PackageID      string            `json:"package_id"`
+	Version        string            `json:"version"`
+	ManifestSHA256 string            `json:"manifest_sha256"`
+	Images         map[string]string `json:"images"`
+}
+
+type fakeDockerLog struct {
+	PullCalls int
+	LoadCalls int
+	UpCalls   int
+	Loads     []string
+}
+
+func TestGeneratedScriptsOfflineLifecycle(t *testing.T) {
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not found in PATH")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	healthPort := ln.Addr().(*net.TCPAddr).Port
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	stubDir := t.TempDir()
+	logPath := filepath.Join(stubDir, "docker.log")
+	writeFakeDocker(t, stubDir)
+
+	instance := "cache-offline"
+	arch := "arm64"
+	v1Dir := t.TempDir()
+	buildOfflineBundle(t, v1Dir, "1.0.0", "switch", healthPort, instance, arch)
+
+	run := func(dir, script string, extraEnv ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command(bashPath, filepath.Join(dir, script))
+		cmd.Dir = dir
+		env := append(os.Environ(),
+			"PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"FAKE_DOCKER_LOG="+logPath,
+			"OPSX_INSTANCE_DIR="+v1Dir,
+		)
+		for _, kv := range extraEnv {
+			key, _, _ := strings.Cut(kv, "=")
+			filtered := env[:0]
+			for _, existing := range env {
+				existKey, _, _ := strings.Cut(existing, "=")
+				if existKey == key {
+					continue
+				}
+				filtered = append(filtered, existing)
+			}
+			env = append(filtered, kv)
+		}
+		cmd.Env = env
+		out, runErr := cmd.CombinedOutput()
+		return string(out), runErr
+	}
+
+	assertRejected := func(name, dir string, extraEnv ...string) {
+		t.Helper()
+		resetFakeDockerLog(t, logPath)
+		out, runErr := run(dir, "install.sh", extraEnv...)
+		require.Error(t, runErr, "%s must fail before switch: %s", name, out)
+		got := readFakeDockerLog(t, logPath)
+		require.Equal(t, 0, got.LoadCalls, "%s must not load images: %s", name, out)
+		require.Equal(t, 0, got.UpCalls, "%s must not start compose: %s", name, out)
+		require.Equal(t, 0, got.PullCalls, "%s must not pull images: %s", name, out)
+	}
+
+	t.Run("rejects bad packages before load", func(t *testing.T) {
+		badDir := copyBundleDir(t, v1Dir)
+		require.NoError(t, os.WriteFile(filepath.Join(badDir, "docker-compose.yml"), []byte("tampered: true\n"), 0o600))
+		assertRejected("bad package", badDir)
+
+		missingDir := copyBundleDir(t, v1Dir)
+		require.NoError(t, os.Remove(filepath.Join(missingDir, "shared", "redis.conf")))
+		assertRejected("missing file", missingDir)
+
+		extraDir := copyBundleDir(t, v1Dir)
+		require.NoError(t, os.WriteFile(filepath.Join(extraDir, "images", "extra.tar"), []byte("extra-image"), 0o644))
+		assertRejected("extra tar", extraDir)
+
+		archDir := copyBundleDir(t, v1Dir)
+		fakeUname := filepath.Join(archDir, "uname")
+		require.NoError(t, os.WriteFile(fakeUname, []byte("#!/bin/sh\necho x86_64\n"), 0o755))
+		assertRejected("wrong architecture", archDir, "PATH="+archDir+string(os.PathListSeparator)+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	})
+
+	resetFakeDockerLog(t, logPath)
+	out, err := run(v1Dir, "install.sh")
+	require.NoError(t, err, "v1 install failed: %s", out)
+	out, err = run(v1Dir, "install.sh")
+	require.NoError(t, err, "v1 reinstall failed: %s", out)
+
+	got := readFakeDockerLog(t, logPath)
+	require.Equal(t, 0, got.PullCalls, "offline install must not pull images")
+	require.Greater(t, got.LoadCalls, 0, "offline install must load listed images")
+	require.Greater(t, got.UpCalls, 0, "offline install must start compose")
+	for _, loaded := range got.Loads {
+		require.NotContains(t, loaded, "extra.tar")
+	}
+
+	activePath := filepath.Join(v1Dir, ".opsx", "active.json")
+	_, err = os.Stat(filepath.Join(v1Dir, "releases"))
+	require.NoError(t, err, "candidate and previous releases must live in separate directories")
+	active := readActiveRelease(t, activePath)
+	require.Equal(t, instance, active.Instance)
+	require.Equal(t, "1.0.0", active.Version)
+	require.Equal(t, "redis-app-1.0.0-1", active.PackageID)
+	require.NotEmpty(t, active.ManifestSHA256)
+	require.Contains(t, active.Images, "redis")
+	require.Contains(t, active.Images, "exporter")
+	_, err = os.Stat(filepath.Join(v1Dir, "releases", "1.0.0-1", "SHA256SUMS"))
+	require.NoError(t, err, "verified v1 release must be stored outside the live candidate extract")
+
+	v1Compose, err := os.ReadFile(filepath.Join(v1Dir, "releases", "1.0.0-1", "docker-compose.yml"))
+	require.NoError(t, err)
+	v1Conf, err := os.ReadFile(filepath.Join(v1Dir, "shared", "redis.conf"))
+	require.NoError(t, err)
+	v1Sums, err := os.ReadFile(filepath.Join(v1Dir, "releases", "1.0.0-1", "SHA256SUMS"))
+	require.NoError(t, err)
+	v1Manifest := sha256Hex(v1Sums)
+	require.Equal(t, v1Manifest, active.ManifestSHA256)
+	v1Images := copyStringMap(active.Images)
+
+	require.NoError(t, os.MkdirAll(filepath.Join(v1Dir, "shared", "data"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(v1Dir, "shared", "data", "volume-marker"), []byte("keep-me"), 0o644))
+
+	failPort := healthPort + 1
+	if failPort == healthPort {
+		failPort++
+	}
+	failDir := t.TempDir()
+	buildOfflineBundle(t, failDir, "2.0.0", "switch", failPort, instance, arch)
+	resetFakeDockerLog(t, logPath)
+	out, err = run(failDir, "upgrade.sh")
+	require.Error(t, err, "v2 health failure must fail the upgrade: %s", out)
+	require.Equal(t, 0, readFakeDockerLog(t, logPath).PullCalls)
+	active = readActiveRelease(t, activePath)
+	require.Equal(t, "1.0.0", active.Version, "failed v2 must leave active.version at v1")
+	require.Equal(t, v1Manifest, active.ManifestSHA256)
+	require.Equal(t, v1Images, active.Images)
+
+	v2Dir := t.TempDir()
+	buildOfflineBundle(t, v2Dir, "2.0.0", "switch", healthPort, instance, arch)
+	resetFakeDockerLog(t, logPath)
+	out, err = run(v2Dir, "upgrade.sh")
+	require.NoError(t, err, "v2 upgrade failed: %s", out)
+	require.Equal(t, 0, readFakeDockerLog(t, logPath).PullCalls)
+	active = readActiveRelease(t, activePath)
+	require.Equal(t, "2.0.0", active.Version)
+	_, err = os.Stat(filepath.Join(v1Dir, "releases", "1.0.0-1", "SHA256SUMS"))
+	require.NoError(t, err, "previous healthy release must remain after upgrade")
+	_, err = os.Stat(filepath.Join(v1Dir, "releases", "2.0.0-1", "SHA256SUMS"))
+	require.NoError(t, err, "candidate release must be stored separately")
+
+	resetFakeDockerLog(t, logPath)
+	out, err = run(v1Dir, "rollback.sh")
+	require.NoError(t, err, "rollback failed: %s", out)
+	require.Equal(t, 0, readFakeDockerLog(t, logPath).PullCalls)
+
+	gotCompose, err := os.ReadFile(filepath.Join(v1Dir, "releases", "1.0.0-1", "docker-compose.yml"))
+	require.NoError(t, err)
+	require.Equal(t, v1Compose, gotCompose, "rollback must keep original v1 compose")
+	gotConf, err := os.ReadFile(filepath.Join(v1Dir, "shared", "redis.conf"))
+	require.NoError(t, err)
+	require.Equal(t, v1Conf, gotConf, "rollback must restore v1 managed config")
+	gotSums, err := os.ReadFile(filepath.Join(v1Dir, "releases", "1.0.0-1", "SHA256SUMS"))
+	require.NoError(t, err)
+	require.Equal(t, v1Sums, gotSums, "rollback must keep the original v1 manifest")
+	gotMarker, err := os.ReadFile(filepath.Join(v1Dir, "shared", "data", "volume-marker"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("keep-me"), gotMarker, "rollback must not rewrite volume data")
+
+	active = readActiveRelease(t, activePath)
+	require.Equal(t, "1.0.0", active.Version)
+	require.Equal(t, v1Manifest, active.ManifestSHA256)
+	require.Equal(t, v1Images, active.Images)
+
+	liveSums, err := os.ReadFile(filepath.Join(v1Dir, "releases", "1.0.0-1", "SHA256SUMS"))
+	require.NoError(t, err)
+	require.Equal(t, v1Manifest, sha256Hex(liveSums), "rollback must not recompute the manifest from live files")
+}
+
+func buildOfflineBundle(t *testing.T, dir, version, rollback string, healthPort int, instance, arch string) {
+	t.Helper()
+	manifest := fmtOfflineManifest(version, rollback, healthPort)
+	pkg := parseTestPkg(t, manifest)
+	templates := map[string]string{
+		"templates/docker-compose.yml.tmpl": `services:
+  redis:
+    image: registry.example.com/team/redis:{{ .Version }}
+    volumes:
+      - {{ .Instance.Shared }}/redis.conf:/etc/redis/redis.conf:ro
+      - {{ .Instance.Shared }}/data:/data
+    ports:
+      - "{{ .Params.port }}:6379"
+  exporter:
+    image: registry.example.com/team/exporter:0.58.0
+`,
+		"templates/redis.conf.tmpl": "port {{ .Params.port }}\nlabel {{ .Params.label }}\nversion " + version + "\n",
+	}
+	puller := &fakePuller{
+		payload: map[string][]byte{
+			"registry.example.com/team/redis:" + version: []byte("offline-redis-" + version),
+			"registry.example.com/team/exporter:0.58.0":  []byte("offline-exporter"),
+		},
+	}
+	_, err := BuildDeliveryDir(context.Background(), BundleOptions{
+		Package:       pkg,
+		Templates:     templates,
+		Instance:      instance,
+		Arch:          arch,
+		Params:        map[string]any{"port": 6380, "label": "offline"},
+		IncludeImages: true,
+		Puller:        puller,
+	}, dir)
+	require.NoError(t, err)
+}
+
+func fmtOfflineManifest(version, rollback string, healthPort int) string {
+	return fmt.Sprintf(offlineLifecycleManifest, version, version, version, healthPort, rollback)
+}
+
+func writeFakeDocker(t *testing.T, stubDir string) {
+	t.Helper()
+	script := `#!/usr/bin/env bash
+set -euo pipefail
+log="${FAKE_DOCKER_LOG:?}"
+cmd="${1:-}"
+shift || true
+record() { printf '%s\n' "$*" >> "${log}"; }
+case "${cmd}" in
+  info) exit 0 ;;
+  pull) record "pull $*"; exit 0 ;;
+  load)
+    record "load $*"
+    exit 0
+    ;;
+  image)
+    if [ "${1:-}" = "inspect" ]; then
+      shift
+      ref=""
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          -f|--format) shift 2 || true ;;
+          *) ref="$1"; shift ;;
+        esac
+      done
+      printf 'sha256:img-%s\n' "${ref}"
+      exit 0
+    fi
+    ;;
+  inspect)
+    ref=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -f|--format) shift 2 || true ;;
+        *) ref="$1"; shift ;;
+      esac
+    done
+    printf 'sha256:img-%s\n' "${ref}"
+    exit 0
+    ;;
+  compose)
+    if [ "${1:-}" = "version" ]; then
+      echo "Docker Compose version v2.0.0"
+      exit 0
+    fi
+    sub=""
+    args=("$@")
+    i=0
+    while [ "$i" -lt "${#args[@]}" ]; do
+      case "${args[$i]}" in
+        -p|-f|--project-directory|--project-name) i=$((i+2)); continue ;;
+        --pull) i=$((i+2)); continue ;;
+        -d|--remove-orphans|--no-color) i=$((i+1)); continue ;;
+        *) sub="${args[$i]}"; break ;;
+      esac
+    done
+    case "${sub}" in
+      pull) record "pull compose $*"; exit 0 ;;
+      up) record "up $*"; exit 0 ;;
+      ps) exit 0 ;;
+      images) exit 0 ;;
+      logs) exit 0 ;;
+      *) exit 0 ;;
+    esac
+    ;;
+esac
+echo "fake docker: unsupported command ${cmd} $*" >&2
+exit 1
+`
+	require.NoError(t, os.WriteFile(filepath.Join(stubDir, "docker"), []byte(script), 0o755))
+}
+
+func resetFakeDockerLog(t *testing.T, logPath string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(logPath, nil, 0o644))
+}
+
+func readFakeDockerLog(t *testing.T, logPath string) fakeDockerLog {
+	t.Helper()
+	raw, err := os.ReadFile(logPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return fakeDockerLog{}
+	}
+	require.NoError(t, err)
+	var got fakeDockerLog
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "pull"):
+			got.PullCalls++
+		case strings.HasPrefix(line, "load"):
+			got.LoadCalls++
+			got.Loads = append(got.Loads, line)
+		case strings.HasPrefix(line, "up"):
+			got.UpCalls++
+		}
+	}
+	return got
+}
+
+func readActiveRelease(t *testing.T, path string) activeReleaseRecord {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err, "active release record %s must exist", path)
+	var rec activeReleaseRecord
+	require.NoError(t, json.Unmarshal(raw, &rec))
+	return rec
+}
+
+func copyBundleDir(t *testing.T, src string) string {
+	t.Helper()
+	dst := t.TempDir()
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, relErr := filepath.Rel(src, path)
+		if relErr != nil {
+			return relErr
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		return os.WriteFile(target, data, info.Mode())
+	})
+	require.NoError(t, err)
+	return dst
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func copyStringMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}

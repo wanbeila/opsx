@@ -46,6 +46,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/pkgformat"
 	"github.com/suaniao-tech/opsx/internal/render"
 	"github.com/suaniao-tech/opsx/internal/storebundle"
+	"go.yaml.in/yaml/v3"
 )
 
 // ImagePuller fetches an OCI/Docker image for a target Linux architecture and
@@ -100,8 +101,8 @@ var reservedBundlePaths = map[string]bool{
 	"rollback.sh":       true,
 	"status.sh":         true,
 	".opsx-compose.env": true,
-	"README.txt":  true,
-	"SHA256SUMS":  true,
+	"README.txt":        true,
+	"SHA256SUMS":        true,
 }
 
 var composeFileNames = map[string]bool{
@@ -278,13 +279,6 @@ func BuildDeliveryDir(ctx context.Context, opts BundleOptions, dir string) (Bund
 		filesByRel[relPath] = bf
 	}
 
-	metaContent := fmt.Sprintf("OPSX_COMPOSE_PROJECT=%s\nOPSX_COMPOSE_FILE=%s\n", layout.Instance, composeFile)
-	if bf, err := writeBundleBytes(dir, ".opsx-compose.env", []byte(metaContent), 0o600); err != nil {
-		return BundleSummary{}, err
-	} else {
-		filesByRel[".opsx-compose.env"] = bf
-	}
-
 	bundledImages := make([]string, 0)
 	if opts.IncludeImages {
 		puller := opts.Puller
@@ -405,6 +399,37 @@ func BuildDeliveryDir(ctx context.Context, opts BundleOptions, dir string) (Bund
 	}
 
 	probe := extractReadinessProbe(steps)
+	imageTars := listedImageTars(filesByRel)
+	composeBytes, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(composeFile)))
+	if err != nil {
+		return BundleSummary{}, fmt.Errorf("deliver: read compose file %s: %w", composeFile, err)
+	}
+	serviceImages := parseComposeServiceImages(string(composeBytes))
+	releaseID := fmt.Sprintf("%s-%d", opts.Package.Metadata.Version, opts.Package.Metadata.Revision)
+	rollback := strings.TrimSpace(opts.Package.Upgrade.Rollback)
+	if rollback == "" {
+		rollback = "switch"
+	}
+	renderOpts := scriptRenderOpts{
+		Instance:         layout.Instance,
+		PackageID:        opts.Package.ID(),
+		Version:          opts.Package.Metadata.Version,
+		ReleaseID:        releaseID,
+		Arch:             arch,
+		ComposeFile:      composeFile,
+		Rollback:         rollback,
+		RollbackBoundary: packageRollbackBoundary(opts.Package),
+		ImageTars:        imageTars,
+		ServiceImages:    serviceImages,
+		Probe:            probe,
+	}
+
+	metaContent := renderComposeEnv(renderOpts)
+	if bf, err := writeBundleBytes(dir, ".opsx-compose.env", []byte(metaContent), 0o600); err != nil {
+		return BundleSummary{}, err
+	} else {
+		filesByRel[".opsx-compose.env"] = bf
+	}
 
 	scripts := []struct {
 		name    string
@@ -413,17 +438,17 @@ func BuildDeliveryDir(ctx context.Context, opts BundleOptions, dir string) (Bund
 	}{
 		{
 			name:    "install.sh",
-			content: renderInstallScript(layout.Instance, opts.Package.ID(), arch, composeFile, probe),
+			content: renderInstallScript(renderOpts),
 			mode:    0o755,
 		},
 		{
 			name:    "upgrade.sh",
-			content: renderUpgradeScript(layout.Instance, opts.Package.ID(), arch, composeFile, probe),
+			content: renderUpgradeScript(renderOpts),
 			mode:    0o755,
 		},
 		{
 			name:    "rollback.sh",
-			content: renderRollbackScript(layout.Instance, opts.Package.ID(), composeFile),
+			content: renderRollbackScript(renderOpts),
 			mode:    0o755,
 		},
 		{
@@ -630,78 +655,82 @@ func extractReadinessProbe(steps []*agentv1.Step) *readinessProbe {
 }
 
 func renderHealthCheckFunc(probe *readinessProbe) string {
-	if probe == nil {
-		return `check_health() {
-  "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps
-}
-`
+	healthType := "compose"
+	healthURL := ""
+	healthHost := ""
+	healthPort := ""
+	failures := 12
+	if probe != nil {
+		failures = probe.Failures
+		if failures <= 0 {
+			failures = 12
+		}
+		switch probe.Type {
+		case "http":
+			healthType = "http"
+			healthURL = probe.URL
+		case "tcp":
+			host, port, err := net.SplitHostPort(probe.Addr)
+			if err == nil && host != "" && port != "" {
+				healthType = "tcp"
+				healthHost = host
+				healthPort = port
+			}
+		}
 	}
-	switch probe.Type {
-	case "http":
-		return fmt.Sprintf(`check_health() {
-  local url=%s
-  local retries=%d
-  if ! command -v curl >/dev/null 2>&1; then
-    echo "==> curl not available; skipping HTTP readiness probe (${url})."
-    "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps
-    return 0
-  fi
-  echo "==> Waiting for HTTP readiness: ${url}"
-  for ((i=1; i<=retries; i++)); do
-    if curl -fsS --max-time 3 "${url}" >/dev/null 2>&1; then
-      echo "==> Readiness check passed."
+	return fmt.Sprintf(`check_health() {
+  local health_type="${OPSX_HEALTH_TYPE:-%s}"
+  local url="${OPSX_HEALTH_URL:-%s}"
+  local host="${OPSX_HEALTH_HOST:-%s}"
+  local port="${OPSX_HEALTH_PORT:-%s}"
+  local retries="${OPSX_HEALTH_FAILURES:-%d}"
+  local compose_file="${RUNTIME_COMPOSE:-${SCRIPT_DIR}/${COMPOSE_FILE}}"
+  if [ "${health_type}" = "http" ] && [ -n "${url}" ]; then
+    if ! command -v curl >/dev/null 2>&1; then
+      echo "==> curl not available; skipping HTTP readiness probe (${url})."
+      "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${compose_file}" ps
       return 0
     fi
-    sleep 2
-  done
-  if [ "${OPSX_SKIP_HEALTH:-0}" = "1" ]; then
-    echo "WARNING: HTTP readiness check timed out for ${url} (OPSX_SKIP_HEALTH=1); inspect with ./status.sh" >&2
-    return 0
-  fi
-  echo "ERROR: HTTP readiness check timed out for ${url}; inspect with ./status.sh" >&2
-  return 1
-}
-`, shellQuote(probe.URL), probe.Failures)
-	case "tcp":
-		host, port, err := net.SplitHostPort(probe.Addr)
-		if err != nil || host == "" || port == "" {
-			return `check_health() {
-  "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps
-}
-`
-		}
-		return fmt.Sprintf(`check_health() {
-  local host=%s
-  local port=%s
-  local retries=%d
-  echo "==> Waiting for TCP readiness: ${host}:${port}"
-  for ((i=1; i<=retries; i++)); do
-    if command -v timeout >/dev/null 2>&1; then
-      if timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "${host}" "${port}" >/dev/null 2>&1; then
+    echo "==> Waiting for HTTP readiness: ${url}"
+    for ((i=1; i<=retries; i++)); do
+      if curl -fsS --max-time 3 "${url}" >/dev/null 2>&1; then
         echo "==> Readiness check passed."
         return 0
       fi
-    elif (exec 3<>"/dev/tcp/${host}/${port}") >/dev/null 2>&1; then
-      exec 3>&- 2>/dev/null || true
-      echo "==> Readiness check passed."
+      sleep 2
+    done
+    if [ "${OPSX_SKIP_HEALTH:-0}" = "1" ]; then
+      echo "WARNING: HTTP readiness check timed out for ${url} (OPSX_SKIP_HEALTH=1); inspect with ./status.sh" >&2
       return 0
     fi
-    sleep 2
-  done
-  if [ "${OPSX_SKIP_HEALTH:-0}" = "1" ]; then
-    echo "WARNING: TCP readiness check timed out for ${host}:${port} (OPSX_SKIP_HEALTH=1); inspect with ./status.sh" >&2
-    return 0
+    echo "ERROR: HTTP readiness check timed out for ${url}; inspect with ./status.sh" >&2
+    return 1
   fi
-  echo "ERROR: TCP readiness check timed out for ${host}:${port}; inspect with ./status.sh" >&2
-  return 1
+  if [ "${health_type}" = "tcp" ] && [ -n "${host}" ] && [ -n "${port}" ]; then
+    echo "==> Waiting for TCP readiness: ${host}:${port}"
+    for ((i=1; i<=retries; i++)); do
+      if command -v timeout >/dev/null 2>&1; then
+        if timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "${host}" "${port}" >/dev/null 2>&1; then
+          echo "==> Readiness check passed."
+          return 0
+        fi
+      elif (exec 3<>"/dev/tcp/${host}/${port}") >/dev/null 2>&1; then
+        exec 3>&- 2>/dev/null || true
+        echo "==> Readiness check passed."
+        return 0
+      fi
+      sleep 2
+    done
+    if [ "${OPSX_SKIP_HEALTH:-0}" = "1" ]; then
+      echo "WARNING: TCP readiness check timed out for ${host}:${port} (OPSX_SKIP_HEALTH=1); inspect with ./status.sh" >&2
+      return 0
+    fi
+    echo "ERROR: TCP readiness check timed out for ${host}:${port}; inspect with ./status.sh" >&2
+    return 1
+  fi
+  "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${compose_file}" ps
 }
-`, shellQuote(host), shellQuote(port), probe.Failures)
-	default:
-		return `check_health() {
-  "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps
-}
-`
-	}
+`, healthType, healthURL, healthHost, healthPort, failures)
 }
 
 const commonScriptHelpers = `require_docker() {
@@ -726,210 +755,410 @@ detect_compose() {
   fi
 }
 
+resolve_instance_dir() {
+  if [ -n "${OPSX_INSTANCE_DIR:-}" ]; then
+    INSTANCE_DIR="${OPSX_INSTANCE_DIR}"
+  else
+    INSTANCE_DIR="${SCRIPT_DIR}"
+  fi
+  mkdir -p "${INSTANCE_DIR}/.opsx" "${INSTANCE_DIR}/releases" "${INSTANCE_DIR}/shared"
+}
+
+host_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    loongarch64|loong64) echo loong64 ;;
+    *) echo unknown ;;
+  esac
+}
+
+verify_arch() {
+  local host
+  host="$(host_arch)"
+  if [ "${host}" != "${TARGET_ARCH}" ]; then
+    echo "ERROR: bundle architecture ${TARGET_ARCH} does not match host ${host}." >&2
+    exit 1
+  fi
+}
+
 verify_checksums() {
-  if [ ! -f "${SCRIPT_DIR}/SHA256SUMS" ]; then
-    echo "ERROR: SHA256SUMS not found in ${SCRIPT_DIR}." >&2
+  local root="${1:-$SCRIPT_DIR}"
+  if [ ! -f "${root}/SHA256SUMS" ]; then
+    echo "ERROR: SHA256SUMS not found in ${root}." >&2
     exit 1
   fi
   echo "==> Verifying SHA256SUMS / 校验文件完整性..."
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "${SCRIPT_DIR}" && sha256sum -c SHA256SUMS)
+    (cd "${root}" && sha256sum -c SHA256SUMS)
   elif command -v shasum >/dev/null 2>&1; then
-    (cd "${SCRIPT_DIR}" && shasum -a 256 -c SHA256SUMS)
+    (cd "${root}" && shasum -a 256 -c SHA256SUMS)
   else
     echo "ERROR: neither sha256sum nor shasum is installed." >&2
     exit 1
   fi
 }
 
-load_images() {
-  local loaded=0
-  if [ -d "${SCRIPT_DIR}/images" ]; then
+verify_listed_images() {
+  local root="${1:-$SCRIPT_DIR}"
+  local listed tarfile base found
+  if [ -d "${root}/images" ]; then
     shopt -s nullglob
-    for tarfile in "${SCRIPT_DIR}/images"/*.tar; do
-      echo "==> Loading offline image / 导入离线镜像: $(basename "${tarfile}")"
-      docker load -i "${tarfile}"
-      loaded=$((loaded + 1))
+    for tarfile in "${root}/images"/*.tar; do
+      base="$(basename "${tarfile}")"
+      found=0
+      if [ "${#IMAGE_TARS[@]}" -gt 0 ]; then
+        for listed in "${IMAGE_TARS[@]}"; do
+          if [ "$(basename "${listed}")" = "${base}" ]; then
+            found=1
+            break
+          fi
+        done
+      fi
+      if [ "${found}" -eq 0 ]; then
+        echo "ERROR: extra image tarball ${base} is not listed in the bundle manifest." >&2
+        exit 1
+      fi
     done
     shopt -u nullglob
+  fi
+  if [ "${#IMAGE_TARS[@]}" -gt 0 ]; then
+    for listed in "${IMAGE_TARS[@]}"; do
+      if [ ! -f "${root}/${listed}" ]; then
+        echo "ERROR: listed image tarball ${listed} is missing." >&2
+        exit 1
+      fi
+    done
+  fi
+}
+
+load_images() {
+  local root="${1:-$SCRIPT_DIR}"
+  local loaded=0
+  local listed
+  if [ "${#IMAGE_TARS[@]}" -gt 0 ]; then
+    for listed in "${IMAGE_TARS[@]}"; do
+      echo "==> Loading offline image / 导入离线镜像: $(basename "${listed}")"
+      docker load -i "${root}/${listed}"
+      loaded=$((loaded + 1))
+    done
   fi
   if [ "${loaded}" -eq 0 ]; then
     echo "==> No offline image tarballs in ./images; skipping docker load."
   fi
 }
 
-snapshot_backup() {
-  local src="${SCRIPT_DIR}/${COMPOSE_FILE}"
-  if [ -f "${SCRIPT_DIR}/.opsx-active-compose.yml" ]; then
-    src="${SCRIPT_DIR}/.opsx-active-compose.yml"
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${path}" | awk '{print $1}'
+  else
+    shasum -a 256 "${path}" | awk '{print $1}'
   fi
-  if [ ! -f "${src}" ]; then
-    return 0
-  fi
-  local ts backup_dir
-  ts="$(date -u +%Y%m%dT%H%M%SZ)"
-  backup_dir="${SCRIPT_DIR}/.opsx-backup/${ts}"
-  if [ -e "${backup_dir}" ]; then
-    backup_dir="${backup_dir}-$$"
-  fi
-  mkdir -p "${backup_dir}"
-  cp -p "${src}" "${backup_dir}/${COMPOSE_FILE}"
-  if [ -f "${SCRIPT_DIR}/.env" ]; then
-    cp -p "${SCRIPT_DIR}/.env" "${backup_dir}/.env"
-  fi
-  if [ -d "${SCRIPT_DIR}/shared" ]; then
-    cp -a "${SCRIPT_DIR}/shared" "${backup_dir}/shared"
-  fi
-  "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${src}" images > "${backup_dir}/images.txt" 2>/dev/null || true
-  echo "==> Snapshot saved to / 已备份当前配置至: ${backup_dir}"
 }
 
-record_active_compose() {
-  if [ -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ]; then
-    cp -p "${SCRIPT_DIR}/${COMPOSE_FILE}" "${SCRIPT_DIR}/.opsx-active-compose.yml"
+stage_release() {
+  local src="$1"
+  local dest="$2"
+  local file
+  rm -rf "${dest}.tmp"
+  mkdir -p "${dest}.tmp"
+  while IFS= read -r line || [ -n "${line}" ]; do
+    [ -n "${line}" ] || continue
+    file="${line#*  }"
+    mkdir -p "${dest}.tmp/$(dirname "${file}")"
+    cp -p "${src}/${file}" "${dest}.tmp/${file}"
+  done < "${src}/SHA256SUMS"
+  cp -p "${src}/SHA256SUMS" "${dest}.tmp/SHA256SUMS"
+  rm -rf "${dest}"
+  mv "${dest}.tmp" "${dest}"
+}
+
+copy_managed_shared() {
+  local rel="$1"
+  mkdir -p "${INSTANCE_DIR}/shared" "${INSTANCE_DIR}/shared/data"
+  if [ -d "${rel}/shared" ]; then
+    find "${rel}/shared" -type f | while IFS= read -r src; do
+      relpath="${src#${rel}/shared/}"
+      case "${relpath}" in
+        data|data/*) continue ;;
+      esac
+      mkdir -p "${INSTANCE_DIR}/shared/$(dirname "${relpath}")"
+      cp -p "${src}" "${INSTANCE_DIR}/shared/${relpath}"
+    done
   fi
+}
+
+write_runtime_compose() {
+  local rel="$1"
+  mkdir -p "${INSTANCE_DIR}/.opsx"
+  RUNTIME_COMPOSE="${INSTANCE_DIR}/.opsx/runtime-compose.yml"
+  sed "s|\\./shared|${INSTANCE_DIR}/shared|g" "${rel}/${COMPOSE_FILE}" > "${RUNTIME_COMPOSE}"
+}
+
+compose_up() {
+  local compose_file="${RUNTIME_COMPOSE}"
+  "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${compose_file}" up -d --remove-orphans --pull never
+}
+
+source_release_env() {
+  local rel="$1"
+  if [ -f "${rel}/.opsx-compose.env" ]; then
+    # shellcheck disable=SC1090
+    . "${rel}/.opsx-compose.env"
+  fi
+}
+
+activate_release() {
+  local rel="$1"
+  source_release_env "${rel}"
+  copy_managed_shared "${rel}"
+  write_runtime_compose "${rel}"
+  load_images "${rel}"
+  echo "==> Starting containers / 启动容器服务..."
+  compose_up
+}
+
+write_active_json() {
+  local rel="$1"
+  local version="$2"
+  local package_id="$3"
+  local tmp="${INSTANCE_DIR}/.opsx/active.json.tmp"
+  local manifest pair svc ref img_id images_json=""
+  manifest="$(sha256_file "${rel}/SHA256SUMS")"
+  if [ "${#SERVICE_IMAGES[@]}" -gt 0 ]; then
+    for pair in "${SERVICE_IMAGES[@]}"; do
+      svc="${pair%%=*}"
+      ref="${pair#*=}"
+      img_id="$(docker image inspect -f '{{.Id}}' "${ref}" | tr -d '\r\n')"
+      if [ -n "${images_json}" ]; then
+        images_json="${images_json},"
+      fi
+      images_json="${images_json}
+    \"${svc}\": \"${img_id}\""
+    done
+  fi
+  cat > "${tmp}" <<EOF
+{
+  "instance": "${INSTANCE_NAME}",
+  "package_id": "${package_id}",
+  "version": "${version}",
+  "manifest_sha256": "${manifest}",
+  "images": {${images_json}
+  }
+}
+EOF
+  mv -f "${tmp}" "${INSTANCE_DIR}/.opsx/active.json"
+}
+
+read_state_file() {
+  local path="$1"
+  if [ -f "${path}" ]; then
+    tr -d '\r\n' < "${path}"
+  fi
+}
+
+restore_previous_release() {
+  local prev_id="$1"
+  local prev_dir="${INSTANCE_DIR}/releases/${prev_id}"
+  if [ -z "${prev_id}" ] || [ ! -d "${prev_dir}" ]; then
+    echo "ERROR: previous healthy release is missing; cannot restore." >&2
+    return 1
+  fi
+  echo "==> Restoring previous healthy release ${prev_id}"
+  verify_checksums "${prev_dir}"
+  source_release_env "${prev_dir}"
+  IMAGE_TARS=()
+  if [ -n "${OPSX_IMAGE_TARS:-}" ]; then
+    set -f
+    # shellcheck disable=SC2206
+    IMAGE_TARS=(${OPSX_IMAGE_TARS})
+    set +f
+  fi
+  SERVICE_IMAGES=()
+  if [ -n "${OPSX_SERVICE_IMAGES:-}" ]; then
+    set -f
+    # shellcheck disable=SC2206
+    SERVICE_IMAGES=(${OPSX_SERVICE_IMAGES})
+    set +f
+  fi
+  COMPOSE_FILE="${OPSX_COMPOSE_FILE:-${COMPOSE_FILE}}"
+  verify_listed_images "${prev_dir}"
+  copy_managed_shared "${prev_dir}"
+  write_runtime_compose "${prev_dir}"
+  load_images "${prev_dir}"
+  compose_up
+  if ! check_health; then
+    echo "ERROR: previous release ${prev_id} failed readiness after restore." >&2
+    return 1
+  fi
+  write_active_json "${prev_dir}" "${OPSX_PACKAGE_VERSION}" "${OPSX_PACKAGE_ID}"
+  printf '%s\n' "${prev_id}" > "${INSTANCE_DIR}/.opsx/current"
 }
 `
 
-func renderInstallScript(instance, pkgID, arch, composeFile string, probe *readinessProbe) string {
+func renderInstallScript(opts scriptRenderOpts) string {
 	return fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTANCE_NAME=%s
 PACKAGE_ID=%s
+PACKAGE_VERSION=%s
+RELEASE_ID=%s
 TARGET_ARCH=%s
 COMPOSE_FILE=%s
+%s
+%s
 
 %s
 %s
 echo "==> Installing ${PACKAGE_ID} (instance: ${INSTANCE_NAME}, arch: ${TARGET_ARCH})"
 require_docker
 detect_compose
-verify_checksums
+verify_arch
+verify_checksums "${SCRIPT_DIR}"
+verify_listed_images "${SCRIPT_DIR}"
+resolve_instance_dir
 
-# If containers already exist for this instance, snapshot compose before re-applying.
-if [ -n "$("${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps -q 2>/dev/null || true)" ]; then
-  snapshot_backup
+RELEASE_DIR="${INSTANCE_DIR}/releases/${RELEASE_ID}"
+stage_release "${SCRIPT_DIR}" "${RELEASE_DIR}"
+verify_checksums "${RELEASE_DIR}"
+verify_listed_images "${RELEASE_DIR}"
+activate_release "${RELEASE_DIR}"
+if ! check_health; then
+  echo "ERROR: install health verification failed; active release was not updated." >&2
+  exit 1
 fi
-
-load_images
-
-mkdir -p "${SCRIPT_DIR}/shared"
-cd "${SCRIPT_DIR}"
-echo "==> Starting containers / 启动容器服务..."
-"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" up -d
-record_active_compose
-check_health
+write_active_json "${RELEASE_DIR}" "${PACKAGE_VERSION}" "${PACKAGE_ID}"
+printf '%%s\n' "${RELEASE_ID}" > "${INSTANCE_DIR}/.opsx/current"
 
 echo ""
 echo "==> Install complete / 安装完成 (instance: ${INSTANCE_NAME})."
 echo "    Check status: ./status.sh"
-`, shellQuote(instance), shellQuote(pkgID), shellQuote(arch), shellQuote(composeFile), commonScriptHelpers, renderHealthCheckFunc(probe))
+`, shellQuote(opts.Instance), shellQuote(opts.PackageID), shellQuote(opts.Version), shellQuote(opts.ReleaseID), shellQuote(opts.Arch), shellQuote(opts.ComposeFile), renderBashArray("IMAGE_TARS", opts.ImageTars), renderBashArray("SERVICE_IMAGES", flattenServiceImages(opts.ServiceImages)), commonScriptHelpers, renderHealthCheckFunc(opts.Probe))
 }
 
-func renderUpgradeScript(instance, pkgID, arch, composeFile string, probe *readinessProbe) string {
+func renderUpgradeScript(opts scriptRenderOpts) string {
+	boundary := "0"
+	if opts.RollbackBoundary {
+		boundary = "1"
+	}
 	return fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTANCE_NAME=%s
 PACKAGE_ID=%s
+PACKAGE_VERSION=%s
+RELEASE_ID=%s
 TARGET_ARCH=%s
 COMPOSE_FILE=%s
+ROLLBACK_POLICY=%s
+ROLLBACK_BOUNDARY=%s
+%s
+%s
 
 %s
 %s
 echo "==> Upgrading ${PACKAGE_ID} (instance: ${INSTANCE_NAME}, arch: ${TARGET_ARCH})"
 require_docker
 detect_compose
-verify_checksums
-snapshot_backup
-load_images
+verify_arch
+verify_checksums "${SCRIPT_DIR}"
+verify_listed_images "${SCRIPT_DIR}"
+resolve_instance_dir
 
-mkdir -p "${SCRIPT_DIR}/shared"
-cd "${SCRIPT_DIR}"
-echo "==> Applying updated compose stack / 应用更新..."
-"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" up -d --remove-orphans
-record_active_compose
-check_health
+CURRENT_ID="$(read_state_file "${INSTANCE_DIR}/.opsx/current")"
+if [ -z "${CURRENT_ID}" ] || [ ! -d "${INSTANCE_DIR}/releases/${CURRENT_ID}" ]; then
+  echo "ERROR: no healthy release is available to upgrade from; refusing to write candidate files." >&2
+  exit 1
+fi
+if [ ! -f "${INSTANCE_DIR}/.opsx/active.json" ]; then
+  echo "ERROR: active release record is missing; refusing to upgrade." >&2
+  exit 1
+fi
+if [ "${ROLLBACK_POLICY}" != "switch" ] && [ "${ROLLBACK_POLICY}" != "restore_required" ] && [ "${ROLLBACK_POLICY}" != "none" ]; then
+  echo "ERROR: unsupported rollback policy ${ROLLBACK_POLICY}." >&2
+  exit 1
+fi
 
-echo ""
-echo "==> Upgrade complete / 升级完成 (instance: ${INSTANCE_NAME})."
-echo "    Rollback if needed: ./rollback.sh"
-`, shellQuote(instance), shellQuote(pkgID), shellQuote(arch), shellQuote(composeFile), commonScriptHelpers, renderHealthCheckFunc(probe))
+PREVIOUS_ID="${CURRENT_ID}"
+printf '%%s\n' "${PREVIOUS_ID}" > "${INSTANCE_DIR}/.opsx/previous"
+RELEASE_DIR="${INSTANCE_DIR}/releases/${RELEASE_ID}"
+stage_release "${SCRIPT_DIR}" "${RELEASE_DIR}"
+verify_checksums "${RELEASE_DIR}"
+verify_listed_images "${RELEASE_DIR}"
+activate_release "${RELEASE_DIR}"
+if check_health; then
+  write_active_json "${RELEASE_DIR}" "${PACKAGE_VERSION}" "${PACKAGE_ID}"
+  printf '%%s\n' "${RELEASE_ID}" > "${INSTANCE_DIR}/.opsx/current"
+  echo ""
+  echo "==> Upgrade complete / 升级完成 (instance: ${INSTANCE_NAME})."
+  echo "    Rollback if needed: ./rollback.sh"
+  exit 0
+fi
+
+echo "ERROR: upgrade health verification failed for ${PACKAGE_ID}." >&2
+if [ "${ROLLBACK_BOUNDARY}" = "1" ] || [ "${ROLLBACK_POLICY}" = "restore_required" ]; then
+  echo "ERROR: rollback policy requires manual restore; previous release ${PREVIOUS_ID} was kept and active.json was not updated." >&2
+  exit 1
+fi
+if [ "${ROLLBACK_POLICY}" = "none" ]; then
+  echo "ERROR: rollback policy is none; fix the candidate and continue. Previous release ${PREVIOUS_ID} was kept." >&2
+  exit 1
+fi
+echo "==> switch policy: restoring previous healthy release ${PREVIOUS_ID}"
+if ! restore_previous_release "${PREVIOUS_ID}"; then
+  echo "ERROR: automatic rollback failed; previous recovery material was kept." >&2
+  exit 1
+fi
+echo "ERROR: upgrade failed and previous release ${PREVIOUS_ID} was restored." >&2
+exit 1
+`, shellQuote(opts.Instance), shellQuote(opts.PackageID), shellQuote(opts.Version), shellQuote(opts.ReleaseID), shellQuote(opts.Arch), shellQuote(opts.ComposeFile), shellQuote(opts.Rollback), boundary, renderBashArray("IMAGE_TARS", opts.ImageTars), renderBashArray("SERVICE_IMAGES", flattenServiceImages(opts.ServiceImages)), commonScriptHelpers, renderHealthCheckFunc(opts.Probe))
 }
 
-func renderRollbackScript(instance, pkgID, composeFile string) string {
+func renderRollbackScript(opts scriptRenderOpts) string {
 	return fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTANCE_NAME=%s
 PACKAGE_ID=%s
+PACKAGE_VERSION=%s
+RELEASE_ID=%s
+TARGET_ARCH=%s
 COMPOSE_FILE=%s
-BACKUP_ROOT="${SCRIPT_DIR}/.opsx-backup"
+%s
+%s
 
-require_docker() {
-  if ! command -v docker >/dev/null 2>&1; then
-    echo "ERROR: docker is not installed or not in PATH." >&2
-    exit 1
-  fi
-  if ! docker info >/dev/null 2>&1; then
-    echo "ERROR: docker daemon is not reachable (try running with sudo)." >&2
-    exit 1
-  fi
-}
-
-detect_compose() {
-  if docker compose version >/dev/null 2>&1; then
-    COMPOSE_CMD=(docker compose)
-  elif command -v docker-compose >/dev/null 2>&1; then
-    COMPOSE_CMD=(docker-compose)
-  else
-    echo "ERROR: neither 'docker compose' plugin nor 'docker-compose' was found." >&2
-    exit 1
-  fi
-}
-
+%s
+%s
 echo "==> Rolling back ${PACKAGE_ID} (instance: ${INSTANCE_NAME})"
 require_docker
 detect_compose
+resolve_instance_dir
 
-if [ ! -d "${BACKUP_ROOT}" ]; then
-  echo "ERROR: backup directory ${BACKUP_ROOT} not found; nothing to roll back." >&2
+PREVIOUS_ID="$(read_state_file "${INSTANCE_DIR}/.opsx/previous")"
+CURRENT_ID="$(read_state_file "${INSTANCE_DIR}/.opsx/current")"
+if [ -z "${PREVIOUS_ID}" ]; then
+  echo "ERROR: no previous healthy release is recorded; nothing to roll back." >&2
+  exit 1
+fi
+if [ ! -d "${INSTANCE_DIR}/releases/${PREVIOUS_ID}" ]; then
+  echo "ERROR: previous release directory releases/${PREVIOUS_ID} is missing." >&2
   exit 1
 fi
 
-LATEST_BACKUP="$(find "${BACKUP_ROOT}" -mindepth 1 -maxdepth 1 -type d | LC_ALL=C sort -r | head -n 1 || true)"
-if [ -z "${LATEST_BACKUP}" ] || [ ! -f "${LATEST_BACKUP}/${COMPOSE_FILE}" ]; then
-  echo "ERROR: no valid snapshot containing ${COMPOSE_FILE} found under ${BACKUP_ROOT}." >&2
+if ! restore_previous_release "${PREVIOUS_ID}"; then
+  echo "ERROR: rollback failed; original previous manifest was not rewritten." >&2
   exit 1
 fi
-
-echo "==> Restoring snapshot / 恢复快照: ${LATEST_BACKUP}"
-cp -p "${LATEST_BACKUP}/${COMPOSE_FILE}" "${SCRIPT_DIR}/${COMPOSE_FILE}"
-cp -p "${SCRIPT_DIR}/${COMPOSE_FILE}" "${SCRIPT_DIR}/.opsx-active-compose.yml"
-if [ -f "${LATEST_BACKUP}/.env" ]; then
-  cp -p "${LATEST_BACKUP}/.env" "${SCRIPT_DIR}/.env"
+if [ -n "${CURRENT_ID}" ]; then
+  printf '%%s\n' "${CURRENT_ID}" > "${INSTANCE_DIR}/.opsx/previous"
 fi
-if [ -d "${LATEST_BACKUP}/shared" ]; then
-  mkdir -p "${SCRIPT_DIR}/shared"
-  cp -a "${LATEST_BACKUP}/shared/." "${SCRIPT_DIR}/shared/"
-fi
-if [ -f "${SCRIPT_DIR}/SHA256SUMS" ]; then
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "${SCRIPT_DIR}" && awk '{print $2}' SHA256SUMS | while IFS= read -r f; do [ -f "$f" ] && sha256sum "$f"; done > SHA256SUMS.tmp && mv -f SHA256SUMS.tmp SHA256SUMS)
-  elif command -v shasum >/dev/null 2>&1; then
-    (cd "${SCRIPT_DIR}" && awk '{print $2}' SHA256SUMS | while IFS= read -r f; do [ -f "$f" ] && shasum -a 256 "$f"; done > SHA256SUMS.tmp && mv -f SHA256SUMS.tmp SHA256SUMS)
-  fi
-fi
-
-cd "${SCRIPT_DIR}"
-"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" up -d
-"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps
 echo "==> Rollback complete / 回滚完成."
-`, shellQuote(instance), shellQuote(pkgID), shellQuote(composeFile))
+`, shellQuote(opts.Instance), shellQuote(opts.PackageID), shellQuote(opts.Version), shellQuote(opts.ReleaseID), shellQuote(opts.Arch), shellQuote(opts.ComposeFile), renderBashArray("IMAGE_TARS", opts.ImageTars), renderBashArray("SERVICE_IMAGES", flattenServiceImages(opts.ServiceImages)), commonScriptHelpers, renderHealthCheckFunc(opts.Probe))
 }
 
 func renderStatusScript(instance, pkgID, composeFile string) string {
@@ -940,6 +1169,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTANCE_NAME=%s
 PACKAGE_ID=%s
 COMPOSE_FILE=%s
+INSTANCE_DIR="${OPSX_INSTANCE_DIR:-$SCRIPT_DIR}"
+COMPOSE_PATH="${INSTANCE_DIR}/.opsx/runtime-compose.yml"
+if [ ! -f "${COMPOSE_PATH}" ]; then
+  COMPOSE_PATH="${SCRIPT_DIR}/${COMPOSE_FILE}"
+fi
 
 detect_compose() {
   if docker compose version >/dev/null 2>&1; then
@@ -957,13 +1191,12 @@ detect_compose
 echo "=== OPSX Delivery Status ==="
 echo "Instance: ${INSTANCE_NAME}"
 echo "Package:  ${PACKAGE_ID}"
-echo "Compose:  ${SCRIPT_DIR}/${COMPOSE_FILE}"
+echo "Compose:  ${COMPOSE_PATH}"
 echo ""
-cd "${SCRIPT_DIR}"
-"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" ps
+"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${COMPOSE_PATH}" ps
 echo ""
 echo "=== Recent Logs (tail 50) ==="
-"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${SCRIPT_DIR}/${COMPOSE_FILE}" logs --tail=50 --no-color || true
+"${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${COMPOSE_PATH}" logs --tail=50 --no-color || true
 `, shellQuote(instance), shellQuote(pkgID), shellQuote(composeFile))
 }
 
@@ -984,9 +1217,9 @@ func renderDeliveryReadme(pkg *pkgformat.Package, instance, arch, composeFile st
 	}
 	b.WriteString("\nContents / 包含文件:\n")
 	fmt.Fprintf(&b, "  - %s : Portable Docker Compose definition\n", composeFile)
-	b.WriteString("  - install.sh  : Verify SHA256SUMS, load offline images, start stack\n")
-	b.WriteString("  - upgrade.sh  : Verify SHA256SUMS, snapshot .opsx-backup/, load images, upgrade stack\n")
-	b.WriteString("  - rollback.sh : Restore latest .opsx-backup/ snapshot and restart stack\n")
+	b.WriteString("  - install.sh  : Verify SHA256SUMS, load listed images, start stack, record active release after health checks\n")
+	b.WriteString("  - upgrade.sh  : Verify candidate, keep previous release, load listed images, activate only after health checks\n")
+	b.WriteString("  - rollback.sh : Restore the previous verified release manifest, config, and images\n")
 	b.WriteString("  - status.sh   : Show container status and recent logs\n")
 	b.WriteString("  - SHA256SUMS  : SHA-256 integrity manifest\n")
 	b.WriteString("\nUsage / 使用说明:\n")
@@ -1032,6 +1265,138 @@ func normalizeArch(a string) string {
 
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+type scriptRenderOpts struct {
+	Instance         string
+	PackageID        string
+	Version          string
+	ReleaseID        string
+	Arch             string
+	ComposeFile      string
+	Rollback         string
+	RollbackBoundary bool
+	ImageTars        []string
+	ServiceImages    [][2]string
+	Probe            *readinessProbe
+}
+
+func listedImageTars(files map[string]BundleFile) []string {
+	out := make([]string, 0)
+	for rel := range files {
+		if strings.HasPrefix(rel, "images/") && strings.HasSuffix(rel, ".tar") {
+			out = append(out, rel)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func parseComposeServiceImages(content string) [][2]string {
+	var out [][2]string
+	inServices := false
+	current := ""
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "services:" {
+			inServices = true
+			current = ""
+			continue
+		}
+		if !inServices {
+			continue
+		}
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if len(line) > 0 && line[0] != ' ' && line[0] != '\t' {
+			break
+		}
+		if strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "    ") && strings.HasSuffix(trimmed, ":") && !strings.Contains(trimmed, " ") {
+			current = strings.TrimSuffix(trimmed, ":")
+			continue
+		}
+		if current != "" && strings.HasPrefix(trimmed, "image:") {
+			ref := strings.TrimSpace(strings.TrimPrefix(trimmed, "image:"))
+			ref = strings.Trim(ref, `"'`)
+			if ref != "" {
+				out = append(out, [2]string{current, ref})
+			}
+		}
+	}
+	return out
+}
+
+func flattenServiceImages(pairs [][2]string) []string {
+	out := make([]string, 0, len(pairs))
+	for _, pair := range pairs {
+		out = append(out, pair[0]+"="+pair[1])
+	}
+	return out
+}
+
+func renderBashArray(name string, values []string) string {
+	if len(values) == 0 {
+		return name + "=()"
+	}
+	quoted := make([]string, 0, len(values))
+	for _, v := range values {
+		quoted = append(quoted, shellQuote(v))
+	}
+	return name + "=(" + strings.Join(quoted, " ") + ")"
+}
+
+func renderComposeEnv(opts scriptRenderOpts) string {
+	healthType := "compose"
+	healthURL := ""
+	healthHost := ""
+	healthPort := ""
+	failures := 12
+	if opts.Probe != nil {
+		if opts.Probe.Failures > 0 {
+			failures = opts.Probe.Failures
+		}
+		switch opts.Probe.Type {
+		case "http":
+			healthType = "http"
+			healthURL = opts.Probe.URL
+		case "tcp":
+			host, port, err := net.SplitHostPort(opts.Probe.Addr)
+			if err == nil {
+				healthType = "tcp"
+				healthHost = host
+				healthPort = port
+			}
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "OPSX_COMPOSE_PROJECT=%s\n", shellQuote(opts.Instance))
+	fmt.Fprintf(&b, "OPSX_COMPOSE_FILE=%s\n", shellQuote(opts.ComposeFile))
+	fmt.Fprintf(&b, "OPSX_PACKAGE_ID=%s\n", shellQuote(opts.PackageID))
+	fmt.Fprintf(&b, "OPSX_PACKAGE_VERSION=%s\n", shellQuote(opts.Version))
+	fmt.Fprintf(&b, "OPSX_RELEASE_ID=%s\n", shellQuote(opts.ReleaseID))
+	fmt.Fprintf(&b, "OPSX_TARGET_ARCH=%s\n", shellQuote(opts.Arch))
+	fmt.Fprintf(&b, "OPSX_IMAGE_TARS=%s\n", shellQuote(strings.Join(opts.ImageTars, " ")))
+	fmt.Fprintf(&b, "OPSX_SERVICE_IMAGES=%s\n", shellQuote(strings.Join(flattenServiceImages(opts.ServiceImages), " ")))
+	fmt.Fprintf(&b, "OPSX_HEALTH_TYPE=%s\n", shellQuote(healthType))
+	fmt.Fprintf(&b, "OPSX_HEALTH_URL=%s\n", shellQuote(healthURL))
+	fmt.Fprintf(&b, "OPSX_HEALTH_HOST=%s\n", shellQuote(healthHost))
+	fmt.Fprintf(&b, "OPSX_HEALTH_PORT=%s\n", shellQuote(healthPort))
+	fmt.Fprintf(&b, "OPSX_HEALTH_FAILURES=%s\n", shellQuote(strconv.Itoa(failures)))
+	fmt.Fprintf(&b, "OPSX_ROLLBACK=%s\n", shellQuote(opts.Rollback))
+	return b.String()
+}
+
+func packageRollbackBoundary(pkg *pkgformat.Package) bool {
+	if pkg == nil || pkg.Jobs.Kind == 0 {
+		return false
+	}
+	raw, err := yaml.Marshal(&pkg.Jobs)
+	if err != nil {
+		return false
+	}
+	text := string(raw)
+	return strings.Contains(text, "rollback_boundary: true") || strings.Contains(text, "rollback_boundary:true")
 }
 
 func redactRegistryError(err error, creds []deploy.RegistryCredential) error {
