@@ -1343,6 +1343,68 @@ func TestSSHDeployComposeUpgradeKeepsPrevForRollback(t *testing.T) {
 	require.Contains(t, readFile(t, filepath.Join(instanceDir, ".opsx-images.json")), "sha256:aaa111")
 }
 
+func TestSSHDeployComposeRollbackRemovesCandidateOnlyFiles(t *testing.T) {
+	host := startLocalComposeSSH(t)
+	client := host.dial(t)
+	instanceDir := host.instanceDir("web-own")
+
+	err := client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFilesWithConf("v1", "listen 81", "v1\n"),
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(instanceDir, "shared", "data"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(instanceDir, "shared", "data", "volume-marker"), []byte("keep-me"), 0o644))
+
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files: append(releaseFilesWithConf("v2", "listen 82", "v2\n"),
+			deploy.RenderedFile{Path: "conf/v2-only.conf", Content: "candidate\n", Mode: "0644"},
+			deploy.RenderedFile{Path: "extra/only-v2.txt", Content: "candidate-dir\n", Mode: "0644"},
+			deploy.RenderedFile{Path: "shared/v2-only.conf", Content: "candidate-shared\n", Mode: "0644"},
+		),
+	})
+	require.NoError(t, err)
+	require.FileExists(t, filepath.Join(instanceDir, "conf", "v2-only.conf"))
+	require.DirExists(t, filepath.Join(instanceDir, "extra"))
+	require.FileExists(t, filepath.Join(instanceDir, "shared", "v2-only.conf"))
+
+	_, err = client.RollbackCompose(t.Context(), instanceDir)
+	require.NoError(t, err)
+	require.Contains(t, readFile(t, filepath.Join(instanceDir, "docker-compose.yml")), "image: nginx:v1")
+	require.Equal(t, "v1\n", readFile(t, filepath.Join(instanceDir, "conf", "app.conf")))
+	require.NoFileExists(t, filepath.Join(instanceDir, "conf", "v2-only.conf"), "rollback must remove candidate-only nested files")
+	require.NoDirExists(t, filepath.Join(instanceDir, "extra"), "rollback must remove candidate-only directories")
+	require.NoFileExists(t, filepath.Join(instanceDir, "shared", "v2-only.conf"), "rollback must remove candidate-only shared files")
+	require.Equal(t, []byte("keep-me"), []byte(readFile(t, filepath.Join(instanceDir, "shared", "data", "volume-marker"))), "rollback must keep volume data")
+}
+
+func TestSSHDeployComposeRemovesDroppedTopLevelDirectories(t *testing.T) {
+	host := startLocalComposeSSH(t)
+	client := host.dial(t)
+	instanceDir := host.instanceDir("web-own")
+
+	err := client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files: append(releaseFilesWithConf("v1", "listen 81", "v1\n"),
+			deploy.RenderedFile{Path: "legacy/old.conf", Content: "legacy\n", Mode: "0644"},
+		),
+	})
+	require.NoError(t, err)
+	require.DirExists(t, filepath.Join(instanceDir, "legacy"))
+
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFilesWithConf("v2", "listen 82", "v2\n"),
+	})
+	require.NoError(t, err)
+	require.NoDirExists(t, filepath.Join(instanceDir, "legacy"), "upgrade must remove top-level directories the new release no longer ships")
+}
+
 func TestSSHDeployComposeRemovesNestedManagedFiles(t *testing.T) {
 	host := startLocalComposeSSH(t)
 	client := host.dial(t)

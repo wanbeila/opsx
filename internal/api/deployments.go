@@ -1830,6 +1830,14 @@ func syncDeploymentStatusHandler(st *store.Store, master seal.Key) http.HandlerF
 				results = append(results, res)
 				continue
 			}
+			if hasPending && !activeReleaseComplete(active) {
+				res.Status = store.DeploymentNodeStatusUnknown
+				res.Error = "生效记录身份不完整，保持待核实"
+				persistUnknown(confirmed, res.Error)
+				failed++
+				results = append(results, res)
+				continue
+			}
 			if serr != nil {
 				res.Error = scrubSecretsFromMessage(serr.Error(), secrets...)
 				res.Status = store.DeploymentNodeStatusUnknown
@@ -1914,24 +1922,48 @@ func syncDeploymentStatusHandler(st *store.Store, master seal.Key) http.HandlerF
 	}
 }
 
-func activeMatchesPending(instance string, active sshdeploy.ActiveRelease, pending store.PendingDelivery) bool {
-	if strings.TrimSpace(active.Instance) != "" && active.Instance != instance {
+func activeReleaseComplete(active sshdeploy.ActiveRelease) bool {
+	if strings.TrimSpace(active.Instance) == "" || strings.TrimSpace(active.PackageID) == "" {
 		return false
 	}
-	if pending.PackageID != "" && active.PackageID != "" && active.PackageID != pending.PackageID {
+	if strings.TrimSpace(active.Version) == "" || strings.TrimSpace(active.ManifestSHA256) == "" {
+		return false
+	}
+	if len(active.Images) == 0 {
+		return false
+	}
+	for _, id := range active.Images {
+		if strings.TrimSpace(id) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func activeMatchesPending(instance string, active sshdeploy.ActiveRelease, pending store.PendingDelivery) bool {
+	if !activeReleaseComplete(active) {
+		return false
+	}
+	if strings.TrimSpace(pending.PackageID) == "" || strings.TrimSpace(pending.Version) == "" || strings.TrimSpace(pending.ManifestSHA256) == "" {
+		return false
+	}
+	if active.Instance != instance {
+		return false
+	}
+	if active.PackageID != pending.PackageID {
 		return false
 	}
 	if active.Version != pending.Version {
 		return false
 	}
-	if pending.ManifestSHA256 != "" && !strings.EqualFold(strings.TrimSpace(active.ManifestSHA256), strings.TrimSpace(pending.ManifestSHA256)) {
+	if !strings.EqualFold(strings.TrimSpace(active.ManifestSHA256), strings.TrimSpace(pending.ManifestSHA256)) {
 		return false
 	}
 	return true
 }
 
 func verifyLiveRelease(ctx context.Context, st *store.Store, client sshDeployClient, rec store.DeploymentRecord, active sshdeploy.ActiveRelease, containers []sshdeploy.ContainerStatus, pending *store.PendingDelivery) (bool, error) {
-	if strings.TrimSpace(active.Instance) != "" && active.Instance != rec.Name {
+	if strings.TrimSpace(active.Instance) == "" || active.Instance != rec.Name {
 		return false, fmt.Errorf("active instance %s does not match %s", active.Instance, rec.Name)
 	}
 	if len(active.Images) == 0 {
@@ -1960,7 +1992,7 @@ func verifyLiveRelease(ctx context.Context, st *store.Store, client sshDeployCli
 		if err != nil {
 			return false, err
 		}
-		if strings.TrimSpace(wantID) != "" && strings.TrimSpace(gotID) != strings.TrimSpace(wantID) {
+		if strings.TrimSpace(wantID) == "" || strings.TrimSpace(gotID) != strings.TrimSpace(wantID) {
 			return false, fmt.Errorf("service %s image %s, want %s", svc, gotID, wantID)
 		}
 	}

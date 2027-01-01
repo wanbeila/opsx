@@ -49,6 +49,11 @@ const (
 // plane session is attached. The caller writes the batch to the WAL.
 var errNoSession = errors.New("metrics: no control-plane session")
 
+// testBackfillAfterSeal, when set, runs after the WAL is sealed and
+// before the sealed segment list is read. Tests use it to write a new
+// segment in the seal-to-scan window.
+var testBackfillAfterSeal func()
+
 // Pusher collects host metrics every interval and pushes them to the
 // control plane over a PushMetrics stream. A batch whose push fails is
 // buffered in the WAL instead of being retried in place; the next
@@ -262,13 +267,17 @@ func (p *Pusher) Backfill(ctx context.Context) error {
 	// seal land in a fresh segment that Drain will not delete, and
 	// the sealed files can be removed even while the WAL stays open
 	// for writing (Windows forbids deleting open files).
-	if err := p.wal.seal(); err != nil {
+	sealed, err := p.wal.seal()
+	if err != nil {
 		return fmt.Errorf("seal WAL: %w", err)
 	}
 	// Pin only for this replay. A lost ACK, read error, or failed Drain
 	// must not leave the WAL sealed, or age and size eviction stall.
 	defer p.wal.unseal()
-	reader, err := NewWALReader(p.wal.dir)
+	if testBackfillAfterSeal != nil {
+		testBackfillAfterSeal()
+	}
+	reader, err := newWALReaderSealed(p.wal.dir, sealed)
 	if err != nil {
 		return fmt.Errorf("scan WAL: %w", err)
 	}

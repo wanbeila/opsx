@@ -209,3 +209,33 @@ class ProbeTest(unittest.TestCase):
         delta = (t2 - t1).total_seconds()
         self.assertGreaterEqual(delta, 0.9)
         self.assertLess(delta, 1.5)
+
+    def test_probe_enforces_wall_clock_timeout(self):
+        def slow_body(handler, _hits):
+            data = EXPECT.encode("utf-8")
+            try:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "text/plain; charset=utf-8")
+                handler.send_header("Content-Length", str(len(data)))
+                handler.end_headers()
+                for i in range(len(data)):
+                    handler.wfile.write(data[i:i + 1])
+                    handler.wfile.flush()
+                    time.sleep(0.2)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        server = ProbeServer(slow_body)
+        self.addCleanup(server.close)
+        argv = ["--url", server.url, "--expect", EXPECT, "--samples", "1",
+                "--out", str(self.out)]
+        exit_code = probe.main(argv)
+        self.assertNotEqual(exit_code, 0)
+        records = self.read_records()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["error"], "timeout")
+        self.assertFalse(records[0]["matched"])
+        status, elapsed_ms, matched, error = probe.sample_once(server.url, EXPECT)
+        self.assertEqual(error, "timeout")
+        self.assertFalse(matched)
+        self.assertLessEqual(elapsed_ms, 1200)

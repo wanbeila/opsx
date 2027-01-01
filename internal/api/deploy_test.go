@@ -3060,6 +3060,24 @@ func TestUpgradeResultConsistency(t *testing.T) {
 		require.Equal(t, "1.0.0", got.CurrentVersion, "preflight disconnect must keep last confirmed version")
 	})
 
+	t.Run("ssh disconnect during first install records unknown without previous", func(t *testing.T) {
+		env := setupSSHUpgradeEnv(t)
+		sshDeployDialFn = func(_ context.Context, _ sshdeploy.ConnParams) (sshDeployClient, string, error) {
+			return nil, "", fmt.Errorf("ssh: disconnect, reason 11: connection lost")
+		}
+		v1 := putSSHUpgradePackage(t, env.st, "demo-web", "1.0.0", "switch", "nginx:v1", "")
+		res := env.deploy(t, v1, "web-first-disconnect")
+		require.Empty(t, res.Error)
+		env.waitTask(t, res.TaskID, store.TaskStatusUnknown)
+		require.Equal(t, 0, env.fake.rollbackCount(), "unconfirmed first install must not invent a rollback")
+		dep, err := env.st.GetDeploymentByName(context.Background(), "web-first-disconnect")
+		require.NoError(t, err)
+		got, err := env.st.GetDeploymentNode(context.Background(), dep.ID, env.nodeID)
+		require.NoError(t, err)
+		require.Equal(t, store.DeploymentNodeStatusUnknown, got.Status)
+		require.Empty(t, got.PreviousVersion, "first install disconnect must not invent a previous version")
+	})
+
 	t.Run("two node partial success is not overall rolled_back", func(t *testing.T) {
 		env := setupSSHUpgradeEnv(t, "ssh-upg-1", "ssh-upg-2")
 		v1 := putSSHUpgradePackage(t, env.st, "demo-web", "1.0.0", "switch", "nginx:v1", "")

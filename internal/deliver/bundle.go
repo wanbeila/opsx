@@ -685,9 +685,8 @@ func renderHealthCheckFunc(probe *readinessProbe) string {
   local compose_file="${RUNTIME_COMPOSE:-${SCRIPT_DIR}/${COMPOSE_FILE}}"
   if [ "${health_type}" = "http" ] && [ -n "${url}" ]; then
     if ! command -v curl >/dev/null 2>&1; then
-      echo "==> curl not available; skipping HTTP readiness probe (${url})."
-      "${COMPOSE_CMD[@]}" -p "${INSTANCE_NAME}" -f "${compose_file}" ps
-      return 0
+      echo "ERROR: curl not available; HTTP readiness probe cannot run (${url})." >&2
+      return 1
     fi
     echo "==> Waiting for HTTP readiness: ${url}"
     for ((i=1; i<=retries; i++)); do
@@ -887,6 +886,7 @@ stage_release() {
 
 copy_managed_shared() {
   local rel="$1"
+  local src relpath live
   mkdir -p "${INSTANCE_DIR}/shared" "${INSTANCE_DIR}/shared/data"
   if [ -d "${rel}/shared" ]; then
     find "${rel}/shared" -type f | while IFS= read -r src; do
@@ -896,6 +896,17 @@ copy_managed_shared() {
       esac
       mkdir -p "${INSTANCE_DIR}/shared/$(dirname "${relpath}")"
       cp -p "${src}" "${INSTANCE_DIR}/shared/${relpath}"
+    done
+  fi
+  if [ -d "${INSTANCE_DIR}/shared" ]; then
+    find "${INSTANCE_DIR}/shared" -mindepth 1 | while IFS= read -r live; do
+      relpath="${live#${INSTANCE_DIR}/shared/}"
+      case "${relpath}" in
+        data|data/*) continue ;;
+      esac
+      if [ ! -d "${rel}/shared" ] || [ ! -e "${rel}/shared/${relpath}" ]; then
+        rm -rf "${live}"
+      fi
     done
   fi
 }

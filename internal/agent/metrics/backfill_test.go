@@ -479,3 +479,44 @@ func TestBackfillKeepsConcurrentWritesAfterRotation(t *testing.T) {
 		require.Contains(t, remaining, name, "sealed backlog must remain after a lost ACK")
 	}
 }
+
+// TestBackfillSealScanWindowKeepsNewSegment writes a new segment after seal
+// and before the reader scans. Replay must ignore that segment, Drain must
+// not delete it, and a later backfill must still deliver the new sample.
+func TestBackfillSealScanWindowKeepsNewSegment(t *testing.T) {
+	client := &mockControlClient{}
+	p, wal, dir := newTestPusher(t, client, fixedCollector{})
+	p.BackfillRate = 100_000
+
+	now := time.Now().Truncate(time.Millisecond)
+	require.NoError(t, wal.Write(Batch{
+		NodeID: "n1", Target: "agent",
+		Samples: []Sample{{Name: "cpu", Timestamp: now, Value: 1}},
+	}))
+	before := walJSONLNames(t, dir)
+	require.NotEmpty(t, before)
+
+	testBackfillAfterSeal = func() {
+		_ = wal.Write(Batch{
+			NodeID: "n1", Target: "agent",
+			Samples: []Sample{{Name: "cpu", Timestamp: now.Add(time.Second), Value: 2}},
+		})
+	}
+	t.Cleanup(func() { testBackfillAfterSeal = nil })
+
+	require.NoError(t, p.Backfill(context.Background()))
+	require.Equal(t, []float64{1}, backfillSampleValues(client.received(), "agent", "cpu"))
+
+	after := walJSONLNames(t, dir)
+	require.NotEmpty(t, after, "segment written between seal and scan must remain")
+	for _, name := range before {
+		require.NotContains(t, after, name, "sealed segments must be drained after ACK")
+	}
+
+	testBackfillAfterSeal = nil
+	client.mu.Lock()
+	client.batches = nil
+	client.mu.Unlock()
+	require.NoError(t, p.Backfill(context.Background()))
+	require.Equal(t, []float64{2}, backfillSampleValues(client.received(), "agent", "cpu"))
+}

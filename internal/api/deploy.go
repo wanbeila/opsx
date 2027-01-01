@@ -2053,8 +2053,12 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 		_ = st.UpdateDeploymentNodeStatusIfDeploying(bgCtx, job.instance, job.node.ID, store.DeploymentNodeStatusFailed, time.Now())
 	}
 	failOrUnverified := func(stepID string, err error, summary string) {
-		if job.inPlace && sshResultUnverified(bgCtx, err) {
-			settleSSHUnverified(bgCtx, st, job, emitter, "SSH 升级中断，结果待核实")
+		if sshResultUnverified(bgCtx, err) {
+			reason := "SSH 部署中断，结果待核实"
+			if job.inPlace {
+				reason = "SSH 升级中断，结果待核实"
+			}
+			settleSSHUnverified(bgCtx, st, job, emitter, reason)
 			return
 		}
 		stepErr := ""

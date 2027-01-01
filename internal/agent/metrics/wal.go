@@ -234,19 +234,21 @@ func (w *WAL) rotateLocked() error {
 // in-flight replay. New writes open a separate segment that Drain will
 // not mix with the sealed backlog. While the pin is held, eviction is
 // paused so concurrent writes survive rotation and a near-cap WAL.
-func (w *WAL) seal() error {
+func (w *WAL) seal() ([]string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.rotateLocked(); err != nil {
-		return err
+		return nil, err
 	}
 	if w.sealed == nil {
 		w.sealed = make(map[string]struct{}, len(w.segments))
 	}
+	names := make([]string, 0, len(w.segments))
 	for _, seg := range w.segments {
 		w.sealed[seg.name] = struct{}{}
+		names = append(names, seg.name)
 	}
-	return nil
+	return names, nil
 }
 
 // unseal releases the pin placed by seal when a replay ends, whether

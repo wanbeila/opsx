@@ -1182,6 +1182,41 @@ func TestPushBundleDoesNotPromoteRunningV1(t *testing.T) {
 		assertStillV1(t)
 	})
 
+	assertThinMarkerUnknown := func(t *testing.T, marker string) {
+		t.Helper()
+		fs.setLiveState(
+			marker,
+			[]map[string]string{
+				{"Name": "demo-prod-demoapp-1", "Service": "demoapp", "State": "running", "Status": "Up 2 minutes (healthy)"},
+				{"Name": "demo-prod-sidecar-1", "Service": "sidecar", "State": "running", "Status": "Up 2 minutes (healthy)"},
+			},
+			map[string]string{"demoapp": "sha256:v2app", "sidecar": "sha256:v2side"},
+			true,
+		)
+		w := sync()
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		current, pending, status := readNode()
+		require.Equal(t, "v1", current)
+		require.Equal(t, "v2", pending)
+		require.Equal(t, store.DeploymentNodeStatusUnknown, status)
+	}
+
+	t.Run("empty instance cannot promote", func(t *testing.T) {
+		assertThinMarkerUnknown(t, fmt.Sprintf(`{"package_id":"%s","version":"v2","manifest_sha256":"%s","images":{"demoapp":"sha256:v2app","sidecar":"sha256:v2side"}}`, v2ID, fs.pendingManifest()))
+	})
+
+	t.Run("empty package id cannot promote", func(t *testing.T) {
+		assertThinMarkerUnknown(t, fmt.Sprintf(`{"instance":"demo-prod","version":"v2","manifest_sha256":"%s","images":{"demoapp":"sha256:v2app","sidecar":"sha256:v2side"}}`, fs.pendingManifest()))
+	})
+
+	t.Run("empty image id cannot promote", func(t *testing.T) {
+		assertThinMarkerUnknown(t, fmt.Sprintf(`{"instance":"demo-prod","package_id":"%s","version":"v2","manifest_sha256":"%s","images":{"demoapp":"","sidecar":"sha256:v2side"}}`, v2ID, fs.pendingManifest()))
+	})
+
+	t.Run("version-only marker cannot promote", func(t *testing.T) {
+		assertThinMarkerUnknown(t, `{"version":"v2"}`)
+	})
+
 	t.Run("matching live v2 promotes and clears pending", func(t *testing.T) {
 		fs.setLiveState(
 			fmt.Sprintf(`{"instance":"demo-prod","package_id":"%s","version":"v2","manifest_sha256":"%s","images":{"demoapp":"sha256:v2app","sidecar":"sha256:v2side"}}`, v2ID, fs.pendingManifest()),
@@ -1411,6 +1446,97 @@ func TestRecordPushedCandidateKeepsRunningNodeOnReadError(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "v1", dn.CurrentVersion, "a node read failure during v2 push must not wipe the running v1 ledger")
 	require.Equal(t, store.DeploymentNodeStatusRunning, dn.Status)
+}
+
+func TestPushBundleFailsWhenPendingSaveFails(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	mk := testMasterKey(t)
+	v1ID := seedPushLifecyclePackage(t, st, "v1")
+	v2ID := seedPushLifecyclePackage(t, st, "v2")
+
+	const sshPass = "PushPendingSSH!2026"
+	fs := newMockPushSSHFS()
+	host, port := startDeliverMockSSH(t, "root", sshPass, fs)
+
+	h := NewRouter(st, RouterOptions{
+		CSRFEnabled: true,
+		Artifacts:   arts,
+		MasterKey:   mk,
+		Deployments: deployment.NewService(st, nil, nil, nil, nil, nil, nil),
+	})
+	sess := newSession(t, st)
+
+	wNode := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/nodes/ssh", map[string]any{
+		"id":              "ssh-push-pending",
+		"hostname":        "push-pending-host",
+		"group":           "prod",
+		"host":            host,
+		"port":            port,
+		"user":            "root",
+		"auth_type":       "password",
+		"credential_mode": "stored",
+		"password":        sshPass,
+		"deploy_root":     "/opt/deliver",
+	})
+	require.Equal(t, http.StatusCreated, wNode.Code, wNode.Body.String())
+
+	now := time.Now()
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{
+		ID:        "dep-push-pending",
+		Name:      "demo-prod",
+		PackageID: v1ID,
+		Runtime:   "compose",
+		Targets:   `{"nodes":["ssh-push-pending"]}`,
+		Values:    `{"port":8088}`,
+		Bind:      "{}",
+		Rollout:   "{}",
+		Replicas:  1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}))
+	require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{
+		DeploymentID:   "dep-push-pending",
+		NodeID:         "ssh-push-pending",
+		CurrentVersion: "v1",
+		Status:         store.DeploymentNodeStatusRunning,
+		ReleaseDir:     "/opt/deliver/demo-prod",
+		UpdatedAt:      now,
+	}))
+
+	_, err := st.DB().Exec(`ALTER TABLE pending_deliveries RENAME TO pending_deliveries_fail`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = st.DB().Exec(`ALTER TABLE pending_deliveries_fail RENAME TO pending_deliveries`)
+	})
+
+	wPush := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/packages/push-bundle", map[string]any{
+		"package_id":     v2ID,
+		"node_ids":       []string{"ssh-push-pending"},
+		"instance":       "demo-prod",
+		"arch":           "amd64",
+		"include_images": false,
+		"target_dir":     "/opt/deliver/demo-prod",
+	})
+	require.Equal(t, http.StatusOK, wPush.Code, wPush.Body.String())
+	var resp struct {
+		Results []struct {
+			NodeID string `json:"node_id"`
+			Error  string `json:"error"`
+		} `json:"results"`
+	}
+	require.NoError(t, json.Unmarshal(wPush.Body.Bytes(), &resp))
+	require.Len(t, resp.Results, 1)
+	require.NotEmpty(t, resp.Results[0].Error, "push must fail the node when pending_version cannot be stored")
+
+	_, err = st.DB().Exec(`ALTER TABLE pending_deliveries_fail RENAME TO pending_deliveries`)
+	require.NoError(t, err)
+
+	dn, err := st.GetDeploymentNode(ctx, "dep-push-pending", "ssh-push-pending")
+	require.NoError(t, err)
+	require.Equal(t, "v1", dn.CurrentVersion, "failed pending save must not promote v2")
+	require.Empty(t, dn.PendingVersion, "failed pending save must not record pending_version")
 }
 
 type recordingPrivSSHClient struct {

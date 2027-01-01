@@ -545,7 +545,12 @@ func pushBundleHandler(
 				res.SkippedFiles = pushRes.SkippedFiles
 			}
 			res.RunCommand = pushRes.RunCommand
-			recordPushedCandidate(r.Context(), st, instance, dp, plan.node.ID, pushRes.RemoteDir, pushRes.CandidateDir, staged.summary, staged.opts.Params)
+			if recErr := recordPushedCandidate(r.Context(), st, instance, dp, plan.node.ID, pushRes.RemoteDir, pushRes.CandidateDir, staged.summary, staged.opts.Params); recErr != nil {
+				res.Error = scrubSecretsFromMessage(recErr.Error(), allSecrets...)
+				failed++
+				results = append(results, res)
+				continue
+			}
 			succeeded++
 			results = append(results, res)
 		}
@@ -574,9 +579,9 @@ func pushBundleHandler(
 // recordPushedCandidate records a push-only candidate without promoting it to
 // the running release. The live current_version stays unchanged; pending_version
 // names the bundle waiting to be installed and verified.
-func recordPushedCandidate(ctx context.Context, st *store.Store, instance string, dp *deployPackage, nodeID, releaseDir, candidateDir string, summary deliver.BundleSummary, params map[string]any) {
+func recordPushedCandidate(ctx context.Context, st *store.Store, instance string, dp *deployPackage, nodeID, releaseDir, candidateDir string, summary deliver.BundleSummary, params map[string]any) error {
 	if st == nil || dp == nil || dp.pkg == nil || instance == "" || nodeID == "" {
-		return
+		return errors.New("pending delivery identity is incomplete")
 	}
 	now := time.Now()
 	valuesJSON := "{}"
@@ -591,7 +596,7 @@ func recordPushedCandidate(ctx context.Context, st *store.Store, instance string
 		targetsJSON, _ := json.Marshal(map[string]any{"nodes": []string{nodeID}})
 		u, uerr := uuid.NewV7()
 		if uerr != nil {
-			return
+			return uerr
 		}
 		dep = store.DeploymentRecord{
 			ID:        u.String(),
@@ -611,18 +616,18 @@ func recordPushedCandidate(ctx context.Context, st *store.Store, instance string
 				if existing, gerr := st.GetDeploymentByName(ctx, instance); gerr == nil {
 					dep = existing
 				} else {
-					return
+					return gerr
 				}
 			} else {
 				slog.Warn("api: record pushed candidate deployment", "instance", instance, "error", cerr)
-				return
+				return cerr
 			}
 		} else {
 			created = true
 		}
 	} else if err != nil {
 		slog.Warn("api: lookup deployment for pushed candidate", "instance", instance, "error", err)
-		return
+		return err
 	} else {
 		var tObj struct {
 			Group string   `json:"group,omitempty"`
@@ -668,11 +673,12 @@ func recordPushedCandidate(ctx context.Context, st *store.Store, instance string
 		}
 	default:
 		slog.Warn("api: load deployment node for pushed candidate", "deployment_id", dep.ID, "node_id", nodeID, "error", gerr)
+		return gerr
 	}
 	if gerr == nil || errors.Is(gerr, store.ErrNotFound) {
 		if err := st.UpsertDeploymentNode(ctx, node); err != nil {
 			slog.Warn("api: upsert pushed candidate node", "deployment_id", dep.ID, "node_id", nodeID, "error", err)
-			return
+			return err
 		}
 	}
 	if err := st.UpsertPendingDelivery(ctx, store.PendingDelivery{
@@ -686,7 +692,9 @@ func recordPushedCandidate(ctx context.Context, st *store.Store, instance string
 		CreatedAt:      now,
 	}); err != nil {
 		slog.Warn("api: save pending delivery", "deployment_id", dep.ID, "node_id", nodeID, "error", err)
+		return err
 	}
+	return nil
 }
 
 func expandPushTargets(ctx context.Context, st *store.Store, req pushBundleRequest) ([]deployTarget, int, error) {

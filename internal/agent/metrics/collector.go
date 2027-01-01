@@ -104,10 +104,17 @@ func cpuPercents(prev, cur cpu.TimesStat) (idle, user, system float64, ok bool) 
 		return 0, 0, 0, false
 	}
 	scale := 100 / total
-	return math.Max(0, (cur.Idle-prev.Idle)*scale),
-		math.Max(0, (cur.User-prev.User)*scale),
-		math.Max(0, (cur.System-prev.System)*scale),
+	return clampPercent((cur.Idle - prev.Idle) * scale),
+		clampPercent((cur.User - prev.User) * scale),
+		clampPercent((cur.System - prev.System) * scale),
 		true
+}
+
+// clampPercent keeps a derived CPU percentage inside [0, 100]. Host
+// counters can disagree by a few ulps, which would otherwise report idle
+// slightly above 100 and make busy CPU (100 - idle) negative.
+func clampPercent(v float64) float64 {
+	return math.Min(100, math.Max(0, v))
 }
 
 // cpuTotal sums the accounted CPU time components. Guest/GuestNice are

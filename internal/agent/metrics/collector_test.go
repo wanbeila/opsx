@@ -16,6 +16,7 @@ package metrics
 
 import (
 	"context"
+	"math"
 	"runtime"
 	"testing"
 	"time"
@@ -23,6 +24,14 @@ import (
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/stretchr/testify/require"
 )
+
+func requireCPUPercent(t *testing.T, value float64, metric string) {
+	t.Helper()
+	clamped := math.Min(100, math.Max(0, value))
+	require.InDelta(t, clamped, value, 0, "metric %s", metric)
+	require.GreaterOrEqual(t, value, 0.0, "metric %s", metric)
+	require.LessOrEqual(t, value, 100.0, "metric %s", metric)
+}
 
 // coreMetrics 是所有平台都必须采集的指标。
 var coreMetrics = []string{
@@ -64,8 +73,7 @@ func TestHostCollectorReturnsSamples(t *testing.T) {
 	for _, name := range []string{"cpu_usage_idle", "cpu_usage_user", "cpu_usage_system"} {
 		for _, s := range byName[name] {
 			require.NotEmpty(t, s.Labels["cpu"], "metric %s", name)
-			require.GreaterOrEqual(t, s.Value, 0.0, "metric %s", name)
-			require.LessOrEqual(t, s.Value, 100.0, "metric %s", name)
+			requireCPUPercent(t, s.Value, name)
 		}
 	}
 
@@ -115,6 +123,17 @@ func TestHostCollectorUnits(t *testing.T) {
 	require.InDelta(t, 25.0, user, 0.001)
 	require.InDelta(t, 10.0, system, 0.001)
 
+	overPrev := cpu.TimesStat{CPU: "0", User: 50, System: 50, Idle: 100}
+	overCur := cpu.TimesStat{CPU: "0", User: 40, System: 50, Idle: 160}
+	overIdle, overUser, overSystem, overOK := cpuPercents(overPrev, overCur)
+	require.True(t, overOK)
+	require.InDelta(t, 100.0, overIdle, 0.001)
+	require.InDelta(t, 0.0, overUser, 0.001)
+	require.InDelta(t, 0.0, overSystem, 0.001)
+	requireCPUPercent(t, overIdle, "cpu_usage_idle")
+	requireCPUPercent(t, overUser, "cpu_usage_user")
+	requireCPUPercent(t, overSystem, "cpu_usage_system")
+
 	c := NewHostCollector("n-test", "host-test")
 	first, err := c.Collect(context.Background())
 	require.NoError(t, err)
@@ -132,8 +151,7 @@ func TestHostCollectorUnits(t *testing.T) {
 			require.Equal(t, "n-test", s.Labels["node_id"], "metric %s", name)
 			require.Equal(t, "host-test", s.Labels["hostname"], "metric %s", name)
 			require.NotEmpty(t, s.Labels["cpu"], "metric %s", name)
-			require.GreaterOrEqual(t, s.Value, 0.0, "metric %s", name)
-			require.LessOrEqual(t, s.Value, 100.0, "metric %s", name)
+			requireCPUPercent(t, s.Value, name)
 		}
 	}
 

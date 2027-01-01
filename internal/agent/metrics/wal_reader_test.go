@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -327,4 +328,44 @@ func TestWALReaderKeepsLastAcrossSegments(t *testing.T) {
 	}
 	require.Equal(t, []float64{12}, got["mysql"])
 	require.Equal(t, []float64{7}, got["redis"])
+}
+
+func TestWALReaderSealedIgnoresSegmentCreatedAfterSeal(t *testing.T) {
+	dir := t.TempDir()
+	w, err := OpenWAL(dir, DefaultWALMaxBytes, DefaultWALMaxDuration)
+	require.NoError(t, err)
+	t.Cleanup(func() { w.Close() })
+
+	now := time.Now().Truncate(time.Millisecond)
+	require.NoError(t, w.Write(Batch{
+		NodeID: "n1", Target: "agent",
+		Samples: []Sample{{Name: "cpu", Timestamp: now, Value: 1}},
+	}))
+	sealed, err := w.seal()
+	require.NoError(t, err)
+	require.NotEmpty(t, sealed)
+
+	require.NoError(t, w.Write(Batch{
+		NodeID: "n1", Target: "agent",
+		Samples: []Sample{{Name: "cpu", Timestamp: now.Add(time.Second), Value: 2}},
+	}))
+
+	r, err := newWALReaderSealed(dir, sealed)
+	require.NoError(t, err)
+	batches, err := r.ReadAll(context.Background(), now.Add(2*time.Second), 2*time.Hour)
+	require.NoError(t, err)
+	require.Len(t, batches, 1)
+	require.Equal(t, 1.0, batches[0].Samples[0].Value)
+	require.NoError(t, r.Drain(context.Background()))
+
+	remaining, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var leftover []string
+	for _, e := range remaining {
+		if strings.HasSuffix(e.Name(), ".jsonl") {
+			leftover = append(leftover, e.Name())
+		}
+	}
+	require.Len(t, leftover, 1, "drain must keep the segment written after seal")
+	require.NotContains(t, sealed, leftover[0])
 }

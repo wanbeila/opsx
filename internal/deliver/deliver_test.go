@@ -1764,3 +1764,70 @@ jobs:
 	}, dir)
 	require.NoError(t, err)
 }
+
+func pathWithoutCurl(t *testing.T, extraDirs ...string) string {
+	t.Helper()
+	bin := t.TempDir()
+	seen := map[string]bool{}
+	dirs := append(append([]string{}, extraDirs...), filepath.SplitList(os.Getenv("PATH"))...)
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if name == "curl" || seen[name] {
+				continue
+			}
+			src := filepath.Join(dir, name)
+			info, statErr := os.Lstat(src)
+			if statErr != nil || info.IsDir() {
+				continue
+			}
+			if err := os.Symlink(src, filepath.Join(bin, name)); err == nil {
+				seen[name] = true
+			}
+		}
+	}
+	_, err := exec.LookPath("curl")
+	require.NoError(t, err, "host curl is required to prove the probe fails closed when curl is hidden")
+	cmd := exec.Command("bash", "-c", "command -v curl")
+	cmd.Env = []string{"PATH=" + bin}
+	require.Error(t, cmd.Run(), "PATH without curl must hide curl")
+	return bin
+}
+
+func TestGeneratedScriptsMissingCurlFailsClosed(t *testing.T) {
+	env := startOfflineScriptEnv(t)
+	instanceDir := t.TempDir()
+	buildOfflineBundle(t, instanceDir, "1.0.0", "switch", env.healthPort, env.instance, env.arch)
+	resetFakeDockerLog(t, env.logPath)
+
+	noCurl := pathWithoutCurl(t, env.stubDir)
+	out, err := env.run(t, instanceDir, "install.sh", instanceDir, "PATH="+noCurl)
+	require.Error(t, err, "missing curl must fail HTTP readiness: %s", out)
+	require.Contains(t, out, "curl not available")
+	require.NotContains(t, out, "skipping HTTP readiness")
+	_, statErr := os.Stat(filepath.Join(instanceDir, ".opsx", "active.json"))
+	require.Error(t, statErr, "failed HTTP readiness must not record an active release")
+}
+
+func TestGeneratedScriptsRollbackRemovesCandidateOnlyFiles(t *testing.T) {
+	env := startOfflineScriptEnv(t)
+	instanceDir := t.TempDir()
+	installAndUpgradeV2(t, env, instanceDir)
+	require.NoError(t, os.MkdirAll(filepath.Join(instanceDir, "shared", "data"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(instanceDir, "shared", "data", "volume-marker"), []byte("keep-me"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(instanceDir, "shared", "v2-only.conf"), []byte("candidate\n"), 0o644))
+
+	out, err := env.run(t, instanceDir, "rollback.sh", instanceDir)
+	require.NoError(t, err, "rollback failed: %s", out)
+	_, statErr := os.Stat(filepath.Join(instanceDir, "shared", "v2-only.conf"))
+	require.Error(t, statErr, "rollback must remove candidate-only shared files")
+	gotMarker, err := os.ReadFile(filepath.Join(instanceDir, "shared", "data", "volume-marker"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("keep-me"), gotMarker, "rollback must keep volume data")
+	active := readActiveRelease(t, filepath.Join(instanceDir, ".opsx", "active.json"))
+	require.Equal(t, "1.0.0", active.Version)
+}

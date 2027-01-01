@@ -51,6 +51,21 @@ type WALReader struct {
 // treated as an empty WAL; files that do not match the segment naming
 // scheme are ignored.
 func NewWALReader(dir string) (*WALReader, error) {
+	return scanWALSegments(dir, nil)
+}
+
+// newWALReaderSealed reads only the named segment files captured at seal
+// time. A write between seal and scan can create a new segment; that
+// file must stay out of ReadAll and Drain.
+func newWALReaderSealed(dir string, names []string) (*WALReader, error) {
+	allow := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		allow[filepath.Base(name)] = struct{}{}
+	}
+	return scanWALSegments(dir, allow)
+}
+
+func scanWALSegments(dir string, allow map[string]struct{}) (*WALReader, error) {
 	r := &WALReader{dir: dir}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -67,6 +82,11 @@ func NewWALReader(dir string) (*WALReader, error) {
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
 			continue
+		}
+		if allow != nil {
+			if _, ok := allow[e.Name()]; !ok {
+				continue
+			}
 		}
 		epoch, err := strconv.ParseInt(strings.TrimSuffix(e.Name(), ".jsonl"), 10, 64)
 		if err != nil {
