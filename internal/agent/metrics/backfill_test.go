@@ -16,8 +16,12 @@ package metrics
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -280,4 +284,101 @@ func TestBackfillAckLoss(t *testing.T) {
 	}
 	require.Equal(t, 1, seen[1], "retry must not emit two copies of the original timestamp in one successful replay")
 	require.Equal(t, 1, seen[2], "the concurrently written sample must still be replayed")
+}
+
+// TestBackfillAckLossReleasesSealForRetention fails a replay ACK, then
+// writes past a reduced byte cap. Retention must still evict the oldest
+// unsealed segments, while the unacked samples remain until a retry.
+func TestBackfillAckLossReleasesSealForRetention(t *testing.T) {
+	const maxBytes int64 = 1200
+	dir := t.TempDir()
+	wal, err := OpenWAL(dir, maxBytes, time.Hour)
+	require.NoError(t, err)
+	t.Cleanup(func() { wal.Close() })
+
+	client := &mockControlClient{failAck: true}
+	p := NewPusher(client, fixedCollector{}, wal, pusherTestInterval, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p.BackfillRate = 100_000
+
+	now := time.Now().Truncate(time.Millisecond)
+	require.NoError(t, wal.Write(Batch{
+		NodeID: "n1", Target: "agent",
+		Samples: []Sample{{Name: "cpu", Timestamp: now, Value: 1}},
+	}))
+	unacked := walJSONLNames(t, dir)
+	require.NotEmpty(t, unacked)
+
+	require.Error(t, p.Backfill(context.Background()))
+	afterLoss := walJSONLNames(t, dir)
+	for _, name := range unacked {
+		require.Contains(t, afterLoss, name, "lost ACK must keep unacked samples for retry")
+	}
+
+	client.mu.Lock()
+	client.failAck = false
+	client.batches = nil
+	client.mu.Unlock()
+	require.NoError(t, p.Backfill(context.Background()))
+	require.Contains(t, backfillSampleValues(client.received(), "agent", "cpu"), 1.0, "retry must still replay the unacked sample")
+
+	client.mu.Lock()
+	client.failAck = true
+	client.batches = nil
+	client.mu.Unlock()
+	require.NoError(t, wal.Write(Batch{
+		NodeID: "n1", Target: "agent",
+		Samples: []Sample{{Name: "cpu", Timestamp: now.Add(time.Second), Value: 1}},
+	}))
+	unacked = walJSONLNames(t, dir)
+	require.NotEmpty(t, unacked)
+	require.Error(t, p.Backfill(context.Background()))
+	afterLoss = walJSONLNames(t, dir)
+	for _, name := range unacked {
+		require.Contains(t, afterLoss, name, "lost ACK must keep unacked samples for retry")
+	}
+
+	pad := strings.Repeat("x", 400)
+	var firstUnsealed string
+	for i := 0; i < 6; i++ {
+		require.NoError(t, wal.Write(Batch{
+			NodeID: "n1", Target: "agent",
+			Samples: []Sample{{
+				Name: "cpu", Labels: map[string]string{"pad": pad},
+				Timestamp: now.Add(time.Duration(i+1) * time.Second), Value: float64(i + 2),
+			}},
+		}))
+		require.NoError(t, wal.rotate())
+		if i == 0 {
+			for _, name := range walJSONLNames(t, dir) {
+				found := false
+				for _, sealed := range unacked {
+					if name == sealed {
+						found = true
+						break
+					}
+				}
+				if !found {
+					firstUnsealed = name
+					break
+				}
+			}
+		}
+	}
+	require.NotEmpty(t, firstUnsealed)
+
+	remaining := walJSONLNames(t, dir)
+	require.NotEmpty(t, remaining)
+	newest := remaining[len(remaining)-1]
+	info, err := os.Stat(filepath.Join(dir, newest))
+	require.NoError(t, err)
+	require.LessOrEqual(t, wal.TotalBytes(), maxBytes+info.Size(), "retention must resume after a lost ACK")
+	require.NotContains(t, remaining, firstUnsealed, "oldest unsealed segment must be evicted past the byte cap")
+
+	client.mu.Lock()
+	client.failAck = false
+	client.batches = nil
+	client.mu.Unlock()
+
+	require.NoError(t, p.Backfill(context.Background()))
+	require.NotEmpty(t, client.received(), "retry must still replay samples that retention kept")
 }

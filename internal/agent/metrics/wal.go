@@ -247,7 +247,8 @@ func (w *WAL) seal() error {
 	return nil
 }
 
-// unseal releases the pin placed by seal after a successful drain.
+// unseal releases the pin placed by seal when a replay ends, whether
+// or not Drain ran. Unacked segments stay on disk until a later ACK.
 func (w *WAL) unseal() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -331,35 +332,63 @@ func (w *WAL) openSegmentLocked(now time.Time) error {
 
 // evictLocked removes expired segments (age > maxDuration, including the
 // active one) and then oldest segments while the total exceeds maxBytes.
-// The size limit always keeps at least the newest segment.
+// The size limit always keeps at least the newest segment. Segments
+// pinned by seal are skipped so a replay cannot lose unacked samples,
+// while later unsealed segments can still be retained to the limits.
 func (w *WAL) evictLocked() error {
 	now := time.Now()
-	for len(w.segments) > 0 {
-		oldest := w.segments[0]
-		if _, pinned := w.sealed[oldest.name]; pinned {
+	for i := 0; i < len(w.segments); {
+		seg := w.segments[i]
+		if w.pinnedLocked(seg.name) {
+			i++
+			continue
+		}
+		if w.maxDuration > 0 && now.Sub(seg.modTime) > w.maxDuration {
+			if err := w.removeSegmentAtLocked(i, "age"); err != nil {
+				return err
+			}
+			continue
+		}
+		i++
+	}
+	for w.maxBytes > 0 && len(w.segments) > 1 && w.totalLocked() > w.maxBytes {
+		idx := w.oldestUnpinnedLocked(true)
+		if idx < 0 {
 			return nil
 		}
-		expired := w.maxDuration > 0 && now.Sub(oldest.modTime) > w.maxDuration
-		overSize := w.maxBytes > 0 && len(w.segments) > 1 && w.totalLocked() > w.maxBytes
-		if !expired && !overSize {
-			return nil
-		}
-		reason := "size"
-		if expired {
-			reason = "age"
-		}
-		if err := w.removeOldestLocked(reason); err != nil {
+		if err := w.removeSegmentAtLocked(idx, "size"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// removeOldestLocked deletes the oldest segment file, closing it first if
-// it is the active one (only possible when it is the sole segment).
-func (w *WAL) removeOldestLocked(reason string) error {
-	seg := w.segments[0]
-	if w.cur != nil && len(w.segments) == 1 {
+func (w *WAL) pinnedLocked(name string) bool {
+	_, pinned := w.sealed[name]
+	return pinned
+}
+
+// oldestUnpinnedLocked returns the index of the oldest unpinned segment.
+// When keepNewest is true the newest segment is never selected, matching
+// the size-limit rule that the active file stays.
+func (w *WAL) oldestUnpinnedLocked(keepNewest bool) int {
+	limit := len(w.segments)
+	if keepNewest && limit > 0 {
+		limit--
+	}
+	for i := 0; i < limit; i++ {
+		if !w.pinnedLocked(w.segments[i].name) {
+			return i
+		}
+	}
+	return -1
+}
+
+// removeSegmentAtLocked deletes the segment at idx, closing it first if
+// it is the active one.
+func (w *WAL) removeSegmentAtLocked(idx int, reason string) error {
+	seg := w.segments[idx]
+	if w.cur != nil && idx == len(w.segments)-1 {
 		if err := w.cur.Close(); err != nil {
 			return err
 		}
@@ -370,7 +399,7 @@ func (w *WAL) removeOldestLocked(reason string) error {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	w.segments = w.segments[1:]
+	w.segments = append(w.segments[:idx], w.segments[idx+1:]...)
 	slog.Info("metrics: WAL eviction",
 		"time", time.Now().UTC(), "reason", reason, "count", count, "segment", seg.name)
 	return nil

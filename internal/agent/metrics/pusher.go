@@ -210,6 +210,9 @@ func (p *Pusher) Backfill(ctx context.Context) error {
 	if err := p.wal.seal(); err != nil {
 		return fmt.Errorf("seal WAL: %w", err)
 	}
+	// Pin only for this replay. A lost ACK, read error, or failed Drain
+	// must not leave the WAL sealed, or age and size eviction stall.
+	defer p.wal.unseal()
 	reader, err := NewWALReader(p.wal.dir)
 	if err != nil {
 		return fmt.Errorf("scan WAL: %w", err)
@@ -226,7 +229,6 @@ func (p *Pusher) Backfill(ctx context.Context) error {
 	if err := reader.Drain(ctx); err != nil {
 		return fmt.Errorf("drain WAL: %w", err)
 	}
-	p.wal.unseal()
 	p.wal.syncAfterDrain()
 	return nil
 }
