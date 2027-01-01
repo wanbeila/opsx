@@ -98,8 +98,14 @@ func planNginxDeployment(ctx context.Context, st *store.Store, node store.Node, 
 	if err != nil {
 		return nil, errNginxIdentity
 	}
+	reuse := false
 	switch dn.Status {
-	case store.DeploymentNodeStatusRunning, store.DeploymentNodeStatusStopped, store.DeploymentNodeStatusRolledBack:
+	case store.DeploymentNodeStatusRunning, store.DeploymentNodeStatusStopped, store.DeploymentNodeStatusRolledBack, store.DeploymentNodeStatusPushed:
+		reuse = true
+	case store.DeploymentNodeStatusFailed, store.DeploymentNodeStatusUnknown:
+		reuse = nodeHasPriorConfirmedVersion(ctx, st, instance, dn)
+	}
+	if reuse {
 		if dn.ReleaseDir != n.dir {
 			return nil, errNginxIdentity
 		}
@@ -138,7 +144,7 @@ func (n *nginxDeployment) check(ctx context.Context, st *store.Store, client ssh
 	if n.mode == "volume" && !n.reuse {
 		out, err := client.RunPriv(ctx, "docker volume ls -q --filter 'name="+name+"'")
 		if err != nil {
-			return errNginxVolume
+			return nginxRemoteProbeError(err, errNginxVolume)
 		}
 		if slices.Contains(strings.Fields(out), name) {
 			return errors.New("Nginx 站点同名卷已存在，拒绝首次部署")
@@ -147,7 +153,7 @@ func (n *nginxDeployment) check(ctx context.Context, st *store.Store, client ssh
 	out, err := client.RunPriv(ctx, "docker ps -aq --no-trunc --filter 'label=com.docker.compose.project="+n.project+"'")
 	id := strings.TrimSpace(out)
 	if err != nil {
-		return errNginxVolume
+		return nginxRemoteProbeError(err, errNginxVolume)
 	}
 	if id == "" && !n.reuse {
 		return nil
@@ -164,9 +170,19 @@ func (n *nginxDeployment) check(ctx context.Context, st *store.Store, client ssh
 	return n.checkMounts(ctx, client, name, id)
 }
 
+func nginxRemoteProbeError(err, fallback error) error {
+	if sshTransportUnverified(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return fallback
+}
+
 func (n *nginxDeployment) checkVolume(ctx context.Context, client sshDeployClient, name, id string) error {
 	users, err := client.RunPriv(ctx, "docker ps -aq --no-trunc --filter 'volume="+name+"'")
-	if err != nil || strings.TrimSpace(users) != id {
+	if err != nil {
+		return nginxRemoteProbeError(err, errNginxVolume)
+	}
+	if strings.TrimSpace(users) != id {
 		return errNginxVolume
 	}
 	var v struct {
@@ -174,7 +190,10 @@ func (n *nginxDeployment) checkVolume(ctx context.Context, client sshDeployClien
 		Labels, Options                            map[string]string
 	}
 	raw, err := client.RunPriv(ctx, "docker volume inspect --format '{{json .}}' "+name)
-	if err != nil || json.Unmarshal([]byte(raw), &v) != nil ||
+	if err != nil {
+		return nginxRemoteProbeError(err, errNginxVolume)
+	}
+	if json.Unmarshal([]byte(raw), &v) != nil ||
 		v.Name != name || v.Driver != "local" || v.Scope != "local" || len(v.Options) != 0 ||
 		v.Labels["com.docker.compose.project"] != n.project || v.Labels["com.docker.compose.volume"] != "site_html" ||
 		!path.IsAbs(v.Mountpoint) || path.Clean(v.Mountpoint) != v.Mountpoint || v.Mountpoint == "/" || v.CreatedAt == "" {
@@ -198,7 +217,10 @@ func (n *nginxDeployment) checkMounts(ctx context.Context, client sshDeployClien
 		}
 	}
 	raw, err := client.RunPriv(ctx, inspect+id)
-	if err != nil || json.Unmarshal([]byte(raw), &c) != nil || c.Project != n.project || c.Service != "nginx" || len(c.Mounts) != 2 {
+	if err != nil {
+		return nginxRemoteProbeError(err, errNginxVolume)
+	}
+	if json.Unmarshal([]byte(raw), &c) != nil || c.Project != n.project || c.Service != "nginx" || len(c.Mounts) != 2 {
 		return errNginxVolume
 	}
 	var config, html bool

@@ -2154,7 +2154,7 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 				return job.nginx.check(ctx, st, client)
 			}
 			if err := in.BeforeUp(bgCtx); err != nil {
-				failTask("nginx.storage", err.Error(), "Nginx 存储检查失败")
+				failOrUnverified("nginx.storage", err, "Nginx 存储检查失败")
 				return
 			}
 		}

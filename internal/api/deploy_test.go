@@ -1842,10 +1842,89 @@ func TestNginxSSHVolumeOwnership(t *testing.T) {
 	fake.volume = vol
 	deploy("web", "volume", store.TaskStatusSucceeded)
 	require.Len(t, fake.deployInputs, 2)
+	fake.container = `{"Project":"old","Service":"nginx","Mounts":[{"Type":"bind","Source":"/srv/apps/old/shared/default.conf","Destination":"/etc/nginx/conf.d/default.conf","RW":false},{"Type":"bind","Source":"/data/opsx-nginx/html","Destination":"/usr/share/nginx/html","RW":true}]}`
+	deploy("old", "", store.TaskStatusSucceeded)
 	fake.container = strings.ReplaceAll(container, "web", "old")
 	deploy("old", "", store.TaskStatusFailed)
 	fake.container = strings.Replace(fake.container, `"Type":"volume","Name":"old_site_html","Source":"/srv/vol/data"`, `"Type":"bind","Source":"/data/opsx-nginx/html"`, 1)
 	deploy("old", "", store.TaskStatusSucceeded)
+}
+
+func TestNginxSSHInPlaceStorageDisconnect(t *testing.T) {
+	ctx, st, key := t.Context(), openTestStore(t), testMasterKey(t)
+	require.NoError(t, builtin.Register(ctx, st))
+	tasks := task.NewService(st, offlineSessions{}, nil)
+	h := NewRouter(st, RouterOptions{Tasks: tasks, MasterKey: key})
+	admin := newSession(t, st)
+	reviewer := sessionFor(t, st, "reviewer", "release", authz.Scope{})
+	node := doAuthedJSON(t, h, admin, http.MethodPost, "/api/v1/nodes/ssh", map[string]any{
+		"id": "ssh-web", "hostname": "web", "host": "localhost", "port": 22, "user": "ops", "auth_type": "password",
+		"credential_mode": "stored", "password": "synthetic", "deploy_root": "/srv/apps",
+	})
+	require.Equal(t, http.StatusCreated, node.Code, node.Body.String())
+	saveNodeFacts(t, st, "ssh-web", "linux", "amd64")
+	fake := &nginxDockerClient{}
+	orig := sshDeployDialFn
+	sshDeployDialFn = func(context.Context, sshdeploy.ConnParams) (sshDeployClient, string, error) {
+		return fake, "SHA256:test", nil
+	}
+	t.Cleanup(func() { sshDeployDialFn = orig })
+
+	deploy := func(project string) deployNodeResult {
+		t.Helper()
+		w := approvedPackageDeploy(t, h, st, admin, reviewer, map[string]any{
+			"package_id": builtin.NginxPackageID, "node_ids": []string{"ssh-web"}, "runtime": "compose", "instance": project,
+			"params": map[string]any{"bind": "127.0.0.1"},
+		})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		res := decodeDeployResults(t, w)
+		require.Len(t, res, 1)
+		require.Empty(t, res[0].Error)
+		require.NotEmpty(t, res[0].TaskID)
+		return res[0]
+	}
+	wait := func(taskID, want string) {
+		t.Helper()
+		require.Eventually(t, func() bool { return !SSHDeployRunning(taskID) }, 3*time.Second, 10*time.Millisecond)
+		got, events, err := tasks.Get(ctx, taskID)
+		require.NoError(t, err)
+		require.Equal(t, want, got.Status, events)
+	}
+
+	first := deploy("web")
+	wait(first.TaskID, store.TaskStatusSucceeded)
+	dep, err := st.GetDeploymentByName(ctx, "web")
+	require.NoError(t, err)
+	dn, err := st.GetDeploymentNode(ctx, dep.ID, "ssh-web")
+	require.NoError(t, err)
+	require.Equal(t, store.DeploymentNodeStatusRunning, dn.Status)
+	require.Equal(t, "1.27.3", dn.CurrentVersion)
+
+	fake.projectIDs = ""
+	confirmed := deploy("web")
+	wait(confirmed.TaskID, store.TaskStatusFailed)
+	got, err := st.GetDeploymentNode(ctx, dep.ID, "ssh-web")
+	require.NoError(t, err)
+	require.Equal(t, store.DeploymentNodeStatusFailed, got.Status)
+
+	fake.probeErrDocker = fmt.Errorf("ssh: disconnect, reason 11: connection lost")
+	disconnected := deploy("web")
+	wait(disconnected.TaskID, store.TaskStatusUnknown)
+	got, err = st.GetDeploymentNode(ctx, dep.ID, "ssh-web")
+	require.NoError(t, err)
+	require.Equal(t, store.DeploymentNodeStatusUnknown, got.Status)
+	require.Equal(t, "1.27.3", got.CurrentVersion, "disconnect must keep last confirmed version")
+	require.Equal(t, 0, fake.rollbackCalls)
+
+	fake.probeErrDocker = nil
+	fake.projectIDs = strings.Repeat("a", 64)
+	fake.container = `{"Project":"web","Service":"nginx","Mounts":[{"Type":"bind","Source":"/srv/apps/web/shared/default.conf","Destination":"/etc/nginx/conf.d/default.conf","RW":false},{"Type":"bind","Source":"/data/opsx-nginx/html","Destination":"/usr/share/nginx/html","RW":true}]}`
+	retried := deploy("web")
+	wait(retried.TaskID, store.TaskStatusSucceeded)
+	got, err = st.GetDeploymentNode(ctx, dep.ID, "ssh-web")
+	require.NoError(t, err)
+	require.Equal(t, store.DeploymentNodeStatusRunning, got.Status)
+	require.Equal(t, "1.27.3", got.CurrentVersion)
 }
 
 func TestAgentLifecycleResult(t *testing.T) {
