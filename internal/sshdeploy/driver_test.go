@@ -1381,6 +1381,55 @@ func TestSSHDeployComposeRollbackRemovesCandidateOnlyFiles(t *testing.T) {
 	require.Equal(t, []byte("keep-me"), []byte(readFile(t, filepath.Join(instanceDir, "shared", "data", "volume-marker"))), "rollback must keep volume data")
 }
 
+func TestSSHDeployComposeKeepsOpsxAndReleasesOnActivateAndRestore(t *testing.T) {
+	host := startLocalComposeSSH(t)
+	client := host.dial(t)
+	instanceDir := host.instanceDir("web-own")
+
+	err := client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFilesWithConf("v1", "listen 81", "v1\n"),
+	})
+	require.NoError(t, err)
+
+	activeJSON := `{"instance":"web-own","version":"v1"}`
+	require.NoError(t, os.MkdirAll(filepath.Join(instanceDir, ".opsx"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(instanceDir, ".opsx", "active.json"), []byte(activeJSON), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(instanceDir, "releases", "1.0.0-1"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(instanceDir, "releases", "1.0.0-1", "SHA256SUMS"), []byte("keep-history\n"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(instanceDir, "shared", "data"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(instanceDir, "shared", "data", "volume-marker"), []byte("keep-me"), 0o644))
+
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files: append(releaseFilesWithConf("v2", "listen 82", "v2\n"),
+			deploy.RenderedFile{Path: "conf/v2-only.conf", Content: "candidate\n", Mode: "0644"},
+			deploy.RenderedFile{Path: "extra/only-v2.txt", Content: "candidate-dir\n", Mode: "0644"},
+		),
+	})
+	require.NoError(t, err)
+	require.Equal(t, activeJSON, readFile(t, filepath.Join(instanceDir, ".opsx", "active.json")), "activate must keep .opsx/active.json")
+	require.Equal(t, "keep-history\n", readFile(t, filepath.Join(instanceDir, "releases", "1.0.0-1", "SHA256SUMS")), "activate must keep offline releases/ history")
+	require.FileExists(t, filepath.Join(instanceDir, "conf", "v2-only.conf"))
+	require.DirExists(t, filepath.Join(instanceDir, "extra"))
+	require.Equal(t, "keep-me", readFile(t, filepath.Join(instanceDir, "shared", "data", "volume-marker")))
+	_, err = os.Stat(filepath.Join(instanceDir, ".opsx-prev", ".opsx"))
+	require.Error(t, err, "snapshot must not copy live .opsx into .opsx-prev")
+	_, err = os.Stat(filepath.Join(instanceDir, ".opsx-prev", "releases"))
+	require.Error(t, err, "snapshot must not copy live releases/ into .opsx-prev")
+
+	_, err = client.RollbackCompose(t.Context(), instanceDir)
+	require.NoError(t, err)
+	require.Contains(t, readFile(t, filepath.Join(instanceDir, "docker-compose.yml")), "image: nginx:v1")
+	require.Equal(t, activeJSON, readFile(t, filepath.Join(instanceDir, ".opsx", "active.json")), "restore must keep .opsx/active.json")
+	require.Equal(t, "keep-history\n", readFile(t, filepath.Join(instanceDir, "releases", "1.0.0-1", "SHA256SUMS")), "restore must keep offline releases/ history")
+	require.NoFileExists(t, filepath.Join(instanceDir, "conf", "v2-only.conf"), "restore must still remove a candidate-only managed file")
+	require.NoDirExists(t, filepath.Join(instanceDir, "extra"), "restore must still remove a candidate-only directory")
+	require.Equal(t, "keep-me", readFile(t, filepath.Join(instanceDir, "shared", "data", "volume-marker")), "restore must keep volume data")
+}
+
 func TestSSHDeployComposeRemovesDroppedTopLevelDirectories(t *testing.T) {
 	host := startLocalComposeSSH(t)
 	client := host.dial(t)
