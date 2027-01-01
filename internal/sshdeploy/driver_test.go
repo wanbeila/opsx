@@ -24,8 +24,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -1065,4 +1069,288 @@ func isActiveInstanceWrite(cmd, instanceDir string) bool {
 		strings.Contains(cmd, ".env") ||
 		strings.Contains(cmd, "shared/") ||
 		strings.Contains(cmd, ".opsx-compose.env")
+}
+
+func TestSSHDeployComposeSnapshotsHealthyV2OverOldPrev(t *testing.T) {
+	host := startLocalComposeSSH(t)
+	instanceDir := host.instanceDir("web-own")
+	writeReleaseTree(t, instanceDir, "v1", "listen 81")
+	require.NoError(t, os.MkdirAll(filepath.Join(instanceDir, ".opsx-prev", "shared"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(instanceDir, ".opsx-prev", "docker-compose.yml"), []byte(composeFor("v1")), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(instanceDir, ".opsx-prev", "shared", "default.conf"), []byte("listen 81\n"), 0o644))
+	writeReleaseTree(t, instanceDir, "v2", "listen 82")
+
+	client := host.dial(t)
+	var prevCompose, prevShared string
+	err := client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFiles("v3", "listen 83"),
+		BeforeUp: func(context.Context) error {
+			prevCompose = readFile(t, filepath.Join(instanceDir, ".opsx-prev", "docker-compose.yml"))
+			prevShared = readFile(t, filepath.Join(instanceDir, ".opsx-prev", "shared", "default.conf"))
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	require.Contains(t, prevCompose, "image: nginx:v2", "old-style prev v1 must be replaced by healthy active v2 before overwrite")
+	require.Contains(t, prevShared, "listen 82")
+}
+
+func TestSSHDeployComposeHealthyUpdateSnapshotsShared(t *testing.T) {
+	host := startLocalComposeSSH(t)
+	client := host.dial(t)
+	instanceDir := host.instanceDir("web-own")
+
+	err := client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFiles("v1", "listen 81"),
+	})
+	require.NoError(t, err)
+
+	var prevCompose, prevShared string
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFiles("v2", "listen 82"),
+		BeforeUp: func(context.Context) error {
+			prevCompose = readFile(t, filepath.Join(instanceDir, ".opsx-prev", "docker-compose.yml"))
+			prevShared = readFile(t, filepath.Join(instanceDir, ".opsx-prev", "shared", "default.conf"))
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	require.Contains(t, prevCompose, "image: nginx:v1")
+	require.Contains(t, prevShared, "listen 81", "healthy update must snapshot current shared/ files")
+}
+
+func TestSSHDeployComposeFailedCandidateKeepsPrev(t *testing.T) {
+	host := startLocalComposeSSH(t)
+	client := host.dial(t)
+	instanceDir := host.instanceDir("web-own")
+
+	err := client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFiles("v1", "listen 81"),
+	})
+	require.NoError(t, err)
+
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFiles("v2", "listen 82"),
+		Health:     &HealthCheck{Type: "exec", Command: []string{"false"}, Period: time.Millisecond, Failures: 1},
+	})
+	require.Error(t, err)
+	require.Contains(t, readFile(t, filepath.Join(instanceDir, ".opsx-prev", "docker-compose.yml")), "image: nginx:v1")
+
+	var prevCompose string
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFiles("v3", "listen 83"),
+		BeforeUp: func(context.Context) error {
+			prevCompose = readFile(t, filepath.Join(instanceDir, ".opsx-prev", "docker-compose.yml"))
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	require.Contains(t, prevCompose, "image: nginx:v1", "leftover failed candidate must not replace .opsx-prev")
+	require.NotContains(t, prevCompose, "image: nginx:v2")
+}
+
+func TestSSHDeployComposeRecordsStagedImageIDs(t *testing.T) {
+	host := startLocalComposeSSH(t)
+	host.imageIDs["nginx:v1"] = "sha256:aaa111"
+	host.imageIDs["nginx:v2"] = "sha256:bbb222"
+	host.projectImageJSON = `[{"ID":"sha256:aaa111","Repository":"nginx","Tag":"v1"}]`
+	client := host.dial(t)
+	instanceDir := host.instanceDir("web-own")
+
+	err := client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFiles("v1", "listen 81"),
+	})
+	require.NoError(t, err)
+	firstIDs := readFile(t, filepath.Join(instanceDir, ".opsx-images.json"))
+	require.Contains(t, firstIDs, "sha256:aaa111", "first install must record candidate image IDs")
+
+	host.projectImageJSON = `[{"ID":"sha256:aaa111","Repository":"nginx","Tag":"v1"}]`
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFiles("v2", "listen 82"),
+	})
+	require.NoError(t, err)
+	updatedIDs := readFile(t, filepath.Join(instanceDir, ".opsx-images.json"))
+	require.Contains(t, updatedIDs, "sha256:bbb222", "recorded image IDs must match the staged candidate images")
+	require.NotContains(t, updatedIDs, "sha256:aaa111")
+}
+
+func TestSSHDeployComposeRefreshFailureFailsDeploy(t *testing.T) {
+	srv := startMockSSHServer(t, "root", "pass123", func(cmd string, in []byte) (string, uint32) {
+		switch {
+		case strings.Contains(cmd, ".opsx-prev"):
+			return "refresh failed", 1
+		case strings.Contains(cmd, "cat >"):
+			h := sha256.Sum256(in)
+			return hex.EncodeToString(h[:]) + "  /tmp/part\n", 0
+		case strings.Contains(cmd, "up -d"):
+			return "Container web-own-1 Started\n", 0
+		default:
+			return "", 0
+		}
+	})
+	client, _, err := Dial(t.Context(), ConnParams{
+		Host: srv.host, Port: srv.port, User: "root", AuthType: "password", Password: "pass123",
+	})
+	require.NoError(t, err)
+	defer client.Close()
+
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: "/opt/apps",
+		Files:      []deploy.RenderedFile{{Path: "docker-compose.yml", Content: "services: {}\n", Mode: "0600"}},
+	})
+	require.Error(t, err, "restore-point refresh failure must fail the deploy")
+}
+
+type localComposeSSH struct {
+	deployRoot       string
+	imageIDs         map[string]string
+	projectImageJSON string
+	srv              *mockSSHServer
+}
+
+func startLocalComposeSSH(t *testing.T) *localComposeSSH {
+	t.Helper()
+	root := t.TempDir()
+	host := &localComposeSSH{
+		deployRoot:       filepath.Join(root, "apps"),
+		imageIDs:         map[string]string{"nginx:v1": "sha256:v1", "nginx:v2": "sha256:v2", "nginx:v3": "sha256:v3"},
+		projectImageJSON: "[]",
+	}
+	require.NoError(t, os.MkdirAll(host.deployRoot, 0o755))
+	host.srv = startMockSSHServer(t, "root", "pass123", func(cmd string, stdin []byte) (string, uint32) {
+		if out, code, handled := host.handleDocker(cmd); handled {
+			return out, code
+		}
+		c := exec.Command("sh", "-c", cmd)
+		c.Stdin = bytes.NewReader(stdin)
+		out, err := c.CombinedOutput()
+		if err != nil {
+			return string(out), 1
+		}
+		return string(out), 0
+	})
+	return host
+}
+
+func (h *localComposeSSH) instanceDir(instance string) string {
+	return filepath.Join(h.deployRoot, instance)
+}
+
+func (h *localComposeSSH) dial(t *testing.T) *Client {
+	t.Helper()
+	client, _, err := Dial(t.Context(), ConnParams{
+		Host: h.srv.host, Port: h.srv.port, User: "root", AuthType: "password", Password: "pass123",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func (h *localComposeSSH) handleDocker(cmd string) (string, uint32, bool) {
+	switch {
+	case strings.Contains(cmd, "docker load"):
+		return "Loaded\n", 0, true
+	case strings.Contains(cmd, "docker compose") && strings.Contains(cmd, "pull"):
+		return "Pulled\n", 0, true
+	case strings.Contains(cmd, "docker compose") && strings.Contains(cmd, "up -d"):
+		return "Started\n", 0, true
+	case strings.Contains(cmd, "images --format json"):
+		return h.projectImageJSON + "\n", 0, true
+	case strings.Contains(cmd, "config --images"):
+		composeFile := composeFileFromCmd(cmd)
+		body, err := os.ReadFile(composeFile)
+		if err != nil {
+			return err.Error(), 1, true
+		}
+		var images []string
+		for _, line := range strings.Split(string(body), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "image:") {
+				images = append(images, strings.TrimSpace(strings.TrimPrefix(line, "image:")))
+			}
+		}
+		if strings.Contains(cmd, "image inspect") {
+			parts := make([]string, 0, len(images))
+			for _, img := range images {
+				id, ok := h.imageIDs[img]
+				if !ok {
+					return "image not found: " + img, 1, true
+				}
+				parts = append(parts, fmt.Sprintf(`{"ID":"%s","Image":"%s"}`, id, img))
+			}
+			return "[" + strings.Join(parts, ",") + "]\n", 0, true
+		}
+		return strings.Join(images, "\n") + "\n", 0, true
+	case strings.Contains(cmd, "image inspect"):
+		for ref, id := range h.imageIDs {
+			if strings.Contains(cmd, ref) {
+				return id + "\n", 0, true
+			}
+		}
+		return "image not found", 1, true
+	default:
+		return "", 0, false
+	}
+}
+
+func composeFileFromCmd(cmd string) string {
+	const flag = "compose -f "
+	i := strings.Index(cmd, flag)
+	if i < 0 {
+		return ""
+	}
+	rest := strings.TrimSpace(cmd[i+len(flag):])
+	if strings.HasPrefix(rest, "'") {
+		rest = rest[1:]
+		if j := strings.Index(rest, "'"); j >= 0 {
+			return rest[:j]
+		}
+		return rest
+	}
+	if j := strings.IndexAny(rest, " \t"); j >= 0 {
+		return rest[:j]
+	}
+	return rest
+}
+
+func releaseFiles(version, shared string) []deploy.RenderedFile {
+	return []deploy.RenderedFile{
+		{Path: "docker-compose.yml", Content: composeFor(version), Mode: "0600"},
+		{Path: "shared/default.conf", Content: shared + "\n", Mode: "0644"},
+	}
+}
+
+func composeFor(version string) string {
+	return "services:\n  web:\n    image: nginx:" + version + "\n"
+}
+
+func writeReleaseTree(t *testing.T, instanceDir, version, shared string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Join(instanceDir, "shared"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(instanceDir, "docker-compose.yml"), []byte(composeFor(version)), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(instanceDir, "shared", "default.conf"), []byte(shared+"\n"), 0o644))
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return string(b)
 }

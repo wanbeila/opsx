@@ -2250,3 +2250,12 @@ preflight:
 	require.Equal(t, 1, ownCount, "duplicate submit must not create a second web-own instance")
 	require.Equal(t, 1, otherCount)
 }
+
+func TestIsPortParamKey(t *testing.T) {
+	require.True(t, isPortParamKey("port"))
+	require.True(t, isPortParamKey("http_port"))
+	require.True(t, isPortParamKey("HTTP_PORT"))
+	require.False(t, isPortParamKey("passport"))
+	require.False(t, isPortParamKey("support"))
+	require.False(t, isPortParamKey("report"))
+}

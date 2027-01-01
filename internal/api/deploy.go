@@ -443,6 +443,14 @@ func deployPreviewHandler(svc *task.Service, st *store.Store, key seal.Key) http
 					body["preflight_error"] = scrubSecretsFromMessage(dialErr.Error(), sshSecrets...)
 				} else {
 					defer client.Close()
+					if inPlaceRedeploy {
+						ownedPorts = ownedPortsForInstance(r.Context(), st, instance)
+						if statuses, serr := client.ComposeStatus(probeCtx, path.Join(sshNodeDeployRoot(n), instance)); serr == nil {
+							addOwnedPortsFromStatus(ownedPorts, statuses)
+						}
+						filtered := filterInPlacePreflight(renderedPreflight, true, ownedPorts, nil)
+						renderedPreflight = filtered
+					}
 					sshRes, perr := client.Probe(probeCtx, renderedPreflight)
 					if perr != nil {
 						body["preflight_ok"] = false
@@ -915,7 +923,7 @@ func publishedHostPorts(ports string) []int {
 
 func isPortParamKey(key string) bool {
 	k := strings.ToLower(strings.TrimSpace(key))
-	return k == "port" || strings.HasSuffix(k, "_port") || strings.HasSuffix(k, "port")
+	return k == "port" || strings.HasSuffix(k, "_port")
 }
 
 func preflightPort(args json.RawMessage) (int, bool) {

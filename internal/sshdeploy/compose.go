@@ -174,6 +174,9 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 		if err := c.SnapshotHealthy(ctx, instanceDir); err != nil {
 			return wrapErr(fmt.Errorf("sshdeploy: snapshot healthy release %s: %w", instanceDir, err))
 		}
+		if err := c.clearHealthyMarker(ctx, instanceDir); err != nil {
+			return wrapErr(err)
+		}
 		writeRoot = path.Join(instanceDir, ".opsx-next")
 		if out, err := c.RunPriv(ctx, "rm -rf "+shellQuote(writeRoot)+" && mkdir -p "+shellQuote(writeRoot)); err != nil {
 			return wrapErr(fmt.Errorf("sshdeploy: stage %s: %w (%s)", writeRoot, err, strings.TrimSpace(out)))
@@ -334,10 +337,16 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 			return err
 		}
 	}
+	imageCompose := composeFile
+	imageDest := instanceDir
 	if update {
-		if err := c.recordComposeImageIDs(ctx, instance, stagedCompose, writeRoot); err != nil {
-			return wrapErr(err)
-		}
+		imageCompose = stagedCompose
+		imageDest = writeRoot
+	}
+	if err := c.recordComposeImageIDs(ctx, imageCompose, imageDest); err != nil {
+		return wrapErr(err)
+	}
+	if update {
 		emit("prepare", "候选配置已就绪，切换到实例目录")
 		if err := c.activateStagedRelease(ctx, instanceDir, writeRoot); err != nil {
 			return wrapErr(err)
@@ -360,7 +369,10 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 		}
 	}
 	if err := c.refreshHealthySnapshot(ctx, instanceDir); err != nil {
-		emit("prepare", fmt.Sprintf("健康版本恢复点刷新失败（%v）", err))
+		return wrapErr(err)
+	}
+	if err := c.markHealthyRelease(ctx, instanceDir); err != nil {
+		return wrapErr(err)
 	}
 	return nil
 }
@@ -412,10 +424,30 @@ func (c *Client) composeReleasePresent(ctx context.Context, instanceDir string) 
 	return strings.Contains(out, "OPSX_EXISTING"), nil
 }
 
+const (
+	healthyMarkerName   = ".opsx-healthy"
+	candidateMarkerName = ".opsx-candidate"
+)
+
+const snapshotSkipNames = "images|shared|.opsx-prev|.opsx-prev.tmp|.opsx-prev.bak|.opsx-next|.opsx-healthy|.opsx-candidate"
+
+func snapshotCopyScript() string {
+	return `rm -rf "$DIR/.opsx-prev.tmp" && mkdir -p "$DIR/.opsx-prev.tmp" && for f in "$DIR"/* "$DIR"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); case "$b" in ` + snapshotSkipNames + `) continue;; esac; [ -f "$f" ] && cp -p "$f" "$DIR/.opsx-prev.tmp/$b"; done; [ -f "$DIR/.env" ] && cp -p "$DIR/.env" "$DIR/.opsx-prev.tmp/.env"; [ -d "$DIR/shared" ] && cp -a "$DIR/shared" "$DIR/.opsx-prev.tmp/shared"`
+}
+
+func replaceRestorePointScript() string {
+	return `if [ -d "$DIR/.opsx-prev" ]; then rm -rf "$DIR/.opsx-prev.bak" && mv "$DIR/.opsx-prev" "$DIR/.opsx-prev.bak"; fi; if mv "$DIR/.opsx-prev.tmp" "$DIR/.opsx-prev"; then rm -rf "$DIR/.opsx-prev.bak"; else if [ -d "$DIR/.opsx-prev.bak" ]; then mv "$DIR/.opsx-prev.bak" "$DIR/.opsx-prev"; fi; exit 1; fi`
+}
+
+func composePresentTest(dirExpr string) string {
+	return `[ -f "` + dirExpr + `/docker-compose.yml" ] || [ -f "` + dirExpr + `/docker-compose.yaml" ] || [ -f "` + dirExpr + `/compose.yml" ] || [ -f "` + dirExpr + `/compose.yaml" ]`
+}
+
 // SnapshotHealthy copies the current healthy compose release into
-// <instanceDir>/.opsx-prev. An existing restore point is kept so a failed
-// candidate cannot overwrite the last healthy snapshot. The copy is staged
-// beside the restore point and swapped in only after it is complete.
+// <instanceDir>/.opsx-prev. The restore point is kept only when the active
+// tree is a leftover failed candidate. A healthy or old-style active tree is
+// snapshotted before the first overwrite. The copy is staged beside the
+// restore point and swapped in only after it is complete.
 func (c *Client) SnapshotHealthy(ctx context.Context, instanceDir string) error {
 	if c == nil || c.ssh == nil {
 		return errors.New("sshdeploy: client is not connected")
@@ -427,8 +459,13 @@ func (c *Client) SnapshotHealthy(ctx context.Context, instanceDir string) error 
 		return err
 	}
 	cmd := fmt.Sprintf(
-		`set -e; DIR=%s; prev_ready=0; if [ -d "$DIR/.opsx-prev" ]; then if [ -f "$DIR/.opsx-prev/docker-compose.yml" ] || [ -f "$DIR/.opsx-prev/docker-compose.yaml" ] || [ -f "$DIR/.opsx-prev/compose.yml" ] || [ -f "$DIR/.opsx-prev/compose.yaml" ]; then prev_ready=1; fi; fi; if [ "$prev_ready" = 1 ]; then exit 0; fi; if [ -f "$DIR/docker-compose.yml" ] || [ -f "$DIR/docker-compose.yaml" ] || [ -f "$DIR/compose.yml" ] || [ -f "$DIR/compose.yaml" ]; then rm -rf "$DIR/.opsx-prev.tmp" && mkdir -p "$DIR/.opsx-prev.tmp" && for f in "$DIR"/* "$DIR"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); case "$b" in images|shared|.opsx-prev|.opsx-prev.tmp|.opsx-next) continue;; esac; [ -f "$f" ] && cp -p "$f" "$DIR/.opsx-prev.tmp/$b"; done; [ -f "$DIR/.env" ] && cp -p "$DIR/.env" "$DIR/.opsx-prev.tmp/.env"; [ -d "$DIR/shared" ] && cp -a "$DIR/shared" "$DIR/.opsx-prev.tmp/shared"; rm -rf "$DIR/.opsx-prev" && mv "$DIR/.opsx-prev.tmp" "$DIR/.opsx-prev"; fi`,
+		`set -e; DIR=%s; if [ -f "$DIR/%s" ] && { %s; }; then exit 0; fi; if %s; then %s; %s; fi`,
 		shellQuote(instanceDir),
+		candidateMarkerName,
+		composePresentTest("$DIR/.opsx-prev"),
+		composePresentTest("$DIR"),
+		snapshotCopyScript(),
+		replaceRestorePointScript(),
 	)
 	if out, err := c.RunPriv(ctx, cmd); err != nil {
 		return fmt.Errorf("sshdeploy: snapshot healthy %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
@@ -438,8 +475,11 @@ func (c *Client) SnapshotHealthy(ctx context.Context, instanceDir string) error 
 
 func (c *Client) refreshHealthySnapshot(ctx context.Context, instanceDir string) error {
 	cmd := fmt.Sprintf(
-		`set -e; DIR=%s; if [ -f "$DIR/docker-compose.yml" ] || [ -f "$DIR/docker-compose.yaml" ] || [ -f "$DIR/compose.yml" ] || [ -f "$DIR/compose.yaml" ]; then rm -rf "$DIR/.opsx-prev.tmp" && mkdir -p "$DIR/.opsx-prev.tmp" && for f in "$DIR"/* "$DIR"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); case "$b" in images|shared|.opsx-prev|.opsx-prev.tmp|.opsx-next) continue;; esac; [ -f "$f" ] && cp -p "$f" "$DIR/.opsx-prev.tmp/$b"; done; [ -f "$DIR/.env" ] && cp -p "$DIR/.env" "$DIR/.opsx-prev.tmp/.env"; [ -d "$DIR/shared" ] && cp -a "$DIR/shared" "$DIR/.opsx-prev.tmp/shared"; rm -rf "$DIR/.opsx-prev" && mv "$DIR/.opsx-prev.tmp" "$DIR/.opsx-prev"; fi`,
+		`set -e; DIR=%s; if %s; then %s; %s; fi`,
 		shellQuote(instanceDir),
+		composePresentTest("$DIR"),
+		snapshotCopyScript(),
+		replaceRestorePointScript(),
 	)
 	if out, err := c.RunPriv(ctx, cmd); err != nil {
 		return fmt.Errorf("sshdeploy: refresh healthy snapshot %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
@@ -449,8 +489,8 @@ func (c *Client) refreshHealthySnapshot(ctx context.Context, instanceDir string)
 
 func (c *Client) activateStagedRelease(ctx context.Context, instanceDir, stageDir string) error {
 	cmd := fmt.Sprintf(
-		`set -e; DIR=%s; STAGE=%s; [ -d "$STAGE" ] || exit 1; for f in "$STAGE"/* "$STAGE"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); case "$b" in images|shared) continue;; esac; if [ -f "$f" ]; then cp -p "$f" "$DIR/$b"; elif [ -d "$f" ]; then mkdir -p "$DIR/$b" && cp -a "$f"/. "$DIR/$b"/; fi; done; if [ -d "$STAGE/shared" ]; then mkdir -p "$DIR/shared" && cp -a "$STAGE/shared"/. "$DIR/shared"/; fi; rm -rf "$STAGE"`,
-		shellQuote(instanceDir), shellQuote(stageDir),
+		`set -e; DIR=%s; STAGE=%s; [ -d "$STAGE" ] || exit 1; : > "$DIR/%s"; for f in "$STAGE"/* "$STAGE"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); case "$b" in images|shared) continue;; esac; if [ -f "$f" ]; then cp -p "$f" "$DIR/$b"; elif [ -d "$f" ]; then mkdir -p "$DIR/$b" && cp -a "$f"/. "$DIR/$b"/; fi; done; if [ -d "$STAGE/shared" ]; then mkdir -p "$DIR/shared" && cp -a "$STAGE/shared"/. "$DIR/shared"/; fi; for f in "$DIR"/* "$DIR"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); case "$b" in images|shared|.opsx-prev|.opsx-prev.tmp|.opsx-prev.bak|.opsx-next|.opsx-healthy|.opsx-candidate) continue;; esac; if [ -f "$f" ] && [ ! -e "$STAGE/$b" ]; then rm -f "$f"; fi; done; if [ -d "$DIR/shared" ]; then find "$DIR/shared" -type f | while IFS= read -r f; do rel=${f#"$DIR/shared/"}; if [ ! -d "$STAGE/shared" ] || [ ! -e "$STAGE/shared/$rel" ]; then rm -f "$f"; fi; done; fi; rm -rf "$STAGE"`,
+		shellQuote(instanceDir), shellQuote(stageDir), candidateMarkerName,
 	)
 	if out, err := c.RunPriv(ctx, cmd); err != nil {
 		return fmt.Errorf("sshdeploy: activate staged release %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
@@ -458,10 +498,10 @@ func (c *Client) activateStagedRelease(ctx context.Context, instanceDir, stageDi
 	return nil
 }
 
-func (c *Client) recordComposeImageIDs(ctx context.Context, instance, composeFile, destDir string) error {
+func (c *Client) recordComposeImageIDs(ctx context.Context, composeFile, destDir string) error {
 	cmd := fmt.Sprintf(
-		`docker compose -p %s -f %s images --format json`,
-		shellQuote(instance), shellQuote(composeFile),
+		`set -e; IMGS=$(mktemp); trap 'rm -f "$IMGS"' EXIT INT TERM; docker compose -f %s config --images > "$IMGS"; printf '['; first=1; while IFS= read -r img; do [ -n "$img" ] || continue; id=$(docker image inspect --format '{{.Id}}' "$img"); if [ "$first" = 1 ]; then first=0; else printf ','; fi; printf '{"ID":"%%s","Image":"%%s"}' "$id" "$img"; done < "$IMGS"; printf ']\n'`,
+		shellQuote(composeFile),
 	)
 	out, err := c.RunPriv(ctx, cmd)
 	if err != nil {
@@ -472,6 +512,26 @@ func (c *Client) recordComposeImageIDs(ctx context.Context, instance, composeFil
 	}
 	if _, err := c.UploadFile(ctx, path.Join(destDir, ".opsx-images.json"), strings.NewReader(out), "", 0o600); err != nil {
 		return fmt.Errorf("sshdeploy: write image ids: %w", err)
+	}
+	return nil
+}
+
+func (c *Client) clearHealthyMarker(ctx context.Context, instanceDir string) error {
+	cmd := "rm -f " + shellQuote(path.Join(instanceDir, healthyMarkerName))
+	if out, err := c.RunPriv(ctx, cmd); err != nil {
+		return fmt.Errorf("sshdeploy: clear healthy marker %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func (c *Client) markHealthyRelease(ctx context.Context, instanceDir string) error {
+	cmd := fmt.Sprintf(
+		`printf 'ok\n' > %s && rm -f %s`,
+		shellQuote(path.Join(instanceDir, healthyMarkerName)),
+		shellQuote(path.Join(instanceDir, candidateMarkerName)),
+	)
+	if out, err := c.RunPriv(ctx, cmd); err != nil {
+		return fmt.Errorf("sshdeploy: mark healthy release %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
 	}
 	return nil
 }
