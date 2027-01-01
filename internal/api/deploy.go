@@ -704,9 +704,11 @@ func nodePlatform(ctx context.Context, st *store.Store, nodeID string) (platform
 	return osName + "/" + arch, false
 }
 
-// isInPlaceInstanceRedeploy reports whether instance is already deployed or
-// pushed on nodeID, so in-place upgrades/re-deploys do not fail port_free
-// against their own currently running container.
+// isInPlaceInstanceRedeploy reports whether instance is already a confirmed
+// install on nodeID, so in-place upgrades/re-deploys do not fail port_free
+// against their own currently running container. First-install deploying is
+// not in-place: the deploying row records the attempted version before live
+// preflight, and a foreign occupied port must still stop the overwrite.
 func isInPlaceInstanceRedeploy(ctx context.Context, st *store.Store, nodeID, instance string) bool {
 	if st == nil || strings.TrimSpace(nodeID) == "" || strings.TrimSpace(instance) == "" {
 		return false
@@ -725,11 +727,30 @@ func isInPlaceInstanceRedeploy(ctx context.Context, st *store.Store, nodeID, ins
 		store.DeploymentNodeStatusRolledBack,
 		store.DeploymentNodeStatusPushed:
 		return true
-	case store.DeploymentNodeStatusDeploying:
-		return dn.CurrentVersion != ""
+	case store.DeploymentNodeStatusFailed, store.DeploymentNodeStatusUnknown:
+		return nodeHasPriorConfirmedVersion(ctx, st, instance, dn)
 	default:
 		return false
 	}
+}
+
+func nodeHasPriorConfirmedVersion(ctx context.Context, st *store.Store, instance string, dn store.DeploymentNode) bool {
+	if strings.TrimSpace(dn.PreviousVersion) != "" {
+		return true
+	}
+	if strings.TrimSpace(dn.CurrentVersion) == "" {
+		return false
+	}
+	tasks, err := st.ListTasks(ctx, dn.NodeID, store.TaskStatusSucceeded)
+	if err != nil {
+		return false
+	}
+	for _, tsk := range tasks {
+		if tsk.Instance == instance {
+			return true
+		}
+	}
+	return false
 }
 
 // platformArch extracts the architecture part of an os/arch platform.
@@ -2015,7 +2036,8 @@ func cancelSSHTask(taskID string) bool {
 func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) {
 	emitter := &sshTaskEventEmitter{st: st, taskID: job.taskID, secrets: job.secrets}
 	failTask := func(stepID, stepErr, summary string) {
-		if errors.Is(bgCtx.Err(), context.Canceled) {
+		if sshContextUnverified(bgCtx) {
+			settleSSHUnverified(bgCtx, st, job, emitter, "SSH 部署中断，结果待核实")
 			return
 		}
 		if stepID != "" {
@@ -2056,7 +2078,7 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 	}
 	emitter.emit(bgCtx, "step_succeeded", "ssh.connect", "SSH 连接成功", 0)
 
-	if isInPlaceInstanceRedeploy(bgCtx, st, job.node.ID, job.instance) {
+	if job.inPlace {
 		owned := ownedPortsForInstance(bgCtx, st, job.instance)
 		if statuses, err := client.ComposeStatus(bgCtx, job.releaseDir); err == nil {
 			addOwnedPortsFromStatus(owned, statuses)
@@ -2162,7 +2184,8 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 		}
 	}
 
-	if errors.Is(bgCtx.Err(), context.Canceled) {
+	if sshContextUnverified(bgCtx) {
+		settleSSHUnverified(bgCtx, st, job, emitter, "SSH 部署中断，结果待核实")
 		return
 	}
 	if job.redisDeploymentID != "" {
@@ -2194,6 +2217,10 @@ func runSSHDeployTask(bgCtx context.Context, st *store.Store, job sshDeployJob) 
 func packageDeclaresRollbackBoundary(manifest []byte) bool {
 	text := string(manifest)
 	return strings.Contains(text, "rollback_boundary: true") || strings.Contains(text, "rollback_boundary:true")
+}
+
+func sshUpgradeLiveSwitchHappened(stepID string) bool {
+	return strings.HasPrefix(stepID, "health")
 }
 
 func sshUpgradeStopsWithoutRollback(dp *deployPackage) bool {
@@ -2238,8 +2265,52 @@ func markSSHNodeUnknown(ctx context.Context, st *store.Store, job sshDeployJob, 
 	}
 }
 
+func sshContextUnverified(ctx context.Context) bool {
+	return errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+}
+
+func settleSSHUnverified(ctx context.Context, st *store.Store, job sshDeployJob, emitter *sshTaskEventEmitter, reason string) {
+	writeCtx := context.WithoutCancel(ctx)
+	if sshDeployResultStale(writeCtx, st, job) {
+		if emitter != nil {
+			emitter.emit(writeCtx, "log", "", "忽略过期的 SSH 部署结果，节点已有更新的操作", 0)
+		}
+		return
+	}
+	if emitter != nil {
+		emitter.emit(writeCtx, "log", "", reason, 0)
+	}
+	dep, err := st.GetDeploymentByName(writeCtx, job.instance)
+	if err != nil {
+		return
+	}
+	dn, err := st.GetDeploymentNode(writeCtx, dep.ID, job.node.ID)
+	if err != nil {
+		return
+	}
+	if job.prevNode.CurrentVersion != "" {
+		dn.CurrentVersion = job.prevNode.CurrentVersion
+		dn.PreviousVersion = job.prevNode.PreviousVersion
+		dn.ReleaseDir = job.prevNode.ReleaseDir
+		dn.PreviousReleaseDir = job.prevNode.PreviousReleaseDir
+	}
+	dn.Status = store.DeploymentNodeStatusUnknown
+	dn.UpdatedAt = time.Now()
+	if uerr := st.UpsertDeploymentNode(writeCtx, dn); uerr != nil {
+		slog.Error("api: mark ssh node unknown after interrupt", "instance", job.instance, "node", job.node.ID, "reason", reason, "error", uerr)
+	}
+	if taskRec, terr := st.GetTask(writeCtx, job.taskID); terr == nil {
+		if taskRec.Status == store.TaskStatusPending || taskRec.Status == store.TaskStatusRunning {
+			if uerr := st.UpdateTaskStatus(writeCtx, job.taskID, store.TaskStatusUnknown, time.Now()); uerr != nil {
+				slog.Error("api: mark ssh task unknown after interrupt", "task_id", job.taskID, "error", uerr)
+			}
+		}
+	}
+}
+
 func recoverSSHUpgradeFailure(ctx context.Context, st *store.Store, client sshDeployClient, job sshDeployJob, emitter *sshTaskEventEmitter, stepID string, cause error) {
-	if errors.Is(ctx.Err(), context.Canceled) {
+	if sshContextUnverified(ctx) {
+		settleSSHUnverified(ctx, st, job, emitter, "SSH 升级中断，结果待核实")
 		return
 	}
 	if sshDeployResultStale(ctx, st, job) {
@@ -2248,15 +2319,16 @@ func recoverSSHUpgradeFailure(ctx context.Context, st *store.Store, client sshDe
 	}
 	emitter.emit(ctx, "step_failed", stepID, cause.Error(), 1)
 	settleFailed := func(status, summary string) {
-		emitter.emit(ctx, task.EventTaskFailed, "", summary, 1)
-		if err := st.UpdateTaskStatus(ctx, job.taskID, store.TaskStatusFailed, time.Now()); err != nil {
+		writeCtx := context.WithoutCancel(ctx)
+		emitter.emit(writeCtx, task.EventTaskFailed, "", summary, 1)
+		if err := st.UpdateTaskStatus(writeCtx, job.taskID, store.TaskStatusFailed, time.Now()); err != nil {
 			slog.Error("api: mark ssh upgrade task failed", "task_id", job.taskID, "error", err)
 		}
-		dep, err := st.GetDeploymentByName(ctx, job.instance)
+		dep, err := st.GetDeploymentByName(writeCtx, job.instance)
 		if err != nil {
 			return
 		}
-		dn, err := st.GetDeploymentNode(ctx, dep.ID, job.node.ID)
+		dn, err := st.GetDeploymentNode(writeCtx, dep.ID, job.node.ID)
 		if err != nil {
 			return
 		}
@@ -2268,11 +2340,11 @@ func recoverSSHUpgradeFailure(ctx context.Context, st *store.Store, client sshDe
 			dn.PreviousReleaseDir = job.prevNode.PreviousReleaseDir
 		}
 		dn.UpdatedAt = time.Now()
-		if uerr := st.UpsertDeploymentNode(ctx, dn); uerr != nil {
+		if uerr := st.UpsertDeploymentNode(writeCtx, dn); uerr != nil {
 			dn.Status = store.DeploymentNodeStatusUnknown
 			dn.CurrentVersion = job.prevNode.CurrentVersion
 			dn.PreviousVersion = job.prevNode.PreviousVersion
-			_ = st.UpsertDeploymentNode(ctx, dn)
+			_ = st.UpsertDeploymentNode(writeCtx, dn)
 		}
 	}
 
@@ -2281,8 +2353,11 @@ func recoverSSHUpgradeFailure(ctx context.Context, st *store.Store, client sshDe
 		if err == nil {
 			if dn, nerr := st.GetDeploymentNode(ctx, dep.ID, job.node.ID); nerr == nil {
 				dn.Status = store.DeploymentNodeStatusFailed
-				if job.dp != nil && job.dp.pkg != nil {
+				if sshUpgradeLiveSwitchHappened(stepID) && job.dp != nil && job.dp.pkg != nil {
 					dn.CurrentVersion = job.dp.pkg.Metadata.Version
+				} else {
+					dn.CurrentVersion = job.prevNode.CurrentVersion
+					dn.ReleaseDir = job.prevNode.ReleaseDir
 				}
 				dn.PreviousVersion = job.upgradeFrom
 				dn.PreviousReleaseDir = job.prevNode.ReleaseDir

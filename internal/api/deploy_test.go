@@ -907,16 +907,17 @@ type fakeSSHDeployClient struct {
 	probeResults []sshdeploy.PreflightResult
 	probeErr     error
 
-	deployInputs       []sshdeploy.DeployInput
-	deployErr          error
-	failDeployIf       func(sshdeploy.DeployInput) error
-	deployHold         chan struct{}
-	deployEntered      chan struct{}
-	actionErr          error
-	beforeActionReturn func()
-	rollbackCalls      int
-	rollbackErr        error
-	rollbackVerifyErr  error
+	deployInputs            []sshdeploy.DeployInput
+	deployErr               error
+	failDeployIf            func(sshdeploy.DeployInput) error
+	deployHold              chan struct{}
+	deployEntered           chan struct{}
+	actionErr               error
+	beforeActionReturn      func()
+	rollbackCalls           int
+	rollbackErr             error
+	rollbackVerifyErr       error
+	rollbackVerifyFailAfter int
 
 	dockerInstalls []struct {
 		mirror   string
@@ -1050,6 +1051,15 @@ func (f *fakeSSHDeployClient) RollbackAndVerify(_ context.Context, _ string, _ *
 	f.rollbackCalls++
 	if f.rollbackErr != nil {
 		return f.rollbackErr
+	}
+	if f.rollbackVerifyFailAfter > 0 {
+		if f.rollbackCalls > f.rollbackVerifyFailAfter {
+			if f.rollbackVerifyErr != nil {
+				return f.rollbackVerifyErr
+			}
+			return fmt.Errorf("node rollback probe failed")
+		}
+		return nil
 	}
 	return f.rollbackVerifyErr
 }
@@ -2238,6 +2248,34 @@ preflight:
 		}, 3*time.Second, 20*time.Millisecond)
 	}
 
+	fake.mu.Lock()
+	fake.occupiedPort[8099] = "foreign-proc"
+	beforeFirstConflict := len(fake.deployInputs)
+	fake.mu.Unlock()
+	releaseDial := make(chan struct{})
+	sshDeployDialFn = func(_ context.Context, _ sshdeploy.ConnParams) (sshDeployClient, string, error) {
+		<-releaseDial
+		return fake, "SHA256:portfp", nil
+	}
+	firstConflict := deployInstance("web-foreign", 8099)
+	require.Empty(t, firstConflict.Error)
+	require.Eventually(t, func() bool {
+		dep, err := st.GetDeploymentByName(ctx, "web-foreign")
+		if err != nil {
+			return false
+		}
+		dn, nerr := st.GetDeploymentNode(ctx, dep.ID, "ssh-port-1")
+		return nerr == nil && dn.Status == store.DeploymentNodeStatusDeploying && dn.CurrentVersion != ""
+	}, 3*time.Second, 10*time.Millisecond, "first install must write a deploying row with a version")
+	close(releaseDial)
+	waitTask(firstConflict.TaskID, store.TaskStatusFailed)
+	sshDeployDialFn = func(_ context.Context, _ sshdeploy.ConnParams) (sshDeployClient, string, error) {
+		return fake, "SHA256:portfp", nil
+	}
+	fake.mu.Lock()
+	require.Equal(t, beforeFirstConflict, len(fake.deployInputs), "first SSH install must reject a foreign occupied port after the deploying row is written")
+	fake.mu.Unlock()
+
 	first := deployInstance("web-own", 8088)
 	require.Empty(t, first.Error)
 	waitTask(first.TaskID, store.TaskStatusSucceeded)
@@ -2539,9 +2577,46 @@ func TestSSHUpgradeRecoveryPolicy(t *testing.T) {
 			dn, err := env.st.GetDeploymentNode(context.Background(), dep.ID, env.nodeID)
 			require.NoError(t, err)
 			require.Equal(t, store.DeploymentNodeStatusFailed, dn.Status)
+			require.Equal(t, "1.0.0", dn.CurrentVersion, "compose never switched, keep last confirmed version")
 			require.Equal(t, "1.0.0", dn.PreviousVersion)
 		})
 	}
+
+	t.Run("failed upgrade remains in-place for next recovery", func(t *testing.T) {
+		env := setupSSHUpgradeEnv(t)
+		env.installV1(t, "web-failed-inplace")
+		env.fake.failDeployIf = func(in sshdeploy.DeployInput) error {
+			if deployInputHasImage(in, "nginx:v2") {
+				return fmt.Errorf("upgrade health failed")
+			}
+			return nil
+		}
+		v2 := putSSHUpgradePackage(t, env.st, "demo-web", "2.0.0", "restore_required", "nginx:v2", "")
+		res := env.deploy(t, v2, "web-failed-inplace")
+		env.waitTask(t, res.TaskID, store.TaskStatusFailed)
+		dep, err := env.st.GetDeploymentByName(context.Background(), "web-failed-inplace")
+		require.NoError(t, err)
+		dn, err := env.st.GetDeploymentNode(context.Background(), dep.ID, env.nodeID)
+		require.NoError(t, err)
+		require.Equal(t, store.DeploymentNodeStatusFailed, dn.Status)
+		require.Equal(t, "1.0.0", dn.CurrentVersion)
+
+		env.fake.failDeployIf = func(in sshdeploy.DeployInput) error {
+			if deployInputHasImage(in, "nginx:v3") {
+				return fmt.Errorf("second upgrade health failed")
+			}
+			return nil
+		}
+		before := env.fake.rollbackCount()
+		v3 := putSSHUpgradePackage(t, env.st, "demo-web", "3.0.0", "switch", "nginx:v3", "")
+		res = env.deploy(t, v3, "web-failed-inplace")
+		env.waitTask(t, res.TaskID, store.TaskStatusFailed)
+		require.Greater(t, env.fake.rollbackCount(), before, "failed confirmed node must stay in-place and recover")
+		dn, err = env.st.GetDeploymentNode(context.Background(), dep.ID, env.nodeID)
+		require.NoError(t, err)
+		require.Equal(t, "1.0.0", dn.CurrentVersion)
+		require.Equal(t, store.DeploymentNodeStatusRolledBack, dn.Status)
+	})
 
 	t.Run("first install failure does not invent previous", func(t *testing.T) {
 		env := setupSSHUpgradeEnv(t)
@@ -2700,8 +2775,8 @@ func TestUpgradeResultConsistency(t *testing.T) {
 		}
 		dep, err := env.st.GetDeploymentByName(context.Background(), "web-partial")
 		require.NoError(t, err)
+		env.fake.rollbackVerifyFailAfter = 1
 		env.fake.rollbackVerifyErr = fmt.Errorf("node rollback probe failed")
-		// Fail verification only; both nodes still attempt rollback.
 		rb := postTask(t, env.h, env.sess, "/api/v1/deployments/"+dep.ID+"/rollback", map[string]any{})
 		require.Equal(t, http.StatusOK, rb.Code, rb.Body.String())
 		var body struct {
@@ -2715,10 +2790,44 @@ func TestUpgradeResultConsistency(t *testing.T) {
 		require.NoError(t, json.Unmarshal(rb.Body.Bytes(), &body))
 		require.NotEqual(t, "rolled_back", body.Status)
 		require.Len(t, body.Results, 2)
+		var succeeded, failed int
 		for _, r := range body.Results {
+			if r.Status == "rolled_back" {
+				succeeded++
+				require.Empty(t, r.Error)
+				continue
+			}
+			failed++
 			require.NotEmpty(t, r.Error)
 			require.NotEqual(t, "rolled_back", r.Status)
 		}
+		require.Equal(t, 1, succeeded, "one node must succeed")
+		require.Equal(t, 1, failed, "one node must fail")
+	})
+
+	t.Run("cancel during upgrade records unknown without overwriting confirmed version", func(t *testing.T) {
+		env := setupSSHUpgradeEnv(t)
+		dn := env.installV1(t, "web-cancel")
+		hold := make(chan struct{})
+		entered := make(chan struct{})
+		env.fake.deployHold = hold
+		env.fake.deployEntered = entered
+		v2 := putSSHUpgradePackage(t, env.st, "demo-web", "2.0.0", "switch", "nginx:v2", "")
+		res := env.deploy(t, v2, "web-cancel")
+		require.Empty(t, res.Error)
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("upgrade deploy did not start")
+		}
+		cancel := postTask(t, env.h, env.sess, "/api/v1/tasks/"+res.TaskID+"/cancel", nil)
+		require.Equal(t, http.StatusNoContent, cancel.Code, cancel.Body.String())
+		close(hold)
+		require.Eventually(t, func() bool { return !SSHDeployRunning(res.TaskID) }, 3*time.Second, 10*time.Millisecond)
+		got, err := env.st.GetDeploymentNode(context.Background(), dn.DeploymentID, env.nodeID)
+		require.NoError(t, err)
+		require.Equal(t, store.DeploymentNodeStatusUnknown, got.Status)
+		require.Equal(t, "1.0.0", got.CurrentVersion, "cancel must not overwrite last confirmed version")
 	})
 
 	t.Run("openapi node status includes unknown", func(t *testing.T) {

@@ -226,4 +226,26 @@ func TestInPlaceRedeploySkipsPortFreeCheck(t *testing.T) {
 	require.True(t, isInPlaceInstanceRedeploy(context.Background(), st, "n-redeploy", "my-nginx"))
 	// Different node still runs port_free.
 	require.False(t, isInPlaceInstanceRedeploy(context.Background(), st, "other-node", "my-nginx"))
+
+	require.NoError(t, st.UpsertDeploymentNode(context.Background(), store.DeploymentNode{
+		DeploymentID:   "dep-my-nginx",
+		NodeID:         "n-redeploy",
+		CurrentVersion: "1.0.0",
+		Status:         store.DeploymentNodeStatusDeploying,
+		UpdatedAt:      now,
+	}))
+	require.False(t, isInPlaceInstanceRedeploy(context.Background(), st, "n-redeploy", "my-nginx"), "first-install deploying is not in-place")
+
+	require.NoError(t, st.CreateTask(context.Background(), store.Task{
+		ID: "task-nginx-ok", NodeID: "n-redeploy", Instance: "my-nginx",
+		Status: store.TaskStatusSucceeded, CreatedAt: now, UpdatedAt: now,
+	}))
+	require.NoError(t, st.UpsertDeploymentNode(context.Background(), store.DeploymentNode{
+		DeploymentID:   "dep-my-nginx",
+		NodeID:         "n-redeploy",
+		CurrentVersion: "1.0.0",
+		Status:         store.DeploymentNodeStatusFailed,
+		UpdatedAt:      now,
+	}))
+	require.True(t, isInPlaceInstanceRedeploy(context.Background(), st, "n-redeploy", "my-nginx"), "failed node with a confirmed version stays in-place")
 }

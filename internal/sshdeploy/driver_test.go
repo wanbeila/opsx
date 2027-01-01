@@ -1405,6 +1405,8 @@ type localComposeSSH struct {
 	presentImages    map[string]bool
 	inspectAfterPull []string
 	pulledImages     []string
+	composePSJSON    string
+	inspectOverride  map[string]string
 	srv              *mockSSHServer
 }
 
@@ -1467,6 +1469,11 @@ func (h *localComposeSSH) handleDocker(cmd string) (string, uint32, bool) {
 		return string(out) + "Started\n", 0, true
 	case strings.Contains(cmd, "docker compose") && strings.Contains(cmd, "up -d"):
 		return "Started\n", 0, true
+	case strings.Contains(cmd, "ps -a --format json"):
+		if h.composePSJSON != "" {
+			return h.composePSJSON, 0, true
+		}
+		return `{"Name":"web-1","Service":"web","State":"running","Status":"Up 1 minute (healthy)"}` + "\n", 0, true
 	case strings.Contains(cmd, "images --format json"):
 		return h.projectImageJSON + "\n", 0, true
 	case strings.Contains(cmd, "config --images"):
@@ -1490,6 +1497,9 @@ func (h *localComposeSSH) handleDocker(cmd string) (string, uint32, bool) {
 	case strings.Contains(cmd, "image inspect"):
 		for ref := range h.imageIDs {
 			if strings.Contains(cmd, ref) {
+				if override, ok := h.inspectOverride[ref]; ok {
+					return override + "\n", 0, true
+				}
 				id, ok := h.lookupImageID(ref)
 				if !ok {
 					return "image not found: " + ref, 1, true
@@ -1613,4 +1623,93 @@ func readFile(t *testing.T, path string) string {
 	b, err := os.ReadFile(path)
 	require.NoError(t, err)
 	return string(b)
+}
+
+func TestRollbackAndVerify(t *testing.T) {
+	health := &HealthCheck{Type: "exec", Command: []string{"true"}, Failures: 1, Period: time.Millisecond}
+
+	deployHealthy := func(t *testing.T, host *localComposeSSH, client *Client, instance, version, shared string) string {
+		t.Helper()
+		err := client.DeployCompose(t.Context(), DeployInput{
+			Instance:   instance,
+			DeployRoot: host.deployRoot,
+			Files:      releaseFiles(version, shared),
+			Health:     health,
+		})
+		require.NoError(t, err)
+		return host.instanceDir(instance)
+	}
+
+	t.Run("successful restore and verify", func(t *testing.T) {
+		host := startLocalComposeSSH(t)
+		client := host.dial(t)
+		instanceDir := deployHealthy(t, host, client, "web-rb", "v1", "listen 81")
+		err := client.DeployCompose(t.Context(), DeployInput{
+			Instance:   "web-rb",
+			DeployRoot: host.deployRoot,
+			Files:      releaseFiles("v2", "listen 82"),
+			Health:     health,
+		})
+		require.NoError(t, err)
+		require.Contains(t, readFile(t, filepath.Join(instanceDir, "docker-compose.yml")), "image: nginx:v2")
+
+		require.NoError(t, client.RollbackAndVerify(t.Context(), instanceDir, nil))
+		require.Contains(t, readFile(t, filepath.Join(instanceDir, "docker-compose.yml")), "image: nginx:v1")
+		require.Equal(t, "listen 81\n", readFile(t, filepath.Join(instanceDir, "shared", "default.conf")))
+		require.FileExists(t, filepath.Join(instanceDir, ".opsx-healthy"))
+	})
+
+	t.Run("probe failure", func(t *testing.T) {
+		host := startLocalComposeSSH(t)
+		client := host.dial(t)
+		instanceDir := deployHealthy(t, host, client, "web-probe", "v1", "listen 81")
+		err := client.DeployCompose(t.Context(), DeployInput{
+			Instance:   "web-probe",
+			DeployRoot: host.deployRoot,
+			Files:      releaseFiles("v2", "listen 82"),
+			Health:     health,
+		})
+		require.NoError(t, err)
+
+		bad := &HealthCheck{Type: "exec", Command: []string{"false"}, Failures: 1, Period: time.Millisecond}
+		err = client.RollbackAndVerify(t.Context(), instanceDir, bad)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "rollback health")
+	})
+
+	t.Run("runtime failure", func(t *testing.T) {
+		host := startLocalComposeSSH(t)
+		client := host.dial(t)
+		instanceDir := deployHealthy(t, host, client, "web-runtime", "v1", "listen 81")
+		err := client.DeployCompose(t.Context(), DeployInput{
+			Instance:   "web-runtime",
+			DeployRoot: host.deployRoot,
+			Files:      releaseFiles("v2", "listen 82"),
+			Health:     health,
+		})
+		require.NoError(t, err)
+		host.composePSJSON = `{"Name":"web-1","Service":"web","State":"exited","Status":"Exited (1)"}` + "\n"
+
+		err = client.RollbackAndVerify(t.Context(), instanceDir, health)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "rollback runtime")
+	})
+
+	t.Run("identity failure", func(t *testing.T) {
+		host := startLocalComposeSSH(t)
+		client := host.dial(t)
+		instanceDir := deployHealthy(t, host, client, "web-ident", "v1", "listen 81")
+		err := client.DeployCompose(t.Context(), DeployInput{
+			Instance:   "web-ident",
+			DeployRoot: host.deployRoot,
+			Files:      releaseFiles("v2", "listen 82"),
+			Health:     health,
+		})
+		require.NoError(t, err)
+		host.inspectOverride = map[string]string{"nginx:v1": "sha256:deadbeef"}
+
+		err = client.RollbackAndVerify(t.Context(), instanceDir, health)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "rollback identity")
+	})
 }
