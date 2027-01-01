@@ -16,9 +16,12 @@ package alert
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -79,10 +82,187 @@ func TestLabelRoute(t *testing.T) {
 		MatchLabels: `{"job":"postgres"}`,
 	}))
 	n := NewNotifier(st)
-	require.NoError(t, n.Send(ctx, store.Alert{
+	err := n.Send(ctx, store.Alert{
 		State: store.AlertFiring, Labels: `{"job":"nginx"}`, Annotations: `{}`, StartsAt: time.Now(),
-	}))
+	})
+	require.ErrorIs(t, err, ErrNoChannel)
 	require.Zero(t, hits)
+}
+
+func TestWebhookRetryByChannel(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Millisecond)
+
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(failSrv.Close)
+	failStore := openAlertStore(t)
+	putNode(t, failStore, "n2", store.StatusOffline)
+	require.NoError(t, failStore.CreateAlertChannel(ctx, store.AlertChannel{
+		ID: "fail", Kind: "webhook", Name: "fail",
+		Config: `{"url":"` + failSrv.URL + `"}`,
+	}))
+	failEv := NewEvaluator(failStore, nil, NewNotifier(failStore), nil)
+	require.NoError(t, failEv.RunOnce(ctx, now))
+	failed := firingAlert(t, failStore, "agent_offline")
+	require.True(t, failed.NotifiedAt.IsZero(), "all failed channels must leave NotifiedAt unset")
+
+	var okHits, flakyHits atomic.Int32
+	var okBodies, flakyBodies [][]byte
+	var bodyMu sync.Mutex
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodyMu.Lock()
+		okBodies = append(okBodies, body)
+		bodyMu.Unlock()
+		okHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(okSrv.Close)
+	flakySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodyMu.Lock()
+		flakyBodies = append(flakyBodies, body)
+		bodyMu.Unlock()
+		n := flakyHits.Add(1)
+		if n == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(flakySrv.Close)
+
+	st := openAlertStore(t)
+	putNode(t, st, "n1", store.StatusOffline)
+	require.NoError(t, st.CreateAlertChannel(ctx, store.AlertChannel{
+		ID: "ok", Kind: "webhook", Name: "ok",
+		Config: `{"url":"` + okSrv.URL + `","secret":"channel-secret-ok"}`,
+	}))
+	require.NoError(t, st.CreateAlertChannel(ctx, store.AlertChannel{
+		ID: "flaky", Kind: "webhook", Name: "flaky",
+		Config: `{"url":"` + flakySrv.URL + `","token":"channel-secret-flaky"}`,
+	}))
+
+	ev := NewEvaluator(st, nil, NewNotifier(st), nil)
+	require.NoError(t, ev.RunOnce(ctx, now))
+
+	alert := firingAlert(t, st, "agent_offline")
+	require.False(t, alert.NotifiedAt.IsZero(), "first success must record NotifiedAt")
+	require.Equal(t, int32(1), okHits.Load())
+	require.Equal(t, int32(1), flakyHits.Load())
+	require.ElementsMatch(t, []int{1, 1}, deliveryAttempts(t, st, alert.Fingerprint, "firing"))
+
+	bodyMu.Lock()
+	require.NotEmpty(t, okBodies)
+	require.NotEmpty(t, flakyBodies)
+	var firstOK, firstFlaky map[string]any
+	require.NoError(t, json.Unmarshal(okBodies[0], &firstOK))
+	require.NoError(t, json.Unmarshal(flakyBodies[0], &firstFlaky))
+	bodyMu.Unlock()
+	require.NotEmpty(t, firstOK["event_id"])
+	require.Equal(t, firstOK["event_id"], firstFlaky["event_id"])
+
+	require.NoError(t, ev.RunOnce(ctx, now.Add(10*time.Second)))
+	require.Equal(t, int32(1), okHits.Load(), "successful channel must not be resent")
+	require.Equal(t, int32(1), flakyHits.Load(), "ordinary evaluation must not bypass retry timing")
+	require.ElementsMatch(t, []int{1, 1}, deliveryAttempts(t, st, alert.Fingerprint, "firing"))
+
+	require.NoError(t, ev.RunOnce(ctx, now.Add(30*time.Second)))
+	require.Equal(t, int32(1), okHits.Load())
+	require.Equal(t, int32(2), flakyHits.Load())
+	require.ElementsMatch(t, []int{1, 2}, deliveryAttempts(t, st, alert.Fingerprint, "firing"))
+
+	bodyMu.Lock()
+	require.GreaterOrEqual(t, len(flakyBodies), 2)
+	var retryFlaky map[string]any
+	require.NoError(t, json.Unmarshal(flakyBodies[1], &retryFlaky))
+	bodyMu.Unlock()
+	require.Equal(t, firstFlaky["event_id"], retryFlaky["event_id"], "webhook retries reuse a stable event id")
+
+	assertDeliveriesOmitSecrets(t, st)
+
+	require.Equal(t, []int{1}, deliveryAttempts(t, failStore, failed.Fingerprint, "firing"))
+
+	require.NoError(t, failEv.RunOnce(ctx, now.Add(10*time.Second)))
+	require.Equal(t, []int{1}, deliveryAttempts(t, failStore, failed.Fingerprint, "firing"))
+	require.NoError(t, failEv.RunOnce(ctx, now.Add(30*time.Second)))
+	require.Equal(t, []int{2}, deliveryAttempts(t, failStore, failed.Fingerprint, "firing"))
+	require.NoError(t, failEv.RunOnce(ctx, now.Add(90*time.Second)))
+	require.Equal(t, []int{3}, deliveryAttempts(t, failStore, failed.Fingerprint, "firing"))
+	require.NoError(t, failEv.RunOnce(ctx, now.Add(3*time.Minute)))
+	require.Equal(t, []int{3}, deliveryAttempts(t, failStore, failed.Fingerprint, "firing"), "stop this round after 3 attempts")
+	require.True(t, firingAlert(t, failStore, "agent_offline").NotifiedAt.IsZero())
+
+	none := openAlertStore(t)
+	putNode(t, none, "n3", store.StatusOffline)
+	require.NoError(t, none.CreateAlertChannel(ctx, store.AlertChannel{
+		ID: "pg", Kind: "webhook", Name: "pg",
+		Config: `{"url":"` + okSrv.URL + `"}`, MatchLabels: `{"job":"postgres"}`,
+	}))
+	noneEv := NewEvaluator(none, nil, NewNotifier(none), nil)
+	require.NoError(t, noneEv.RunOnce(ctx, now))
+	unmatched := firingAlert(t, none, "agent_offline")
+	require.True(t, unmatched.NotifiedAt.IsZero(), "no matching channel must not look delivered")
+	err := NewNotifier(none).Notify(ctx, unmatched)
+	require.ErrorIs(t, err, ErrNoChannel)
+
+	maint := openAlertStore(t)
+	putNode(t, maint, "n4", store.StatusOffline)
+	require.NoError(t, maint.UpsertMaintenance(ctx, store.Maintenance{
+		TargetType: "node", TargetID: "n4", Until: now.Add(time.Hour), Reason: "work",
+	}))
+	require.NoError(t, maint.CreateAlertChannel(ctx, store.AlertChannel{
+		ID: "m1", Kind: "webhook", Name: "m1",
+		Config: `{"url":"` + okSrv.URL + `"}`,
+	}))
+	before := okHits.Load()
+	maintEv := NewEvaluator(maint, nil, NewNotifier(maint), nil)
+	require.NoError(t, maintEv.RunOnce(ctx, now))
+	suppressed, err := maint.ListAlertsByRule(ctx, "agent_offline", store.AlertSuppressed)
+	require.NoError(t, err)
+	require.NotEmpty(t, suppressed)
+	require.True(t, suppressed[0].NotifiedAt.IsZero(), "maintenance must leave NotifiedAt unset")
+	require.Equal(t, before, okHits.Load())
+}
+
+func firingAlert(t *testing.T, st *store.Store, ruleID string) store.Alert {
+	t.Helper()
+	rows := firing(t, st, ruleID)
+	require.Len(t, rows, 1)
+	return rows[0]
+}
+
+func deliveryAttempts(t *testing.T, st *store.Store, fingerprint, kind string) []int {
+	t.Helper()
+	rows, err := st.DB().QueryContext(context.Background(),
+		`SELECT attempts FROM alert_deliveries WHERE fingerprint = ? AND kind = ? ORDER BY channel_id`,
+		fingerprint, kind)
+	require.NoError(t, err)
+	defer rows.Close()
+	var out []int
+	for rows.Next() {
+		var n int
+		require.NoError(t, rows.Scan(&n))
+		out = append(out, n)
+	}
+	require.NoError(t, rows.Err())
+	return out
+}
+
+func assertDeliveriesOmitSecrets(t *testing.T, st *store.Store) {
+	t.Helper()
+	rows, err := st.DB().QueryContext(context.Background(), `SELECT last_error FROM alert_deliveries`)
+	require.NoError(t, err)
+	defer rows.Close()
+	for rows.Next() {
+		var last string
+		require.NoError(t, rows.Scan(&last))
+		require.NotContains(t, last, "channel-secret")
+		require.NotContains(t, last, "http://")
+	}
+	require.NoError(t, rows.Err())
 }
 
 func TestEmailRespectsContext(t *testing.T) {

@@ -70,6 +70,10 @@ const postgresMigration48 = `
 ALTER TABLE pending_deliveries ALTER COLUMN created_at TYPE BIGINT;
 `
 
+const postgresMigration49 = `
+ALTER TABLE alert_deliveries ALTER COLUMN starts_at TYPE BIGINT, ALTER COLUMN next_at TYPE BIGINT, ALTER COLUMN succeeded_at TYPE BIGINT, ALTER COLUMN updated_at TYPE BIGINT;
+`
+
 func init() {
 	sql.Register(pgDialectDriverName, pgDialectDriver{})
 }

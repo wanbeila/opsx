@@ -184,6 +184,24 @@ func TestPostgresRoundTrip(t *testing.T) {
 	require.NoError(t, s.DeletePendingDelivery(ctx, depID, nodeID))
 	_, err = s.GetPendingDelivery(ctx, depID, nodeID)
 	require.ErrorIs(t, err, ErrNotFound)
+
+	eventID := "fp-" + uuid.NewString()
+	channelID := "ch-" + uuid.NewString()
+	delivery := AlertDelivery{
+		EventID: eventID, ChannelID: channelID, Fingerprint: eventID, Kind: "firing",
+		StartsAt: now, Round: 0, Attempts: 1, NextAt: now.Add(30 * time.Second),
+		LastError: "alert: notify status 503", UpdatedAt: now,
+	}
+	require.NoError(t, s.UpsertAlertDelivery(ctx, delivery))
+	t.Cleanup(func() {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM alert_deliveries WHERE event_id = ?`, eventID)
+	})
+	savedDelivery, err := s.GetAlertDelivery(ctx, eventID, channelID)
+	require.NoError(t, err)
+	require.Equal(t, delivery.Attempts, savedDelivery.Attempts)
+	require.Equal(t, delivery.LastError, savedDelivery.LastError)
+	require.Equal(t, delivery.NextAt, savedDelivery.NextAt)
+	require.NotContains(t, savedDelivery.LastError, "secret")
 }
 
 func testPostgresAgent(t *testing.T, s *Store) {

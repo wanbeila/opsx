@@ -19,7 +19,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -244,6 +248,104 @@ func TestRunOnceRaisesExpiredLicense(t *testing.T) {
 	rows := firing(t, st, "license_expiry")
 	require.NotEmpty(t, rows)
 	require.Contains(t, rows[0].Annotations, "到期")
+}
+
+func TestResolvedRetryAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Millisecond)
+	path := filepath.Join(t.TempDir(), "alert.db")
+
+	var fireA, fireB, resolveA, resolveB, resolveSkip atomic.Int32
+	var resolveAFail atomic.Bool
+	resolveAFail.Store(true)
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if jsonStatus(body) == store.AlertResolved {
+			n := resolveA.Add(1)
+			if resolveAFail.Load() && n == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		fireA.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srvA.Close)
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if jsonStatus(body) == store.AlertResolved {
+			resolveB.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		fireB.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srvB.Close)
+	srvSkip := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if jsonStatus(body) == store.AlertResolved {
+			resolveSkip.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srvSkip.Close)
+
+	st, err := store.Open(ctx, path, "")
+	require.NoError(t, err)
+	putNode(t, st, "n1", store.StatusOffline)
+	require.NoError(t, st.CreateAlertChannel(ctx, store.AlertChannel{
+		ID: "a", Kind: "webhook", Name: "a", Config: `{"url":"` + srvA.URL + `"}`,
+	}))
+	require.NoError(t, st.CreateAlertChannel(ctx, store.AlertChannel{
+		ID: "b", Kind: "webhook", Name: "b", Config: `{"url":"` + srvB.URL + `"}`,
+	}))
+	require.NoError(t, st.CreateAlertChannel(ctx, store.AlertChannel{
+		ID: "skip", Kind: "webhook", Name: "skip",
+		Config: `{"url":"` + srvSkip.URL + `"}`, MatchLabels: `{"job":"postgres"}`,
+	}))
+
+	ev := NewEvaluator(st, nil, NewNotifier(st), nil)
+	require.NoError(t, ev.RunOnce(ctx, now))
+	require.Equal(t, int32(1), fireA.Load())
+	require.Equal(t, int32(1), fireB.Load())
+	alert := firingAlert(t, st, "agent_offline")
+	require.False(t, alert.NotifiedAt.IsZero())
+
+	_, err = st.DB().ExecContext(ctx, `UPDATE nodes SET status = ? WHERE id = ?`, store.StatusOnline, "n1")
+	require.NoError(t, err)
+	require.NoError(t, ev.RunOnce(ctx, now.Add(time.Second)))
+	require.Equal(t, int32(1), resolveA.Load())
+	require.Equal(t, int32(1), resolveB.Load())
+	require.Equal(t, int32(0), resolveSkip.Load(), "resolve notifies only channels that received firing")
+
+	require.NoError(t, ev.RunOnce(ctx, now.Add(10*time.Second)))
+	require.Equal(t, int32(1), resolveA.Load(), "ordinary evaluation must not bypass resolve retry timing")
+
+	require.NoError(t, st.Close())
+
+	st2, err := store.Open(ctx, path, "")
+	require.NoError(t, err)
+	t.Cleanup(func() { st2.Close() })
+	resolveAFail.Store(false)
+	ev2 := NewEvaluator(st2, nil, NewNotifier(st2), nil)
+	require.NoError(t, ev2.RunOnce(ctx, now.Add(31*time.Second)))
+	require.Equal(t, int32(2), resolveA.Load(), "restart continues unfinished resolve retry")
+	require.Equal(t, int32(1), resolveB.Load(), "successful resolve channel is not resent")
+	require.Equal(t, int32(0), resolveSkip.Load())
+	require.ElementsMatch(t, []int{1, 2}, deliveryAttempts(t, st2, alert.Fingerprint, "resolved"))
+}
+
+func jsonStatus(body []byte) string {
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return ""
+	}
+	status, _ := payload["status"].(string)
+	return status
 }
 
 func scrapeFires(t *testing.T, st *store.Store) int {

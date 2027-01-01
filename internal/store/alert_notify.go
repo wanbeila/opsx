@@ -340,3 +340,158 @@ func (s *Store) ListAlerts(ctx context.Context, states ...string) ([]Alert, erro
 	}
 	return out, nil
 }
+
+// AlertDelivery is one channel receipt for a notification event.
+// LastError is redacted and must never contain channel secrets.
+type AlertDelivery struct {
+	EventID, ChannelID, Fingerprint, Kind, LastError string
+	StartsAt, NextAt, SucceededAt, UpdatedAt         time.Time
+	Round, Attempts                                  int
+}
+
+// UpsertAlertDelivery inserts or replaces one event/channel receipt.
+func (s *Store) UpsertAlertDelivery(ctx context.Context, d AlertDelivery) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO alert_deliveries (
+		   event_id, channel_id, fingerprint, starts_at, kind, round, attempts, next_at, succeeded_at, last_error, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(event_id, channel_id) DO UPDATE SET
+		   fingerprint = excluded.fingerprint,
+		   starts_at = excluded.starts_at,
+		   kind = excluded.kind,
+		   round = excluded.round,
+		   attempts = excluded.attempts,
+		   next_at = excluded.next_at,
+		   succeeded_at = excluded.succeeded_at,
+		   last_error = excluded.last_error,
+		   updated_at = excluded.updated_at`,
+		d.EventID, d.ChannelID, d.Fingerprint, unixMilliOrZero(d.StartsAt), d.Kind, d.Round, d.Attempts,
+		unixMilliOrZero(d.NextAt), unixMilliOrZero(d.SucceededAt), d.LastError, unixMilliOrZero(d.UpdatedAt))
+	if err != nil {
+		return fmt.Errorf("store: upsert alert delivery %q/%q: %w", d.EventID, d.ChannelID, err)
+	}
+	return nil
+}
+
+// GetAlertDelivery returns one event/channel receipt.
+func (s *Store) GetAlertDelivery(ctx context.Context, eventID, channelID string) (AlertDelivery, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT event_id, channel_id, fingerprint, starts_at, kind, round, attempts, next_at, succeeded_at, last_error, updated_at
+		 FROM alert_deliveries WHERE event_id = ? AND channel_id = ?`, eventID, channelID)
+	d, err := scanAlertDelivery(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AlertDelivery{}, ErrNotFound
+	}
+	if err != nil {
+		return AlertDelivery{}, fmt.Errorf("store: get alert delivery %q/%q: %w", eventID, channelID, err)
+	}
+	return d, nil
+}
+
+// ListAlertDeliveries returns receipts for one fingerprint, optionally filtered by kind.
+func (s *Store) ListAlertDeliveries(ctx context.Context, fingerprint, kind string) ([]AlertDelivery, error) {
+	q := `SELECT event_id, channel_id, fingerprint, starts_at, kind, round, attempts, next_at, succeeded_at, last_error, updated_at
+		 FROM alert_deliveries WHERE fingerprint = ?`
+	args := []any{fingerprint}
+	if kind != "" {
+		q += ` AND kind = ?`
+		args = append(args, kind)
+	}
+	q += ` ORDER BY channel_id, round`
+	return s.queryAlertDeliveries(ctx, q, args...)
+}
+
+// ListDueAlertDeliveries returns unfinished receipts whose retry time has arrived.
+func (s *Store) ListDueAlertDeliveries(ctx context.Context, now time.Time) ([]AlertDelivery, error) {
+	return s.queryAlertDeliveries(ctx,
+		`SELECT event_id, channel_id, fingerprint, starts_at, kind, round, attempts, next_at, succeeded_at, last_error, updated_at
+		 FROM alert_deliveries
+		 WHERE succeeded_at = 0 AND attempts > 0 AND attempts < 3 AND next_at > 0 AND next_at <= ?
+		 ORDER BY next_at, channel_id`, now.UnixMilli())
+}
+
+// CancelPendingAlertDeliveries stops unfinished receipts for one fingerprint, start, and kind.
+func (s *Store) CancelPendingAlertDeliveries(ctx context.Context, fingerprint, kind string, startsAt time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE alert_deliveries SET next_at = 0, attempts = 3, last_error = ?, updated_at = ?
+		 WHERE fingerprint = ? AND kind = ? AND starts_at = ? AND succeeded_at = 0`,
+		"canceled", time.Now().UnixMilli(), fingerprint, kind, startsAt.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("store: cancel alert deliveries %q: %w", fingerprint, err)
+	}
+	return nil
+}
+
+// DeleteExpiredAlertDeliveries removes finished receipts for alerts resolved before cutoff
+// when no retry is still pending for that fingerprint.
+func (s *Store) DeleteExpiredAlertDeliveries(ctx context.Context, cutoff time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`DELETE FROM alert_deliveries
+		 WHERE fingerprint IN (
+		   SELECT fingerprint FROM alerts WHERE state = ? AND ends_at > 0 AND ends_at < ?
+		 )
+		 AND fingerprint NOT IN (
+		   SELECT fingerprint FROM alert_deliveries
+		   WHERE succeeded_at = 0 AND attempts < 3 AND next_at > 0
+		 )`,
+		AlertResolved, cutoff.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("store: delete expired alert deliveries: %w", err)
+	}
+	return nil
+}
+
+// MarkAlertNotified records the first successful notification time.
+func (s *Store) MarkAlertNotified(ctx context.Context, fingerprint string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE alerts SET notified_at = ? WHERE fingerprint = ?`, at.UnixMilli(), fingerprint)
+	if err != nil {
+		return fmt.Errorf("store: mark alert notified %q: %w", fingerprint, err)
+	}
+	return nil
+}
+
+func (s *Store) queryAlertDeliveries(ctx context.Context, q string, args ...any) ([]AlertDelivery, error) {
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list alert deliveries: %w", err)
+	}
+	defer rows.Close()
+	var out []AlertDelivery
+	for rows.Next() {
+		d, err := scanAlertDelivery(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: list alert deliveries: %w", err)
+		}
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list alert deliveries: %w", err)
+	}
+	return out, nil
+}
+
+func scanAlertDelivery(row alertScanner) (AlertDelivery, error) {
+	var d AlertDelivery
+	var starts, next, succeeded, updated int64
+	if err := row.Scan(&d.EventID, &d.ChannelID, &d.Fingerprint, &starts, &d.Kind, &d.Round, &d.Attempts, &next, &succeeded, &d.LastError, &updated); err != nil {
+		return AlertDelivery{}, err
+	}
+	d.StartsAt = time.UnixMilli(starts)
+	if next > 0 {
+		d.NextAt = time.UnixMilli(next)
+	}
+	if succeeded > 0 {
+		d.SucceededAt = time.UnixMilli(succeeded)
+	}
+	if updated > 0 {
+		d.UpdatedAt = time.UnixMilli(updated)
+	}
+	return d, nil
+}
+
+func unixMilliOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixMilli()
+}

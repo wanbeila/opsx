@@ -93,9 +93,16 @@ func BuiltinRules() []store.Rule {
 	}
 }
 
+// retryNotifier is implemented by Dispatcher so each evaluation can
+// send channel receipts whose retry time has arrived.
+type retryNotifier interface {
+	RetryDue(ctx context.Context, now time.Time) error
+}
+
 // RunOnce evaluates enabled rules at now. A rule whose PromQL does not
 // parse is logged and skipped. The pass still returns nil.
 func (e *Evaluator) RunOnce(ctx context.Context, now time.Time) error {
+	ctx = withNotifyNow(ctx, now)
 	if err := e.store.SeedBuiltinRules(ctx, BuiltinRules()); err != nil {
 		return err
 	}
@@ -112,6 +119,11 @@ func (e *Evaluator) RunOnce(ctx context.Context, now time.Time) error {
 		}
 		if err := e.evalRule(ctx, rule, now); err != nil {
 			e.log.Warn("alert: rule skipped", "rule", rule.ID, "err", err)
+		}
+	}
+	if r, ok := e.notifier.(retryNotifier); ok {
+		if err := r.RetryDue(ctx, now); err != nil {
+			e.log.Warn("alert: retry due", "err", err)
 		}
 	}
 	return nil
@@ -285,7 +297,7 @@ func (e *Evaluator) evalScrape(ctx context.Context, rule store.Rule, now time.Ti
 			if supErr != nil || sup {
 				continue
 			}
-			_ = e.notifier.Notify(ctx, alert)
+			e.notifyResolved(ctx, alert, now)
 		}
 	}
 	return nil
@@ -503,7 +515,7 @@ func (e *Evaluator) sync(ctx context.Context, ruleID string, active map[string]m
 			if supErr != nil || sup {
 				continue
 			}
-			_ = e.notifier.Notify(ctx, alert)
+			e.notifyResolved(ctx, alert, now)
 		}
 	}
 	return nil
@@ -542,16 +554,23 @@ func (e *Evaluator) fire(ctx context.Context, ruleID, fp string, lbls, ann map[s
 	}
 	alert.State = store.AlertFiring
 	send := !found || existing.State != store.AlertFiring || existing.NotifiedAt.IsZero() || !now.Before(existing.NotifiedAt.Add(notifyRepeat))
-	if send {
-		alert.NotifiedAt = now
-	}
 	if err := e.store.PutAlert(ctx, alert); err != nil {
 		e.log.Warn("alert: store firing", "rule", ruleID, "err", err)
 		return
 	}
 	if send && e.notifier != nil {
-		_ = e.notifier.Notify(ctx, alert)
+		if err := e.notifier.Notify(ctx, alert); err != nil {
+			return
+		}
+		alert.NotifiedAt = now
+		if err := e.store.PutAlert(ctx, alert); err != nil {
+			e.log.Warn("alert: store notified", "rule", ruleID, "err", err)
+		}
 	}
+}
+
+func (e *Evaluator) notifyResolved(ctx context.Context, alert store.Alert, now time.Time) {
+	_ = e.notifier.Notify(withNotifyNow(ctx, now), alert)
 }
 
 func (e *Evaluator) isSuppressed(ctx context.Context, lbls map[string]string, now time.Time) (bool, error) {

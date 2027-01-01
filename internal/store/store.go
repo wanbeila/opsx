@@ -231,6 +231,8 @@ func (s *Store) applyMigration(version int, body string) error {
 			body += postgresMigration47
 		case 48:
 			body += postgresMigration48
+		case 49:
+			body += postgresMigration49
 		}
 	}
 	if _, err := tx.Exec(body); err != nil {
