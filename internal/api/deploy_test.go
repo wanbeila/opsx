@@ -932,6 +932,10 @@ type fakeSSHDeployClient struct {
 	statusErr    error
 	occupiedPort map[int]string
 
+	activeRelease    sshdeploy.ActiveRelease
+	activeReleaseErr error
+	imageIDs         map[string]string
+
 	logsDir  string
 	logsTail int
 	logsOut  string
@@ -1010,6 +1014,32 @@ func (f *fakeSSHDeployClient) DeployCompose(_ context.Context, in sshdeploy.Depl
 		}
 	}
 	return err
+}
+
+func (f *fakeSSHDeployClient) ReadActiveRelease(_ context.Context, _ string) (sshdeploy.ActiveRelease, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.activeReleaseErr != nil {
+		return sshdeploy.ActiveRelease{}, f.activeReleaseErr
+	}
+	if f.activeRelease.Version == "" && f.activeRelease.Instance == "" {
+		return sshdeploy.ActiveRelease{}, sshdeploy.ErrActiveReleaseMissing
+	}
+	return f.activeRelease, nil
+}
+
+func (f *fakeSSHDeployClient) ContainerImageID(_ context.Context, containerName string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if id, ok := f.imageIDs[containerName]; ok {
+		return id, nil
+	}
+	for svc, id := range f.activeRelease.Images {
+		if strings.Contains(containerName, svc) {
+			return id, nil
+		}
+	}
+	return "", fmt.Errorf("no image id for %s", containerName)
 }
 
 func (f *fakeSSHDeployClient) ComposeStatus(_ context.Context, instanceDir string) ([]sshdeploy.ContainerStatus, error) {
@@ -1580,8 +1610,15 @@ func TestSSHDeploymentLifecycleActionsRollbackAndSync(t *testing.T) {
 
 	fake := &fakeSSHDeployClient{
 		statusRes: []sshdeploy.ContainerStatus{
-			{Name: "web-1", Service: "web", State: "running", Status: "Up 2 minutes"},
+			{Name: "web-1", Service: "web", State: "running", Status: "Up 2 minutes (healthy)"},
 		},
+		activeRelease: sshdeploy.ActiveRelease{
+			Instance:  "web-life",
+			PackageID: "nginx-1.27.3-1",
+			Version:   "1.27.3",
+			Images:    map[string]string{"web": "sha256:nginx"},
+		},
+		imageIDs: map[string]string{"web-1": "sha256:nginx"},
 	}
 	origDial := sshDeployDialFn
 	sshDeployDialFn = func(_ context.Context, _ sshdeploy.ConnParams) (sshDeployClient, string, error) {

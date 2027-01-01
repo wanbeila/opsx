@@ -56,6 +56,7 @@ type catalogInstalledNodeView struct {
 	PackageID       string         `json:"package_id"`
 	Version         string         `json:"version"`
 	PreviousVersion string         `json:"previous_version,omitempty"`
+	PendingVersion  string         `json:"pending_version,omitempty"`
 	Status          string         `json:"status"`
 	Params          map[string]any `json:"params,omitempty"`
 	UpdatedAt       time.Time      `json:"updated_at"`
@@ -159,6 +160,7 @@ func catalogHandler(st *store.Store) http.HandlerFunc {
 					PackageID:       row.PackageID,
 					Version:         row.CurrentVersion,
 					PreviousVersion: row.PreviousVersion,
+					PendingVersion:  row.PendingVersion,
 					Status:          row.Status,
 					Params:          parseSafeStoredParams(row.Values),
 					UpdatedAt:       row.UpdatedAt,

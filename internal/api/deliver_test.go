@@ -46,6 +46,7 @@ import (
 	"github.com/suaniao-tech/opsx/internal/auth"
 	"github.com/suaniao-tech/opsx/internal/authz"
 	"github.com/suaniao-tech/opsx/internal/crypto/seal"
+	"github.com/suaniao-tech/opsx/internal/deployment"
 	"github.com/suaniao-tech/opsx/internal/sshdeploy"
 	"github.com/suaniao-tech/opsx/internal/store"
 	"github.com/suaniao-tech/opsx/internal/storebundle"
@@ -188,19 +189,61 @@ func readTarGzEntries(t *testing.T, data []byte) map[string][]byte {
 // --- In-process mock SSH server for push-bundle tests ---
 
 type mockPushSSHFS struct {
-	mu    sync.Mutex
-	files map[string][]byte
-	parts map[string][]byte
-	modes map[string]string
-	cmds  []string
+	mu          sync.Mutex
+	files       map[string][]byte
+	parts       map[string][]byte
+	modes       map[string]string
+	cmds        []string
+	activeJSON  string
+	composePS   string
+	inspectIDs  map[string]string
+	healthOK    bool
+	manifestSHA string
 }
 
 func newMockPushSSHFS() *mockPushSSHFS {
 	return &mockPushSSHFS{
-		files: make(map[string][]byte),
-		parts: make(map[string][]byte),
-		modes: make(map[string]string),
+		files:      make(map[string][]byte),
+		parts:      make(map[string][]byte),
+		modes:      make(map[string]string),
+		inspectIDs: make(map[string]string),
+		healthOK:   true,
 	}
+}
+
+func (m *mockPushSSHFS) setLiveState(activeJSON string, containers []map[string]string, inspectIDs map[string]string, healthOK bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.activeJSON = activeJSON
+	rows := make([]string, 0, len(containers))
+	for _, c := range containers {
+		b, _ := json.Marshal(c)
+		rows = append(rows, string(b))
+	}
+	m.composePS = strings.Join(rows, "\n")
+	m.inspectIDs = inspectIDs
+	m.healthOK = healthOK
+}
+
+func (m *mockPushSSHFS) pendingManifest() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.manifestSHA != "" {
+		return m.manifestSHA
+	}
+	for p, data := range m.files {
+		if strings.HasSuffix(p, "/SHA256SUMS") && strings.Contains(p, "/.opsx/") {
+			sum := sha256.Sum256(data)
+			return hex.EncodeToString(sum[:])
+		}
+	}
+	for p, data := range m.files {
+		if strings.HasSuffix(p, "/SHA256SUMS") {
+			sum := sha256.Sum256(data)
+			return hex.EncodeToString(sum[:])
+		}
+	}
+	return "v2-manifest"
 }
 
 func (m *mockPushSSHFS) handle(cmd string, stdin []byte) (string, uint32) {
@@ -241,7 +284,89 @@ func (m *mockPushSSHFS) handle(cmd string, stdin []byte) (string, uint32) {
 	case strings.HasPrefix(cmd, "rm -f "):
 		p := deliverTestExtractQuoted(cmd, "rm -f ")
 		delete(m.parts, p)
+		delete(m.files, p)
 		return "", 0
+	case strings.Contains(cmd, "rm -rf ") && strings.Contains(cmd, " mv "):
+		rmPath := deliverTestExtractQuoted(cmd, "rm -rf ")
+		mvIdx := strings.Index(cmd, " mv ")
+		rest := strings.TrimSpace(cmd[mvIdx+len(" mv "):])
+		src, after := deliverTestConsumeQuoted(rest)
+		dst, _ := deliverTestConsumeQuoted(strings.TrimSpace(after))
+		for p := range m.files {
+			if p == rmPath || strings.HasPrefix(p, rmPath+"/") {
+				delete(m.files, p)
+				delete(m.modes, p)
+			}
+		}
+		moved := map[string][]byte{}
+		movedModes := map[string]string{}
+		for p, data := range m.files {
+			if p == src || strings.HasPrefix(p, src+"/") {
+				np := dst + strings.TrimPrefix(p, src)
+				moved[np] = data
+				movedModes[np] = m.modes[p]
+				delete(m.files, p)
+				delete(m.modes, p)
+			}
+		}
+		for p, data := range moved {
+			m.files[p] = data
+			m.modes[p] = movedModes[p]
+		}
+		if data, ok := m.files[dst+"/SHA256SUMS"]; ok {
+			sum := sha256.Sum256(data)
+			m.manifestSHA = hex.EncodeToString(sum[:])
+		}
+		return "", 0
+	case strings.Contains(cmd, "cp -p "):
+		src := deliverTestExtractQuoted(cmd, "cp -p ")
+		rest := cmd[strings.Index(cmd, "cp -p ")+len("cp -p "):]
+		_, after := deliverTestConsumeQuoted(strings.TrimSpace(rest))
+		dst, _ := deliverTestConsumeQuoted(strings.TrimSpace(after))
+		if data, ok := m.files[src]; ok {
+			m.files[dst] = append([]byte(nil), data...)
+		}
+		return "", 0
+	case strings.HasPrefix(cmd, "mkdir -p "):
+		return "", 0
+	case strings.Contains(cmd, "sha256sum") && strings.Contains(cmd, "if [ -f "):
+		target := deliverTestExtractQuoted(cmd, "if [ -f ")
+		if data, ok := m.files[target]; ok {
+			h := sha256.Sum256(data)
+			return hex.EncodeToString(h[:]) + "  " + target + "\n", 0
+		}
+		return "", 0
+	case strings.Contains(cmd, "active.json"):
+		if strings.Contains(cmd, "cat ") {
+			if m.activeJSON == "__OPSX_NO_ACTIVE__" {
+				return "__OPSX_NO_ACTIVE__\n", 0
+			}
+			if data, ok := m.files["/opt/deliver/demo-prod/.opsx/active.json"]; ok && m.activeJSON == "" {
+				return string(data), 0
+			}
+			if m.activeJSON != "" {
+				return m.activeJSON, 0
+			}
+			return "", 2
+		}
+		return "", 0
+	case strings.Contains(cmd, "docker") && strings.Contains(cmd, "ps"):
+		return m.composePS, 0
+	case strings.Contains(cmd, "docker") && strings.Contains(cmd, "inspect"):
+		for svc, id := range m.inspectIDs {
+			if strings.Contains(cmd, svc) {
+				return id + "\n", 0
+			}
+		}
+		for _, id := range m.inspectIDs {
+			return id + "\n", 0
+		}
+		return "", 1
+	case strings.Contains(cmd, "curl") || strings.Contains(cmd, "nc ") || strings.Contains(cmd, "/dev/tcp"):
+		if m.healthOK {
+			return "", 0
+		}
+		return "not ready", 1
 	default:
 		return "", 0
 	}
@@ -703,15 +828,17 @@ func TestPushBundleDistributesWithoutExecutingAndRedactsSecrets(t *testing.T) {
 		require.Equal(t, wantNode.hostname, res.Hostname)
 		require.Equal(t, remoteDir, res.RemoteDir)
 		require.Empty(t, res.Error)
-		require.Equal(t, "cd '/opt/deliver/demo-prod' && sudo ./install.sh", res.RunCommand)
+		require.Equal(t, "cd '/opt/deliver/demo-prod/.opsx/candidates/demoapp-1.2.0-1' && sudo OPSX_INSTANCE_DIR='/opt/deliver/demo-prod' ./install.sh", res.RunCommand)
 		require.Contains(t, res.UploadedFiles, "docker-compose.yml")
 		require.Contains(t, res.UploadedFiles, "install.sh")
 		require.Contains(t, res.UploadedFiles, "SHA256SUMS")
 
+		candidateDir := remoteDir + "/.opsx/candidates/demoapp-1.2.0-1"
 		wantNode.fs.mu.Lock()
-		require.Contains(t, wantNode.fs.files, remoteDir+"/docker-compose.yml")
-		require.Contains(t, wantNode.fs.files, remoteDir+"/install.sh")
-		require.Contains(t, wantNode.fs.files, remoteDir+"/SHA256SUMS")
+		require.Contains(t, wantNode.fs.files, candidateDir+"/docker-compose.yml")
+		require.Contains(t, wantNode.fs.files, candidateDir+"/install.sh")
+		require.Contains(t, wantNode.fs.files, candidateDir+"/SHA256SUMS")
+		require.NotContains(t, wantNode.fs.files, remoteDir+"/docker-compose.yml")
 		for _, cmd := range wantNode.fs.cmds {
 			require.NotContains(t, cmd, regPass, "registry password must never appear in SSH commands")
 			require.NotContains(t, cmd, sshPass, "SSH password must never appear in SSH commands")
@@ -724,6 +851,16 @@ func TestPushBundleDistributesWithoutExecutingAndRedactsSecrets(t *testing.T) {
 			require.NotContains(t, cmd, "sh ", "push-bundle must never run sh scripts: %s", cmd)
 		}
 		wantNode.fs.mu.Unlock()
+	}
+
+	dep, err := st.GetDeploymentByName(ctx, "demo-prod")
+	require.NoError(t, err)
+	for _, nodeID := range []string{"ssh-push-1", "ssh-push-2"} {
+		dn, gerr := st.GetDeploymentNode(ctx, dep.ID, nodeID)
+		require.NoError(t, gerr)
+		require.Equal(t, store.DeploymentNodeStatusPushed, dn.Status)
+		require.Empty(t, dn.CurrentVersion)
+		require.NotEmpty(t, dn.PendingVersion)
 	}
 
 	// 5b. Repeat identical push to ssh-push-2 -> every file is skipped by SHA-256 hash-skip.
@@ -793,4 +930,251 @@ func TestPushBundleDistributesWithoutExecutingAndRedactsSecrets(t *testing.T) {
 	}
 	require.True(t, foundSuccess, "expected success deliver.push_bundle audit entry")
 	require.True(t, foundDenied, "expected denied deliver.push_bundle audit entry")
+}
+
+func seedPushLifecyclePackage(t *testing.T, st *store.Store, version string) string {
+	t.Helper()
+	manifest := fmt.Sprintf(`apiVersion: opsx.suaniao.tech/v1alpha1
+kind: Package
+metadata: { name: demoapp, version: %q, revision: 1 }
+platforms: [linux/amd64, linux/arm64]
+scope: instance
+provides: [demoapp]
+params:
+  type: object
+  properties:
+    port: { type: integer, default: 8088 }
+runtimes:
+  compose:
+    images:
+      - ref: "demoapp:%s"
+      - ref: "demo-sidecar:%s"
+    files:
+      - template: templates/docker-compose.yml.tmpl
+        dest: docker-compose.yml
+health:
+  readiness:
+    tcp:
+      addr: "127.0.0.1:{{ .Params.port }}"
+    period: 1s
+    failures: 1
+upgrade:
+  rollback: switch
+`, version, version, version)
+	tmpls, err := json.Marshal(map[string]string{
+		"templates/docker-compose.yml.tmpl": "services:\n  demoapp:\n    image: demoapp:" + version + "\n  sidecar:\n    image: demo-sidecar:" + version + "\n",
+	})
+	require.NoError(t, err)
+	pkgID := "demoapp-" + version + "-1"
+	require.NoError(t, st.PutPackage(context.Background(), store.PackageRecord{
+		ID:        pkgID,
+		Name:      "demoapp",
+		Version:   version,
+		Revision:  1,
+		Manifest:  []byte(manifest),
+		Lock:      []byte("artifacts: {}\n"),
+		Templates: tmpls,
+		Trust:     "signed",
+		CreatedAt: time.Now(),
+	}))
+	return pkgID
+}
+
+func TestPushBundleDoesNotPromoteRunningV1(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	arts := artifact.NewService(filepath.Join(t.TempDir(), "artifacts"), st)
+	mk := testMasterKey(t)
+	v1ID := seedPushLifecyclePackage(t, st, "v1")
+	v2ID := seedPushLifecyclePackage(t, st, "v2")
+
+	const sshPass = "PushLifeSSH!2026"
+	fs := newMockPushSSHFS()
+	host, port := startDeliverMockSSH(t, "root", sshPass, fs)
+
+	h := NewRouter(st, RouterOptions{
+		CSRFEnabled: true,
+		Artifacts:   arts,
+		MasterKey:   mk,
+		Deployments: deployment.NewService(st, nil, nil, nil, nil, nil, nil),
+	})
+	sess := newSession(t, st)
+
+	wNode := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/nodes/ssh", map[string]any{
+		"id":              "ssh-push-life",
+		"hostname":        "push-life-host",
+		"group":           "prod",
+		"host":            host,
+		"port":            port,
+		"user":            "root",
+		"auth_type":       "password",
+		"credential_mode": "stored",
+		"password":        sshPass,
+		"deploy_root":     "/opt/deliver",
+	})
+	require.Equal(t, http.StatusCreated, wNode.Code, wNode.Body.String())
+
+	now := time.Now()
+	require.NoError(t, st.CreateDeployment(ctx, store.DeploymentRecord{
+		ID:        "dep-push-life",
+		Name:      "demo-prod",
+		PackageID: v1ID,
+		Runtime:   "compose",
+		Targets:   `{"nodes":["ssh-push-life"]}`,
+		Values:    `{"port":8088}`,
+		Bind:      "{}",
+		Rollout:   "{}",
+		Replicas:  1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}))
+	require.NoError(t, st.UpsertDeploymentNode(ctx, store.DeploymentNode{
+		DeploymentID:   "dep-push-life",
+		NodeID:         "ssh-push-life",
+		CurrentVersion: "v1",
+		Status:         store.DeploymentNodeStatusRunning,
+		ReleaseDir:     "/opt/deliver/demo-prod",
+		UpdatedAt:      now,
+	}))
+
+	remoteDir := "/opt/deliver/demo-prod"
+	fs.mu.Lock()
+	fs.files[remoteDir+"/docker-compose.yml"] = []byte("v1-live-compose")
+	fs.files[remoteDir+"/.opsx/active.json"] = []byte(`{"instance":"demo-prod","package_id":"` + v1ID + `","version":"v1","manifest_sha256":"v1-manifest","images":{"demoapp":"sha256:v1app","sidecar":"sha256:v1side"}}`)
+	fs.mu.Unlock()
+
+	wPush := doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/packages/push-bundle", map[string]any{
+		"package_id":     v2ID,
+		"node_ids":       []string{"ssh-push-life"},
+		"instance":       "demo-prod",
+		"arch":           "amd64",
+		"include_images": false,
+		"target_dir":     remoteDir,
+	})
+	require.Equal(t, http.StatusOK, wPush.Code, wPush.Body.String())
+
+	dn, err := st.GetDeploymentNode(ctx, "dep-push-life", "ssh-push-life")
+	require.NoError(t, err)
+	require.Equal(t, "v1", dn.CurrentVersion, "pushing v2 must not replace the running v1 current_version")
+
+	wGet := doAuthedJSON(t, h, sess, http.MethodGet, "/api/v1/deployments/dep-push-life", nil)
+	require.Equal(t, http.StatusOK, wGet.Code, wGet.Body.String())
+	var depView struct {
+		Nodes []struct {
+			CurrentVersion string `json:"current_version"`
+			PendingVersion string `json:"pending_version"`
+			Status         string `json:"status"`
+		} `json:"nodes"`
+	}
+	require.NoError(t, json.Unmarshal(wGet.Body.Bytes(), &depView))
+	require.Len(t, depView.Nodes, 1)
+	require.Equal(t, "v1", depView.Nodes[0].CurrentVersion)
+	require.Equal(t, "v2", depView.Nodes[0].PendingVersion)
+
+	readNode := func() (current, pending, status string) {
+		t.Helper()
+		w := doAuthedJSON(t, h, sess, http.MethodGet, "/api/v1/deployments/dep-push-life", nil)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		var view struct {
+			Nodes []struct {
+				CurrentVersion string `json:"current_version"`
+				PendingVersion string `json:"pending_version"`
+				Status         string `json:"status"`
+			} `json:"nodes"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &view))
+		require.Len(t, view.Nodes, 1)
+		return view.Nodes[0].CurrentVersion, view.Nodes[0].PendingVersion, view.Nodes[0].Status
+	}
+
+	assertStillV1 := func(t *testing.T) {
+		t.Helper()
+		current, pending, _ := readNode()
+		require.Equal(t, "v1", current)
+		require.Equal(t, "v2", pending)
+	}
+
+	sync := func() *httptest.ResponseRecorder {
+		return doAuthedJSON(t, h, sess, http.MethodPost, "/api/v1/deployments/dep-push-life/sync-status", map[string]any{})
+	}
+
+	t.Run("missing marker cannot promote", func(t *testing.T) {
+		fs.setLiveState(
+			"__OPSX_NO_ACTIVE__",
+			[]map[string]string{
+				{"Name": "demo-prod-demoapp-1", "Service": "demoapp", "State": "running", "Status": "Up 2 minutes"},
+				{"Name": "demo-prod-sidecar-1", "Service": "sidecar", "State": "running", "Status": "Up 2 minutes"},
+			},
+			map[string]string{"demoapp": "sha256:v1app", "sidecar": "sha256:v1side"},
+			true,
+		)
+		w := sync()
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		current, pending, status := readNode()
+		require.Equal(t, "v1", current)
+		require.Equal(t, "v2", pending)
+		require.Equal(t, store.DeploymentNodeStatusUnknown, status)
+	})
+
+	t.Run("old marker cannot promote", func(t *testing.T) {
+		fs.setLiveState(
+			`{"instance":"demo-prod","package_id":"`+v1ID+`","version":"v1","manifest_sha256":"v1-manifest","images":{"demoapp":"sha256:v1app","sidecar":"sha256:v1side"}}`,
+			[]map[string]string{
+				{"Name": "demo-prod-demoapp-1", "Service": "demoapp", "State": "running", "Status": "Up 2 minutes"},
+				{"Name": "demo-prod-sidecar-1", "Service": "sidecar", "State": "running", "Status": "Up 2 minutes"},
+			},
+			map[string]string{"demoapp": "sha256:v1app", "sidecar": "sha256:v1side"},
+			true,
+		)
+		w := sync()
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assertStillV1(t)
+	})
+
+	t.Run("image mismatch cannot promote", func(t *testing.T) {
+		fs.setLiveState(
+			`{"instance":"demo-prod","package_id":"`+v2ID+`","version":"v2","manifest_sha256":"v2-manifest","images":{"demoapp":"sha256:v2app","sidecar":"sha256:v2side"}}`,
+			[]map[string]string{
+				{"Name": "demo-prod-demoapp-1", "Service": "demoapp", "State": "running", "Status": "Up 2 minutes"},
+				{"Name": "demo-prod-sidecar-1", "Service": "sidecar", "State": "running", "Status": "Up 2 minutes"},
+			},
+			map[string]string{"demoapp": "sha256:wrong", "sidecar": "sha256:v2side"},
+			true,
+		)
+		w := sync()
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assertStillV1(t)
+	})
+
+	t.Run("single running service cannot promote", func(t *testing.T) {
+		fs.setLiveState(
+			`{"instance":"demo-prod","package_id":"`+v2ID+`","version":"v2","manifest_sha256":"v2-manifest","images":{"demoapp":"sha256:v2app","sidecar":"sha256:v2side"}}`,
+			[]map[string]string{
+				{"Name": "demo-prod-demoapp-1", "Service": "demoapp", "State": "running", "Status": "Up 2 minutes"},
+			},
+			map[string]string{"demoapp": "sha256:v2app"},
+			true,
+		)
+		w := sync()
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		assertStillV1(t)
+	})
+
+	t.Run("matching live v2 promotes and clears pending", func(t *testing.T) {
+		fs.setLiveState(
+			fmt.Sprintf(`{"instance":"demo-prod","package_id":"%s","version":"v2","manifest_sha256":"%s","images":{"demoapp":"sha256:v2app","sidecar":"sha256:v2side"}}`, v2ID, fs.pendingManifest()),
+			[]map[string]string{
+				{"Name": "demo-prod-demoapp-1", "Service": "demoapp", "State": "running", "Status": "Up 2 minutes (healthy)"},
+				{"Name": "demo-prod-sidecar-1", "Service": "sidecar", "State": "running", "Status": "Up 2 minutes (healthy)"},
+			},
+			map[string]string{"demoapp": "sha256:v2app", "sidecar": "sha256:v2side"},
+			true,
+		)
+		w := sync()
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		current, pending, status := readNode()
+		require.Equal(t, "v2", current)
+		require.Empty(t, pending)
+		require.Equal(t, store.DeploymentNodeStatusRunning, status)
+	})
 }

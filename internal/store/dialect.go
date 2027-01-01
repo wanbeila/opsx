@@ -66,6 +66,10 @@ ALTER TABLE node_facts_history ADD COLUMN rowid BIGINT GENERATED ALWAYS AS IDENT
 ALTER TABLE scrape_targets ADD COLUMN rowid BIGINT GENERATED ALWAYS AS IDENTITY;
 `
 
+const postgresMigration48 = `
+ALTER TABLE pending_deliveries ALTER COLUMN created_at TYPE BIGINT;
+`
+
 func init() {
 	sql.Register(pgDialectDriverName, pgDialectDriver{})
 }

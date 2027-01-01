@@ -418,6 +418,7 @@ export interface CatalogInstalledNode {
   package_id: string
   version: string
   previous_version?: string
+  pending_version?: string
   status: string
   params?: Record<string, unknown>
   updated_at: string
@@ -909,6 +910,7 @@ export interface DeploymentNodeView {
   node_id: string
   current_version: string
   previous_version: string
+  pending_version?: string
   status: string // pending|deploying|running|stopped|pushed|failed|rolled_back|unknown
   release_dir: string
   updated_at: string
@@ -1270,6 +1272,7 @@ export interface NodeInstalledAppView {
   app_name: string
   current_version: string
   previous_version?: string
+  pending_version?: string
   runtime: string
   status: string
   release_dir?: string

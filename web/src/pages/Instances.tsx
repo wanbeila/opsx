@@ -143,6 +143,10 @@ function uniqueVersions(dep: DeploymentView): string[] {
   return Array.from(new Set((dep.nodes ?? []).map((n) => n.current_version).filter(Boolean)))
 }
 
+function uniquePendingVersions(dep: DeploymentView): string[] {
+  return Array.from(new Set((dep.nodes ?? []).map((n) => n.pending_version).filter((v): v is string => Boolean(v))))
+}
+
 function canRollback(dep: DeploymentView): boolean {
   return (dep.nodes ?? []).some((n) => Boolean(n.previous_version))
 }
@@ -1354,17 +1358,28 @@ export default function Instances() {
       width: 130,
       render: (_: unknown, d) => {
         const vs = uniqueVersions(d)
-        if (vs.length === 0) return <span style={{ color: '#9ca3af' }}>-</span>
-        if (vs.length === 1)
-          return (
+        const pending = uniquePendingVersions(d)
+        const current =
+          vs.length === 0 ? (
+            <span style={{ color: '#9ca3af' }}>-</span>
+          ) : vs.length === 1 ? (
             <Typography.Text code style={{ fontSize: 12 }}>
               {vs[0]}
             </Typography.Text>
+          ) : (
+            <Tooltip title={vs.join('、')}>
+              <Tag color="purple">{vs.length} 个版本</Tag>
+            </Tooltip>
           )
         return (
-          <Tooltip title={vs.join('、')}>
-            <Tag color="purple">{vs.length} 个版本</Tag>
-          </Tooltip>
+          <Space size={4} wrap>
+            {current}
+            {pending.length > 0 && (
+              <Tag color="gold" style={{ margin: 0 }}>
+                待装 {pending.join('、')}
+              </Tag>
+            )}
+          </Space>
         )
       },
     },
@@ -1541,14 +1556,22 @@ export default function Instances() {
     {
       title: '当前版本',
       dataIndex: 'current_version',
-      render: (v: string) =>
-        v ? (
-          <Typography.Text code style={{ fontSize: 12 }}>
-            {v}
-          </Typography.Text>
-        ) : (
-          '-'
-        ),
+      render: (v: string, row: DeploymentView['nodes'][number]) => (
+        <Space size={4} wrap>
+          {v ? (
+            <Typography.Text code style={{ fontSize: 12 }}>
+              {v}
+            </Typography.Text>
+          ) : (
+            '-'
+          )}
+          {row.pending_version ? (
+            <Tag color="gold" style={{ margin: 0 }}>
+              待装 {row.pending_version}
+            </Tag>
+          ) : null}
+        </Space>
+      ),
     },
     {
       title: '上一版本',

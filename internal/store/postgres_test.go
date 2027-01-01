@@ -155,6 +155,35 @@ func TestPostgresRoundTrip(t *testing.T) {
 	_, err = s.db.ExecContext(ctx, `INSERT INTO instance_backups (id,schedule_id,path,sha256,created_at,kind)
 		VALUES (?, 'round-trip', 'sample', 'abc', ?, 'unknown')`, uuid.NewString(), ms)
 	require.Error(t, err)
+
+	depID := uuid.NewString()
+	nodeID := "pg-pending-" + uuid.NewString()
+	require.NoError(t, s.CreateDeployment(ctx, DeploymentRecord{
+		ID: depID, Name: "pending-" + uuid.NewString(), PackageID: pkg.ID, Runtime: "compose",
+		Targets: `{"nodes":["` + nodeID + `"]}`, Values: "{}", Bind: "{}", Rollout: "{}",
+		Replicas: 1, CreatedAt: now, UpdatedAt: now,
+	}))
+	t.Cleanup(func() { _ = s.DeleteDeployment(ctx, depID) })
+	require.NoError(t, s.UpsertDeploymentNode(ctx, DeploymentNode{
+		DeploymentID: depID, NodeID: nodeID, CurrentVersion: "v1", Status: DeploymentNodeStatusRunning,
+		ReleaseDir: "/opt/apps/pending", UpdatedAt: now,
+	}))
+	require.NoError(t, s.UpsertPendingDelivery(ctx, PendingDelivery{
+		DeploymentID: depID, NodeID: nodeID, PackageID: pkg.ID, Version: "v2",
+		ManifestSHA256: "abc123", ParamsRef: `{"port":8080}`, CandidateDir: "/opt/apps/pending/.opsx/candidates/pkg",
+		CreatedAt: now,
+	}))
+	pending, err := s.GetPendingDelivery(ctx, depID, nodeID)
+	require.NoError(t, err)
+	require.Equal(t, "v2", pending.Version)
+	require.Equal(t, "abc123", pending.ManifestSHA256)
+	dn, err := s.GetDeploymentNode(ctx, depID, nodeID)
+	require.NoError(t, err)
+	require.Equal(t, "v1", dn.CurrentVersion)
+	require.Equal(t, "v2", dn.PendingVersion)
+	require.NoError(t, s.DeletePendingDelivery(ctx, depID, nodeID))
+	_, err = s.GetPendingDelivery(ctx, depID, nodeID)
+	require.ErrorIs(t, err, ErrNotFound)
 }
 
 func testPostgresAgent(t *testing.T, s *Store) {

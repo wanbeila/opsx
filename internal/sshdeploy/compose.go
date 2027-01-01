@@ -75,6 +75,19 @@ type ContainerStatus struct {
 	Ports   string `json:"ports"`
 }
 
+// ActiveRelease is the verified running release recorded in
+// {instanceDir}/.opsx/active.json after an offline install or upgrade.
+type ActiveRelease struct {
+	Instance       string            `json:"instance"`
+	PackageID      string            `json:"package_id"`
+	Version        string            `json:"version"`
+	ManifestSHA256 string            `json:"manifest_sha256"`
+	Images         map[string]string `json:"images"`
+}
+
+// ErrActiveReleaseMissing is returned when the instance has no active.json.
+var ErrActiveReleaseMissing = errors.New("sshdeploy: active release marker is missing")
+
 var composeProjectRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
 var composeFileNames = map[string]bool{
@@ -769,6 +782,56 @@ func validateRemovableInstanceDir(dir string) error {
 		return fmt.Errorf("sshdeploy: refusing destructive action on top-level directory %q", dir)
 	}
 	return nil
+}
+
+// ReadActiveRelease reads the verified running release marker written by the
+// offline delivery scripts. A missing marker is reported as
+// ErrActiveReleaseMissing so callers can keep old packages as 待核实.
+func (c *Client) ReadActiveRelease(ctx context.Context, instanceDir string) (ActiveRelease, error) {
+	if c == nil || c.ssh == nil {
+		return ActiveRelease{}, errors.New("sshdeploy: client is not connected")
+	}
+	if err := validateRemotePath(instanceDir); err != nil {
+		return ActiveRelease{}, err
+	}
+	marker := path.Join(instanceDir, ".opsx", "active.json")
+	cmd := fmt.Sprintf("if [ -f %s ]; then cat %s; else echo '__OPSX_NO_ACTIVE__'; fi", shellQuote(marker), shellQuote(marker))
+	out, err := c.RunPriv(ctx, cmd)
+	if err != nil {
+		return ActiveRelease{}, fmt.Errorf("sshdeploy: read active release %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
+	}
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" || trimmed == "__OPSX_NO_ACTIVE__" {
+		return ActiveRelease{}, ErrActiveReleaseMissing
+	}
+	var active ActiveRelease
+	if err := json.Unmarshal([]byte(trimmed), &active); err != nil {
+		return ActiveRelease{}, fmt.Errorf("sshdeploy: parse active release %s: %w", instanceDir, err)
+	}
+	if active.Images == nil {
+		active.Images = map[string]string{}
+	}
+	return active, nil
+}
+
+// ContainerImageID returns the image ID currently used by a container.
+func (c *Client) ContainerImageID(ctx context.Context, containerName string) (string, error) {
+	if c == nil || c.ssh == nil {
+		return "", errors.New("sshdeploy: client is not connected")
+	}
+	name := strings.TrimSpace(containerName)
+	if name == "" {
+		return "", errors.New("sshdeploy: container name is required")
+	}
+	out, err := c.RunPriv(ctx, "docker inspect --format '{{.Image}}' "+shellQuote(name))
+	if err != nil {
+		return "", fmt.Errorf("sshdeploy: inspect container %s: %w (%s)", name, err, strings.TrimSpace(out))
+	}
+	id := strings.TrimSpace(out)
+	if id == "" {
+		return "", fmt.Errorf("sshdeploy: inspect container %s: empty image id", name)
+	}
+	return id, nil
 }
 
 // ComposeStatus inspects container status under instanceDir via

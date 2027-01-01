@@ -48,6 +48,7 @@ type NodeInstalledApp struct {
 	AppName         string
 	CurrentVersion  string
 	PreviousVersion string
+	PendingVersion  string
 	Runtime         string
 	Status          string
 	ReleaseDir      string
@@ -90,7 +91,21 @@ type DeploymentNode struct {
 	LifecycleTaskID    string
 	LifecycleAction    string
 	LifecycleStatus    string
+	PendingVersion     string
 	UpdatedAt          time.Time
+}
+
+// PendingDelivery is a pushed candidate that has not been verified as the
+// running release on one deployment node.
+type PendingDelivery struct {
+	DeploymentID   string
+	NodeID         string
+	PackageID      string
+	Version        string
+	ManifestSHA256 string
+	ParamsRef      string
+	CandidateDir   string
+	CreatedAt      time.Time
 }
 
 // deploymentColumns is the canonical column list used by deployment
@@ -104,8 +119,9 @@ const deploymentNodeColumns = `deployment_id, node_id, current_version, previous
 // deploymentNodeSelect joins read-only task progress for scanDeploymentNode.
 const deploymentNodeSelect = `SELECT dn.deployment_id, dn.node_id, dn.current_version, dn.previous_version,
 	dn.status, dn.release_dir, dn.previous_release_dir, dn.updated_at, dn.lifecycle_task_id,
-	COALESCE(t.lifecycle_action, ''), COALESCE(t.status, '')
-	FROM deployment_nodes dn LEFT JOIN tasks t ON t.id = dn.lifecycle_task_id`
+	COALESCE(t.lifecycle_action, ''), COALESCE(t.status, ''), COALESCE(pd.version, '')
+	FROM deployment_nodes dn LEFT JOIN tasks t ON t.id = dn.lifecycle_task_id
+	LEFT JOIN pending_deliveries pd ON pd.deployment_id = dn.deployment_id AND pd.node_id = dn.node_id`
 
 // CreateDeployment inserts a new deployment after checking name
 // uniqueness inside the same transaction: if another deployment already
@@ -224,6 +240,9 @@ func deleteDeployment(ctx context.Context, tx *sql.Tx, id string) error {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM deployment_nodes WHERE deployment_id = ?`, id); err != nil {
+		return fmt.Errorf("store: delete deployment %q: %w", id, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM pending_deliveries WHERE deployment_id = ?`, id); err != nil {
 		return fmt.Errorf("store: delete deployment %q: %w", id, err)
 	}
 	for _, table := range []string{"expected_files", "drift_records", "file_patches", "scrape_targets"} {
@@ -451,11 +470,12 @@ func (s *Store) ListDeploymentNodesByStatus(ctx context.Context, status string) 
 func (s *Store) ListNodeInstalledApps(ctx context.Context, nodeID string) ([]NodeInstalledApp, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT dn.deployment_id, d.name, d.package_id, COALESCE(p.name, d.name),
-		       dn.current_version, dn.previous_version, d.runtime, dn.status,
+		       dn.current_version, dn.previous_version, COALESCE(pd.version, ''), d.runtime, dn.status,
 		       dn.release_dir, d."values", dn.updated_at
 		  FROM deployment_nodes dn
 		  JOIN deployments d ON d.id = dn.deployment_id
 		  LEFT JOIN packages p ON p.id = d.package_id
+		  LEFT JOIN pending_deliveries pd ON pd.deployment_id = dn.deployment_id AND pd.node_id = dn.node_id
 		 WHERE dn.node_id = ?
 		 ORDER BY dn.updated_at DESC, d.name`, nodeID)
 	if err != nil {
@@ -468,7 +488,7 @@ func (s *Store) ListNodeInstalledApps(ctx context.Context, nodeID string) ([]Nod
 		var updatedAt int64
 		if err := rows.Scan(
 			&item.DeploymentID, &item.Instance, &item.PackageID, &item.AppName,
-			&item.CurrentVersion, &item.PreviousVersion, &item.Runtime, &item.Status,
+			&item.CurrentVersion, &item.PreviousVersion, &item.PendingVersion, &item.Runtime, &item.Status,
 			&item.ReleaseDir, &item.Values, &updatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("store: scan node installed app: %w", err)
@@ -492,12 +512,13 @@ func (s *Store) ListAllInstalledApps(ctx context.Context) ([]struct {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT dn.node_id, COALESCE(n.hostname, dn.node_id),
 		       dn.deployment_id, d.name, d.package_id, COALESCE(p.name, d.name),
-		       dn.current_version, dn.previous_version, d.runtime, dn.status,
+		       dn.current_version, dn.previous_version, COALESCE(pd.version, ''), d.runtime, dn.status,
 		       dn.release_dir, d."values", dn.updated_at
 		  FROM deployment_nodes dn
 		  JOIN deployments d ON d.id = dn.deployment_id
 		  LEFT JOIN packages p ON p.id = d.package_id
 		  LEFT JOIN nodes n ON n.id = dn.node_id
+		  LEFT JOIN pending_deliveries pd ON pd.deployment_id = dn.deployment_id AND pd.node_id = dn.node_id
 		 ORDER BY dn.updated_at DESC, dn.node_id`)
 	if err != nil {
 		return nil, fmt.Errorf("store: list all installed apps: %w", err)
@@ -518,7 +539,7 @@ func (s *Store) ListAllInstalledApps(ctx context.Context) ([]struct {
 		if err := rows.Scan(
 			&row.NodeID, &row.Hostname,
 			&row.DeploymentID, &row.Instance, &row.PackageID, &row.AppName,
-			&row.CurrentVersion, &row.PreviousVersion, &row.Runtime, &row.Status,
+			&row.CurrentVersion, &row.PreviousVersion, &row.PendingVersion, &row.Runtime, &row.Status,
 			&row.ReleaseDir, &row.Values, &updatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("store: scan installed app: %w", err)
@@ -535,9 +556,67 @@ func (s *Store) ListAllInstalledApps(ctx context.Context) ([]struct {
 // DeleteDeploymentNode removes a single node's rollout state from a deployment.
 func (s *Store) DeleteDeploymentNode(ctx context.Context, deploymentID, nodeID string) error {
 	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM pending_deliveries WHERE deployment_id = ? AND node_id = ?`,
+		deploymentID, nodeID); err != nil {
+		return fmt.Errorf("store: delete pending delivery %q/%q: %w", deploymentID, nodeID, err)
+	}
+	if _, err := s.db.ExecContext(ctx,
 		`DELETE FROM deployment_nodes WHERE deployment_id = ? AND node_id = ?`,
 		deploymentID, nodeID); err != nil {
 		return fmt.Errorf("store: delete deployment node %q/%q: %w", deploymentID, nodeID, err)
+	}
+	return nil
+}
+
+// UpsertPendingDelivery stores or replaces the candidate record for one
+// deployment node.
+func (s *Store) UpsertPendingDelivery(ctx context.Context, p PendingDelivery) error {
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = time.Now()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO pending_deliveries (
+			deployment_id, node_id, package_id, version, manifest_sha256, params_ref, candidate_dir, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(deployment_id, node_id) DO UPDATE SET
+			package_id = excluded.package_id,
+			version = excluded.version,
+			manifest_sha256 = excluded.manifest_sha256,
+			params_ref = excluded.params_ref,
+			candidate_dir = excluded.candidate_dir,
+			created_at = excluded.created_at`,
+		p.DeploymentID, p.NodeID, p.PackageID, p.Version, p.ManifestSHA256, p.ParamsRef, p.CandidateDir, p.CreatedAt.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("store: upsert pending delivery %q/%q: %w", p.DeploymentID, p.NodeID, err)
+	}
+	return nil
+}
+
+// GetPendingDelivery returns the candidate record for one deployment node.
+func (s *Store) GetPendingDelivery(ctx context.Context, deploymentID, nodeID string) (PendingDelivery, error) {
+	var p PendingDelivery
+	var createdAt int64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT deployment_id, node_id, package_id, version, manifest_sha256, params_ref, candidate_dir, created_at
+		  FROM pending_deliveries WHERE deployment_id = ? AND node_id = ?`,
+		deploymentID, nodeID).Scan(
+		&p.DeploymentID, &p.NodeID, &p.PackageID, &p.Version, &p.ManifestSHA256, &p.ParamsRef, &p.CandidateDir, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PendingDelivery{}, ErrNotFound
+	}
+	if err != nil {
+		return PendingDelivery{}, fmt.Errorf("store: get pending delivery %q/%q: %w", deploymentID, nodeID, err)
+	}
+	p.CreatedAt = time.UnixMilli(createdAt)
+	return p, nil
+}
+
+// DeletePendingDelivery removes the candidate record for one deployment node.
+func (s *Store) DeletePendingDelivery(ctx context.Context, deploymentID, nodeID string) error {
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM pending_deliveries WHERE deployment_id = ? AND node_id = ?`,
+		deploymentID, nodeID); err != nil {
+		return fmt.Errorf("store: delete pending delivery %q/%q: %w", deploymentID, nodeID, err)
 	}
 	return nil
 }
@@ -581,7 +660,7 @@ func scanDeployment(row interface{ Scan(dest ...any) error }) (DeploymentRecord,
 func scanDeploymentNode(row interface{ Scan(dest ...any) error }) (DeploymentNode, error) {
 	var n DeploymentNode
 	var updatedAt int64
-	err := row.Scan(&n.DeploymentID, &n.NodeID, &n.CurrentVersion, &n.PreviousVersion, &n.Status, &n.ReleaseDir, &n.PreviousReleaseDir, &updatedAt, &n.LifecycleTaskID, &n.LifecycleAction, &n.LifecycleStatus)
+	err := row.Scan(&n.DeploymentID, &n.NodeID, &n.CurrentVersion, &n.PreviousVersion, &n.Status, &n.ReleaseDir, &n.PreviousReleaseDir, &updatedAt, &n.LifecycleTaskID, &n.LifecycleAction, &n.LifecycleStatus, &n.PendingVersion)
 	if err != nil {
 		return DeploymentNode{}, err
 	}

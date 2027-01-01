@@ -822,7 +822,8 @@ opsx store status`
                                       <div style={{ fontSize: 12 }}>
                                         {group.installedNodes.map((n) => (
                                           <div key={`${n.node_id}-${n.instance}`}>
-                                            {n.hostname || n.node_id.slice(0, 8)} · {n.instance} · v{n.version || '-'}（
+                                            {n.hostname || n.node_id.slice(0, 8)} · {n.instance} · v{n.version || '-'}
+                                            {n.pending_version ? ` · 待装 v${n.pending_version}` : ''}（
                                             {INSTALLED_STATUS_LABELS[n.status] ?? n.status}）
                                           </div>
                                         ))}
@@ -841,6 +842,12 @@ opsx store status`
                                       <span>已装 {uniqueInstalledHosts} 台</span>
                                     </button>
                                   </Tooltip>
+                                  {Array.from(new Set(group.installedNodes.map((n) => n.version).filter(Boolean))).map((version) => (
+                                    <Tag key={`current-${version}`} color="blue">v{version}</Tag>
+                                  ))}
+                                  {Array.from(new Set(group.installedNodes.map((n) => n.pending_version).filter((v): v is string => Boolean(v)))).map((version) => (
+                                    <Tag key={`pending-${version}`} color="gold">待装 v{version}</Tag>
+                                  ))}
                                   {group.installedNodes.some((n) => n.status === 'unknown') ? (
                                     <Tag color="warning">{INSTALLED_STATUS_LABELS.unknown}</Tag>
                                   ) : null}

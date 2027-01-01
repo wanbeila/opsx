@@ -529,6 +529,11 @@ function OverviewTab({
                     <Tag color="blue" style={{ margin: 0 }}>
                       v{r.current_version || '-'}
                     </Tag>
+                    {r.pending_version && (
+                      <Tag color="gold" style={{ margin: 0 }}>
+                        待装 v{r.pending_version}
+                      </Tag>
+                    )}
                     {r.previous_version && (
                       <Typography.Text type="secondary" style={{ fontSize: 11 }}>
                         ← v{r.previous_version}

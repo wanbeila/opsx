@@ -91,6 +91,8 @@ type sshDeployClient interface {
 	Probe(ctx context.Context, items []pkgformat.PreflightItem) ([]sshdeploy.PreflightResult, error)
 	DeployCompose(ctx context.Context, in sshdeploy.DeployInput) error
 	ComposeStatus(ctx context.Context, instanceDir string) ([]sshdeploy.ContainerStatus, error)
+	ReadActiveRelease(ctx context.Context, instanceDir string) (sshdeploy.ActiveRelease, error)
+	ContainerImageID(ctx context.Context, containerName string) (string, error)
 	ComposeLogs(ctx context.Context, instanceDir string, tail int) (string, error)
 	ComposeAction(ctx context.Context, instanceDir, action string, removeVolumes bool) (string, error)
 	RollbackCompose(ctx context.Context, instanceDir string) (string, error)

@@ -191,6 +191,36 @@ test('升级回滚 unknown 在商店、节点详情和实例页显示待核实',
   await expect(page.getByText('待核实').first()).toBeVisible()
 })
 
+test('推送后商店、节点详情和实例页同时显示当前版本和待装版本', async ({ page }) => {
+  const pendingNode = { node_id: 'agent', status: 'running', current_version: 'v1', pending_version: 'v2', previous_version: '' }
+  await page.route('**/api/v1/deployments', route => route.fulfill({ json: {
+    deployments: [{ ...deployment, nodes: [pendingNode] }],
+  } }))
+  await page.route(detailURL, route => route.fulfill({ json: { ...deployment, nodes: [pendingNode] } }))
+  await page.route('**/api/v1/nodes/agent/installed-apps', route => route.fulfill({ json: {
+    apps: [{ deployment_id: 'one', instance: deployment.name, status: 'running', current_version: 'v1', pending_version: 'v2' }],
+  } }))
+  await page.route('**/api/v1/catalog**', route => route.fulfill({ json: {
+    catalog: [{
+      package_id: 'app', name: 'demo-one', version: 'v1', runtimes: ['compose'], recommended: 'compose',
+      installed_nodes: [{ node_id: 'agent', hostname: 'edge', instance: deployment.name, package_id: 'app', version: 'v1', pending_version: 'v2', status: 'running', updated_at: new Date().toISOString() }],
+    }],
+  } }))
+
+  await page.goto(`${server.baseURL}/instances`)
+  await expect(page.getByText('v1').first()).toBeVisible()
+  await expect(page.getByText(/待装.*v2|v2.*待装/).first()).toBeVisible()
+
+  await page.goto(`${server.baseURL}/nodes/agent`)
+  await expect(page.getByText(/v1/).first()).toBeVisible()
+  await expect(page.getByText(/待装.*v2|v2.*待装/).first()).toBeVisible()
+
+  await page.goto(`${server.baseURL}/catalog`)
+  await page.getByRole('button', { name: '已装 1 台' }).hover()
+  await expect(page.getByText(/v1/).first()).toBeVisible()
+  await expect(page.getByText(/待装.*v2|v2.*待装/).first()).toBeVisible()
+})
+
 test('部分节点回滚失败不显示全部成功', async ({ page }) => {
   await page.route('**/api/v1/deployments', route => route.fulfill({ json: {
     deployments: [{

@@ -2096,7 +2096,7 @@ const openAPISpec = `{
       "post": {
         "tags": ["deployments"],
         "summary": "探测并同步 SSH 部署实例运行状态",
-        "description": "通过 SSH 实时探测部署实例的 Docker Compose 容器状态，并同步更新节点台账状态（如将已推送包 pushed 更新为 running 或 stopped）。",
+        "description": "通过 SSH 核对目标实例、.opsx/active.json 版本标识、实际镜像和就绪结果后同步台账。单个容器 running 不足以晋升版本。无法识别的旧包保持 unknown（待核实）。候选版本仅在核对通过后写入 current_version 并清空 pending_version。",
         "operationId": "syncDeploymentStatus",
         "security": [
           { "sessionCookie": [], "csrfToken": [] }
@@ -3947,6 +3947,7 @@ const openAPISpec = `{
       "get": {
         "tags": ["nodes"],
         "summary": "查询节点已安装或已推送的应用实例及版本清单",
+        "description": "返回 current_version 与 pending_version。仅推包后当前版本保持不变，待装版本单独列出。",
         "operationId": "listNodeInstalledApps",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
@@ -5578,6 +5579,7 @@ const openAPISpec = `{
           "node_id": { "type": "string" },
           "current_version": { "type": "string", "description": "节点当前运行的包版本；未部署时为空" },
           "previous_version": { "type": "string", "description": "上一版本（回滚目标）；无则为空" },
+          "pending_version": { "type": "string", "description": "已推送但尚未核实生效的待装版本；无则为空" },
           "status": {
             "type": "string",
             "enum": ["pending", "deploying", "running", "stopped", "pushed", "failed", "rolled_back", "unknown"]

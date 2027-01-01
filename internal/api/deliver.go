@@ -34,6 +34,7 @@ import (
 	"unicode"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
 	"github.com/suaniao-tech/opsx/internal/artifact"
 	"github.com/suaniao-tech/opsx/internal/audit"
@@ -544,7 +545,7 @@ func pushBundleHandler(
 				res.SkippedFiles = pushRes.SkippedFiles
 			}
 			res.RunCommand = pushRes.RunCommand
-			recordInstalledApp(r.Context(), st, instance, dp, plan.node.ID, "compose", pushRes.RemoteDir, store.DeploymentNodeStatusPushed, staged.opts.Params)
+			recordPushedCandidate(r.Context(), st, instance, dp, plan.node.ID, pushRes.RemoteDir, pushRes.CandidateDir, staged.summary, staged.opts.Params)
 			succeeded++
 			results = append(results, res)
 		}
@@ -567,6 +568,116 @@ func pushBundleHandler(
 		}, allSecrets...)
 
 		writeJSON(w, http.StatusOK, map[string]any{"results": results})
+	}
+}
+
+// recordPushedCandidate records a push-only candidate without promoting it to
+// the running release. The live current_version stays unchanged; pending_version
+// names the bundle waiting to be installed and verified.
+func recordPushedCandidate(ctx context.Context, st *store.Store, instance string, dp *deployPackage, nodeID, releaseDir, candidateDir string, summary deliver.BundleSummary, params map[string]any) {
+	if st == nil || dp == nil || dp.pkg == nil || instance == "" || nodeID == "" {
+		return
+	}
+	now := time.Now()
+	valuesJSON := "{}"
+	if safeParams := sanitizeParamsForStorage(dp.pkg, params); len(safeParams) > 0 {
+		if vb, merr := json.Marshal(safeParams); merr == nil {
+			valuesJSON = string(vb)
+		}
+	}
+	dep, err := st.GetDeploymentByName(ctx, instance)
+	created := false
+	if errors.Is(err, store.ErrNotFound) {
+		targetsJSON, _ := json.Marshal(map[string]any{"nodes": []string{nodeID}})
+		u, uerr := uuid.NewV7()
+		if uerr != nil {
+			return
+		}
+		dep = store.DeploymentRecord{
+			ID:        u.String(),
+			Name:      instance,
+			PackageID: dp.rec.ID,
+			Runtime:   "compose",
+			Targets:   string(targetsJSON),
+			Values:    valuesJSON,
+			Bind:      "{}",
+			Rollout:   "{}",
+			Replicas:  1,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		if cerr := st.CreateDeployment(ctx, dep); cerr != nil {
+			if errors.Is(cerr, store.ErrDeploymentExists) {
+				if existing, gerr := st.GetDeploymentByName(ctx, instance); gerr == nil {
+					dep = existing
+				} else {
+					return
+				}
+			} else {
+				slog.Warn("api: record pushed candidate deployment", "instance", instance, "error", cerr)
+				return
+			}
+		} else {
+			created = true
+		}
+	} else if err != nil {
+		slog.Warn("api: lookup deployment for pushed candidate", "instance", instance, "error", err)
+		return
+	} else {
+		var tObj struct {
+			Group string   `json:"group,omitempty"`
+			Nodes []string `json:"nodes,omitempty"`
+		}
+		_ = json.Unmarshal([]byte(dep.Targets), &tObj)
+		seen := false
+		for _, id := range tObj.Nodes {
+			if id == nodeID {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			tObj.Nodes = append(tObj.Nodes, nodeID)
+			if tb, merr := json.Marshal(tObj); merr == nil {
+				_ = st.UpdateDeploymentTargets(ctx, dep.ID, string(tb))
+			}
+		}
+	}
+
+	node := store.DeploymentNode{
+		DeploymentID: dep.ID,
+		NodeID:       nodeID,
+		Status:       store.DeploymentNodeStatusPushed,
+		ReleaseDir:   releaseDir,
+		UpdatedAt:    now,
+	}
+	if existing, gerr := st.GetDeploymentNode(ctx, dep.ID, nodeID); gerr == nil {
+		node = existing
+		node.UpdatedAt = now
+		if strings.TrimSpace(node.ReleaseDir) == "" {
+			node.ReleaseDir = releaseDir
+		}
+		if strings.TrimSpace(node.CurrentVersion) == "" {
+			node.Status = store.DeploymentNodeStatusPushed
+		}
+	} else if created {
+		node.Status = store.DeploymentNodeStatusPushed
+	}
+	if err := st.UpsertDeploymentNode(ctx, node); err != nil {
+		slog.Warn("api: upsert pushed candidate node", "deployment_id", dep.ID, "node_id", nodeID, "error", err)
+		return
+	}
+	if err := st.UpsertPendingDelivery(ctx, store.PendingDelivery{
+		DeploymentID:   dep.ID,
+		NodeID:         nodeID,
+		PackageID:      dp.rec.ID,
+		Version:        dp.pkg.Metadata.Version,
+		ManifestSHA256: deliver.ManifestSHA256(summary),
+		ParamsRef:      valuesJSON,
+		CandidateDir:   candidateDir,
+		CreatedAt:      now,
+	}); err != nil {
+		slog.Warn("api: save pending delivery", "deployment_id", dep.ID, "node_id", nodeID, "error", err)
 	}
 }
 

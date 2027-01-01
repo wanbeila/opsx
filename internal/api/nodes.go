@@ -220,6 +220,7 @@ type nodeInstalledAppView struct {
 	AppName         string         `json:"app_name"`
 	CurrentVersion  string         `json:"current_version"`
 	PreviousVersion string         `json:"previous_version,omitempty"`
+	PendingVersion  string         `json:"pending_version,omitempty"`
 	Runtime         string         `json:"runtime"`
 	Status          string         `json:"status"`
 	ReleaseDir      string         `json:"release_dir,omitempty"`
@@ -246,6 +247,7 @@ func nodeInstalledAppsHandler(st *store.Store) http.HandlerFunc {
 				AppName:         a.AppName,
 				CurrentVersion:  a.CurrentVersion,
 				PreviousVersion: a.PreviousVersion,
+				PendingVersion:  a.PendingVersion,
 				Runtime:         a.Runtime,
 				Status:          a.Status,
 				ReleaseDir:      a.ReleaseDir,

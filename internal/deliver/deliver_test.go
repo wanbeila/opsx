@@ -384,12 +384,14 @@ type recordedExec struct {
 }
 
 type mockRemoteFS struct {
-	mu      sync.Mutex
-	files   map[string][]byte
-	modes   map[string]string
-	parts   map[string][]byte
-	calls   []recordedExec
-	uploads map[string]int
+	mu               sync.Mutex
+	files            map[string][]byte
+	modes            map[string]string
+	parts            map[string][]byte
+	calls            []recordedExec
+	uploads          map[string]int
+	failAfterUploads int
+	finalizedUploads int
 }
 
 func newMockRemoteFS() *mockRemoteFS {
@@ -439,6 +441,10 @@ func (m *mockRemoteFS) handle(cmd string, stdin []byte) (string, uint32) {
 				m.files[destPath] = data
 				m.modes[destPath] = mode
 				delete(m.parts, partPath)
+				m.finalizedUploads++
+				if m.failAfterUploads > 0 && m.finalizedUploads >= m.failAfterUploads {
+					return "simulated transfer interrupt", 1
+				}
 			}
 		}
 		return "", 0
@@ -446,6 +452,57 @@ func (m *mockRemoteFS) handle(cmd string, stdin []byte) (string, uint32) {
 	case strings.HasPrefix(cmd, "rm -f "):
 		p := extractQuotedAfter(cmd, "rm -f ")
 		delete(m.parts, p)
+		delete(m.files, p)
+		return "", 0
+
+	case strings.Contains(cmd, "rm -rf ") && strings.Contains(cmd, " mv "):
+		rmPath := extractQuotedAfter(cmd, "rm -rf ")
+		mvIdx := strings.Index(cmd, " mv ")
+		rest := strings.TrimSpace(cmd[mvIdx+len(" mv "):])
+		src, after := consumeSingleQuoted(rest)
+		dst, _ := consumeSingleQuoted(strings.TrimSpace(after))
+		for p := range m.files {
+			if p == rmPath || strings.HasPrefix(p, rmPath+"/") {
+				delete(m.files, p)
+				delete(m.modes, p)
+			}
+		}
+		moved := map[string][]byte{}
+		movedModes := map[string]string{}
+		for p, data := range m.files {
+			if p == src || strings.HasPrefix(p, src+"/") {
+				np := dst + strings.TrimPrefix(p, src)
+				moved[np] = data
+				movedModes[np] = m.modes[p]
+				delete(m.files, p)
+				delete(m.modes, p)
+			}
+		}
+		for p, data := range moved {
+			m.files[p] = data
+			m.modes[p] = movedModes[p]
+		}
+		return "", 0
+
+	case strings.Contains(cmd, "cp -p "):
+		src := extractQuotedAfter(cmd, "cp -p ")
+		rest := cmd[strings.Index(cmd, "cp -p ")+len("cp -p "):]
+		_, after := consumeSingleQuoted(strings.TrimSpace(rest))
+		dst, _ := consumeSingleQuoted(strings.TrimSpace(after))
+		if data, ok := m.files[src]; ok {
+			m.files[dst] = append([]byte(nil), data...)
+		}
+		return "", 0
+
+	case strings.HasPrefix(cmd, "mkdir -p "):
+		return "", 0
+
+	case strings.Contains(cmd, "sha256sum") && strings.Contains(cmd, "if [ -f "):
+		target := extractQuotedAfter(cmd, "if [ -f ")
+		if data, ok := m.files[target]; ok {
+			h := sha256.Sum256(data)
+			return hex.EncodeToString(h[:]) + "  " + target + "\n", 0
+		}
 		return "", 0
 
 	default:
@@ -592,9 +649,11 @@ func TestPushBundleToHostNeverExecutesInstallScript(t *testing.T) {
 		},
 	}
 
-	// Pre-seed remote host with the matching offline redis image tarball so hash-skip triggers.
+	// Pre-seed the published candidate with the matching offline redis image
+	// tarball so hash-skip triggers without touching the live instance dir.
 	fs := newMockRemoteFS()
-	fs.files[remoteDir+"/images/redis-7.2.5-amd64.tar"] = offlineRedisTar
+	candidateDir := remoteDir + "/.opsx/candidates/redis-app-7.2.5-1"
+	fs.files[candidateDir+"/images/redis-7.2.5-amd64.tar"] = offlineRedisTar
 
 	host, port := startMockSSH(t, "root", "sshpass", fs)
 	client, _, err := sshdeploy.Dial(context.Background(), sshdeploy.ConnParams{
@@ -635,7 +694,8 @@ func TestPushBundleToHostNeverExecutesInstallScript(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, remoteDir, res.RemoteDir)
-	require.Equal(t, "cd '/opt/deliver/cache-prod' && sudo ./install.sh", res.RunCommand)
+	require.Equal(t, candidateDir, res.CandidateDir)
+	require.Equal(t, "cd '/opt/deliver/cache-prod/.opsx/candidates/redis-app-7.2.5-1' && sudo OPSX_INSTANCE_DIR='/opt/deliver/cache-prod' ./install.sh", res.RunCommand)
 
 	// Matching remote image must be skipped without re-uploading.
 	require.Contains(t, res.SkippedFiles, "images/redis-7.2.5-amd64.tar")
@@ -658,7 +718,7 @@ func TestPushBundleToHostNeverExecutesInstallScript(t *testing.T) {
 
 	// Verify executable modes on uploaded scripts.
 	for _, script := range []string{"install.sh", "upgrade.sh", "rollback.sh", "status.sh"} {
-		require.Equal(t, "0755", fs.modes[remoteDir+"/"+script], "%s must be uploaded with 0755", script)
+		require.Equal(t, "0755", fs.modes[candidateDir+"/"+script], "%s must be uploaded with 0755", script)
 	}
 
 	// Verify ZERO commands invoked install.sh, upgrade.sh, rollback.sh, status.sh, or docker.
@@ -719,6 +779,70 @@ func TestPushBundleToHostRejectsUnsafeRemoteDir(t *testing.T) {
 		require.Error(t, err, "remoteDir %q must be rejected", bad)
 	}
 	require.Empty(t, fs.calls, "invalid remoteDir must not send any SSH command")
+}
+
+func snapshotRemotePrefix(fs *mockRemoteFS, prefix string) map[string]string {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	out := make(map[string]string)
+	for p, data := range fs.files {
+		if p == prefix || strings.HasPrefix(p, prefix+"/") {
+			if strings.Contains(p, "/.opsx/incoming/") || strings.Contains(p, "/.opsx/candidates/") {
+				continue
+			}
+			out[p] = string(data)
+		}
+	}
+	return out
+}
+
+func TestPushBundleInterruptedUpdate(t *testing.T) {
+	const remoteDir = "/opt/deliver/cache-prod"
+	pkg := parseTestPkg(t, testComposeManifest)
+	fs := newMockRemoteFS()
+	fs.files[remoteDir+"/docker-compose.yml"] = []byte("v1-compose-live")
+	fs.files[remoteDir+"/install.sh"] = []byte("v1-install-live")
+	fs.files[remoteDir+"/shared/redis.conf"] = []byte("v1-redis-conf")
+	fs.files[remoteDir+"/.opsx/active.json"] = []byte(`{"instance":"cache-prod","package_id":"redis-app-7.2.5-1","version":"7.2.5","manifest_sha256":"abc","images":{"redis":"sha256:v1redis","exporter":"sha256:v1exp"}}`)
+	fs.failAfterUploads = 1
+
+	host, port := startMockSSH(t, "root", "sshpass", fs)
+	client, _, err := sshdeploy.Dial(context.Background(), sshdeploy.ConnParams{
+		Host:     host,
+		Port:     port,
+		User:     "root",
+		AuthType: "password",
+		Password: "sshpass",
+	})
+	require.NoError(t, err)
+	defer client.Close()
+
+	before := snapshotRemotePrefix(fs, remoteDir)
+	_, err = PushBundleToHost(context.Background(), client, remoteDir, BundleOptions{
+		Package:       pkg,
+		Templates:     testComposeTemplates,
+		Instance:      "cache-prod",
+		Arch:          "amd64",
+		Params:        map[string]any{"port": 6380},
+		IncludeImages: false,
+	})
+	require.Error(t, err, "interrupted push must fail")
+
+	after := snapshotRemotePrefix(fs, remoteDir)
+	require.Equal(t, before, after, "interrupted transfer must leave the live instance directory unchanged")
+
+	fs.mu.Lock()
+	calls := append([]recordedExec(nil), fs.calls...)
+	fs.mu.Unlock()
+	dockerCalls := 0
+	for _, c := range calls {
+		if strings.Contains(c.Cmd, "docker") {
+			dockerCalls++
+		}
+		require.NotContains(t, c.Cmd, "./install.sh")
+		require.NotContains(t, c.Cmd, "./upgrade.sh")
+	}
+	require.Equal(t, 0, dockerCalls)
 }
 
 type failingPuller struct {

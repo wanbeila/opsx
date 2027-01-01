@@ -123,6 +123,7 @@ type deploymentNodeView struct {
 	NodeID          string    `json:"node_id"`
 	CurrentVersion  string    `json:"current_version"`
 	PreviousVersion string    `json:"previous_version"`
+	PendingVersion  string    `json:"pending_version,omitempty"`
 	Status          string    `json:"status"`
 	ReleaseDir      string    `json:"release_dir"`
 	UpdatedAt       time.Time `json:"updated_at"`
@@ -160,6 +161,7 @@ func newDeploymentView(ctx context.Context, st *store.Store, user store.User, re
 			NodeID:          n.NodeID,
 			CurrentVersion:  n.CurrentVersion,
 			PreviousVersion: n.PreviousVersion,
+			PendingVersion:  n.PendingVersion,
 			Status:          n.Status,
 			ReleaseDir:      n.ReleaseDir,
 			UpdatedAt:       n.UpdatedAt,
@@ -1710,8 +1712,8 @@ type syncDeploymentNodeResult struct {
 }
 
 // syncDeploymentStatusHandler serves POST /api/v1/deployments/{id}/sync-status:
-// probes live `docker compose ps` status on SSH target nodes and updates
-// deployment_nodes.status (e.g. reconciling `pushed` to `running`/`stopped`).
+// verifies the live instance marker, images, required services, and readiness
+// before promoting a pending candidate or reconciling running/stopped.
 func syncDeploymentStatusHandler(st *store.Store, master seal.Key) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if st == nil {
@@ -1749,6 +1751,15 @@ func syncDeploymentStatusHandler(st *store.Store, master seal.Key) http.HandlerF
 		results := make([]syncDeploymentNodeResult, 0, len(targets))
 		failed := 0
 
+		persistUnknown := func(dn store.DeploymentNode, reason string) {
+			keep := dn
+			keep.Status = store.DeploymentNodeStatusUnknown
+			keep.UpdatedAt = time.Now()
+			if uerr := st.UpsertDeploymentNode(r.Context(), keep); uerr != nil {
+				slog.Error("api: mark sync-status unknown", "deployment_id", id, "node_id", dn.NodeID, "reason", reason, "error", uerr)
+			}
+		}
+
 		for _, dn := range targets {
 			node, nerr := st.GetNode(r.Context(), dn.NodeID)
 			if nerr != nil || node.AccessMode != store.AccessModeSSH {
@@ -1770,49 +1781,110 @@ func syncDeploymentStatusHandler(st *store.Store, master seal.Key) http.HandlerF
 			if releaseDir == "" {
 				releaseDir = path.Join(sshNodeDeployRoot(node), rec.Name)
 			}
+			snapshotAt := dn.UpdatedAt
+			confirmed := dn
 			probeCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 			client, _, derr := sshDeployDialFn(probeCtx, conn)
 			if derr != nil {
 				cancel()
 				res.Error = scrubSecretsFromMessage(derr.Error(), secrets...)
+				res.Status = store.DeploymentNodeStatusUnknown
+				persistUnknown(confirmed, res.Error)
 				failed++
 				results = append(results, res)
 				continue
 			}
+			active, aerr := client.ReadActiveRelease(probeCtx, releaseDir)
 			containers, serr := client.ComposeStatus(probeCtx, releaseDir)
+			liveOK, liveErr := false, error(nil)
+			if aerr == nil && serr == nil {
+				liveOK, liveErr = verifyLiveRelease(probeCtx, st, client, rec, active, containers)
+			}
 			_ = client.Close()
 			cancel()
-			if serr != nil {
-				res.Error = scrubSecretsFromMessage(serr.Error(), secrets...)
+
+			if cur, gerr := st.GetDeploymentNode(r.Context(), id, node.ID); gerr == nil && cur.UpdatedAt.After(snapshotAt) {
+				res.Error = "忽略过期的同步结果，节点已有更新的操作"
+				res.Status = cur.Status
 				failed++
 				results = append(results, res)
 				continue
 			}
+
 			if containers == nil {
 				containers = []sshdeploy.ContainerStatus{}
 			}
-			runningCount := 0
-			for _, c := range containers {
-				if strings.EqualFold(strings.TrimSpace(c.State), "running") {
-					runningCount++
-				}
-			}
-			nextStatus := dn.Status
-			switch {
-			case runningCount > 0:
-				nextStatus = store.DeploymentNodeStatusRunning
-			case len(containers) > 0:
-				nextStatus = store.DeploymentNodeStatusStopped
-			case dn.Status != store.DeploymentNodeStatusPushed:
-				nextStatus = store.DeploymentNodeStatusStopped
-			}
-			if nextStatus != dn.Status {
-				dn.Status = nextStatus
-				dn.UpdatedAt = time.Now()
-				_ = st.UpsertDeploymentNode(r.Context(), dn)
-			}
-			res.Status = nextStatus
 			res.Containers = containers
+
+			if aerr != nil || strings.TrimSpace(active.Version) == "" {
+				res.Status = store.DeploymentNodeStatusUnknown
+				res.Error = "缺少可识别的生效记录，保持待核实"
+				persistUnknown(confirmed, res.Error)
+				failed++
+				results = append(results, res)
+				continue
+			}
+			if serr != nil {
+				res.Error = scrubSecretsFromMessage(serr.Error(), secrets...)
+				res.Status = store.DeploymentNodeStatusUnknown
+				persistUnknown(confirmed, res.Error)
+				failed++
+				results = append(results, res)
+				continue
+			}
+
+			pending, perr := st.GetPendingDelivery(r.Context(), id, node.ID)
+			hasPending := perr == nil
+			next := confirmed
+			next.UpdatedAt = time.Now()
+			promote := hasPending && liveOK && activeMatchesPending(rec.Name, active, pending)
+			if promote {
+				if confirmed.CurrentVersion != "" && confirmed.CurrentVersion != pending.Version {
+					next.PreviousVersion = confirmed.CurrentVersion
+					next.PreviousReleaseDir = confirmed.ReleaseDir
+				}
+				next.CurrentVersion = pending.Version
+				next.Status = store.DeploymentNodeStatusRunning
+				if pending.CandidateDir != "" {
+					next.ReleaseDir = releaseDir
+				}
+			} else if liveOK && (confirmed.CurrentVersion == "" || active.Version == confirmed.CurrentVersion) {
+				next.Status = store.DeploymentNodeStatusRunning
+				if confirmed.CurrentVersion == "" {
+					next.CurrentVersion = active.Version
+				}
+			} else if !liveOK && len(containers) > 0 && confirmed.CurrentVersion != "" && active.Version == confirmed.CurrentVersion {
+				next.Status = store.DeploymentNodeStatusStopped
+			} else if hasPending {
+				next.Status = confirmed.Status
+				if liveErr != nil {
+					res.Error = liveErr.Error()
+				}
+			} else {
+				next.Status = store.DeploymentNodeStatusUnknown
+				res.Error = "生效记录与当前版本不一致，保持待核实"
+			}
+
+			if uerr := st.UpsertDeploymentNode(r.Context(), next); uerr != nil {
+				persistUnknown(confirmed, uerr.Error())
+				res.Status = store.DeploymentNodeStatusUnknown
+				res.Error = "同步已核对，台账写入失败: " + uerr.Error()
+				failed++
+				results = append(results, res)
+				continue
+			}
+			if promote {
+				_ = st.DeletePendingDelivery(r.Context(), id, node.ID)
+				if pending.PackageID != "" && pending.PackageID != rec.PackageID {
+					_ = st.UpdateDeploymentPackage(r.Context(), id, pending.PackageID)
+				}
+				if pending.ParamsRef != "" && pending.ParamsRef != "{}" {
+					_ = st.UpdateDeploymentValues(r.Context(), id, pending.ParamsRef)
+				}
+			} else if next.Status == store.DeploymentNodeStatusUnknown {
+				failed++
+			}
+			res.Status = next.Status
 			results = append(results, res)
 		}
 
@@ -1828,4 +1900,109 @@ func syncDeploymentStatusHandler(st *store.Store, master seal.Key) http.HandlerF
 		})
 		writeJSON(w, http.StatusOK, map[string]any{"results": results})
 	}
+}
+
+func activeMatchesPending(instance string, active sshdeploy.ActiveRelease, pending store.PendingDelivery) bool {
+	if strings.TrimSpace(active.Instance) != "" && active.Instance != instance {
+		return false
+	}
+	if pending.PackageID != "" && active.PackageID != "" && active.PackageID != pending.PackageID {
+		return false
+	}
+	if active.Version != pending.Version {
+		return false
+	}
+	if pending.ManifestSHA256 != "" && !strings.EqualFold(strings.TrimSpace(active.ManifestSHA256), strings.TrimSpace(pending.ManifestSHA256)) {
+		return false
+	}
+	return true
+}
+
+func verifyLiveRelease(ctx context.Context, st *store.Store, client sshDeployClient, rec store.DeploymentRecord, active sshdeploy.ActiveRelease, containers []sshdeploy.ContainerStatus) (bool, error) {
+	if strings.TrimSpace(active.Instance) != "" && active.Instance != rec.Name {
+		return false, fmt.Errorf("active instance %s does not match %s", active.Instance, rec.Name)
+	}
+	if len(active.Images) == 0 {
+		return false, errors.New("active release has no image identity")
+	}
+	byService := make(map[string]sshdeploy.ContainerStatus, len(containers))
+	for _, c := range containers {
+		svc := strings.TrimSpace(c.Service)
+		if svc == "" {
+			svc = strings.TrimSpace(c.Name)
+		}
+		byService[svc] = c
+	}
+	for svc, wantID := range active.Images {
+		c, ok := byService[svc]
+		if !ok {
+			return false, fmt.Errorf("required service %s is not present", svc)
+		}
+		if !strings.EqualFold(strings.TrimSpace(c.State), "running") {
+			return false, fmt.Errorf("required service %s is %s", svc, c.State)
+		}
+		if strings.Contains(strings.ToLower(c.Status), "unhealthy") {
+			return false, fmt.Errorf("required service %s is unhealthy", svc)
+		}
+		gotID, err := client.ContainerImageID(ctx, c.Name)
+		if err != nil {
+			return false, err
+		}
+		if strings.TrimSpace(wantID) != "" && strings.TrimSpace(gotID) != strings.TrimSpace(wantID) {
+			return false, fmt.Errorf("service %s image %s, want %s", svc, gotID, wantID)
+		}
+	}
+	if err := probeDeploymentReadiness(ctx, st, client, rec); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func probeDeploymentReadiness(ctx context.Context, st *store.Store, client sshDeployClient, rec store.DeploymentRecord) error {
+	port := ""
+	var values map[string]any
+	if json.Unmarshal([]byte(rec.Values), &values) == nil {
+		if p, ok := values["port"]; ok {
+			port = strings.TrimSpace(fmt.Sprint(p))
+		}
+		if p, ok := values["http_port"]; ok && port == "" {
+			port = strings.TrimSpace(fmt.Sprint(p))
+		}
+	}
+	if port == "" && st != nil && rec.PackageID != "" {
+		if dp, _, err := loadDeployPackage(ctx, st, rec.PackageID); err == nil && dp != nil && dp.pkg != nil {
+			if node, ok := dp.pkg.Health["readiness"]; ok {
+				var readiness struct {
+					TCP *struct {
+						Addr string `yaml:"addr"`
+					} `yaml:"tcp"`
+				}
+				if node.Decode(&readiness) == nil && readiness.TCP != nil {
+					if _, p, err := splitHostPort(readiness.TCP.Addr); err == nil {
+						port = p
+					}
+				}
+			}
+		}
+	}
+	if port == "" {
+		return nil
+	}
+	cmd := fmt.Sprintf("nc -z -w 3 127.0.0.1 %s", port)
+	if _, err := client.RunPriv(ctx, cmd); err != nil {
+		return fmt.Errorf("readiness probe failed: %w", err)
+	}
+	return nil
+}
+
+func splitHostPort(addr string) (string, string, error) {
+	addr = strings.TrimSpace(addr)
+	host, port, ok := strings.Cut(addr, ":")
+	if !ok || host == "" || port == "" {
+		return "", "", fmt.Errorf("invalid addr %q", addr)
+	}
+	if i := strings.LastIndex(addr, ":"); i >= 0 {
+		return addr[:i], addr[i+1:], nil
+	}
+	return host, port, nil
 }
