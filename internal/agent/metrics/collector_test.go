@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/stretchr/testify/require"
 )
 
@@ -103,4 +104,58 @@ func TestHostCollectorRepeatedCollect(t *testing.T) {
 		require.NotEmpty(t, byName[name], "missing metric %s on second collect", name)
 	}
 	require.False(t, second.Samples[0].Timestamp.Before(first.Samples[0].Timestamp))
+}
+
+func TestHostCollectorUnits(t *testing.T) {
+	prev := cpu.TimesStat{CPU: "0", User: 100, System: 50, Idle: 850}
+	cur := cpu.TimesStat{CPU: "0", User: 150, System: 70, Idle: 980}
+	idle, user, system, ok := cpuPercents(prev, cur)
+	require.True(t, ok)
+	require.InDelta(t, 65.0, idle, 0.001)
+	require.InDelta(t, 25.0, user, 0.001)
+	require.InDelta(t, 10.0, system, 0.001)
+
+	c := NewHostCollector("n-test", "host-test")
+	first, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.NotEmpty(t, first.Samples)
+
+	time.Sleep(100 * time.Millisecond)
+	second, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	byName := samplesByName(second)
+
+	// The first CPU sample is the since-boot average and is excluded.
+	require.NotEmpty(t, byName["cpu_usage_idle"])
+	for _, name := range []string{"cpu_usage_idle", "cpu_usage_user", "cpu_usage_system"} {
+		for _, s := range byName[name] {
+			require.Equal(t, "n-test", s.Labels["node_id"], "metric %s", name)
+			require.Equal(t, "host-test", s.Labels["hostname"], "metric %s", name)
+			require.NotEmpty(t, s.Labels["cpu"], "metric %s", name)
+			require.GreaterOrEqual(t, s.Value, 0.0, "metric %s", name)
+			require.LessOrEqual(t, s.Value, 100.0, "metric %s", name)
+		}
+	}
+
+	require.NotEmpty(t, byName["mem_total_bytes"])
+	require.Greater(t, byName["mem_total_bytes"][0].Value, 1e6, "memory must be reported in bytes")
+	require.Equal(t, "n-test", byName["mem_total_bytes"][0].Labels["node_id"])
+	require.Equal(t, "host-test", byName["mem_total_bytes"][0].Labels["hostname"])
+	require.Greater(t, byName["mem_available_bytes"][0].Value, 0.0)
+	require.LessOrEqual(t, byName["mem_available_bytes"][0].Value, byName["mem_total_bytes"][0].Value)
+
+	if runtime.GOOS != "linux" {
+		require.Empty(t, byName["disk_total_bytes"])
+		return
+	}
+	require.NotEmpty(t, byName["disk_total_bytes"])
+	for _, s := range byName["disk_total_bytes"] {
+		require.NotEmpty(t, s.Labels["device"])
+		require.NotEmpty(t, s.Labels["mountpoint"])
+		require.Greater(t, s.Value, 0.0)
+	}
+	require.NotEmpty(t, byName["disk_used_bytes"])
+	for _, s := range byName["disk_used_bytes"] {
+		require.GreaterOrEqual(t, s.Value, 0.0)
+	}
 }

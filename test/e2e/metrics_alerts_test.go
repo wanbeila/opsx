@@ -157,6 +157,8 @@ func TestMetricsScrapeDownKeepsHost(t *testing.T) {
 	dep := deployMetricsPackage(t, e, serverDir, "1.0.0", fmt.Sprintf("%d", closed))
 	depWaitNode(t, e, dep.ID, "running", "1.0.0", 60*time.Second)
 	require.Eventually(t, func() bool { return metricPresent(t, e, "cpu_usage_idle") }, 20*time.Second, 500*time.Millisecond)
+	require.Eventually(t, func() bool { return metricPresent(t, e, `opsx_scrape_up == 0`) }, 20*time.Second, 500*time.Millisecond)
+	require.Eventually(t, func() bool { return metricPresent(t, e, "cpu_usage_idle") }, 20*time.Second, 500*time.Millisecond)
 }
 
 func deployMetricsPackage(t *testing.T, e *taskEnv, serverDir, version, port string) depView {

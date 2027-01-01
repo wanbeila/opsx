@@ -51,7 +51,19 @@ type Evaluator struct {
 
 	mu      sync.Mutex
 	pending map[string]time.Time
+	scrapes map[string]scrapeState
 }
+
+// scrapeState is the latest live scrape observation for one node target.
+type scrapeState struct {
+	nodeID    string
+	target    string
+	at        time.Time
+	ok        bool
+	failSince time.Time
+}
+
+const scrapeStaleAfter = 45 * time.Second
 
 // NewEvaluator builds an evaluator. A nil logger uses slog.Default.
 // A nil notifier records alerts without sending.
@@ -59,7 +71,7 @@ func NewEvaluator(st *store.Store, db *tsdb.DB, notifier AlertSender, logger *sl
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Evaluator{store: st, db: db, notifier: notifier, log: logger, pending: map[string]time.Time{}}
+	return &Evaluator{store: st, db: db, notifier: notifier, log: logger, pending: map[string]time.Time{}, scrapes: map[string]scrapeState{}}
 }
 
 // BuiltinRules are the spec 07 section 4.1 rules. backup_failed and
@@ -77,6 +89,7 @@ func BuiltinRules() []store.Rule {
 		{ID: "clock_skew", Name: "时间偏差", Kind: "clock", Threshold: "2s", Enabled: true, Builtin: true},
 		{ID: "policy_denial", Name: "agent 拒绝了越权请求", Kind: "policy", Enabled: true, Builtin: true},
 		{ID: "series_dropped", Name: "指标序列超限", Kind: "series", Enabled: true, Builtin: true},
+		{ID: "scrape_failed", Name: "指标抓取失败", Kind: "scrape", For: 60 * time.Second, Enabled: true, Builtin: true},
 	}
 }
 
@@ -124,6 +137,36 @@ func (e *Evaluator) evaluateLicense(ctx context.Context, now time.Time) error {
 
 // NoteSeriesDrop opens one firing alert per node and target. Repeating
 // the same pair does not create another row.
+// ObserveScrape records one live scrape result. Replay, stale and failed
+// writes never call this; RunOnce decides fire, hold and recovery.
+func (e *Evaluator) ObserveScrape(nodeID, target string, at time.Time, ok bool) {
+	if nodeID == "" || target == "" || at.IsZero() {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.scrapes == nil {
+		e.scrapes = map[string]scrapeState{}
+	}
+	key := scrapeKey(nodeID, target)
+	prev := e.scrapes[key]
+	next := scrapeState{nodeID: nodeID, target: target, at: at, ok: ok}
+	if ok {
+		e.scrapes[key] = next
+		return
+	}
+	if prev.failSince.IsZero() || prev.at.IsZero() || at.Sub(prev.at) > scrapeStaleAfter {
+		next.failSince = at
+	} else {
+		next.failSince = prev.failSince
+	}
+	e.scrapes[key] = next
+}
+
+func scrapeKey(nodeID, target string) string {
+	return nodeID + "\x00" + target
+}
+
 func (e *Evaluator) NoteSeriesDrop(nodeID, target string, dropped int) {
 	if dropped <= 0 {
 		return
@@ -149,9 +192,103 @@ func (e *Evaluator) evalRule(ctx context.Context, rule store.Rule, now time.Time
 		return e.evalPromQL(ctx, rule, now, rule.For)
 	case "unhealthy":
 		return e.evalUnhealthy(ctx, rule, now)
+	case "scrape":
+		return e.evalScrape(ctx, rule, now)
 	default:
 		return nil
 	}
+}
+
+// evalScrape fires scrape_failed after a continuous fresh failure window.
+// Unknown or stale observations neither start a new alert nor recover an
+// existing one. Offline nodes keep scrape_failed unchanged so disconnects
+// cannot fabricate failure or recovery.
+func (e *Evaluator) evalScrape(ctx context.Context, rule store.Rule, now time.Time) error {
+	nodes, err := e.store.ListNodes(ctx)
+	if err != nil {
+		return err
+	}
+	offline := map[string]bool{}
+	for _, n := range nodes {
+		if n.Status == store.StatusOffline {
+			offline[n.ID] = true
+		}
+	}
+
+	hold := rule.For
+	if hold <= 0 {
+		hold = 60 * time.Second
+	}
+
+	e.mu.Lock()
+	snapshot := make([]scrapeState, 0, len(e.scrapes))
+	for key, obs := range e.scrapes {
+		if !obs.ok && !obs.at.IsZero() && now.Sub(obs.at) > scrapeStaleAfter {
+			obs.failSince = time.Time{}
+			e.scrapes[key] = obs
+		}
+		snapshot = append(snapshot, obs)
+	}
+	e.mu.Unlock()
+
+	active := map[string]map[string]string{}
+	recoverable := map[string]struct{}{}
+	for _, obs := range snapshot {
+		if offline[obs.nodeID] {
+			continue
+		}
+		if obs.at.IsZero() || now.Sub(obs.at) > scrapeStaleAfter {
+			continue
+		}
+		labels := map[string]string{"node_id": obs.nodeID, "target": obs.target}
+		fp := fingerprint(rule.ID, labels)
+		if obs.ok {
+			recoverable[fp] = struct{}{}
+			continue
+		}
+		failSince := obs.failSince
+		if failSince.IsZero() {
+			continue
+		}
+		if !now.Before(failSince.Add(hold)) {
+			active[fp] = labels
+		}
+	}
+	for fp, lbls := range active {
+		e.fire(ctx, rule.ID, fp, lbls, nil, now)
+	}
+	for _, state := range []string{store.AlertFiring, store.AlertSuppressed} {
+		rows, err := e.store.ListAlertsByRule(ctx, rule.ID, state)
+		if err != nil {
+			return err
+		}
+		for _, alert := range rows {
+			if _, ok := recoverable[alert.Fingerprint]; !ok {
+				continue
+			}
+			if _, still := active[alert.Fingerprint]; still {
+				continue
+			}
+			prev := alert.State
+			notified := !alert.NotifiedAt.IsZero()
+			alert.State = store.AlertResolved
+			alert.EndsAt = now
+			if err := e.store.PutAlert(ctx, alert); err != nil {
+				return err
+			}
+			if e.notifier == nil || prev != store.AlertFiring || !notified {
+				continue
+			}
+			var lbls map[string]string
+			_ = json.Unmarshal([]byte(alert.Labels), &lbls)
+			sup, supErr := e.isSuppressed(ctx, lbls, now)
+			if supErr != nil || sup {
+				continue
+			}
+			_ = e.notifier.Notify(ctx, alert)
+		}
+	}
+	return nil
 }
 
 func (e *Evaluator) evalOffline(ctx context.Context, rule store.Rule, now time.Time) error {

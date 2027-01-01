@@ -223,6 +223,10 @@ type Server struct {
 	// drops the series without an alert; the alert evaluator installs it.
 	OnSeriesDrop func(nodeID, target string, dropped int)
 
+	// OnScrapeObserve is invoked for a successfully written live
+	// opsx_scrape_up sample. Replay and stale timestamps skip it.
+	OnScrapeObserve func(nodeID, target string, at time.Time, ok bool)
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup // serve loop, deny sweep and session goroutines
@@ -295,6 +299,7 @@ func New(ctx context.Context, o Options) (*Server, error) {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	ev := alert.NewEvaluator(st, db, alert.NewNotifier(st), o.Logger)
 	s.OnSeriesDrop = ev.NoteSeriesDrop
+	s.OnScrapeObserve = ev.ObserveScrape
 	s.wg.Add(1)
 	go s.runAlerts(ev)
 	s.tasks = task.NewService(st, taskSessionLookup{srv: s}, o.Logger, task.WithReconcileWindow(o.ReconcileWindow))

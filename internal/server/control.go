@@ -25,6 +25,7 @@ import (
 
 	"github.com/prometheus/prometheus/prompb"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -159,6 +160,7 @@ func (c *controlService) ReportFacts(ctx context.Context, req *agentv1.Facts) (*
 // the agent's reported WAL backlog for backfill scheduling. The stream is
 // acknowledged once the client half-closes it.
 func (c *controlService) PushMetrics(stream agentv1.ControlService_PushMetricsServer) error {
+	backfill := scrapeBackfill(stream.Context())
 	for {
 		batch, err := stream.Recv()
 		if err == io.EOF {
@@ -183,7 +185,56 @@ func (c *controlService) PushMetrics(stream agentv1.ControlService_PushMetricsSe
 		if err := c.srv.writeMetrics(stream.Context(), allowed); err != nil {
 			return status.Errorf(codes.Internal, "write metrics: %v", err)
 		}
+		if !backfill {
+			c.observeLiveScrapes(allowed, target)
+		}
 		c.srv.recordWALBacklog(c.sess.NodeID, batch.GetWalBytes(), batch.GetWalOldestTs())
+	}
+}
+
+const scrapeObserveStaleAfter = 45 * time.Second
+
+func scrapeBackfill(ctx context.Context) bool {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return false
+	}
+	vals := md.Get("opsx-backfill")
+	return len(vals) > 0 && vals[0] == "1"
+}
+
+// observeLiveScrapes updates scrape alert state from successfully written
+// live samples. Stale original timestamps are stored but ignored here.
+func (c *controlService) observeLiveScrapes(series []*prompb.TimeSeries, batchTarget string) {
+	if c.srv.OnScrapeObserve == nil {
+		return
+	}
+	now := time.Now()
+	for _, ts := range series {
+		var name, target string
+		for _, l := range ts.Labels {
+			switch l.Name {
+			case "__name__":
+				name = l.Value
+			case "target":
+				target = l.Value
+			}
+		}
+		if name != "opsx_scrape_up" || len(ts.Samples) == 0 {
+			continue
+		}
+		if target == "" {
+			target = batchTarget
+		}
+		if target == "" || target == "agent" {
+			continue
+		}
+		sample := ts.Samples[len(ts.Samples)-1]
+		at := time.UnixMilli(sample.Timestamp)
+		if now.Sub(at) > scrapeObserveStaleAfter {
+			continue
+		}
+		c.srv.OnScrapeObserve(c.sess.NodeID, target, at, sample.Value == 1)
 	}
 }
 

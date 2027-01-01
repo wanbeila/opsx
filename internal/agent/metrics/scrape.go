@@ -34,6 +34,8 @@ import (
 
 const scrapeTimeout = 5 * time.Second
 
+const scrapeUpMetric = "opsx_scrape_up"
+
 // Scraper pulls Prometheus text from the control plane's loopback targets
 // and pushes each success through the same WAL-backed Pusher as host metrics.
 type Scraper struct {
@@ -97,17 +99,48 @@ func (s *Scraper) current() []*agentv1.ScrapeTarget {
 }
 
 // ScrapeCurrent scrapes every current target once. A target that fails is
-// logged and skipped; host metrics are not involved.
+// logged and still reports opsx_scrape_up=0; host metrics are not involved.
 func (s *Scraper) ScrapeCurrent(ctx context.Context) error {
 	for _, t := range s.current() {
-		batch, err := s.ScrapeOnce(ctx, t)
-		if err != nil {
-			s.log.Warn("metrics: scrape failed", "target", t.GetId(), "url", t.GetUrl(), "err", err)
-			continue
-		}
-		s.pushBatch(ctx, batch, t.GetId())
+		s.scrapeTarget(ctx, t)
 	}
 	return nil
+}
+
+// scrapeTarget fetches one target and always pushes a reserved scrape
+// result. Failures keep the original target labels and loopback checks.
+func (s *Scraper) scrapeTarget(ctx context.Context, t *agentv1.ScrapeTarget) {
+	at := time.Now()
+	batch, err := s.ScrapeOnce(ctx, t)
+	ok := err == nil
+	if err != nil && ctx.Err() == nil {
+		s.log.Warn("metrics: scrape failed", "target", t.GetId(), "url", t.GetUrl(), "err", err)
+	}
+	if !ok {
+		batch = Batch{NodeID: s.nodeID}
+	}
+	if batch.NodeID == "" {
+		batch.NodeID = s.nodeID
+	}
+	batch.Samples = append(batch.Samples, scrapeOutcome(t, at, ok))
+	s.pushBatch(ctx, batch, t.GetId())
+}
+
+// scrapeOutcome builds the reserved opsx_scrape_up sample for one target.
+// Success is 1; timeout, non-success status and parse failure are 0.
+func scrapeOutcome(t *agentv1.ScrapeTarget, at time.Time, ok bool) Sample {
+	value := 0.0
+	if ok {
+		value = 1
+	}
+	labels := map[string]string{
+		"job": t.GetJob(), "instance": t.GetInstance(),
+		"version": t.GetVersion(), "target": t.GetId(),
+	}
+	if dep, found := deploymentFromTargetID(t.GetId()); found {
+		labels["deployment"] = dep
+	}
+	return Sample{Name: scrapeUpMetric, Labels: labels, Timestamp: at, Value: value}
 }
 
 // pushBatch sends one scrape result through the shared pusher. Session
@@ -142,15 +175,8 @@ func (s *Scraper) Run(ctx context.Context) error {
 				if ok && now.Before(due) {
 					continue
 				}
-				batch, err := s.ScrapeOnce(ctx, t)
 				next[t.GetId()] = now.Add(time.Duration(t.GetIntervalSeconds()) * time.Second)
-				if err != nil {
-					if ctx.Err() == nil {
-						s.log.Warn("metrics: scrape failed", "target", t.GetId(), "err", err)
-					}
-					continue
-				}
-				s.pushBatch(ctx, batch, t.GetId())
+				s.scrapeTarget(ctx, t)
 			}
 			for id := range next {
 				if !seen[id] {
@@ -189,6 +215,9 @@ func (s *Scraper) ScrapeOnce(ctx context.Context, t *agentv1.ScrapeTarget) (Batc
 	}
 	batch := Batch{NodeID: s.nodeID}
 	for name, fam := range fams {
+		if name == scrapeUpMetric {
+			continue
+		}
 		for _, m := range fam.GetMetric() {
 			value, ok := scrapeValue(m)
 			if !ok {

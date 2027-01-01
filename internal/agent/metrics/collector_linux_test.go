@@ -72,4 +72,11 @@ func TestLinuxCollectorIncludesDiskAndNetwork(t *testing.T) {
 			require.NotEmpty(t, s.Labels["interface"], "metric %s", name)
 		}
 	}
+
+	for _, name := range []string{"disk_total_bytes", "disk_used_bytes", "disk_free_bytes"} {
+		for _, s := range byName[name] {
+			require.GreaterOrEqual(t, s.Value, 0.0, "metric %s must be bytes", name)
+		}
+	}
+	require.Greater(t, byName["disk_total_bytes"][0].Value, 1e6, "disk capacity must be reported in bytes")
 }

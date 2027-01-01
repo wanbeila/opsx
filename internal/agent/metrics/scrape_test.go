@@ -16,6 +16,8 @@ package metrics
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -120,4 +122,103 @@ func TestReloadReplacesTargets(t *testing.T) {
 	require.NoError(t, s.ScrapeCurrent(context.Background()))
 	require.Equal(t, int32(1), hitsA.Load())
 	require.Equal(t, int32(1), hitsB.Load())
+}
+
+func TestScrapeOutcome(t *testing.T) {
+	target := func(url string) *agentv1.ScrapeTarget {
+		return &agentv1.ScrapeTarget{
+			Id: "dep-1/n1/0", Url: url, Job: "app", Instance: "web", Version: "1.0.0", IntervalSeconds: 15,
+		}
+	}
+	at := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	fail := scrapeOutcome(target("http://127.0.0.1/metrics"), at, false)
+	require.Equal(t, "opsx_scrape_up", fail.Name)
+	require.Equal(t, 0.0, fail.Value)
+	require.Equal(t, at, fail.Timestamp)
+	require.Equal(t, map[string]string{
+		"job": "app", "instance": "web", "version": "1.0.0", "target": "dep-1/n1/0", "deployment": "dep-1",
+	}, fail.Labels)
+	okSample := scrapeOutcome(target("http://127.0.0.1/metrics"), at, true)
+	require.Equal(t, 1.0, okSample.Value)
+
+	timeoutSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(scrapeTimeout + time.Second)
+		_, _ = w.Write([]byte("up 1\n"))
+	}))
+	t.Cleanup(timeoutSrv.Close)
+	statusSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(statusSrv.Close)
+	parseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("this is not prometheus text {{{\n"))
+	}))
+	t.Cleanup(parseSrv.Close)
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("# TYPE up gauge\nup 1\n"))
+	}))
+	t.Cleanup(okSrv.Close)
+	forgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("# TYPE opsx_scrape_up gauge\nopsx_scrape_up 0\n# TYPE up gauge\nup 1\n"))
+	}))
+	t.Cleanup(forgeSrv.Close)
+
+	for _, tc := range []struct {
+		name string
+		url  string
+		want float64
+	}{
+		{name: "timeout", url: timeoutSrv.URL, want: 0},
+		{name: "status", url: statusSrv.URL, want: 0},
+		{name: "parse", url: parseSrv.URL, want: 0},
+		{name: "success", url: okSrv.URL, want: 1},
+		{name: "forge", url: forgeSrv.URL, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			samples := scrapeCurrentSamples(t, target(tc.url))
+			var outcomes []Sample
+			for _, sample := range samples {
+				if sample.Name == "opsx_scrape_up" {
+					outcomes = append(outcomes, sample)
+				}
+			}
+			require.Len(t, outcomes, 1, "scheduler must emit one reserved scrape result")
+			require.Equal(t, tc.want, outcomes[0].Value)
+			require.Equal(t, "app", outcomes[0].Labels["job"])
+			require.Equal(t, "web", outcomes[0].Labels["instance"])
+			require.Equal(t, "1.0.0", outcomes[0].Labels["version"])
+			require.Equal(t, "dep-1/n1/0", outcomes[0].Labels["target"])
+			require.Equal(t, "dep-1", outcomes[0].Labels["deployment"])
+			require.Equal(t, "n1", outcomes[0].Labels["node_id"])
+		})
+	}
+}
+
+func scrapeCurrentSamples(t *testing.T, target *agentv1.ScrapeTarget) []Sample {
+	t.Helper()
+	client := &mockControlClient{}
+	pusher, _, _ := newTestPusher(t, client, nil)
+	s := NewScraper("n1", pusher, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s.Replace([]*agentv1.ScrapeTarget{target})
+	require.NoError(t, s.ScrapeCurrent(context.Background()))
+	var samples []Sample
+	for _, batch := range client.received() {
+		for _, ts := range batch.GetTimeseries() {
+			var name string
+			labels := map[string]string{}
+			for _, l := range ts.GetLabels() {
+				if l.GetName() == "__name__" {
+					name = l.GetValue()
+					continue
+				}
+				labels[l.GetName()] = l.GetValue()
+			}
+			for _, sample := range ts.GetSamples() {
+				samples = append(samples, Sample{
+					Name: name, Labels: labels, Timestamp: time.UnixMilli(sample.GetTimestamp()), Value: sample.GetValue(),
+				})
+			}
+		}
+	}
+	return samples
 }

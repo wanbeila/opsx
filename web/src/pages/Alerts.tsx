@@ -28,6 +28,7 @@ const RULE_NAMES: Record<string, string> = {
   clock_skew: '时间偏差',
   policy_denial: 'agent 拒绝了越权请求',
   series_dropped: '指标序列超限',
+  scrape_failed: '指标抓取失败',
 }
 
 const KINDS = [

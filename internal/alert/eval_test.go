@@ -88,7 +88,7 @@ func TestSeedBuiltinRules(t *testing.T) {
 	require.NoError(t, st.SeedBuiltinRules(ctx, BuiltinRules()))
 	rules, err := st.ListAlertRules(ctx)
 	require.NoError(t, err)
-	require.Len(t, rules, 10)
+	require.Len(t, rules, 11)
 	require.NoError(t, st.SetAlertRuleEnabled(ctx, "disk_usage", false))
 	require.NoError(t, st.SeedBuiltinRules(ctx, BuiltinRules()))
 	rules, err = st.ListAlertRules(ctx)
@@ -244,4 +244,123 @@ func TestRunOnceRaisesExpiredLicense(t *testing.T) {
 	rows := firing(t, st, "license_expiry")
 	require.NotEmpty(t, rows)
 	require.Contains(t, rows[0].Annotations, "到期")
+}
+
+func scrapeFires(t *testing.T, st *store.Store) int {
+	t.Helper()
+	return len(firing(t, st, "scrape_failed"))
+}
+
+func TestScrapeAlertFreshness(t *testing.T) {
+	st := openAlertStore(t)
+	putNode(t, st, "n1", store.StatusOnline)
+	n := &countNotifier{}
+	ev := NewEvaluator(st, nil, n, nil)
+	ctx := context.Background()
+	t0 := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	observeFail := func(at time.Time) {
+		ev.ObserveScrape("n1", "app", at, false)
+	}
+	observeOK := func(at time.Time) {
+		ev.ObserveScrape("n1", "app", at, true)
+	}
+
+	observeFail(t0)
+	require.NoError(t, ev.RunOnce(ctx, t0))
+	require.Equal(t, 0, scrapeFires(t, st))
+
+	for _, step := range []time.Duration{15 * time.Second, 30 * time.Second, 45 * time.Second} {
+		observeFail(t0.Add(step))
+		require.NoError(t, ev.RunOnce(ctx, t0.Add(step)))
+	}
+	observeFail(t0.Add(59 * time.Second))
+	require.NoError(t, ev.RunOnce(ctx, t0.Add(59*time.Second)))
+	require.Equal(t, 0, scrapeFires(t, st), "fires(59s) == 0")
+
+	observeFail(t0.Add(60 * time.Second))
+	require.NoError(t, ev.RunOnce(ctx, t0.Add(60*time.Second)))
+	require.Equal(t, 1, scrapeFires(t, st), "fires(60s) == 1")
+	require.Equal(t, 1, n.n)
+
+	// Stale samples must not recover a firing scrape alert.
+	require.NoError(t, ev.RunOnce(ctx, t0.Add(60*time.Second+46*time.Second)))
+	require.Equal(t, 1, scrapeFires(t, st))
+
+	observeOK(t0.Add(107 * time.Second))
+	require.NoError(t, ev.RunOnce(ctx, t0.Add(107*time.Second)))
+	require.Equal(t, 0, scrapeFires(t, st), "fresh success recovers")
+
+	// A gap longer than 45s interrupts the pending fire timer.
+	t1 := t0.Add(3 * time.Minute)
+	observeFail(t1)
+	require.NoError(t, ev.RunOnce(ctx, t1))
+	require.Equal(t, 0, scrapeFires(t, st))
+	require.NoError(t, ev.RunOnce(ctx, t1.Add(46*time.Second)))
+	require.Equal(t, 0, scrapeFires(t, st), "missing samples are unknown, not failure")
+	restart := t1.Add(46 * time.Second)
+	for _, step := range []time.Duration{0, 15 * time.Second, 30 * time.Second, 45 * time.Second, 59 * time.Second} {
+		observeFail(restart.Add(step))
+		require.NoError(t, ev.RunOnce(ctx, restart.Add(step)))
+	}
+	require.Equal(t, 0, scrapeFires(t, st), "interrupted timer must restart")
+	observeFail(restart.Add(60 * time.Second))
+	require.NoError(t, ev.RunOnce(ctx, restart.Add(60*time.Second)))
+	require.Equal(t, 1, scrapeFires(t, st))
+
+	// Offline nodes must not fabricate scrape failure or recovery.
+	changed, err := st.SetNodeStatusIf(ctx, "n1", store.StatusOnline, store.StatusOffline)
+	require.NoError(t, err)
+	require.True(t, changed)
+	observeOK(t1.Add(3 * time.Minute))
+	require.NoError(t, ev.RunOnce(ctx, t1.Add(3*time.Minute)))
+	require.Equal(t, 1, scrapeFires(t, st), "offline must not recover scrape_failed")
+	require.NotEmpty(t, firing(t, st, "agent_offline"))
+
+	changed, err = st.SetNodeStatusIf(ctx, "n1", store.StatusOffline, store.StatusOnline)
+	require.NoError(t, err)
+	require.True(t, changed)
+	observeOK(t1.Add(3*time.Minute + time.Second))
+	require.NoError(t, ev.RunOnce(ctx, t1.Add(3*time.Minute+time.Second)))
+	require.Equal(t, 0, scrapeFires(t, st))
+
+	// Silence / maintenance suppress notification.
+	t2 := t1.Add(5 * time.Minute)
+	require.NoError(t, st.UpsertSilence(ctx, store.Silence{
+		ID: "sil-1", Matchers: `{"node_id":"n1"}`, Comment: "work", CreatedBy: "test",
+		StartsAt: t2, EndsAt: t2.Add(time.Hour),
+	}, t2))
+	before := n.n
+	for _, step := range []time.Duration{0, 15 * time.Second, 30 * time.Second, 45 * time.Second, 60 * time.Second} {
+		observeFail(t2.Add(step))
+		require.NoError(t, ev.RunOnce(ctx, t2.Add(step)))
+	}
+	require.Equal(t, 0, scrapeFires(t, st))
+	suppressed, err := st.ListAlertsByRule(ctx, "scrape_failed", store.AlertSuppressed)
+	require.NoError(t, err)
+	require.NotEmpty(t, suppressed)
+	require.Equal(t, before, n.n)
+
+	t3 := t2.Add(2 * time.Hour)
+	require.NoError(t, st.UpsertMaintenance(ctx, store.Maintenance{
+		TargetType: "node", TargetID: "n1", Until: t3.Add(time.Hour), Reason: "work",
+	}))
+	before = n.n
+	for _, step := range []time.Duration{0, 15 * time.Second, 30 * time.Second, 45 * time.Second, 60 * time.Second} {
+		observeFail(t3.Add(step))
+		require.NoError(t, ev.RunOnce(ctx, t3.Add(step)))
+	}
+	require.Equal(t, 0, scrapeFires(t, st), "maintenance must suppress scrape_failed")
+	require.Equal(t, before, n.n)
+
+	rules, err := st.ListAlertRules(ctx)
+	require.NoError(t, err)
+	ids := map[string]bool{}
+	for _, rule := range rules {
+		ids[rule.ID] = true
+	}
+	require.True(t, ids["service_unhealthy"])
+	require.True(t, ids["agent_offline"])
+	require.True(t, ids["disk_usage"])
+	require.True(t, ids["scrape_failed"])
 }

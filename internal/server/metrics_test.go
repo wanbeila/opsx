@@ -22,8 +22,10 @@ import (
 
 	"github.com/prometheus/prometheus/promql"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/metadata"
 
 	agentv1 "github.com/suaniao-tech/opsx/gen/opsx/agent/v1"
+	"github.com/suaniao-tech/opsx/internal/store"
 )
 
 // metricSeries builds one agentv1.TimeSeries with a single sample,
@@ -145,4 +147,86 @@ func TestPushMetricsRecordsWALBacklog(t *testing.T) {
 	pushBatch(t, ta, &agentv1.MetricsBatch{})
 	_, ok = srv.WALBacklog(ta.nodeID)
 	require.False(t, ok, "a zero-byte report must clear the backlog record")
+}
+
+func scrapeUpSeries(nodeID, target string, ts time.Time, value float64) *agentv1.TimeSeries {
+	return &agentv1.TimeSeries{
+		Labels: []*agentv1.Label{
+			{Name: "__name__", Value: "opsx_scrape_up"},
+			{Name: "node_id", Value: nodeID},
+			{Name: "target", Value: target},
+			{Name: "job", Value: "app"},
+		},
+		Samples: []*agentv1.Sample{{
+			Value:     value,
+			Timestamp: ts.UnixMilli(),
+		}},
+	}
+}
+
+func pushBatchMD(t *testing.T, ta *testAgent, batch *agentv1.MetricsBatch, md metadata.MD) {
+	t.Helper()
+	ctx := context.Background()
+	if md != nil {
+		ctx = metadata.NewOutgoingContext(ctx, md)
+	}
+	stream, err := ta.control.PushMetrics(ctx)
+	require.NoError(t, err)
+	require.NoError(t, stream.Send(batch))
+	_, err = stream.CloseAndRecv()
+	require.NoError(t, err)
+}
+
+func TestScrapeReplayDoesNotNotify(t *testing.T) {
+	srv := startTestServer(t, testOptions(t))
+	ta := testNode(t, srv)
+	ta.connect(t, srv)
+
+	var live, ignored int
+	orig := srv.OnScrapeObserve
+	srv.OnScrapeObserve = func(nodeID, target string, at time.Time, ok bool) {
+		if orig != nil {
+			orig(nodeID, target, at, ok)
+		}
+		if time.Since(at) > 45*time.Second {
+			ignored++
+			return
+		}
+		live++
+	}
+
+	now := time.Now().Truncate(time.Second)
+	pushBatch(t, ta, &agentv1.MetricsBatch{
+		Target: "app",
+		Timeseries: []*agentv1.TimeSeries{
+			scrapeUpSeries(ta.nodeID, "app", now, 0),
+		},
+	})
+	require.Equal(t, 1, live, "a fresh live scrape result must update scrape state")
+	require.Len(t, queryVector(t, srv, `opsx_scrape_up{target="app"}`, now), 1)
+
+	replayAt := now.Add(time.Second)
+	pushBatchMD(t, ta, &agentv1.MetricsBatch{
+		Target: "app",
+		Timeseries: []*agentv1.TimeSeries{
+			scrapeUpSeries(ta.nodeID, "app", replayAt, 0),
+		},
+	}, metadata.Pairs("opsx-backfill", "1"))
+	require.Equal(t, 1, live, "replay must not update scrape state")
+	require.Len(t, queryVector(t, srv, `opsx_scrape_up{target="app"}`, replayAt), 1, "replay still writes the series")
+
+	staleAt := now.Add(-2 * time.Minute)
+	pushBatch(t, ta, &agentv1.MetricsBatch{
+		Target: "app",
+		Timeseries: []*agentv1.TimeSeries{
+			scrapeUpSeries(ta.nodeID, "app", staleAt, 0),
+		},
+	})
+	require.Equal(t, 1, live, "stale original timestamps must not update scrape state")
+	require.Equal(t, 0, ignored, "stale or replayed samples must not reach ObserveScrape")
+	require.Len(t, queryVector(t, srv, `opsx_scrape_up{target="app"}`, staleAt), 1)
+
+	rows, err := srv.store.ListAlertsByRule(context.Background(), "scrape_failed", store.AlertFiring)
+	require.NoError(t, err)
+	require.Empty(t, rows, "replayed or stale failures must not notify scrape_failed")
 }
