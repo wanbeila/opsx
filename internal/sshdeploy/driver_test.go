@@ -1306,32 +1306,95 @@ func TestSSHDeployComposeOldStyleInstallStillSnapshots(t *testing.T) {
 	require.Equal(t, "v1\n", prevConf, "snapshot must include managed config directories")
 }
 
-func TestSSHDeployComposeRefreshFailureFailsDeploy(t *testing.T) {
-	srv := startMockSSHServer(t, "root", "pass123", func(cmd string, in []byte) (string, uint32) {
-		switch {
-		case strings.Contains(cmd, ".opsx-prev"):
-			return "refresh failed", 1
-		case strings.Contains(cmd, "cat >"):
-			h := sha256.Sum256(in)
-			return hex.EncodeToString(h[:]) + "  /tmp/part\n", 0
-		case strings.Contains(cmd, "up -d"):
-			return "Container web-own-1 Started\n", 0
-		default:
-			return "", 0
-		}
-	})
-	client, _, err := Dial(t.Context(), ConnParams{
-		Host: srv.host, Port: srv.port, User: "root", AuthType: "password", Password: "pass123",
+func TestSSHDeployComposeUpgradeKeepsPrevForRollback(t *testing.T) {
+	host := startLocalComposeSSH(t)
+	host.imageIDs["nginx:v1"] = "sha256:aaa111"
+	host.imageIDs["nginx:v2"] = "sha256:bbb222"
+	client := host.dial(t)
+	instanceDir := host.instanceDir("web-own")
+
+	err := client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFilesWithConf("v1", "listen 81", "v1\n"),
 	})
 	require.NoError(t, err)
-	defer client.Close()
+	require.Contains(t, readFile(t, filepath.Join(instanceDir, ".opsx-images.json")), "sha256:aaa111")
 
 	err = client.DeployCompose(t.Context(), DeployInput{
 		Instance:   "web-own",
-		DeployRoot: "/opt/apps",
-		Files:      []deploy.RenderedFile{{Path: "docker-compose.yml", Content: "services: {}\n", Mode: "0600"}},
+		DeployRoot: host.deployRoot,
+		Files:      releaseFilesWithConf("v2", "listen 82", "v2\n"),
 	})
-	require.Error(t, err, "restore-point refresh failure must fail the deploy")
+	require.NoError(t, err)
+	require.Contains(t, readFile(t, filepath.Join(instanceDir, "docker-compose.yml")), "image: nginx:v2")
+	require.Contains(t, readFile(t, filepath.Join(instanceDir, ".opsx-prev", "docker-compose.yml")), "image: nginx:v1", "successful upgrade must keep the pre-update healthy release in .opsx-prev")
+	require.Equal(t, "listen 81\n", readFile(t, filepath.Join(instanceDir, ".opsx-prev", "shared", "default.conf")))
+	require.Equal(t, "v1\n", readFile(t, filepath.Join(instanceDir, ".opsx-prev", "conf", "app.conf")))
+	require.Contains(t, readFile(t, filepath.Join(instanceDir, ".opsx-prev", ".opsx-images.json")), "sha256:aaa111")
+	require.NotContains(t, readFile(t, filepath.Join(instanceDir, ".opsx-prev", ".opsx-images.json")), "sha256:bbb222")
+	require.NotContains(t, readFile(t, filepath.Join(instanceDir, ".opsx-prev", "docker-compose.yml")), "image: nginx:v2")
+
+	_, err = client.RollbackCompose(t.Context(), instanceDir)
+	require.NoError(t, err)
+	require.Contains(t, readFile(t, filepath.Join(instanceDir, "docker-compose.yml")), "image: nginx:v1", "RollbackCompose must restore the v1 compose file")
+	require.Equal(t, "listen 81\n", readFile(t, filepath.Join(instanceDir, "shared", "default.conf")))
+	require.Equal(t, "v1\n", readFile(t, filepath.Join(instanceDir, "conf", "app.conf")))
+	require.Contains(t, readFile(t, filepath.Join(instanceDir, ".opsx-images.json")), "sha256:aaa111")
+}
+
+func TestSSHDeployComposeRemovesNestedManagedFiles(t *testing.T) {
+	host := startLocalComposeSSH(t)
+	client := host.dial(t)
+	instanceDir := host.instanceDir("web-own")
+
+	err := client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files: append(releaseFilesWithConf("v1", "listen 81", "v1\n"), deploy.RenderedFile{
+			Path: "conf/legacy.conf", Content: "legacy\n", Mode: "0644",
+		}),
+	})
+	require.NoError(t, err)
+	require.FileExists(t, filepath.Join(instanceDir, "conf", "legacy.conf"))
+
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFilesWithConf("v2", "listen 82", "v2\n"),
+	})
+	require.NoError(t, err)
+	require.NoFileExists(t, filepath.Join(instanceDir, "conf", "legacy.conf"), "upgrade must remove nested managed files the new release no longer ships")
+	require.Equal(t, "v2\n", readFile(t, filepath.Join(instanceDir, "conf", "app.conf")))
+}
+
+func TestSSHDeployComposeActivationFailureRestoresPrev(t *testing.T) {
+	host := startLocalComposeSSH(t)
+	client := host.dial(t)
+	instanceDir := host.instanceDir("web-own")
+
+	err := client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFilesWithConf("v1", "listen 81", "v1\n"),
+	})
+	require.NoError(t, err)
+
+	err = client.DeployCompose(t.Context(), DeployInput{
+		Instance:   "web-own",
+		DeployRoot: host.deployRoot,
+		Files:      releaseFilesWithConf("v2", "listen 82", "v2\n"),
+		BeforeUp: func(context.Context) error {
+			require.NoError(t, os.Chmod(filepath.Join(instanceDir, "docker-compose.yml"), 0))
+			t.Cleanup(func() { _ = os.Chmod(filepath.Join(instanceDir, "docker-compose.yml"), 0o600) })
+			return nil
+		},
+	})
+	require.Error(t, err, "activation failure must fail the deploy")
+	require.NoError(t, os.Chmod(filepath.Join(instanceDir, "docker-compose.yml"), 0o600))
+	require.Contains(t, readFile(t, filepath.Join(instanceDir, "docker-compose.yml")), "image: nginx:v1", "failed activation must restore the previous healthy compose file")
+	require.Equal(t, "v1\n", readFile(t, filepath.Join(instanceDir, "conf", "app.conf")))
+	require.Contains(t, readFile(t, filepath.Join(instanceDir, ".opsx-prev", "docker-compose.yml")), "image: nginx:v1")
 }
 
 type localComposeSSH struct {
@@ -1392,6 +1455,16 @@ func (h *localComposeSSH) handleDocker(cmd string) (string, uint32, bool) {
 	case strings.Contains(cmd, "docker compose") && strings.Contains(cmd, "pull"):
 		h.markComposeImagesPresent(cmd)
 		return "Pulled\n", 0, true
+	case strings.Contains(cmd, ".opsx-prev") && strings.Contains(cmd, "docker compose") && strings.Contains(cmd, "up -d"):
+		restore := cmd
+		if i := strings.Index(cmd, "; cd "); i >= 0 {
+			restore = cmd[:i]
+		}
+		out, err := exec.Command("sh", "-c", restore).CombinedOutput()
+		if err != nil {
+			return string(out), 1, true
+		}
+		return string(out) + "Started\n", 0, true
 	case strings.Contains(cmd, "docker compose") && strings.Contains(cmd, "up -d"):
 		return "Started\n", 0, true
 	case strings.Contains(cmd, "images --format json"):
@@ -1516,6 +1589,12 @@ func releaseFiles(version, shared string) []deploy.RenderedFile {
 		{Path: "docker-compose.yml", Content: composeFor(version), Mode: "0600"},
 		{Path: "shared/default.conf", Content: shared + "\n", Mode: "0644"},
 	}
+}
+
+func releaseFilesWithConf(version, shared, conf string) []deploy.RenderedFile {
+	return append(releaseFiles(version, shared), deploy.RenderedFile{
+		Path: "conf/app.conf", Content: conf, Mode: "0644",
+	})
 }
 
 func composeFor(version string) string {

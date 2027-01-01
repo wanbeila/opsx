@@ -450,6 +450,11 @@ func deployPreviewHandler(svc *task.Service, st *store.Store, key seal.Key) http
 						}
 						filtered := filterInPlacePreflight(renderedPreflight, true, ownedPorts, nil)
 						renderedPreflight = filtered
+						preflight = preflight[:0]
+						for _, item := range filtered {
+							preflight = append(preflight, deployPreflightView{Type: item.Type, Args: item.Args})
+						}
+						body["preflight"] = preflight
 					}
 					sshRes, perr := client.Probe(probeCtx, renderedPreflight)
 					if perr != nil {

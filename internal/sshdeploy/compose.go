@@ -100,13 +100,20 @@ type dockerAuthEntry struct {
 }
 
 // DeployCompose deploys a Docker Compose application to the remote host over SSH:
-//  1. Creates <DeployRoot>/<Instance>.
-//  2. Uploads rendered files atomically with SHA-256 verification.
+//  1. Creates <DeployRoot>/<Instance>. Updates snapshot the last healthy
+//     release into .opsx-prev before any overwrite.
+//  2. Uploads rendered files atomically with SHA-256 verification. Updates
+//     stage Compose, env, managed config, and probes under .opsx-next.
 //  3. Uploads offline artifacts (skipping matching SHA-256) and runs `docker load` for tar archives.
-//  4. When Registries is non-empty, pulls images using an ephemeral 0700 DOCKER_CONFIG
-//     directory cleaned up via shell `trap` — never touching ~/.docker/config.json.
-//  5. Runs `docker compose up -d`.
-//  6. Runs optional readiness HealthCheck.
+//  4. Pulls candidate images before recording IDs. Registry credentials use an
+//     ephemeral 0700 DOCKER_CONFIG directory cleaned up via shell `trap`.
+//     The no-credential online path still pulls missing images. Updates pull
+//     from the staged Compose file.
+//  5. Records image IDs, then activates a staged update onto the instance
+//     directory. Activation failure restores .opsx-prev and fails the deploy.
+//  6. Runs `docker compose up -d`.
+//  7. Runs optional readiness HealthCheck and marks the release healthy.
+//     .opsx-prev stays the healthy release from before this update.
 func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 	if c == nil || c.ssh == nil {
 		return errors.New("sshdeploy: client is not connected")
@@ -356,6 +363,9 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 	if update {
 		emit("prepare", "候选配置已就绪，切换到实例目录")
 		if err := c.activateStagedRelease(ctx, instanceDir, writeRoot); err != nil {
+			if restoreErr := c.restorePrevRelease(ctx, instanceDir); restoreErr != nil {
+				return wrapErr(fmt.Errorf("sshdeploy: activate staged release %s: %v; restore previous release: %w", instanceDir, err, restoreErr))
+			}
 			return wrapErr(err)
 		}
 	}
@@ -374,9 +384,6 @@ func (c *Client) DeployCompose(ctx context.Context, in DeployInput) error {
 		if err := c.waitHealth(ctx, in.Health, emit); err != nil {
 			return wrapErr(err)
 		}
-	}
-	if err := c.refreshHealthySnapshot(ctx, instanceDir); err != nil {
-		return wrapErr(err)
 	}
 	if err := c.markHealthyRelease(ctx, instanceDir); err != nil {
 		return wrapErr(err)
@@ -485,27 +492,24 @@ func (c *Client) SnapshotHealthy(ctx context.Context, instanceDir string) error 
 	return nil
 }
 
-func (c *Client) refreshHealthySnapshot(ctx context.Context, instanceDir string) error {
-	cmd := fmt.Sprintf(
-		`set -e; DIR=%s; if %s; then %s; %s; fi`,
-		shellQuote(instanceDir),
-		composePresentTest("$DIR"),
-		snapshotCopyScript(),
-		replaceRestorePointScript(),
-	)
-	if out, err := c.RunPriv(ctx, cmd); err != nil {
-		return fmt.Errorf("sshdeploy: refresh healthy snapshot %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
-	}
-	return nil
-}
-
 func (c *Client) activateStagedRelease(ctx context.Context, instanceDir, stageDir string) error {
 	cmd := fmt.Sprintf(
-		`set -e; DIR=%s; STAGE=%s; [ -d "$STAGE" ] || exit 1; : > "$DIR/%s"; for f in "$STAGE"/* "$STAGE"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); case "$b" in images|shared) continue;; esac; if [ -f "$f" ]; then cp -p "$f" "$DIR/$b"; elif [ -d "$f" ]; then mkdir -p "$DIR/$b" && cp -a "$f"/. "$DIR/$b"/; fi; done; if [ -d "$STAGE/shared" ]; then mkdir -p "$DIR/shared" && cp -a "$STAGE/shared"/. "$DIR/shared"/; fi; for f in "$DIR"/* "$DIR"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); case "$b" in images|shared|.opsx-prev|.opsx-prev.tmp|.opsx-prev.bak|.opsx-next|.opsx-healthy|.opsx-candidate|.opsx-updating) continue;; esac; if [ -f "$f" ] && [ ! -e "$STAGE/$b" ]; then rm -f "$f"; fi; done; if [ -d "$DIR/shared" ]; then find "$DIR/shared" -type f | while IFS= read -r f; do rel=${f#"$DIR/shared/"}; if [ ! -d "$STAGE/shared" ] || [ ! -e "$STAGE/shared/$rel" ]; then rm -f "$f"; fi; done; fi; rm -rf "$STAGE"`,
+		`set -e; DIR=%s; STAGE=%s; [ -d "$STAGE" ] || exit 1; : > "$DIR/%s"; for f in "$STAGE"/* "$STAGE"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); case "$b" in images|shared) continue;; esac; if [ -f "$f" ]; then cp -p "$f" "$DIR/$b" || exit 1; elif [ -d "$f" ]; then if [ -e "$DIR/$b" ] && [ ! -d "$DIR/$b" ]; then exit 1; fi; mkdir -p "$DIR/$b" || exit 1; cp -a "$f"/. "$DIR/$b"/ || exit 1; find "$DIR/$b" -type f | while IFS= read -r live; do rel=${live#"$DIR/$b/"}; if [ ! -e "$STAGE/$b/$rel" ]; then rm -f "$live" || exit 1; fi; done; fi; done; if [ -d "$STAGE/shared" ]; then if [ -e "$DIR/shared" ] && [ ! -d "$DIR/shared" ]; then exit 1; fi; mkdir -p "$DIR/shared" || exit 1; cp -a "$STAGE/shared"/. "$DIR/shared"/ || exit 1; fi; for f in "$DIR"/* "$DIR"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); case "$b" in images|shared|.opsx-prev|.opsx-prev.tmp|.opsx-prev.bak|.opsx-next|.opsx-healthy|.opsx-candidate|.opsx-updating) continue;; esac; if [ -f "$f" ] && [ ! -e "$STAGE/$b" ]; then rm -f "$f" || exit 1; fi; done; if [ -d "$DIR/shared" ]; then find "$DIR/shared" -type f | while IFS= read -r f; do rel=${f#"$DIR/shared/"}; if [ ! -d "$STAGE/shared" ] || [ ! -e "$STAGE/shared/$rel" ]; then rm -f "$f" || exit 1; fi; done; fi; rm -rf "$STAGE"`,
 		shellQuote(instanceDir), shellQuote(stageDir), candidateMarkerName,
 	)
 	if out, err := c.RunPriv(ctx, cmd); err != nil {
 		return fmt.Errorf("sshdeploy: activate staged release %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func (c *Client) restorePrevRelease(ctx context.Context, instanceDir string) error {
+	cmd := fmt.Sprintf(
+		`set -e; DIR=%s; if [ ! -d "$DIR/.opsx-prev" ]; then echo "no previous snapshot found at $DIR/.opsx-prev" >&2; exit 1; fi; for f in "$DIR/.opsx-prev"/* "$DIR/.opsx-prev"/.[!.]*; do [ -e "$f" ] || continue; b=$(basename "$f"); if [ -f "$f" ]; then if [ -e "$DIR/$b" ]; then rm -rf "$DIR/$b" || chmod -R u+w "$DIR/$b" || true; fi; cp -p "$f" "$DIR/$b" || exit 1; elif [ -d "$f" ]; then if [ -e "$DIR/$b" ] && [ ! -d "$DIR/$b" ]; then rm -f "$DIR/$b" || exit 1; fi; mkdir -p "$DIR/$b" || exit 1; cp -a "$f"/. "$DIR/$b"/ || exit 1; fi; done`,
+		shellQuote(instanceDir),
+	)
+	if out, err := c.RunPriv(ctx, cmd); err != nil {
+		return fmt.Errorf("sshdeploy: restore previous release %s: %w (%s)", instanceDir, err, strings.TrimSpace(out))
 	}
 	return nil
 }
